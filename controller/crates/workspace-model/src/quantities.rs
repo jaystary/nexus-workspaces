@@ -1465,6 +1465,12 @@ pub fn spiffe_path(raw: &str) -> Option<&str> {
     Some(&rest[idx..])
 }
 
+/// Validates a non-wildcard IPv4 or IPv6 CIDR (prefix >= /1; forbids `0.0.0.0/0` and `::/0`).
+#[must_use]
+pub fn is_non_wildcard_cidr(raw: &str) -> bool {
+    is_cidr(raw) && !raw.ends_with("/0")
+}
+
 /// Validates an IPv4 or IPv6 CIDR matching `installation.schema.json` `$defs/cidr`.
 #[must_use]
 pub fn is_cidr(raw: &str) -> bool {
@@ -1751,10 +1757,10 @@ pub fn is_pg_schema_name(raw: &str) -> bool {
             .all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
 }
 
-/// Validates a Kubernetes Secret / ConfigMap key (`1..=253`, `^[A-Za-z0-9._-]+$`, not `.` or `..`).
+/// Validates a Kubernetes Secret / ConfigMap key (`1..=253`, `^[A-Za-z0-9._-]+$`, not `.` or starting with `..`).
 #[must_use]
 pub fn is_k8s_secret_key(raw: &str) -> bool {
-    if raw.is_empty() || raw.len() > 253 || raw == "." || raw == ".." {
+    if raw.is_empty() || raw.len() > 253 || raw == "." || raw.starts_with("..") {
         return false;
     }
     raw.bytes()

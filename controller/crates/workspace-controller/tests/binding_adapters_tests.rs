@@ -640,17 +640,14 @@ fn w1_refusal_matrix_catches_every_spec_violation_with_webhook_parity() {
     let kern_ok =
         kernel_generated_yaml_for("trust.nordwerk.example.org", Some(("bestand-pg", 8443, 0)));
 
-    // 1. `kind: gateway` refused fail-closed in #104.
-    let fx_gw = W1Fixture::from_vocab("nordwerk");
-    fx_gw.write_both("installation.yaml", &inst_ok);
-    fx_gw.write_head(
+    // 1. Undeclared `kind` refused fail-closed (`NW-1` #149).
+    let fx_unk = W1Fixture::from_vocab("nordwerk");
+    fx_unk.write_both("installation.yaml", &inst_ok);
+    fx_unk.write_head(
         "adapters/bestand-pg/adapter.yaml",
-        &ad_disabled.replace("kind: reference-pg", "kind: gateway"),
+        &ad_disabled.replace("kind: reference-pg", "kind: custom-unknown"),
     );
-    assert_has_code(
-        &fx_gw.run_with_webhook_parity(),
-        "adapter-kind-not-implemented",
-    );
+    assert_has_code(&fx_unk.run_with_webhook_parity(), "schema-invalid-enum");
 
     // 2. `kind: reference-pg` paired with `level >= 1` in binding.json AND declarations.bindings[] refused.
     let fx_lvl = W1Fixture::from_vocab("nordwerk");
@@ -1620,4 +1617,405 @@ async fn forgejo_git_adapter_fetches_two_level_adapters_and_enforces_256kib_keys
             .iter()
             .any(|e| e.entry.name == "stray.txt" && e.entry.kind == TreeEntryKind::File)
     );
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: NW-1 (#149) schema-pg, schema-pg-rds, gateway, extraCallers & refusal matrix
+// ---------------------------------------------------------------------------
+
+fn valid_nordwerk_schema_pg_yaml(name: &str, port: u16, lifecycle: &str) -> String {
+    format!(
+        "schema: workspaces/v1\n\
+         adapter:\n\
+         \x20 name: {name}\n\
+         \x20 kind: schema-pg\n\
+         \x20 lifecycle: {lifecycle}\n\
+         \x20 image: \"registry.nordwerk.example.org/mirror/nexus/schema-pg-adapter:1.0.0@sha256:5555555555555555555555555555555555555555555555555555555555555555\"\n\
+         \x20 port: {port}\n\
+         \x20 replicas: 2\n\
+         \x20 resources:\n\
+         \x20   requests:\n\
+         \x20     cpu: 50m\n\
+         \x20     memory: 64Mi\n\
+         \x20     ephemeralStorage: 64Mi\n\
+         \x20   limits:\n\
+         \x20     cpu: 250m\n\
+         \x20     memory: 256Mi\n\
+         \x20     ephemeralStorage: 256Mi\n\
+         \x20 extraCallers:\n\
+         \x20   - namespace: scheduler-core\n\
+         \x20     podSelector:\n\
+         \x20       app.kubernetes.io/name: schedule-ticker\n\
+         \x20     spiffeId: spiffe://trust.nordwerk.example.org/core/schedule-ticker\n\
+         \x20 databaseImage: \"registry.nordwerk.example.org/mirror/library/postgres:18.0-alpine@sha256:6666666666666666666666666666666666666666666666666666666666666666\"\n\
+         \x20 databaseTarget:\n\
+         \x20   service: adapter-{name}/postgres\n\
+         \x20   port: 5432\n\
+         \x20 databaseStorage:\n\
+         \x20   size: 20Gi\n\
+         \x20 databaseSecret:\n\
+         \x20   name: {name}-api-db\n\
+         \x20   key: url\n\
+         \x20   passwordKey: password\n\
+         \x20 databaseTlsSecret:\n\
+         \x20   name: {name}-tls\n\
+         \x20 databaseCaConfigMap:\n\
+         \x20   name: {name}-ca\n\
+         \x20   key: ca.pem\n\
+         \x20 schemaBundleConfigMap:\n\
+         \x20   name: {name}-schema-bundle\n\
+         \x20   key: schema-bundle.json\n\
+         \x20 catalogBundleConfigMap:\n\
+         \x20   name: {name}-catalog-bundle\n\
+         \x20   key: catalog.json\n\
+         \x20 sealSecret:\n\
+         \x20   name: {name}-seal-key\n\
+         \x20   key: key\n\
+         \x20 assertionKeysSecret:\n\
+         \x20   name: {name}-assertion-keys\n\
+         \x20   key: keys.json\n\
+         \x20 migrationSecret:\n\
+         \x20   name: {name}-owner-db\n\
+         \x20   key: url\n\
+         \x20 catalogSecret:\n\
+         \x20   name: {name}-catalog-writer-db\n\
+         \x20   key: url\n\
+         \x20 hooks:\n\
+         \x20   enabled: true\n\
+         \x20   migrationDeadlineSeconds: 240\n\
+         \x20   catalogSyncDeadlineSeconds: 240\n"
+    )
+}
+
+fn valid_suedlicht_schema_pg_rds_yaml(name: &str, port: u16, lifecycle: &str) -> String {
+    format!(
+        "schema: workspaces/v1\n\
+         adapter:\n\
+         \x20 name: {name}\n\
+         \x20 kind: schema-pg-rds\n\
+         \x20 lifecycle: {lifecycle}\n\
+         \x20 image: \"mirror.suedlicht.example.net/library/schema-pg-adapter:1.0.0@sha256:7777777777777777777777777777777777777777777777777777777777777777\"\n\
+         \x20 port: {port}\n\
+         \x20 replicas: 2\n\
+         \x20 resources:\n\
+         \x20   requests:\n\
+         \x20     cpu: 50m\n\
+         \x20     memory: 64Mi\n\
+         \x20     ephemeralStorage: 64Mi\n\
+         \x20   limits:\n\
+         \x20     cpu: 250m\n\
+         \x20     memory: 256Mi\n\
+         \x20     ephemeralStorage: 256Mi\n\
+         \x20 rdsTarget:\n\
+         \x20   host: db.rds.suedlicht.example.net\n\
+         \x20   port: 5432\n\
+         \x20   cidrs:\n\
+         \x20     - 10.77.0.0/16\n\
+         \x20 databaseSecret:\n\
+         \x20   name: enterprise-api-db\n\
+         \x20   key: url\n\
+         \x20 databaseCaConfigMap:\n\
+         \x20   name: enterprise-rds-ca\n\
+         \x20   key: ca.pem\n\
+         \x20 schemaBundleConfigMap:\n\
+         \x20   name: {name}-schema-bundle\n\
+         \x20   key: schema-bundle.json\n\
+         \x20 sealSecret:\n\
+         \x20   name: enterprise-seal-key\n\
+         \x20   key: key\n\
+         \x20 assertionKeysSecret:\n\
+         \x20   name: {name}-assertion-keys\n\
+         \x20   key: keys.json\n"
+    )
+}
+
+fn valid_nordwerk_gateway_yaml(name: &str, port: u16, lifecycle: &str) -> String {
+    format!(
+        "schema: workspaces/v1\n\
+         adapter:\n\
+         \x20 name: {name}\n\
+         \x20 kind: gateway\n\
+         \x20 lifecycle: {lifecycle}\n\
+         \x20 image: \"registry.nordwerk.example.org/mirror/nexus/idp-adapter:1.0.0@sha256:8888888888888888888888888888888888888888888888888888888888888888\"\n\
+         \x20 port: {port}\n\
+         \x20 replicas: 2\n\
+         \x20 resources:\n\
+         \x20   requests:\n\
+         \x20     cpu: 50m\n\
+         \x20     memory: 64Mi\n\
+         \x20     ephemeralStorage: 128Mi\n\
+         \x20   limits:\n\
+         \x20     cpu: 250m\n\
+         \x20     memory: 256Mi\n\
+         \x20     ephemeralStorage: 256Mi\n\
+         \x20 env:\n\
+         \x20   TARGET_REALM: nordwerk\n"
+    )
+}
+
+#[test]
+fn nw1_schema_pg_rds_and_gateway_admit_and_refuse_matrix_with_webhook_parity() {
+    let nw_base = fs::read_to_string(fixtures_dir().join("nordwerk/installation.yaml")).unwrap();
+    let sl_base = fs::read_to_string(fixtures_dir().join("suedlicht/installation.yaml")).unwrap();
+    let keys_ok = valid_keys_json(VALID_ED25519_PUB);
+    let cgw_block = "      credentialGateway:\n\
+                     \x20       service: cred-gw/adapter-cred-gw\n\
+                     \x20       port: 9443\n\
+                     \x20       podSelector:\n\
+                     \x20         app.kubernetes.io/name: adapter-cred-gw\n\
+                     \x20       gatewayName: adapter-cred-gw\n\
+                     \x20       spiffeId: spiffe://trust.nordwerk.example.org/core/cred-gw\n";
+
+    let nw_empty_inst = inject_core_adapters(
+        &nw_base,
+        &nordwerk_core_adapters_block("      declared: []\n", ""),
+    );
+    let nw_empty_cgw_inst = inject_core_adapters(
+        &nw_base,
+        &nordwerk_core_adapters_block("      declared: []\n", cgw_block),
+    );
+    let sl_empty_inst = inject_core_adapters(
+        &sl_base,
+        &suedlicht_core_adapters_block("      declared: []\n"),
+    );
+
+    // 1. Positive: `kind: schema-pg` at level 1 with `extraCallers` + `declared[].kind`.
+    let fx_spg = W1Fixture::from_vocab("nordwerk");
+    let spg_decl = "      declared:\n        - name: records-pg\n          port: 8444\n          kind: schema-pg\n";
+    let spg_inst = inject_core_adapters(&nw_base, &nordwerk_core_adapters_block(spg_decl, ""));
+    fx_spg.write_base("installation.yaml", &nw_empty_inst);
+    fx_spg.write_head("installation.yaml", &spg_inst);
+    fx_spg.write_head(
+        "enterprise/ent.yaml",
+        &enterprise_yaml_for("versand", Some(("records-pg", 8444))),
+    );
+    fx_spg.write_head(
+        KERNEL_GENERATED_REPO_PATH,
+        &kernel_generated_yaml_for("trust.nordwerk.example.org", Some(("records-pg", 8444, 1))),
+    );
+    fx_spg.write_head(
+        "adapters/records-pg/adapter.yaml",
+        &valid_nordwerk_schema_pg_yaml("records-pg", 8444, "active"),
+    );
+    fx_spg.write_head(
+        "adapters/records-pg/binding.json",
+        &valid_binding_json("records-pg", 1),
+    );
+    fx_spg.write_head("adapters/records-pg/keys.json", &keys_ok);
+    let r_spg = fx_spg.run_with_webhook_parity();
+    assert!(
+        r_spg.is_ok(),
+        "kind: schema-pg failed: {:?}",
+        r_spg.findings
+    );
+
+    // 2. Positive: `kind: schema-pg-rds` at level 2 across disjoint `suedlicht` vocabulary.
+    let fx_rds = W1Fixture::from_vocab("suedlicht");
+    let rds_decl = "      declared:\n        - name: records-rds\n          port: 9444\n          kind: schema-pg-rds\n";
+    let rds_inst = inject_core_adapters(&sl_base, &suedlicht_core_adapters_block(rds_decl));
+    fx_rds.write_base("installation.yaml", &sl_empty_inst);
+    fx_rds.write_head("installation.yaml", &rds_inst);
+    fx_rds.write_head(
+        "enterprise/ent.yaml",
+        &enterprise_yaml_for("harbor-ops", Some(("records-rds", 9444))),
+    );
+    fx_rds.write_head(
+        KERNEL_GENERATED_REPO_PATH,
+        &kernel_generated_yaml_for(
+            "spiffe.suedlicht.example.net",
+            Some(("records-rds", 9444, 2)),
+        ),
+    );
+    fx_rds.write_head(
+        "adapters/records-rds/adapter.yaml",
+        &valid_suedlicht_schema_pg_rds_yaml("records-rds", 9444, "active"),
+    );
+    fx_rds.write_head(
+        "adapters/records-rds/binding.json",
+        &valid_binding_json("records-rds", 2),
+    );
+    fx_rds.write_head("adapters/records-rds/keys.json", &keys_ok);
+    let r_rds = fx_rds.run_with_webhook_parity();
+    assert!(
+        r_rds.is_ok(),
+        "kind: schema-pg-rds failed: {:?}",
+        r_rds.findings
+    );
+
+    // 3. Positive: `kind: gateway` at level 0 and level 3 with `credentialGateway`.
+    for gw_level in [0u8, 3u8] {
+        let fx_gw = W1Fixture::from_vocab("nordwerk");
+        let gw_decl = "      declared:\n        - name: idp-gw\n          port: 8446\n          kind: gateway\n";
+        let gw_inst =
+            inject_core_adapters(&nw_base, &nordwerk_core_adapters_block(gw_decl, cgw_block));
+        fx_gw.write_base("installation.yaml", &nw_empty_cgw_inst);
+        fx_gw.write_head("installation.yaml", &gw_inst);
+        fx_gw.write_head(
+            "enterprise/ent.yaml",
+            &enterprise_yaml_for("versand", Some(("idp-gw", 8446))),
+        );
+        fx_gw.write_head(
+            KERNEL_GENERATED_REPO_PATH,
+            &kernel_generated_yaml_for(
+                "trust.nordwerk.example.org",
+                Some(("idp-gw", 8446, gw_level)),
+            ),
+        );
+        fx_gw.write_head(
+            "adapters/idp-gw/adapter.yaml",
+            &valid_nordwerk_gateway_yaml("idp-gw", 8446, "active"),
+        );
+        fx_gw.write_head(
+            "adapters/idp-gw/binding.json",
+            &valid_binding_json("idp-gw", gw_level),
+        );
+        fx_gw.write_head("adapters/idp-gw/keys.json", &keys_ok);
+        let r_gw = fx_gw.run_with_webhook_parity();
+        assert!(
+            r_gw.is_ok(),
+            "kind: gateway (level {gw_level}) failed: {:?}",
+            r_gw.findings
+        );
+    }
+
+    // 4. Negative matrix: PVC > 50Gi, wildcard RDS CIDRs, non-5432 RDS port, privileged DB secret on
+    //    binding-adapter, declared[].kind mismatch, missing credentialGateway, secret env on gateway,
+    //    and forbidden extraCallers namespaces/SPIFFE IDs.
+    let spg_yaml = valid_nordwerk_schema_pg_yaml("records-pg", 8444, "disabled");
+    for (needle, repl, code) in [
+        ("size: 20Gi", "size: 51Gi", "adapter-storage-exceeds-limit"),
+        (
+            "name: records-pg-api-db",
+            "name: enterprise-owner-db",
+            "adapter-privileged-secret-forbidden",
+        ),
+        (
+            "name: records-pg-seal-key",
+            "name: records-pg-owner-db",
+            "adapter-privileged-secret-forbidden",
+        ),
+        (
+            "namespace: scheduler-core",
+            "namespace: stream-versand",
+            "adapter-extra-caller-forbidden-namespace",
+        ),
+        (
+            "namespace: scheduler-core",
+            "namespace: ws-ctrl",
+            "adapter-extra-caller-forbidden-namespace",
+        ),
+        (
+            "spiffe://trust.nordwerk.example.org/core/schedule-ticker",
+            "spiffe://trust.nordwerk.example.org/stream/versand",
+            "adapter-extra-caller-reserved-spiffe-id",
+        ),
+        (
+            "spiffe://trust.nordwerk.example.org/core/schedule-ticker",
+            "spiffe://foreign.example.net/core/schedule-ticker",
+            "adapter-extra-caller-foreign-spiffe-id",
+        ),
+        (
+            "migrationDeadlineSeconds: 240",
+            "migrationDeadlineSeconds: 350",
+            "adapter-hooks-deadline-exceeded",
+        ),
+    ] {
+        let fx = W1Fixture::from_vocab("nordwerk");
+        fx.write_base("installation.yaml", &nw_empty_inst);
+        fx.write_head("installation.yaml", &spg_inst);
+        fx.write_head(
+            "adapters/records-pg/adapter.yaml",
+            &spg_yaml.replace(needle, repl),
+        );
+        assert_has_code(&fx.run_with_webhook_parity(), code);
+    }
+
+    let rds_yaml = valid_suedlicht_schema_pg_rds_yaml("records-rds", 9444, "disabled");
+    for (needle, repl, code) in [
+        (
+            "- 10.77.0.0/16",
+            "- 0.0.0.0/0",
+            "adapter-egress-wildcard-cidr",
+        ),
+        ("- 10.77.0.0/16", "- ::/0", "adapter-egress-wildcard-cidr"),
+        ("port: 5432", "port: 5433", "schema-invalid-const"),
+        (
+            "host: db.rds.suedlicht.example.net",
+            "host: 10.77.1.10",
+            "schema-invalid-format",
+        ),
+        (
+            "host: db.rds.suedlicht.example.net",
+            "host: '*.rds.suedlicht.example.net'",
+            "schema-invalid-format",
+        ),
+        (
+            "name: enterprise-api-db\n    key: url",
+            "name: enterprise-api-db\n    key: url\n    passwordKey: pw",
+            "schema-unknown-field",
+        ),
+    ] {
+        let fx = W1Fixture::from_vocab("suedlicht");
+        fx.write_base("installation.yaml", &sl_empty_inst);
+        fx.write_head("installation.yaml", &rds_inst);
+        fx.write_head(
+            "adapters/records-rds/adapter.yaml",
+            &rds_yaml.replace(needle, repl),
+        );
+        assert_has_code(&fx.run_with_webhook_parity(), code);
+    }
+
+    // `declared[].kind` mismatch refused fail-closed.
+    let fx_km = W1Fixture::from_vocab("suedlicht");
+    let bad_kind_decl = "      declared:\n        - name: records-rds\n          port: 9444\n          kind: schema-pg\n";
+    fx_km.write_base("installation.yaml", &sl_empty_inst);
+    fx_km.write_head(
+        "installation.yaml",
+        &inject_core_adapters(&sl_base, &suedlicht_core_adapters_block(bad_kind_decl)),
+    );
+    fx_km.write_head("adapters/records-rds/adapter.yaml", &rds_yaml);
+    assert_has_code(
+        &fx_km.run_with_webhook_parity(),
+        "adapter-declared-kind-mismatch",
+    );
+
+    // `kind: gateway` without `credentialGateway` refused fail-closed.
+    let fx_nocgw = W1Fixture::from_vocab("nordwerk");
+    let gw_decl =
+        "      declared:\n        - name: idp-gw\n          port: 8446\n          kind: gateway\n";
+    fx_nocgw.write_base("installation.yaml", &nw_empty_inst);
+    fx_nocgw.write_head(
+        "installation.yaml",
+        &inject_core_adapters(&nw_base, &nordwerk_core_adapters_block(gw_decl, "")),
+    );
+    fx_nocgw.write_head(
+        "adapters/idp-gw/adapter.yaml",
+        &valid_nordwerk_gateway_yaml("idp-gw", 8446, "disabled"),
+    );
+    assert_has_code(
+        &fx_nocgw.run_with_webhook_parity(),
+        "gateway-adapter-missing-credential-gateway",
+    );
+
+    // `kind: gateway` forbidden `env` names refused fail-closed.
+    let gw_inst_ok =
+        inject_core_adapters(&nw_base, &nordwerk_core_adapters_block(gw_decl, cgw_block));
+    for bad_env in [
+        "API_SECRET: nope",
+        "ADAPTER_LISTEN: nope",
+        "PGPASSWORD: nope",
+    ] {
+        let fx = W1Fixture::from_vocab("nordwerk");
+        fx.write_base("installation.yaml", &nw_empty_cgw_inst);
+        fx.write_head("installation.yaml", &gw_inst_ok);
+        fx.write_head(
+            "adapters/idp-gw/adapter.yaml",
+            &valid_nordwerk_gateway_yaml("idp-gw", 8446, "disabled")
+                .replace("TARGET_REALM: nordwerk", bad_env),
+        );
+        assert_has_code(
+            &fx.run_with_webhook_parity(),
+            "adapter-gateway-env-forbidden",
+        );
+    }
 }

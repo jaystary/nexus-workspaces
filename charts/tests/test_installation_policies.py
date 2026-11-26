@@ -10,6 +10,7 @@ import base64
 import copy
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from fractions import Fraction
 import importlib.util
 import json
 from pathlib import Path
@@ -517,6 +518,51 @@ class _LazyVariables:
         return self._cache[name]
 
 
+_K8S_QTY_RE = re.compile(
+    r"^(?P<sign>[+-]?)(?P<num>(?:[0-9]+(?:\.[0-9]*)?)|(?:\.[0-9]+))(?P<exp>[eE][+-]?[0-9]+)?(?P<suf>Ki|Mi|Gi|Ti|Pi|Ei|n|u|m|k|M|G|T|P|E)?$"
+)
+_K8S_QTY_MULT: dict[str, Fraction] = {
+    "": Fraction(1),
+    "n": Fraction(1, 10**9),
+    "u": Fraction(1, 10**6),
+    "m": Fraction(1, 10**3),
+    "k": Fraction(10**3),
+    "M": Fraction(10**6),
+    "G": Fraction(10**9),
+    "T": Fraction(10**12),
+    "P": Fraction(10**15),
+    "E": Fraction(10**18),
+    "Ki": Fraction(1024),
+    "Mi": Fraction(1024**2),
+    "Gi": Fraction(1024**3),
+    "Ti": Fraction(1024**4),
+    "Pi": Fraction(1024**5),
+    "Ei": Fraction(1024**6),
+}
+
+
+@dataclass(frozen=True)
+class _CelQuantity:
+    value: Fraction
+
+
+def _parse_k8s_quantity(raw: Any) -> _CelQuantity | None:
+    if not isinstance(raw, str):
+        return None
+    m = _K8S_QTY_RE.match(raw)
+    if m is None:
+        return None
+    exp = m.group("exp") or ""
+    suf = m.group("suf") or ""
+    if exp and suf:
+        return None
+    base = Fraction(m.group("sign") + m.group("num"))
+    if exp:
+        power = int(exp[1:])
+        base = base * (Fraction(10) ** power) if power >= 0 else base / (Fraction(10) ** (-power))
+    return _CelQuantity(base * _K8S_QTY_MULT[suf])
+
+
 def _eval_has(arg_ast: tuple[Any, ...], env: dict[str, Any]) -> bool:
     if arg_ast[0] != "attr":
         raise CelEvalError(f"has() requires a field selection, got {arg_ast!r}")
@@ -654,6 +700,19 @@ def _eval_ast(node: tuple[Any, ...], env: dict[str, Any]) -> Any:
             if isinstance(val, str):
                 return val.encode("utf-8")
             raise CelEvalError(f"bytes() requires str or bytes, got {type(val)}")
+        if fn_name == "isQuantity":
+            if len(args) != 1:
+                raise CelEvalError("isQuantity() takes 1 argument")
+            val = _eval_ast(args[0], env)
+            return _parse_k8s_quantity(val) is not None
+        if fn_name == "quantity":
+            if len(args) != 1:
+                raise CelEvalError("quantity() takes 1 argument")
+            val = _eval_ast(args[0], env)
+            parsed = _parse_k8s_quantity(val)
+            if parsed is None:
+                raise CelEvalError(f"invalid Kubernetes quantity {val!r}")
+            return parsed
         raise CelEvalError(f"unsupported function {fn_name!r}")
     if op == "method":
         recv_ast, method, args = node[1], node[2], node[3]
@@ -716,6 +775,17 @@ def _eval_ast(node: tuple[Any, ...], env: dict[str, Any]) -> Any:
             if not isinstance(recv, str) or not isinstance(pattern, str):
                 raise CelEvalError("matches requires strings")
             return re.search(pattern, recv) is not None
+        if method in {"compareTo", "isGreaterThan", "isLessThan"}:
+            if not isinstance(recv, _CelQuantity) or len(args) != 1:
+                raise CelEvalError(f"{method} requires Quantity receiver and 1 Quantity arg")
+            other = _eval_ast(args[0], env)
+            if not isinstance(other, _CelQuantity):
+                raise CelEvalError(f"{method} requires Quantity arg, got {type(other)}")
+            if method == "compareTo":
+                return -1 if recv.value < other.value else (1 if recv.value > other.value else 0)
+            if method == "isGreaterThan":
+                return recv.value > other.value
+            return recv.value < other.value
         raise CelEvalError(f"unsupported method {method!r}")
     raise CelEvalError(f"unknown AST node {node!r}")
 

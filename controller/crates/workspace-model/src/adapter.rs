@@ -9,18 +9,20 @@
 //! - `adapters/<adapter>/keys.json` (`nexus_v2` `kernel-keys` `CellKeyList`, `<= 256 KiB`, `1..=64`
 //!   keys, non-weak Ed25519 public keys, RFC 3339 validity windows, at least one `"gate"` key).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value};
 
 use crate::canonical::{canonical_json_bytes, parse_canonical_json};
 use crate::declarations::{TreeSide, ValidationFinding};
 use crate::quantities::{
-    CpuMillicores, ExactBytes, has_non_zero_sha256_digest, is_adapter_name, is_dns_subdomain,
-    is_k8s_secret_key, is_namespaced_service_name, is_pg_schema_name, is_pinned_image_ref,
+    CpuMillicores, ExactBytes, has_non_zero_sha256_digest, is_adapter_name, is_dns_label,
+    is_dns_subdomain, is_ipv4_literal_host, is_k8s_label_key, is_k8s_label_value,
+    is_k8s_secret_key, is_namespaced_service_name, is_non_wildcard_cidr, is_pg_schema_name,
+    is_pinned_image_ref, is_qualified_dns_name, is_spiffe_id,
 };
 use crate::strict_yaml::{SpanMap, join_index, join_pointer};
-use crate::{ADAPTER_NAMESPACE_PREFIX, WORKSPACE_SCHEMA_VERSION};
+use crate::{ADAPTER_NAMESPACE_PREFIX, STREAM_NAMESPACE_PREFIX, WORKSPACE_SCHEMA_VERSION};
 
 /// Fixed filename for an adapter's runtime declaration inside `adapters/<adapter>/`.
 pub const ADAPTER_YAML_FILENAME: &str = "adapter.yaml";
@@ -53,11 +55,24 @@ pub const DEFAULT_ADAPTER_RUN_AS_USER: u16 = 65532;
 /// `nexus_v2` `kernel-load/src/binding.rs::SPAN_MAX` (`Int::MAX / 2 = 2^52`).
 pub const BINDING_SPAN_MAX: u64 = 1_u64 << 52;
 
-/// Reserved chart-owned and system ConfigMap names that `databaseCaConfigMap.name` must not collide with (`W6`).
+/// Maximum permitted PVC size for `kind: schema-pg` (`50Gi`, matching `A9` and `charts/adapter`).
+pub const MAX_SCHEMA_PG_PVC_BYTES: u128 = 50 * 1024 * 1024 * 1024;
+
+/// Maximum permitted entries in `adapter.extraCallers[]`.
+pub const MAX_ADAPTER_EXTRA_CALLERS: usize = 8;
+
+/// Maximum permitted entries in `adapter.rdsTarget.cidrs[]`.
+pub const MAX_ADAPTER_RDS_CIDRS: usize = 8;
+
+/// Maximum permitted entries in `adapter.env` (`kind: gateway`).
+pub const MAX_ADAPTER_GATEWAY_ENV: usize = 16;
+
+/// Reserved chart-owned and system ConfigMap names that adapter ConfigMaps must not collide with (`W6`).
 pub const RESERVED_ADAPTER_CONFIGMAPS: &[&str] = &[
     "adapter-config",
     "adapter-spiffe-helper",
     "reference-pg-init",
+    "schema-pg-init",
     "kube-root-ca.crt",
 ];
 
@@ -126,12 +141,38 @@ pub enum AdapterLifecycle {
     Disabled,
 }
 
-/// Supported binding-adapter runtime mode (`SPEC.md` §8.5).
-///
-/// Strictly `ReferencePg` in `#104`; `kind: gateway` is refused fail-closed until implemented.
+/// Supported binding-adapter runtime mode (`SPEC.md` §8.5, `NW-1` `#149`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdapterKind {
     ReferencePg,
+    SchemaPg,
+    SchemaPgRds,
+    Gateway,
+}
+
+impl AdapterKind {
+    /// Parses a canonical `adapter.kind` string.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "reference-pg" => Some(Self::ReferencePg),
+            "schema-pg" => Some(Self::SchemaPg),
+            "schema-pg-rds" => Some(Self::SchemaPgRds),
+            "gateway" => Some(Self::Gateway),
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical string spelling of this adapter kind.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReferencePg => "reference-pg",
+            Self::SchemaPg => "schema-pg",
+            Self::SchemaPgRds => "schema-pg-rds",
+            Self::Gateway => "gateway",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,16 +189,36 @@ pub struct AdapterResourcesSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtraCallerSpec {
+    pub namespace: String,
+    pub pod_selector: BTreeMap<String, String>,
+    pub spiffe_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DatabaseTargetSpec {
     pub service: String,
     pub port: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatabaseStorageSpec {
+    pub size: ExactBytes,
+    pub storage_class_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RdsTargetSpec {
+    pub host: String,
+    pub port: u16,
+    pub cidrs: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DatabaseSecretSpec {
     pub name: String,
     pub key: String,
-    pub password_key: String,
+    pub password_key: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,6 +233,25 @@ pub struct DatabaseCaConfigMapSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretKeyRefSpec {
+    pub name: String,
+    pub key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigMapKeyRefSpec {
+    pub name: String,
+    pub key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdapterHooksSpec {
+    pub enabled: Option<bool>,
+    pub migration_deadline_seconds: Option<u16>,
+    pub catalog_sync_deadline_seconds: Option<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdapterSpec {
     pub name: String,
     pub lifecycle: AdapterLifecycle,
@@ -181,12 +261,23 @@ pub struct AdapterSpec {
     pub replicas: u8,
     pub run_as_user: u16,
     pub resources: AdapterResourcesSpec,
-    pub schema: String,
-    pub database_image: String,
-    pub database_target: DatabaseTargetSpec,
-    pub database_secret: DatabaseSecretSpec,
-    pub database_tls_secret: DatabaseTlsSecretSpec,
-    pub database_ca_config_map: DatabaseCaConfigMapSpec,
+    pub extra_callers: Vec<ExtraCallerSpec>,
+    pub schema: Option<String>,
+    pub database_image: Option<String>,
+    pub database_target: Option<DatabaseTargetSpec>,
+    pub database_storage: Option<DatabaseStorageSpec>,
+    pub rds_target: Option<RdsTargetSpec>,
+    pub database_secret: Option<DatabaseSecretSpec>,
+    pub database_tls_secret: Option<DatabaseTlsSecretSpec>,
+    pub database_ca_config_map: Option<DatabaseCaConfigMapSpec>,
+    pub schema_bundle_config_map: Option<ConfigMapKeyRefSpec>,
+    pub catalog_bundle_config_map: Option<ConfigMapKeyRefSpec>,
+    pub seal_secret: Option<SecretKeyRefSpec>,
+    pub assertion_keys_secret: Option<SecretKeyRefSpec>,
+    pub migration_secret: Option<SecretKeyRefSpec>,
+    pub catalog_secret: Option<SecretKeyRefSpec>,
+    pub hooks: Option<AdapterHooksSpec>,
+    pub env: BTreeMap<String, String>,
 }
 
 /// Validated `adapters/<adapter>/adapter.yaml` document (`SPEC.md` §8.5).
@@ -593,7 +684,7 @@ fn display_ptr(ptr: &str) -> &str {
 }
 
 /// Validates a parsed `adapters/<expected_dir_name>/adapter.yaml` document against
-/// `schemas/adapter.schema.json` and `SPEC.md` §8.5 (refusing `kind: gateway` fail-closed in `#104`).
+/// `schemas/adapter.schema.json` and `SPEC.md` §8.5 (`reference-pg`, `schema-pg`, `schema-pg-rds`, `gateway`).
 #[must_use]
 pub fn validate_adapter_yaml_value(
     expected_dir_name: &str,
@@ -630,24 +721,6 @@ pub fn validate_adapter_yaml_value(
     let Some(ad) = ctx.require_object(ad_val, "/adapter") else {
         return (None, ctx.findings);
     };
-
-    const ADAPTER_KEYS: [&str; 14] = [
-        "name",
-        "lifecycle",
-        "kind",
-        "image",
-        "port",
-        "replicas",
-        "runAsUser",
-        "resources",
-        "schema",
-        "databaseImage",
-        "databaseTarget",
-        "databaseSecret",
-        "databaseTlsSecret",
-        "databaseCaConfigMap",
-    ];
-    ctx.check_closed_keys(ad, "/adapter", &ADAPTER_KEYS);
 
     let name = ctx.require_string(ad, "/adapter", "name").and_then(|s| {
         if !is_adapter_name(&s) {
@@ -689,29 +762,106 @@ pub fn validate_adapter_yaml_value(
             }
         });
 
-    let kind = ctx
-        .require_string(ad, "/adapter", "kind")
-        .and_then(|s| match s.as_str() {
-            "reference-pg" => Some(AdapterKind::ReferencePg),
-            "gateway" => {
-                ctx.err_val(
-                    "/adapter/kind",
-                    "adapter-kind-not-implemented",
-                    "W6",
-                    "`adapter.kind: gateway` is refused fail-closed in W1 (#104); only `kind: reference-pg` is implemented (`SPEC.md` §8.5)",
-                );
-                None
-            }
-            _ => {
-                ctx.err_val(
-                    "/adapter/kind",
-                    "schema-invalid-enum",
-                    "schema",
-                    "`/adapter/kind` must be `reference-pg` (`SPEC.md` §8.5)",
-                );
-                None
-            }
-        });
+    let kind = ctx.require_string(ad, "/adapter", "kind").and_then(|s| {
+        if let Some(parsed) = AdapterKind::parse(&s) {
+            Some(parsed)
+        } else {
+            ctx.err_val(
+                "/adapter/kind",
+                "schema-invalid-enum",
+                "schema",
+                format!(
+                    "`/adapter/kind` must be one of `reference-pg`, `schema-pg`, `schema-pg-rds`, or `gateway`, got `{s}` (`SPEC.md` §8.5)"
+                ),
+            );
+            None
+        }
+    });
+
+    const REFERENCE_PG_KEYS: &[&str] = &[
+        "name",
+        "lifecycle",
+        "kind",
+        "image",
+        "port",
+        "replicas",
+        "runAsUser",
+        "resources",
+        "extraCallers",
+        "schema",
+        "databaseImage",
+        "databaseTarget",
+        "databaseSecret",
+        "databaseTlsSecret",
+        "databaseCaConfigMap",
+    ];
+    const SCHEMA_PG_KEYS: &[&str] = &[
+        "name",
+        "lifecycle",
+        "kind",
+        "image",
+        "port",
+        "replicas",
+        "runAsUser",
+        "resources",
+        "extraCallers",
+        "databaseImage",
+        "databaseTarget",
+        "databaseStorage",
+        "databaseSecret",
+        "databaseTlsSecret",
+        "databaseCaConfigMap",
+        "schemaBundleConfigMap",
+        "catalogBundleConfigMap",
+        "sealSecret",
+        "assertionKeysSecret",
+        "migrationSecret",
+        "catalogSecret",
+        "hooks",
+    ];
+    const SCHEMA_PG_RDS_KEYS: &[&str] = &[
+        "name",
+        "lifecycle",
+        "kind",
+        "image",
+        "port",
+        "replicas",
+        "runAsUser",
+        "resources",
+        "extraCallers",
+        "rdsTarget",
+        "databaseSecret",
+        "databaseCaConfigMap",
+        "schemaBundleConfigMap",
+        "catalogBundleConfigMap",
+        "sealSecret",
+        "assertionKeysSecret",
+        "migrationSecret",
+        "catalogSecret",
+        "hooks",
+    ];
+    const GATEWAY_KEYS: &[&str] = &[
+        "name",
+        "lifecycle",
+        "kind",
+        "image",
+        "port",
+        "replicas",
+        "runAsUser",
+        "resources",
+        "extraCallers",
+        "env",
+    ];
+
+    if let Some(k) = kind {
+        let allowed = match k {
+            AdapterKind::ReferencePg => REFERENCE_PG_KEYS,
+            AdapterKind::SchemaPg => SCHEMA_PG_KEYS,
+            AdapterKind::SchemaPgRds => SCHEMA_PG_RDS_KEYS,
+            AdapterKind::Gateway => GATEWAY_KEYS,
+        };
+        ctx.check_closed_keys(ad, "/adapter", allowed);
+    }
 
     let image = ctx.require_string(ad, "/adapter", "image").and_then(|s| {
         if !is_pinned_image_ref(&s) || !has_non_zero_sha256_digest(&s) {
@@ -755,22 +905,252 @@ pub fn validate_adapter_yaml_value(
         .require_field(ad, "/adapter", "resources")
         .and_then(|v| validate_adapter_resources(&mut ctx, v));
 
-    let pg_schema = ctx.require_string(ad, "/adapter", "schema").and_then(|s| {
-        if !is_pg_schema_name(&s) {
-            ctx.err_val(
-                "/adapter/schema",
-                "schema-invalid-format",
-                "schema",
-                "`/adapter/schema` must match `^[a-z_][a-z0-9_]{0,62}$` (`SPEC.md` §8.5)",
-            );
-            None
-        } else {
-            Some(s)
-        }
-    });
+    let extra_callers = match ad.get("extraCallers") {
+        Some(v) => validate_extra_callers(&mut ctx, v).unwrap_or_default(),
+        None => Vec::new(),
+    };
 
-    let database_image = ctx
-        .require_string(ad, "/adapter", "databaseImage")
+    let expected_ns = format!("{ADAPTER_NAMESPACE_PREFIX}{expected_dir_name}");
+    let mut pg_schema = None;
+    let mut database_image = None;
+    let mut database_target = None;
+    let mut database_storage = None;
+    let mut rds_target = None;
+    let mut database_secret = None;
+    let mut database_tls_secret = None;
+    let mut database_ca_config_map = None;
+    let mut schema_bundle_config_map = None;
+    let mut catalog_bundle_config_map = None;
+    let mut seal_secret = None;
+    let mut assertion_keys_secret = None;
+    let mut migration_secret = None;
+    let mut catalog_secret = None;
+    let mut hooks = None;
+    let mut env = BTreeMap::new();
+
+    match kind {
+        Some(AdapterKind::ReferencePg) => {
+            pg_schema = ctx.require_string(ad, "/adapter", "schema").and_then(|s| {
+                if !is_pg_schema_name(&s) {
+                    ctx.err_val(
+                        "/adapter/schema",
+                        "schema-invalid-format",
+                        "schema",
+                        "`/adapter/schema` must match `^[a-z_][a-z0-9_]{0,62}$` (`SPEC.md` §8.5)",
+                    );
+                    None
+                } else {
+                    Some(s)
+                }
+            });
+            database_image = validate_required_db_image(&mut ctx, ad);
+            database_target = ctx
+                .require_field(ad, "/adapter", "databaseTarget")
+                .and_then(|v| validate_database_target(&mut ctx, v, &expected_ns));
+            database_secret = ctx
+                .require_field(ad, "/adapter", "databaseSecret")
+                .and_then(|v| validate_database_secret(&mut ctx, v, true));
+            database_tls_secret = ctx
+                .require_field(ad, "/adapter", "databaseTlsSecret")
+                .and_then(|v| {
+                    validate_database_tls_secret(
+                        &mut ctx,
+                        v,
+                        database_secret.as_ref().map(|ds| ds.name.as_str()),
+                    )
+                });
+            database_ca_config_map = ctx
+                .require_field(ad, "/adapter", "databaseCaConfigMap")
+                .and_then(|v| validate_database_ca_config_map(&mut ctx, v));
+        }
+        Some(AdapterKind::SchemaPg) => {
+            database_image = validate_required_db_image(&mut ctx, ad);
+            database_target = ctx
+                .require_field(ad, "/adapter", "databaseTarget")
+                .and_then(|v| validate_database_target(&mut ctx, v, &expected_ns));
+            database_storage = ctx
+                .require_field(ad, "/adapter", "databaseStorage")
+                .and_then(|v| validate_database_storage(&mut ctx, v));
+            database_secret = ctx
+                .require_field(ad, "/adapter", "databaseSecret")
+                .and_then(|v| validate_database_secret(&mut ctx, v, true));
+            database_tls_secret = ctx
+                .require_field(ad, "/adapter", "databaseTlsSecret")
+                .and_then(|v| {
+                    validate_database_tls_secret(
+                        &mut ctx,
+                        v,
+                        database_secret.as_ref().map(|ds| ds.name.as_str()),
+                    )
+                });
+            database_ca_config_map = ctx
+                .require_field(ad, "/adapter", "databaseCaConfigMap")
+                .and_then(|v| validate_database_ca_config_map(&mut ctx, v));
+            schema_bundle_config_map = ctx
+                .require_field(ad, "/adapter", "schemaBundleConfigMap")
+                .and_then(|v| {
+                    validate_bundle_config_map(&mut ctx, v, "/adapter/schemaBundleConfigMap")
+                });
+            seal_secret = ctx
+                .require_field(ad, "/adapter", "sealSecret")
+                .and_then(|v| validate_secret_key_ref(&mut ctx, v, "/adapter/sealSecret"));
+            assertion_keys_secret = ctx
+                .require_field(ad, "/adapter", "assertionKeysSecret")
+                .and_then(|v| validate_secret_key_ref(&mut ctx, v, "/adapter/assertionKeysSecret"));
+            migration_secret = ctx
+                .require_field(ad, "/adapter", "migrationSecret")
+                .and_then(|v| validate_secret_key_ref(&mut ctx, v, "/adapter/migrationSecret"));
+
+            let (cat_cm, cat_sec) = validate_optional_catalog_pair(&mut ctx, ad);
+            catalog_bundle_config_map = cat_cm;
+            catalog_secret = cat_sec;
+
+            if let Some(hv) = ad.get("hooks") {
+                hooks = validate_adapter_hooks(&mut ctx, hv);
+            }
+            validate_schema_pg_secret_confinement(
+                &mut ctx,
+                database_secret.as_ref().map(|s| s.name.as_str()),
+                database_tls_secret.as_ref().map(|s| s.name.as_str()),
+                seal_secret.as_ref().map(|s| s.name.as_str()),
+                assertion_keys_secret.as_ref().map(|s| s.name.as_str()),
+                migration_secret.as_ref().map(|s| s.name.as_str()),
+                catalog_secret.as_ref().map(|s| s.name.as_str()),
+            );
+            let hooks_en = hooks.as_ref().and_then(|h| h.enabled).unwrap_or(true);
+            validate_hooks_deadline_budget(
+                &mut ctx,
+                hooks.as_ref(),
+                hooks_en,
+                catalog_bundle_config_map.is_some(),
+            );
+        }
+        Some(AdapterKind::SchemaPgRds) => {
+            rds_target = ctx
+                .require_field(ad, "/adapter", "rdsTarget")
+                .and_then(|v| validate_rds_target(&mut ctx, v));
+            database_secret = ctx
+                .require_field(ad, "/adapter", "databaseSecret")
+                .and_then(|v| validate_database_secret(&mut ctx, v, false));
+            database_ca_config_map = ctx
+                .require_field(ad, "/adapter", "databaseCaConfigMap")
+                .and_then(|v| validate_database_ca_config_map(&mut ctx, v));
+            schema_bundle_config_map = ctx
+                .require_field(ad, "/adapter", "schemaBundleConfigMap")
+                .and_then(|v| {
+                    validate_bundle_config_map(&mut ctx, v, "/adapter/schemaBundleConfigMap")
+                });
+            seal_secret = ctx
+                .require_field(ad, "/adapter", "sealSecret")
+                .and_then(|v| validate_secret_key_ref(&mut ctx, v, "/adapter/sealSecret"));
+            assertion_keys_secret = ctx
+                .require_field(ad, "/adapter", "assertionKeysSecret")
+                .and_then(|v| validate_secret_key_ref(&mut ctx, v, "/adapter/assertionKeysSecret"));
+
+            if let Some(mv) = ad.get("migrationSecret") {
+                migration_secret =
+                    validate_secret_key_ref(&mut ctx, mv, "/adapter/migrationSecret");
+            }
+            let (cat_cm, cat_sec) = validate_optional_catalog_pair(&mut ctx, ad);
+            catalog_bundle_config_map = cat_cm;
+            catalog_secret = cat_sec;
+
+            if let Some(hv) = ad.get("hooks") {
+                hooks = validate_adapter_hooks(&mut ctx, hv);
+            }
+            let hooks_en = hooks.as_ref().and_then(|h| h.enabled).unwrap_or(false);
+            if hooks_en && migration_secret.is_none() && !ad.contains_key("migrationSecret") {
+                ctx.err_key(
+                    "/adapter",
+                    "schema-missing-field",
+                    "W6",
+                    "`/adapter/migrationSecret` is required when `hooks.enabled` is `true` for `kind: schema-pg-rds` (`SPEC.md` §8.5)",
+                );
+            }
+            validate_schema_pg_secret_confinement(
+                &mut ctx,
+                database_secret.as_ref().map(|s| s.name.as_str()),
+                None,
+                seal_secret.as_ref().map(|s| s.name.as_str()),
+                assertion_keys_secret.as_ref().map(|s| s.name.as_str()),
+                migration_secret.as_ref().map(|s| s.name.as_str()),
+                catalog_secret.as_ref().map(|s| s.name.as_str()),
+            );
+            validate_hooks_deadline_budget(
+                &mut ctx,
+                hooks.as_ref(),
+                hooks_en,
+                catalog_bundle_config_map.is_some(),
+            );
+        }
+        Some(AdapterKind::Gateway) => {
+            if let Some(ev) = ad.get("env") {
+                env = validate_gateway_env(&mut ctx, ev).unwrap_or_default();
+            }
+        }
+        None => {}
+    }
+
+    let doc = if schema_ok && ctx.findings.is_empty() {
+        match (
+            name,
+            lifecycle,
+            kind,
+            image,
+            port,
+            replicas,
+            run_as_user,
+            resources,
+        ) {
+            (
+                Some(name),
+                Some(lifecycle),
+                Some(kind),
+                Some(image),
+                Some(port),
+                Some(replicas),
+                Some(run_as_user),
+                Some(resources),
+            ) => Some(AdapterFile {
+                adapter: AdapterSpec {
+                    name,
+                    lifecycle,
+                    kind,
+                    image,
+                    port,
+                    replicas,
+                    run_as_user,
+                    resources,
+                    extra_callers,
+                    schema: pg_schema,
+                    database_image,
+                    database_target,
+                    database_storage,
+                    rds_target,
+                    database_secret,
+                    database_tls_secret,
+                    database_ca_config_map,
+                    schema_bundle_config_map,
+                    catalog_bundle_config_map,
+                    seal_secret,
+                    assertion_keys_secret,
+                    migration_secret,
+                    catalog_secret,
+                    hooks,
+                    env,
+                },
+            }),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    (doc, ctx.findings)
+}
+
+fn validate_required_db_image(ctx: &mut AdapterCtx<'_>, ad: &Map<String, Value>) -> Option<String> {
+    ctx.require_string(ad, "/adapter", "databaseImage")
         .and_then(|s| {
             if !is_pinned_image_ref(&s) || !has_non_zero_sha256_digest(&s) {
                 ctx.err_val(
@@ -783,88 +1163,690 @@ pub fn validate_adapter_yaml_value(
             } else {
                 Some(s)
             }
-        });
+        })
+}
 
-    let expected_ns = format!("{ADAPTER_NAMESPACE_PREFIX}{expected_dir_name}");
-    let database_target = ctx
-        .require_field(ad, "/adapter", "databaseTarget")
-        .and_then(|v| validate_database_target(&mut ctx, v, &expected_ns));
-
-    let database_secret = ctx
-        .require_field(ad, "/adapter", "databaseSecret")
-        .and_then(|v| validate_database_secret(&mut ctx, v));
-
-    let database_tls_secret = ctx
-        .require_field(ad, "/adapter", "databaseTlsSecret")
-        .and_then(|v| {
-            validate_database_tls_secret(
-                &mut ctx,
-                v,
-                database_secret.as_ref().map(|ds| ds.name.as_str()),
-            )
-        });
-
-    let database_ca_config_map = ctx
-        .require_field(ad, "/adapter", "databaseCaConfigMap")
-        .and_then(|v| validate_database_ca_config_map(&mut ctx, v));
-
-    let doc = if schema_ok && ctx.findings.is_empty() {
-        match (
-            name,
-            lifecycle,
-            kind,
-            image,
-            port,
-            replicas,
-            run_as_user,
-            resources,
-            pg_schema,
-            database_image,
-            database_target,
-            database_secret,
-            database_tls_secret,
-            database_ca_config_map,
-        ) {
-            (
-                Some(name),
-                Some(lifecycle),
-                Some(kind),
-                Some(image),
-                Some(port),
-                Some(replicas),
-                Some(run_as_user),
-                Some(resources),
-                Some(schema),
-                Some(database_image),
-                Some(database_target),
-                Some(database_secret),
-                Some(database_tls_secret),
-                Some(database_ca_config_map),
-            ) => Some(AdapterFile {
-                adapter: AdapterSpec {
-                    name,
-                    lifecycle,
-                    kind,
-                    image,
-                    port,
-                    replicas,
-                    run_as_user,
-                    resources,
-                    schema,
-                    database_image,
-                    database_target,
-                    database_secret,
-                    database_tls_secret,
-                    database_ca_config_map,
-                },
-            }),
-            _ => None,
-        }
-    } else {
-        None
+fn validate_extra_callers(ctx: &mut AdapterCtx<'_>, val: &Value) -> Option<Vec<ExtraCallerSpec>> {
+    let p = "/adapter/extraCallers";
+    let Some(arr) = val.as_array() else {
+        ctx.err_val(
+            p,
+            "schema-invalid-type",
+            "schema",
+            "`/adapter/extraCallers` must be a list",
+        );
+        return None;
     };
+    if arr.is_empty() || arr.len() > MAX_ADAPTER_EXTRA_CALLERS {
+        ctx.err_val(
+            p,
+            "schema-out-of-range",
+            "schema",
+            format!("`/adapter/extraCallers` must contain 1..={MAX_ADAPTER_EXTRA_CALLERS} entries"),
+        );
+        return None;
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for (idx, item) in arr.iter().enumerate() {
+        let ip = join_index(p, idx);
+        let Some(obj) = ctx.require_object(item, &ip) else {
+            continue;
+        };
+        ctx.check_closed_keys(obj, &ip, &["namespace", "podSelector", "spiffeId"]);
+        let ns = ctx.require_string(obj, &ip, "namespace").and_then(|s| {
+            let np = join_pointer(&ip, "namespace");
+            if !is_dns_label(&s) {
+                ctx.err_val(&np, "schema-invalid-format", "schema", format!("`{np}` must be an RFC 1123 DNS label"));
+                return None;
+            }
+            if s == "default"
+                || s.starts_with(STREAM_NAMESPACE_PREFIX)
+                || s.starts_with(ADAPTER_NAMESPACE_PREFIX)
+                || s.starts_with("kube-")
+            {
+                ctx.err_val(
+                    &np,
+                    "adapter-extra-caller-forbidden-namespace",
+                    "W9",
+                    format!("`{np}` (`{s}`) targets a forbidden stream/adapter/system namespace (`SPEC.md` §8.5)"),
+                );
+                return None;
+            }
+            Some(s)
+        });
+        let pod_selector = ctx
+            .require_field(obj, &ip, "podSelector")
+            .and_then(|pv| validate_label_map(ctx, pv, &join_pointer(&ip, "podSelector")));
+        let mut sid_ok = true;
+        let spiffe_id = match obj.get("spiffeId") {
+            Some(sv) => {
+                let sp = join_pointer(&ip, "spiffeId");
+                match sv.as_str() {
+                    Some(s) if is_spiffe_id(s) => Some(s.to_owned()),
+                    Some(_) => {
+                        ctx.err_val(
+                            &sp,
+                            "schema-invalid-format",
+                            "W31",
+                            format!("`{sp}` must be a valid SPIFFE ID"),
+                        );
+                        sid_ok = false;
+                        None
+                    }
+                    None => {
+                        ctx.err_val(
+                            &sp,
+                            "schema-invalid-type",
+                            "schema",
+                            format!("`{sp}` must be a string"),
+                        );
+                        sid_ok = false;
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+        if let (Some(namespace), Some(pod_selector), true) = (ns, pod_selector, sid_ok) {
+            let dedup_key = serde_json::to_string(item).unwrap_or_default();
+            if !seen.insert(dedup_key) {
+                ctx.err_val(
+                    &ip,
+                    "schema-duplicate-item",
+                    "schema",
+                    format!("duplicate entry at `{ip}`"),
+                );
+            } else {
+                out.push(ExtraCallerSpec {
+                    namespace,
+                    pod_selector,
+                    spiffe_id,
+                });
+            }
+        }
+    }
+    Some(out)
+}
 
-    (doc, ctx.findings)
+fn validate_label_map(
+    ctx: &mut AdapterCtx<'_>,
+    val: &Value,
+    ptr: &str,
+) -> Option<BTreeMap<String, String>> {
+    let obj = ctx.require_object(val, ptr)?;
+    if obj.is_empty() || obj.len() > 16 {
+        ctx.err_val(
+            ptr,
+            "schema-out-of-range",
+            "schema",
+            format!("`{ptr}` must contain 1..=16 Kubernetes labels"),
+        );
+        return None;
+    }
+    let mut map = BTreeMap::new();
+    let mut ok = true;
+    for (k, v) in obj {
+        let kp = join_pointer(ptr, k);
+        if !is_k8s_label_key(k) {
+            ctx.err_key(
+                &kp,
+                "schema-invalid-format",
+                "schema",
+                format!("`{kp}` has invalid label key"),
+            );
+            ok = false;
+        }
+        match v.as_str() {
+            Some(s) if is_k8s_label_value(s) => {
+                map.insert(k.clone(), s.to_owned());
+            }
+            Some(_) => {
+                ctx.err_val(
+                    &kp,
+                    "schema-invalid-format",
+                    "schema",
+                    format!("`{kp}` has invalid label value"),
+                );
+                ok = false;
+            }
+            None => {
+                ctx.err_val(
+                    &kp,
+                    "schema-invalid-type",
+                    "schema",
+                    format!("`{kp}` must be a string"),
+                );
+                ok = false;
+            }
+        }
+    }
+    ok.then_some(map)
+}
+
+fn validate_database_storage(ctx: &mut AdapterCtx<'_>, val: &Value) -> Option<DatabaseStorageSpec> {
+    let p = "/adapter/databaseStorage";
+    let obj = ctx.require_object(val, p)?;
+    ctx.check_closed_keys(obj, p, &["size", "storageClassName"]);
+    let size = ctx.require_string(obj, p, "size").and_then(|s| {
+        match ExactBytes::parse(&s) {
+            Ok(bytes) if bytes.whole_bytes() > 0 && bytes.whole_bytes() <= MAX_SCHEMA_PG_PVC_BYTES => {
+                Some(bytes)
+            }
+            Ok(_) => {
+                ctx.err_val(
+                    "/adapter/databaseStorage/size",
+                    "adapter-storage-exceeds-limit",
+                    "W6",
+                    "`/adapter/databaseStorage/size` must be strictly > 0 and <= 50Gi (`SPEC.md` §8.5, `A9`)",
+                );
+                None
+            }
+            Err(msg) => {
+                ctx.err_val(
+                    "/adapter/databaseStorage/size",
+                    "schema-invalid-format",
+                    "schema",
+                    msg,
+                );
+                None
+            }
+        }
+    });
+    let mut sc_ok = true;
+    let storage_class_name = match obj.get("storageClassName") {
+        Some(v) => {
+            let sp = "/adapter/databaseStorage/storageClassName";
+            match v.as_str() {
+                Some(s) if is_dns_subdomain(s) => Some(s.to_owned()),
+                Some(_) => {
+                    ctx.err_val(
+                        sp,
+                        "schema-invalid-format",
+                        "schema",
+                        "`/adapter/databaseStorage/storageClassName` must be a valid DNS subdomain",
+                    );
+                    sc_ok = false;
+                    None
+                }
+                None => {
+                    ctx.err_val(
+                        sp,
+                        "schema-invalid-type",
+                        "schema",
+                        "`/adapter/databaseStorage/storageClassName` must be a string",
+                    );
+                    sc_ok = false;
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+    if !sc_ok {
+        return None;
+    }
+    Some(DatabaseStorageSpec {
+        size: size?,
+        storage_class_name,
+    })
+}
+
+fn validate_rds_target(ctx: &mut AdapterCtx<'_>, val: &Value) -> Option<RdsTargetSpec> {
+    let p = "/adapter/rdsTarget";
+    let obj = ctx.require_object(val, p)?;
+    ctx.check_closed_keys(obj, p, &["host", "port", "cidrs"]);
+    let host = ctx.require_string(obj, p, "host").and_then(|s| {
+        if !is_qualified_dns_name(&s) || is_ipv4_literal_host(&s) {
+            ctx.err_val(
+                "/adapter/rdsTarget/host",
+                "schema-invalid-format",
+                "W9",
+                "`/adapter/rdsTarget/host` must be a qualified DNS name (no wildcards or IP literals; `SPEC.md` §8.5)",
+            );
+            None
+        } else {
+            Some(s)
+        }
+    });
+    let port = ctx
+        .require_field(obj, p, "port")
+        .and_then(|pv| match pv.as_u64() {
+            Some(5432) => Some(5432u16),
+            Some(n) => {
+                ctx.err_val(
+                    "/adapter/rdsTarget/port",
+                    "schema-invalid-const",
+                    "W9",
+                    format!("`/adapter/rdsTarget/port` must equal 5432, got {n} (`SPEC.md` §8.5)"),
+                );
+                None
+            }
+            None => {
+                ctx.err_val(
+                    "/adapter/rdsTarget/port",
+                    "schema-invalid-type",
+                    "schema",
+                    "`/adapter/rdsTarget/port` must be integer 5432",
+                );
+                None
+            }
+        });
+    let cidrs = ctx.require_field(obj, p, "cidrs").and_then(|cv| {
+        let cp = "/adapter/rdsTarget/cidrs";
+        let Some(arr) = cv.as_array() else {
+            ctx.err_val(cp, "schema-invalid-type", "schema", "`/adapter/rdsTarget/cidrs` must be a list");
+            return None;
+        };
+        if arr.is_empty() || arr.len() > MAX_ADAPTER_RDS_CIDRS {
+            ctx.err_val(
+                cp,
+                "schema-out-of-range",
+                "W9",
+                format!("`/adapter/rdsTarget/cidrs` must contain 1..={MAX_ADAPTER_RDS_CIDRS} non-wildcard CIDRs"),
+            );
+            return None;
+        }
+        let mut out = Vec::with_capacity(arr.len());
+        let mut seen = BTreeSet::new();
+        let mut ok = true;
+        for (idx, item) in arr.iter().enumerate() {
+            let ip = join_index(cp, idx);
+            match item.as_str() {
+                Some(s) if is_non_wildcard_cidr(s) => {
+                    if !seen.insert(s.to_owned()) {
+                        ctx.err_val(&ip, "schema-duplicate-item", "schema", format!("duplicate CIDR `{s}` at `{ip}`"));
+                        ok = false;
+                    } else {
+                        out.push(s.to_owned());
+                    }
+                }
+                Some(s) if s.ends_with("/0") => {
+                    ctx.err_val(
+                        &ip,
+                        "adapter-egress-wildcard-cidr",
+                        "W9",
+                        format!("`{ip}` (`{s}`) forbids wildcard `/0` arbitrary egress (`SPEC.md` §8.5)"),
+                    );
+                    ok = false;
+                }
+                Some(s) => {
+                    ctx.err_val(
+                        &ip,
+                        "schema-invalid-format",
+                        "W9",
+                        format!("`{ip}` (`{s}`) must be a valid non-wildcard IPv4/IPv6 CIDR"),
+                    );
+                    ok = false;
+                }
+                None => {
+                    ctx.err_val(&ip, "schema-invalid-type", "schema", format!("`{ip}` must be a string CIDR"));
+                    ok = false;
+                }
+            }
+        }
+        ok.then_some(out)
+    });
+    Some(RdsTargetSpec {
+        host: host?,
+        port: port?,
+        cidrs: cidrs?,
+    })
+}
+
+fn validate_secret_key_ref(
+    ctx: &mut AdapterCtx<'_>,
+    val: &Value,
+    ptr: &str,
+) -> Option<SecretKeyRefSpec> {
+    let obj = ctx.require_object(val, ptr)?;
+    ctx.check_closed_keys(obj, ptr, &["name", "key"]);
+    let name = ctx.require_string(obj, ptr, "name").and_then(|s| {
+        if !is_dns_subdomain(&s) {
+            ctx.err_val(
+                &join_pointer(ptr, "name"),
+                "schema-invalid-format",
+                "schema",
+                format!("`{ptr}/name` must be a valid DNS subdomain (1..=253)"),
+            );
+            None
+        } else {
+            Some(s)
+        }
+    });
+    let key = ctx.require_string(obj, ptr, "key").and_then(|s| {
+        if !is_k8s_secret_key(&s) {
+            ctx.err_val(
+                &join_pointer(ptr, "key"),
+                "schema-invalid-format",
+                "schema",
+                format!("`{ptr}/key` must match `^[A-Za-z0-9._-]+$` (1..=253, not `.` or starting with `..`)"),
+            );
+            None
+        } else {
+            Some(s)
+        }
+    });
+    Some(SecretKeyRefSpec {
+        name: name?,
+        key: key?,
+    })
+}
+
+fn validate_bundle_config_map(
+    ctx: &mut AdapterCtx<'_>,
+    val: &Value,
+    ptr: &str,
+) -> Option<ConfigMapKeyRefSpec> {
+    let obj = ctx.require_object(val, ptr)?;
+    ctx.check_closed_keys(obj, ptr, &["name", "key"]);
+    let name = ctx.require_string(obj, ptr, "name").and_then(|s| {
+        let np = join_pointer(ptr, "name");
+        if !is_dns_subdomain(&s) {
+            ctx.err_val(&np, "schema-invalid-format", "schema", format!("`{np}` must be a valid DNS subdomain (1..=253)"));
+            return None;
+        }
+        if RESERVED_ADAPTER_CONFIGMAPS.contains(&s.as_str()) {
+            ctx.err_val(
+                &np,
+                "adapter-configmap-collision",
+                "W6",
+                format!("`{np}` (`{s}`) collides with a chart-owned or system ConfigMap (`SPEC.md` §8.5, `W6`)"),
+            );
+            return None;
+        }
+        Some(s)
+    });
+    let key = ctx.require_string(obj, ptr, "key").and_then(|s| {
+        let kp = join_pointer(ptr, "key");
+        if !is_k8s_secret_key(&s) {
+            ctx.err_val(
+                &kp,
+                "schema-invalid-format",
+                "schema",
+                format!(
+                    "`{kp}` must match `^[A-Za-z0-9._-]+$` (1..=253, not `.` or starting with `..`)"
+                ),
+            );
+            None
+        } else {
+            Some(s)
+        }
+    });
+    Some(ConfigMapKeyRefSpec {
+        name: name?,
+        key: key?,
+    })
+}
+
+fn validate_optional_catalog_pair(
+    ctx: &mut AdapterCtx<'_>,
+    ad: &Map<String, Value>,
+) -> (Option<ConfigMapKeyRefSpec>, Option<SecretKeyRefSpec>) {
+    let has_cm = ad.contains_key("catalogBundleConfigMap");
+    let has_sec = ad.contains_key("catalogSecret");
+    if has_cm && !has_sec {
+        ctx.err_key(
+            "/adapter",
+            "schema-missing-field",
+            "schema",
+            "`/adapter/catalogSecret` is required when `/adapter/catalogBundleConfigMap` is set",
+        );
+    } else if has_sec && !has_cm {
+        ctx.err_key(
+            "/adapter",
+            "schema-missing-field",
+            "schema",
+            "`/adapter/catalogBundleConfigMap` is required when `/adapter/catalogSecret` is set",
+        );
+    }
+    let cm = ad
+        .get("catalogBundleConfigMap")
+        .and_then(|v| validate_bundle_config_map(ctx, v, "/adapter/catalogBundleConfigMap"));
+    let sec = ad
+        .get("catalogSecret")
+        .and_then(|v| validate_secret_key_ref(ctx, v, "/adapter/catalogSecret"));
+    (cm, sec)
+}
+
+fn validate_adapter_hooks(ctx: &mut AdapterCtx<'_>, val: &Value) -> Option<AdapterHooksSpec> {
+    let p = "/adapter/hooks";
+    let obj = ctx.require_object(val, p)?;
+    ctx.check_closed_keys(
+        obj,
+        p,
+        &[
+            "enabled",
+            "migrationDeadlineSeconds",
+            "catalogSyncDeadlineSeconds",
+        ],
+    );
+    let enabled = match obj.get("enabled") {
+        Some(v) => match v.as_bool() {
+            Some(b) => Some(b),
+            None => {
+                ctx.err_val(
+                    "/adapter/hooks/enabled",
+                    "schema-invalid-type",
+                    "schema",
+                    "`/adapter/hooks/enabled` must be a boolean",
+                );
+                None
+            }
+        },
+        None => None,
+    };
+    let migration_deadline_seconds = match obj.get("migrationDeadlineSeconds") {
+        Some(v) => match v.as_u64() {
+            Some(n) if (30..=540).contains(&n) => u16::try_from(n).ok(),
+            _ => {
+                ctx.err_val(
+                    "/adapter/hooks/migrationDeadlineSeconds",
+                    "schema-out-of-range",
+                    "schema",
+                    "`/adapter/hooks/migrationDeadlineSeconds` must be an integer in 30..=540",
+                );
+                None
+            }
+        },
+        None => None,
+    };
+    let catalog_sync_deadline_seconds = match obj.get("catalogSyncDeadlineSeconds") {
+        Some(v) => match v.as_u64() {
+            Some(n) if (30..=540).contains(&n) => u16::try_from(n).ok(),
+            _ => {
+                ctx.err_val(
+                    "/adapter/hooks/catalogSyncDeadlineSeconds",
+                    "schema-out-of-range",
+                    "schema",
+                    "`/adapter/hooks/catalogSyncDeadlineSeconds` must be an integer in 30..=540",
+                );
+                None
+            }
+        },
+        None => None,
+    };
+    Some(AdapterHooksSpec {
+        enabled,
+        migration_deadline_seconds,
+        catalog_sync_deadline_seconds,
+    })
+}
+
+fn is_privileged_db_secret_name(name: &str) -> bool {
+    matches!(name, "enterprise-owner-db" | "catalog-writer-db")
+        || name.ends_with("-owner-db")
+        || name.ends_with("-migration-db")
+        || name.ends_with("-catalog-writer-db")
+        || name.ends_with("-catalog-db")
+}
+
+fn validate_schema_pg_secret_confinement(
+    ctx: &mut AdapterCtx<'_>,
+    db_sec: Option<&str>,
+    tls_sec: Option<&str>,
+    seal_sec: Option<&str>,
+    assert_sec: Option<&str>,
+    mig_sec: Option<&str>,
+    cat_sec: Option<&str>,
+) {
+    if let Some(s) = db_sec
+        && is_privileged_db_secret_name(s)
+    {
+        ctx.err_val(
+            "/adapter/databaseSecret/name",
+            "adapter-privileged-secret-forbidden",
+            "W9",
+            format!("`/adapter/databaseSecret/name` (`{s}`) must not reference a privileged migration or catalog-writer Secret (`SPEC.md` §8.5, `A9`)"),
+        );
+    }
+    for (ptr, sec_opt) in [
+        ("/adapter/sealSecret/name", seal_sec),
+        ("/adapter/assertionKeysSecret/name", assert_sec),
+    ] {
+        if let Some(s) = sec_opt
+            && (is_privileged_db_secret_name(s) || s.ends_with("-tls") || s.ends_with("-db"))
+        {
+            ctx.err_val(
+                ptr,
+                "adapter-privileged-secret-forbidden",
+                "W9",
+                format!("`{ptr}` (`{s}`) must not use a privileged DB or TLS Secret suffix (`SPEC.md` §8.5, `A9`)"),
+            );
+        }
+    }
+
+    let mut seen: BTreeMap<&str, &str> = BTreeMap::new();
+    for (ptr, opt) in [
+        ("/adapter/databaseSecret/name", db_sec),
+        ("/adapter/databaseTlsSecret/name", tls_sec),
+        ("/adapter/sealSecret/name", seal_sec),
+        ("/adapter/assertionKeysSecret/name", assert_sec),
+        ("/adapter/migrationSecret/name", mig_sec),
+        ("/adapter/catalogSecret/name", cat_sec),
+    ] {
+        if let Some(name) = opt
+            && let Some(prev) = seen.insert(name, ptr)
+            && !(prev == "/adapter/databaseSecret/name" && ptr == "/adapter/databaseTlsSecret/name")
+        {
+            ctx.err_val(
+                ptr,
+                "adapter-secret-collision",
+                "W6",
+                format!("`{ptr}` (`{name}`) collides with `{prev}` (adapter Secrets must be pairwise distinct; `SPEC.md` §8.5)"),
+            );
+        }
+    }
+}
+
+fn validate_hooks_deadline_budget(
+    ctx: &mut AdapterCtx<'_>,
+    hooks: Option<&AdapterHooksSpec>,
+    hooks_enabled: bool,
+    has_catalog: bool,
+) {
+    if hooks_enabled && has_catalog {
+        let mig = hooks
+            .and_then(|h| h.migration_deadline_seconds)
+            .unwrap_or(240);
+        let cat = hooks
+            .and_then(|h| h.catalog_sync_deadline_seconds)
+            .unwrap_or(240);
+        if u32::from(mig) + u32::from(cat) > 540 {
+            ctx.err_val(
+                "/adapter/hooks",
+                "adapter-hooks-deadline-exceeded",
+                "W6",
+                format!("`migrationDeadlineSeconds` ({mig}) + `catalogSyncDeadlineSeconds` ({cat}) exceeds 540s sync budget (`SPEC.md` §8.5)"),
+            );
+        }
+    }
+}
+
+fn is_forbidden_gateway_env_key(key: &str) -> bool {
+    key.starts_with("ADAPTER_")
+        || key.starts_with("PG")
+        || key.contains("SECRET")
+        || key.contains("PASSWORD")
+        || key.contains("PASSWD")
+        || key.contains("TOKEN")
+        || key.contains("PRIVATE")
+        || key.contains("CREDENTIAL")
+        || key.contains("API_KEY")
+        || key.contains("AUTH_KEY")
+}
+
+fn is_valid_env_name(key: &str) -> bool {
+    let b = key.as_bytes();
+    (1..=64).contains(&b.len())
+        && b[0].is_ascii_uppercase()
+        && b.iter()
+            .all(|&c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+}
+
+fn validate_gateway_env(ctx: &mut AdapterCtx<'_>, val: &Value) -> Option<BTreeMap<String, String>> {
+    let p = "/adapter/env";
+    let obj = ctx.require_object(val, p)?;
+    if obj.is_empty() || obj.len() > MAX_ADAPTER_GATEWAY_ENV {
+        ctx.err_val(
+            p,
+            "schema-out-of-range",
+            "schema",
+            format!(
+                "`/adapter/env` must contain 1..={MAX_ADAPTER_GATEWAY_ENV} entries when present"
+            ),
+        );
+        return None;
+    }
+    let mut out = BTreeMap::new();
+    let mut ok = true;
+    for (k, v) in obj {
+        let kp = join_pointer(p, k);
+        if !is_valid_env_name(k) {
+            ctx.err_key(
+                &kp,
+                "schema-invalid-format",
+                "schema",
+                format!("`{kp}` must match `^[A-Z][A-Z0-9_]{{0,63}}$`"),
+            );
+            ok = false;
+            continue;
+        }
+        if is_forbidden_gateway_env_key(k) {
+            ctx.err_key(
+                &kp,
+                "adapter-gateway-env-forbidden",
+                "W9",
+                format!("`{kp}` is forbidden on `kind: gateway` (never override `ADAPTER_*`, `PG*`, or pass secret-like names; `SPEC.md` §8.5, Invariant 3)"),
+            );
+            ok = false;
+            continue;
+        }
+        match v.as_str() {
+            Some(s) if s.len() <= 256 => {
+                out.insert(k.clone(), s.to_owned());
+            }
+            Some(_) => {
+                ctx.err_val(
+                    &kp,
+                    "schema-out-of-range",
+                    "schema",
+                    format!("`{kp}` exceeds 256 characters"),
+                );
+                ok = false;
+            }
+            None => {
+                ctx.err_val(
+                    &kp,
+                    "schema-invalid-type",
+                    "schema",
+                    format!("`{kp}` must be a string"),
+                );
+                ok = false;
+            }
+        }
+    }
+    ok.then_some(out)
 }
 
 fn validate_adapter_resources(
@@ -1022,10 +2004,18 @@ fn validate_database_target(
     })
 }
 
-fn validate_database_secret(ctx: &mut AdapterCtx<'_>, val: &Value) -> Option<DatabaseSecretSpec> {
+fn validate_database_secret(
+    ctx: &mut AdapterCtx<'_>,
+    val: &Value,
+    require_password_key: bool,
+) -> Option<DatabaseSecretSpec> {
     let p = "/adapter/databaseSecret";
     let obj = ctx.require_object(val, p)?;
-    ctx.check_closed_keys(obj, p, &["name", "key", "passwordKey"]);
+    if require_password_key {
+        ctx.check_closed_keys(obj, p, &["name", "key", "passwordKey"]);
+    } else {
+        ctx.check_closed_keys(obj, p, &["name", "key"]);
+    }
     let name = ctx.require_string(obj, p, "name").and_then(|s| {
         if !is_dns_subdomain(&s) {
             ctx.err_val(
@@ -1045,41 +2035,46 @@ fn validate_database_secret(ctx: &mut AdapterCtx<'_>, val: &Value) -> Option<Dat
                 "/adapter/databaseSecret/key",
                 "schema-invalid-format",
                 "schema",
-                "`/adapter/databaseSecret/key` must match `^[A-Za-z0-9._-]+$` (1..=253, not `.` or `..`)",
+                "`/adapter/databaseSecret/key` must match `^[A-Za-z0-9._-]+$` (1..=253, not `.` or starting with `..`)",
             );
             None
         } else {
             Some(s)
         }
     });
-    let password_key = ctx.require_string(obj, p, "passwordKey").and_then(|s| {
-        if !is_k8s_secret_key(&s) {
+    let password_key = if require_password_key {
+        let pk = ctx.require_string(obj, p, "passwordKey").and_then(|s| {
+            if !is_k8s_secret_key(&s) {
+                ctx.err_val(
+                    "/adapter/databaseSecret/passwordKey",
+                    "schema-invalid-format",
+                    "schema",
+                    "`/adapter/databaseSecret/passwordKey` must match `^[A-Za-z0-9._-]+$` (1..=253, not `.` or starting with `..`)",
+                );
+                None
+            } else {
+                Some(s)
+            }
+        });
+        if let (Some(k), Some(pk_str)) = (key.as_deref(), pk.as_deref())
+            && k == pk_str
+        {
             ctx.err_val(
                 "/adapter/databaseSecret/passwordKey",
-                "schema-invalid-format",
-                "schema",
-                "`/adapter/databaseSecret/passwordKey` must match `^[A-Za-z0-9._-]+$` (1..=253, not `.` or `..`)",
+                "adapter-database-secret-key-collision",
+                "W6",
+                "`/adapter/databaseSecret/key` and `/adapter/databaseSecret/passwordKey` must be distinct (`SPEC.md` §8.5)",
             );
-            None
-        } else {
-            Some(s)
+            return None;
         }
-    });
-    if let (Some(k), Some(pk)) = (key.as_deref(), password_key.as_deref())
-        && k == pk
-    {
-        ctx.err_val(
-            "/adapter/databaseSecret/passwordKey",
-            "adapter-database-secret-key-collision",
-            "W6",
-            "`/adapter/databaseSecret/key` and `/adapter/databaseSecret/passwordKey` must be distinct (`SPEC.md` §8.5)",
-        );
-        return None;
-    }
+        Some(pk?)
+    } else {
+        None
+    };
     Some(DatabaseSecretSpec {
         name: name?,
         key: key?,
-        password_key: password_key?,
+        password_key,
     })
 }
 

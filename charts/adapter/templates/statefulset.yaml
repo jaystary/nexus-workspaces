@@ -1,0 +1,235 @@
+{{- /* Feature: WS-ENT-1 */ -}}
+{{- /* Hardened restricted StatefulSet/schema-pg-db with bounded <= 50Gi ReadWriteOnce PVC and btree_gist init (kind: schema-pg only). */ -}}
+{{- include "adapter.requireInputs" . -}}
+{{- $ad := .Values.adapter -}}
+{{- if eq $ad.kind "schema-pg" }}
+{{- $ns := include "adapter.namespace" . -}}
+{{- $inst := .Values.installation -}}
+{{- $coreAdapters := $inst.core.adapters -}}
+{{- $active := eq $ad.lifecycle "active" -}}
+{{- $prefix := $inst.labelPrefix -}}
+{{- $tols := $coreAdapters.tolerations | default list -}}
+{{- $dbSvc := include "adapter.dbServiceName" . -}}
+{{- $initChecksum := "disabled" -}}
+{{- if $active -}}
+  {{- $initChecksum = include "adapter.schemaPgInitScript" . | sha256sum -}}
+{{- end -}}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: schema-pg-db
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "adapter.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: schema-pg-db
+spec:
+  serviceName: {{ $dbSvc | quote }}
+  replicas: {{ if $active }}1{{ else }}0{{ end }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: schema-pg-db
+      app.kubernetes.io/instance: {{ $ad.name | quote }}
+      {{ printf "%s/adapter" $prefix | quote }}: {{ $ad.name | quote }}
+  template:
+    metadata:
+      annotations:
+        checksum/init: {{ $initChecksum | quote }}
+      labels:
+        {{- include "adapter.schemaPgDbPodLabels" . | nindent 8 }}
+    spec:
+      serviceAccountName: schema-pg-db
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      priorityClassName: workspace-binding-adapter
+      hostNetwork: false
+      hostPID: false
+      hostIPC: false
+      shareProcessNamespace: false
+      nodeSelector:
+        {{- range $k := keys $coreAdapters.nodeSelector | sortAlpha }}
+        {{ $k | quote }}: {{ index $coreAdapters.nodeSelector $k | quote }}
+        {{- end }}
+      {{- if gt (len $tols) 0 }}
+      tolerations:
+        {{- toYaml $tols | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: prepare-tls
+          image: {{ $ad.databaseImage | quote }}
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              cp /tls-src/tls.crt /tls/tls.crt
+              cp /tls-src/tls.key /tls/tls.key
+              chmod 0644 /tls/tls.crt
+              chmod 0600 /tls/tls.key
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+              ephemeral-storage: 16Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+              ephemeral-storage: 32Mi
+          volumeMounts:
+            - name: tls-src
+              mountPath: /tls-src
+              readOnly: true
+            - name: tls-run
+              mountPath: /tls
+              readOnly: false
+      containers:
+        - name: postgres
+          image: {{ $ad.databaseImage | quote }}
+          imagePullPolicy: IfNotPresent
+          args:
+            - "-c"
+            - {{ printf "port=%d" (int64 $ad.databaseTarget.port) | quote }}
+            - "-c"
+            - "ssl=on"
+            - "-c"
+            - "ssl_cert_file=/tls/tls.crt"
+            - "-c"
+            - "ssl_key_file=/tls/tls.key"
+            - "-c"
+            - {{ printf "ssl_ca_file=/db-ca/%s" $ad.databaseCaConfigMap.key | quote }}
+            - "-c"
+            - "ssl_min_protocol_version=TLSv1.3"
+          ports:
+            - name: postgres
+              containerPort: {{ int64 $ad.databaseTarget.port }}
+              protocol: TCP
+          env:
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+            - name: POSTGRES_USER
+              value: postgres
+            - name: POSTGRES_DB
+              value: postgres
+            - name: POSTGRES_INITDB_ARGS
+              value: "--auth-host=scram-sha-256 --data-checksums"
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $ad.databaseSecret.name | quote }}
+                  key: {{ $ad.databaseSecret.passwordKey | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          readinessProbe:
+            exec:
+              command:
+                - pg_isready
+                - -U
+                - postgres
+                - -d
+                - postgres
+                - -p
+                - {{ printf "%d" (int64 $ad.databaseTarget.port) | quote }}
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            exec:
+              command:
+                - pg_isready
+                - -U
+                - postgres
+                - -d
+                - postgres
+                - -p
+                - {{ printf "%d" (int64 $ad.databaseTarget.port) | quote }}
+            initialDelaySeconds: 15
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+              ephemeral-storage: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+              ephemeral-storage: 1Gi
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+              readOnly: false
+            - name: tls-run
+              mountPath: /tls
+              readOnly: true
+            - name: db-ca
+              mountPath: /db-ca
+              readOnly: true
+            - name: init-scripts
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+            - name: run-pg
+              mountPath: /var/run/postgresql
+              readOnly: false
+            - name: tmp
+              mountPath: /tmp
+              readOnly: false
+      volumes:
+        - name: run-pg
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+        - name: tls-run
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: tls-src
+          secret:
+            secretName: {{ $ad.databaseTlsSecret.name | quote }}
+            defaultMode: 288
+        - name: db-ca
+          configMap:
+            name: {{ $ad.databaseCaConfigMap.name | quote }}
+        - name: init-scripts
+          configMap:
+            name: schema-pg-init
+            defaultMode: 365
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          {{- include "adapter.commonLabels" . | nindent 10 }}
+          app.kubernetes.io/component: schema-pg-db
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        {{- if and (hasKey $ad.databaseStorage "storageClassName") (not (empty $ad.databaseStorage.storageClassName)) }}
+        storageClassName: {{ $ad.databaseStorage.storageClassName | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ $ad.databaseStorage.size | quote }}
+{{- end }}

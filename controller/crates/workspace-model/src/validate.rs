@@ -3446,11 +3446,11 @@ fn check_binding_adapters_for_side(
         }
     }
 
-    // 2. Exact 1-to-1 `{name, port}` parity between `installation.core.adapters.declared[]` and
-    //    `adapters/<name>/adapter.yaml` (`SPEC.md` §8.5, `W38`).
-    let mut declared_map: BTreeMap<&str, (usize, u16)> = BTreeMap::new();
+    // 2. Exact 1-to-1 `{name, port, kind?}` parity between `installation.core.adapters.declared[]`
+    //    and `adapters/<name>/adapter.yaml` (`SPEC.md` §8.5, `W38`).
+    let mut declared_map: BTreeMap<&str, (usize, u16, Option<AdapterKind>)> = BTreeMap::new();
     for (idx, decl) in core_adapters.declared.iter().enumerate() {
-        declared_map.insert(decl.name.as_str(), (idx, decl.port));
+        declared_map.insert(decl.name.as_str(), (idx, decl.port, decl.kind));
     }
 
     for (idx, decl) in core_adapters.declared.iter().enumerate() {
@@ -3473,28 +3473,63 @@ fn check_binding_adapters_for_side(
                 }
             }
             Some(slot) => {
-                if let Some(ref ad_doc) = slot.adapter_yaml
-                    && ad_doc.doc.adapter.port != decl.port
-                {
-                    push_side(
-                        findings,
-                        side,
-                        ad_doc,
-                        "/adapter/port",
-                        "adapter-declared-port-mismatch",
-                        "W38",
-                        format!(
-                            "`adapters/{}/adapter.yaml` port {} disagrees with `installation.core.adapters.declared` port {} (`SPEC.md` §8.5)",
-                            decl.name, ad_doc.doc.adapter.port, decl.port
-                        ),
-                    );
+                if let Some(ref ad_doc) = slot.adapter_yaml {
+                    if ad_doc.doc.adapter.port != decl.port {
+                        push_side(
+                            findings,
+                            side,
+                            ad_doc,
+                            "/adapter/port",
+                            "adapter-declared-port-mismatch",
+                            "W38",
+                            format!(
+                                "`adapters/{}/adapter.yaml` port {} disagrees with `installation.core.adapters.declared` port {} (`SPEC.md` §8.5)",
+                                decl.name, ad_doc.doc.adapter.port, decl.port
+                            ),
+                        );
+                    }
+                    if let Some(expected_kind) = decl.kind
+                        && ad_doc.doc.adapter.kind != expected_kind
+                    {
+                        push_side(
+                            findings,
+                            side,
+                            ad_doc,
+                            "/adapter/kind",
+                            "adapter-declared-kind-mismatch",
+                            "W38",
+                            format!(
+                                "`adapters/{}/adapter.yaml` kind `{}` disagrees with `installation.core.adapters.declared` kind `{}` (`SPEC.md` §8.5)",
+                                decl.name,
+                                ad_doc.doc.adapter.kind.as_str(),
+                                expected_kind.as_str()
+                            ),
+                        );
+                    }
                 }
             }
         }
     }
 
-    // 3. Per-adapter slot validation (registry mirroring, active requires binding+keys,
-    //    `kind: reference-pg` requires `level == 0`, declared[] membership).
+    // Build forbidden system namespace set for `extraCallers[]` checks.
+    let mut forbidden_caller_ns: BTreeSet<&str> = BTreeSet::from([
+        "default",
+        inst.controller.namespace.as_str(),
+        inst.delivery.namespace.as_str(),
+        namespace_prefix(&inst.entry.gateway),
+        inst.entry.data_plane_namespace.as_str(),
+        inst.host.dns.namespace.as_str(),
+        namespace_prefix(&core.gateway.service),
+        namespace_prefix(&core.telemetry.service),
+        namespace_prefix(&core.spiffe_trust_bundle_config_map),
+    ]);
+    if let IdentityTarget::InCluster { ref service, .. } = inst.identity.target {
+        forbidden_caller_ns.insert(namespace_prefix(service));
+    }
+
+    // 3. Per-adapter slot validation (registry mirroring, credentialGateway for `kind: gateway`,
+    //    `extraCallers[]` isolation, active requires binding+keys, `kind: reference-pg` requires
+    //    `level == 0`, declared[] membership).
     let reg_auth_opt = url_authority(&inst.registry.url);
     let reg_prefix = url_path_prefix(&inst.registry.url);
 
@@ -3547,22 +3582,97 @@ fn check_binding_adapters_for_side(
                         ),
                     );
                 }
-                let db_img_ok = pinned_image_authority(&ad.database_image) == Some(reg_auth)
-                    && pinned_image_repo_path(&ad.database_image)
-                        .is_some_and(|repo| repo_matches_registry_prefix(repo, reg_prefix));
-                if !db_img_ok {
+                if let Some(ref db_image) = ad.database_image {
+                    let db_img_ok = pinned_image_authority(db_image) == Some(reg_auth)
+                        && pinned_image_repo_path(db_image)
+                            .is_some_and(|repo| repo_matches_registry_prefix(repo, reg_prefix));
+                    if !db_img_ok {
+                        push_side(
+                            findings,
+                            side,
+                            ad_doc,
+                            "/adapter/databaseImage",
+                            "adapter-registry-host-mismatch",
+                            "W31",
+                            format!(
+                                "`adapters/{name}/adapter.yaml` `adapter.databaseImage` must be mirrored under `installation.registry.url` (`{}`) (`SPEC.md` §8.5)",
+                                inst.registry.url
+                            ),
+                        );
+                    }
+                }
+            }
+
+            if ad.kind == AdapterKind::Gateway && core_adapters.credential_gateway.is_none() {
+                push_side(
+                    findings,
+                    side,
+                    ad_doc,
+                    "/adapter/kind",
+                    "gateway-adapter-missing-credential-gateway",
+                    "W9",
+                    format!(
+                        "`adapters/{name}/adapter.yaml` uses `kind: gateway`, which requires `installation.core.adapters.credentialGateway` (`SPEC.md` §8.5)"
+                    ),
+                );
+            }
+
+            for (c_idx, caller) in ad.extra_callers.iter().enumerate() {
+                let cp = join_index("/adapter/extraCallers", c_idx);
+                if caller.namespace.starts_with(STREAM_NAMESPACE_PREFIX)
+                    || caller.namespace.starts_with(ADAPTER_NAMESPACE_PREFIX)
+                    || caller.namespace.starts_with("kube-")
+                    || forbidden_caller_ns.contains(caller.namespace.as_str())
+                {
                     push_side(
                         findings,
                         side,
                         ad_doc,
-                        "/adapter/databaseImage",
-                        "adapter-registry-host-mismatch",
-                        "W31",
+                        &join_pointer(&cp, "namespace"),
+                        "adapter-extra-caller-forbidden-namespace",
+                        "W9",
                         format!(
-                            "`adapters/{name}/adapter.yaml` `adapter.databaseImage` must be mirrored under `installation.registry.url` (`{}`) (`SPEC.md` §8.5)",
-                            inst.registry.url
+                            "`adapters/{name}/adapter.yaml` `extraCallers[{c_idx}].namespace` (`{}`) targets a forbidden stream/adapter/system namespace (`SPEC.md` §8.5)",
+                            caller.namespace
                         ),
                     );
+                }
+                if let Some(ref sid) = caller.spiffe_id {
+                    let sp = join_pointer(&cp, "spiffeId");
+                    if spiffe_trust_domain(sid) != Some(core.trust_domain.as_str()) {
+                        push_side(
+                            findings,
+                            side,
+                            ad_doc,
+                            &sp,
+                            "adapter-extra-caller-foreign-spiffe-id",
+                            "W31",
+                            format!(
+                                "`adapters/{name}/adapter.yaml` `extraCallers[{c_idx}].spiffeId` must lie under `spiffe://{}/` (`SPEC.md` §8.5)",
+                                core.trust_domain
+                            ),
+                        );
+                    }
+                    if spiffe_path(sid).is_some_and(|p| {
+                        p == "/stream"
+                            || p.starts_with("/stream/")
+                            || p == "/adapter"
+                            || p.starts_with("/adapter/")
+                    }) || sid == &core.kernel_spiffe_id
+                        || sid == &core.controller_spiffe_id
+                    {
+                        push_side(
+                            findings,
+                            side,
+                            ad_doc,
+                            &sp,
+                            "adapter-extra-caller-reserved-spiffe-id",
+                            "W31",
+                            format!(
+                                "`adapters/{name}/adapter.yaml` `extraCallers[{c_idx}].spiffeId` must not use `/stream`, `/adapter`, `kernelSpiffeId`, or `controllerSpiffeId` (`SPEC.md` §8.5)"
+                            ),
+                        );
+                    }
                 }
             }
 
@@ -3607,7 +3717,7 @@ fn check_binding_adapters_for_side(
                     1,
                     "W6",
                     format!(
-                        "`kind: reference-pg` requires `binding.json` `level == 0`, got `level: {}` (`level >= 1` requires `kind: gateway`; `SPEC.md` §8.5)",
+                        "`kind: reference-pg` requires `binding.json` `level == 0`, got `level: {}` (`level >= 1` requires `schema-pg`, `schema-pg-rds`, or `gateway`; `SPEC.md` §8.5)",
                         b_doc.level
                     ),
                 ));

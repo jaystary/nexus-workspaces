@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "charts/adapter Helm Values Schema",
-  "description": "Fail-closed Helm values schema for charts/adapter (SPEC.md section 8.5, W1 / WS-ENT-1). Enforces kind: reference-pg only, level == 0 for reference-pg, and non-privileged ports.",
+  "description": "Fail-closed Helm values schema for charts/adapter (SPEC.md section 8.5, W1 / NW-1). Admits kinds reference-pg (level == 0), schema-pg (level >= 0, PVC <= 50Gi), schema-pg-rds (level >= 0, RDS TCP 5432), and gateway (level >= 0, zero Secrets, credentialGateway required).",
   "type": "object",
   "required": [
     "installation",
@@ -45,6 +45,44 @@
                   "minProperties": 1,
                   "additionalProperties": {
                     "type": "string"
+                  }
+                },
+                "credentialGateway": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "service",
+                    "port",
+                    "podSelector",
+                    "gatewayName"
+                  ],
+                  "properties": {
+                    "service": {
+                      "type": "string",
+                      "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?/[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+                    },
+                    "port": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 65535
+                    },
+                    "podSelector": {
+                      "type": "object",
+                      "minProperties": 1,
+                      "additionalProperties": {
+                        "type": "string"
+                      }
+                    },
+                    "gatewayName": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 63
+                    },
+                    "spiffeId": {
+                      "type": "string",
+                      "minLength": 12,
+                      "maxLength": 2048
+                    }
                   }
                 },
                 "tolerations": {
@@ -130,13 +168,7 @@
         "image",
         "port",
         "replicas",
-        "resources",
-        "schema",
-        "databaseImage",
-        "databaseTarget",
-        "databaseSecret",
-        "databaseTlsSecret",
-        "databaseCaConfigMap"
+        "resources"
       ],
       "properties": {
         "name": {
@@ -154,7 +186,12 @@
         },
         "kind": {
           "type": "string",
-          "const": "reference-pg"
+          "enum": [
+            "reference-pg",
+            "schema-pg",
+            "schema-pg-rds",
+            "gateway"
+          ]
         },
         "image": {
           "type": "string",
@@ -196,18 +233,9 @@
                 "ephemeralStorage"
               ],
               "properties": {
-                "cpu": {
-                  "type": "string",
-                  "minLength": 1
-                },
-                "memory": {
-                  "type": "string",
-                  "minLength": 2
-                },
-                "ephemeralStorage": {
-                  "type": "string",
-                  "minLength": 2
-                }
+                "cpu": { "type": "string", "minLength": 1 },
+                "memory": { "type": "string", "minLength": 2 },
+                "ephemeralStorage": { "type": "string", "minLength": 2 }
               }
             },
             "limits": {
@@ -219,18 +247,49 @@
                 "ephemeralStorage"
               ],
               "properties": {
-                "cpu": {
-                  "type": "string",
-                  "minLength": 1
-                },
-                "memory": {
-                  "type": "string",
-                  "minLength": 2
-                },
-                "ephemeralStorage": {
-                  "type": "string",
-                  "minLength": 2
+                "cpu": { "type": "string", "minLength": 1 },
+                "memory": { "type": "string", "minLength": 2 },
+                "ephemeralStorage": { "type": "string", "minLength": 2 }
+              }
+            }
+          }
+        },
+        "extraCallers": {
+          "type": "array",
+          "maxItems": 8,
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "namespace",
+              "podSelector"
+            ],
+            "properties": {
+              "namespace": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 63,
+                "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$",
+                "not": {
+                  "anyOf": [
+                    { "const": "default" },
+                    { "pattern": "^stream-" },
+                    { "pattern": "^adapter-" },
+                    { "pattern": "^kube-" }
+                  ]
                 }
+              },
+              "podSelector": {
+                "type": "object",
+                "minProperties": 1,
+                "maxProperties": 16,
+                "additionalProperties": { "type": "string" }
+              },
+              "spiffeId": {
+                "type": "string",
+                "minLength": 12,
+                "maxLength": 2048
               }
             }
           }
@@ -271,43 +330,88 @@
             }
           }
         },
+        "databaseStorage": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "size"
+          ],
+          "properties": {
+            "size": {
+              "type": "string",
+              "minLength": 2,
+              "maxLength": 32
+            },
+            "storageClassName": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 253
+            }
+          }
+        },
+        "rdsTarget": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "host",
+            "port",
+            "cidrs"
+          ],
+          "properties": {
+            "host": {
+              "type": "string",
+              "minLength": 3,
+              "maxLength": 253,
+              "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$",
+              "not": {
+                "pattern": "^(?:[0-9]{1,3}\\.){3}[0-9]{1,3}$"
+              }
+            },
+            "port": {
+              "type": "integer",
+              "const": 5432
+            },
+            "cidrs": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 8,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "oneOf": [
+                  {
+                    "pattern": "^(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/(?:3[0-2]|[12][0-9]|[1-9])$"
+                  },
+                  {
+                    "pattern": "^(?:(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,7}:|(?:[0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,5}(?::[0-9a-fA-F]{1,4}){1,2}|(?:[0-9a-fA-F]{1,4}:){1,4}(?::[0-9a-fA-F]{1,4}){1,3}|(?:[0-9a-fA-F]{1,4}:){1,3}(?::[0-9a-fA-F]{1,4}){1,4}|(?:[0-9a-fA-F]{1,4}:){1,2}(?::[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:(?::[0-9a-fA-F]{1,4}){1,6}|:(?:(?::[0-9a-fA-F]{1,4}){1,7}|:))/(?:12[0-8]|1[01][0-9]|[1-9][0-9]|[1-9])$"
+                  }
+                ]
+              }
+            }
+          }
+        },
         "databaseSecret": {
           "type": "object",
           "additionalProperties": false,
           "required": [
             "name",
-            "key",
-            "passwordKey"
+            "key"
           ],
           "properties": {
-            "name": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 253
-            },
+            "name": { "type": "string", "minLength": 1, "maxLength": 253 },
             "key": {
               "type": "string",
               "minLength": 1,
               "maxLength": 253,
               "pattern": "^[A-Za-z0-9._-]+$",
-              "not": {
-                "enum": [
-                  ".",
-                  ".."
-                ]
-              }
+              "not": { "anyOf": [{ "const": "." }, { "pattern": "^\\.\\." }] }
             },
             "passwordKey": {
               "type": "string",
               "minLength": 1,
               "maxLength": 253,
               "pattern": "^[A-Za-z0-9._-]+$",
-              "not": {
-                "enum": [
-                  ".",
-                  ".."
-                ]
-              }
+              "not": { "anyOf": [{ "const": "." }, { "pattern": "^\\.\\." }] }
             }
           }
         },
@@ -318,11 +422,7 @@
             "name"
           ],
           "properties": {
-            "name": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 253
-            }
+            "name": { "type": "string", "minLength": 1, "maxLength": 253 }
           }
         },
         "databaseCaConfigMap": {
@@ -342,6 +442,7 @@
                   "adapter-config",
                   "adapter-spiffe-helper",
                   "reference-pg-init",
+                  "schema-pg-init",
                   "kube-root-ca.crt"
                 ]
               }
@@ -351,101 +452,395 @@
               "minLength": 1,
               "maxLength": 253,
               "pattern": "^[A-Za-z0-9._-]+$",
+              "not": { "anyOf": [{ "const": "." }, { "pattern": "^\\.\\." }] }
+            }
+          }
+        },
+        "schemaBundleConfigMap": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "key"
+          ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 253,
               "not": {
                 "enum": [
-                  ".",
-                  ".."
+                  "adapter-config",
+                  "adapter-spiffe-helper",
+                  "reference-pg-init",
+                  "schema-pg-init",
+                  "kube-root-ca.crt"
                 ]
               }
+            },
+            "key": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 253,
+              "pattern": "^[A-Za-z0-9._-]+$",
+              "not": { "anyOf": [{ "const": "." }, { "pattern": "^\\.\\." }] }
+            }
+          }
+        },
+        "catalogBundleConfigMap": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "key"
+          ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 253,
+              "not": {
+                "enum": [
+                  "adapter-config",
+                  "adapter-spiffe-helper",
+                  "reference-pg-init",
+                  "schema-pg-init",
+                  "kube-root-ca.crt"
+                ]
+              }
+            },
+            "key": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 253,
+              "pattern": "^[A-Za-z0-9._-]+$",
+              "not": { "anyOf": [{ "const": "." }, { "pattern": "^\\.\\." }] }
+            }
+          }
+        },
+        "sealSecret": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "key"
+          ],
+          "properties": {
+            "name": { "type": "string", "minLength": 1, "maxLength": 253 },
+            "key": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 253,
+              "pattern": "^[A-Za-z0-9._-]+$",
+              "not": { "anyOf": [{ "const": "." }, { "pattern": "^\\.\\." }] }
+            }
+          }
+        },
+        "assertionKeysSecret": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "key"
+          ],
+          "properties": {
+            "name": { "type": "string", "minLength": 1, "maxLength": 253 },
+            "key": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 253,
+              "pattern": "^[A-Za-z0-9._-]+$",
+              "not": { "anyOf": [{ "const": "." }, { "pattern": "^\\.\\." }] }
+            }
+          }
+        },
+        "migrationSecret": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "key"
+          ],
+          "properties": {
+            "name": { "type": "string", "minLength": 1, "maxLength": 253 },
+            "key": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 253,
+              "pattern": "^[A-Za-z0-9._-]+$",
+              "not": { "anyOf": [{ "const": "." }, { "pattern": "^\\.\\." }] }
+            }
+          }
+        },
+        "catalogSecret": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "key"
+          ],
+          "properties": {
+            "name": { "type": "string", "minLength": 1, "maxLength": 253 },
+            "key": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 253,
+              "pattern": "^[A-Za-z0-9._-]+$",
+              "not": { "anyOf": [{ "const": "." }, { "pattern": "^\\.\\." }] }
+            }
+          }
+        },
+        "hooks": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "migrationDeadlineSeconds": { "type": "integer", "minimum": 30, "maximum": 540 },
+            "catalogSyncDeadlineSeconds": { "type": "integer", "minimum": 30, "maximum": 540 }
+          }
+        },
+        "env": {
+          "type": "object",
+          "maxProperties": 16,
+          "additionalProperties": false,
+          "patternProperties": {
+            "^[A-Z][A-Z0-9_]{0,63}$": {
+              "type": "string",
+              "maxLength": 256
+            }
+          },
+          "propertyNames": {
+            "not": {
+              "anyOf": [
+                { "pattern": "^ADAPTER_" },
+                { "pattern": "^PG" },
+                { "pattern": "(?:SECRET|PASSWORD|PASSWD|TOKEN|PRIVATE|CREDENTIAL|API_KEY|AUTH_KEY)" }
+              ]
             }
           }
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "kind": { "const": "reference-pg" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "required": [
+              "schema",
+              "databaseImage",
+              "databaseTarget",
+              "databaseSecret",
+              "databaseTlsSecret",
+              "databaseCaConfigMap"
+            ],
+            "properties": {
+              "databaseSecret": { "required": ["name", "key", "passwordKey"] }
+            },
+            "not": {
+              "anyOf": [
+                { "required": ["databaseStorage"] },
+                { "required": ["rdsTarget"] },
+                { "required": ["schemaBundleConfigMap"] },
+                { "required": ["catalogBundleConfigMap"] },
+                { "required": ["sealSecret"] },
+                { "required": ["assertionKeysSecret"] },
+                { "required": ["migrationSecret"] },
+                { "required": ["catalogSecret"] },
+                { "required": ["hooks"] },
+                { "required": ["env"] }
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "kind": { "const": "schema-pg" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "required": [
+              "databaseImage",
+              "databaseTarget",
+              "databaseStorage",
+              "databaseSecret",
+              "databaseTlsSecret",
+              "databaseCaConfigMap",
+              "schemaBundleConfigMap",
+              "sealSecret",
+              "assertionKeysSecret",
+              "migrationSecret"
+            ],
+            "properties": {
+              "databaseSecret": { "required": ["name", "key", "passwordKey"] }
+            },
+            "not": {
+              "anyOf": [
+                { "required": ["schema"] },
+                { "required": ["rdsTarget"] },
+                { "required": ["env"] }
+              ]
+            },
+            "dependentRequired": {
+              "catalogBundleConfigMap": ["catalogSecret"],
+              "catalogSecret": ["catalogBundleConfigMap"]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "kind": { "const": "schema-pg-rds" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "required": [
+              "rdsTarget",
+              "databaseSecret",
+              "databaseCaConfigMap",
+              "schemaBundleConfigMap",
+              "sealSecret",
+              "assertionKeysSecret"
+            ],
+            "properties": {
+              "databaseSecret": { "not": { "required": ["passwordKey"] } }
+            },
+            "not": {
+              "anyOf": [
+                { "required": ["schema"] },
+                { "required": ["databaseImage"] },
+                { "required": ["databaseTarget"] },
+                { "required": ["databaseStorage"] },
+                { "required": ["databaseTlsSecret"] },
+                { "required": ["env"] }
+              ]
+            },
+            "dependentRequired": {
+              "catalogBundleConfigMap": ["catalogSecret"],
+              "catalogSecret": ["catalogBundleConfigMap"]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "kind": { "const": "gateway" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                { "required": ["schema"] },
+                { "required": ["databaseImage"] },
+                { "required": ["databaseTarget"] },
+                { "required": ["databaseStorage"] },
+                { "required": ["rdsTarget"] },
+                { "required": ["databaseSecret"] },
+                { "required": ["databaseTlsSecret"] },
+                { "required": ["databaseCaConfigMap"] },
+                { "required": ["schemaBundleConfigMap"] },
+                { "required": ["catalogBundleConfigMap"] },
+                { "required": ["sealSecret"] },
+                { "required": ["assertionKeysSecret"] },
+                { "required": ["migrationSecret"] },
+                { "required": ["catalogSecret"] },
+                { "required": ["hooks"] }
+              ]
+            }
+          }
+        }
+      ]
     },
-    "name": {
-      "type": "string"
-    },
-    "system": {
-      "type": "string"
-    },
-    "level": {
-      "type": "integer",
-      "minimum": -1,
-      "maximum": 3
-    },
-    "backends": {
-      "type": "array"
-    },
-    "types": {
-      "type": "array"
-    },
-    "failure": {
-      "type": "object"
-    },
-    "contract": {
-      "type": "string"
-    },
-    "keys": {
-      "type": "array"
-    }
+    "name": { "type": "string" },
+    "system": { "type": "string" },
+    "level": { "type": "integer", "minimum": -1, "maximum": 3 },
+    "backends": { "type": "array" },
+    "types": { "type": "array" },
+    "failure": { "type": "object" },
+    "contract": { "type": "string" },
+    "keys": { "type": "array" }
   },
   "allOf": [
     {
       "if": {
         "properties": {
           "adapter": {
-            "properties": {
-              "lifecycle": {
-                "const": "active"
-              }
-            },
-            "required": [
-              "lifecycle"
-            ]
+            "properties": { "lifecycle": { "const": "active" } },
+            "required": ["lifecycle"]
           }
         },
-        "required": [
-          "adapter"
-        ]
+        "required": ["adapter"]
       },
       "then": {
         "properties": {
-          "level": {
-            "const": 0
-          },
-          "name": {
-            "minLength": 1
-          },
-          "system": {
-            "minLength": 1
-          },
-          "backends": {
-            "minItems": 1
-          },
-          "types": {
-            "minItems": 1
-          },
-          "keys": {
-            "minItems": 1
-          }
+          "level": { "minimum": 0, "maximum": 3 },
+          "name": { "minLength": 1 },
+          "system": { "minLength": 1 },
+          "backends": { "minItems": 1 },
+          "types": { "minItems": 1 },
+          "keys": { "minItems": 1 }
         }
       }
     },
     {
       "if": {
         "properties": {
-          "name": {
-            "minLength": 1
-          }
+          "adapter": {
+            "properties": { "kind": { "const": "reference-pg" } },
+            "required": ["kind"]
+          },
+          "name": { "minLength": 1 }
         },
-        "required": [
-          "name"
-        ]
+        "required": ["adapter", "name"]
       },
       "then": {
         "properties": {
-          "level": {
-            "const": 0
+          "level": { "const": 0 }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "adapter": {
+            "properties": {
+              "kind": { "const": "reference-pg" },
+              "lifecycle": { "const": "active" }
+            },
+            "required": ["kind", "lifecycle"]
+          }
+        },
+        "required": ["adapter"]
+      },
+      "then": {
+        "properties": {
+          "level": { "const": 0 }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "adapter": {
+            "properties": { "kind": { "const": "gateway" } },
+            "required": ["kind"]
+          }
+        },
+        "required": ["adapter"]
+      },
+      "then": {
+        "properties": {
+          "installation": {
+            "properties": {
+              "core": {
+                "properties": {
+                  "adapters": {
+                    "required": ["credentialGateway"]
+                  }
+                },
+                "required": ["adapters"]
+              }
+            },
+            "required": ["core"]
           }
         }
       }

@@ -2184,9 +2184,11 @@ class SchemaSuiteTest(unittest.TestCase):
         )
 
     def test_w1_core_adapters_and_adapter_schema_positive_and_negative_matrices(self) -> None:
-        """W1 (WS-ENT-1, SPEC.md §8.5): positive & negative matrices across two disjoint vocabularies
-        (`nordwerk` and `suedlicht`) plus proof that `kind: gateway` is refused fail-closed in #104
-        and standalone fixtures remain valid unchanged."""
+        """W1/NW-1 (WS-ENT-1, #149, SPEC.md §8.5): positive & negative matrices across two disjoint
+        vocabularies (`nordwerk` and `suedlicht`) for all four admitted adapter kinds
+        (`reference-pg`, `schema-pg`, `schema-pg-rds`, `gateway`), optional `declared[].kind`,
+        fail-closed refusal on undeclared kinds and arbitrary egress, and standalone fixtures
+        unchanged."""
         inst_validator = self.validators["installation.schema.json"]
         adapter_validator = self.validators["adapter.schema.json"]
 
@@ -2199,7 +2201,7 @@ class SchemaSuiteTest(unittest.TestCase):
         # 2. Positive matrices across two disjoint vocabularies (`nordwerk` and `suedlicht`, W7).
         valid_core_adapters = {
             "nordwerk": {
-                "adapterChart": "oci://registry.nordwerk.example.org/charts/adapter:0.1.0@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                "adapterChart": "oci://registry.nordwerk.example.org/charts/adapter:0.2.0@sha256:1111111111111111111111111111111111111111111111111111111111111111",
                 "spiffeHelperImage": "registry.nordwerk.example.org/mirror/spiffe/spiffe-helper:0.12.3@sha256:2222222222222222222222222222222222222222222222222222222222222222",
                 "podSecurityVersion": "v1.36",
                 "nodeSelector": {"nw.example.org/pool": "core-adapters"},
@@ -2211,7 +2213,12 @@ class SchemaSuiteTest(unittest.TestCase):
                         "effect": "NoSchedule",
                     }
                 ],
-                "declared": [{"name": "bestand-pg", "port": 8443}],
+                "declared": [
+                    {"name": "bestand-pg", "port": 8443},
+                    {"name": "records-pg", "port": 8444, "kind": "schema-pg"},
+                    {"name": "records-rds", "port": 8445, "kind": "schema-pg-rds"},
+                    {"name": "idp-gw", "port": 8446, "kind": "gateway"},
+                ],
                 "credentialGateway": {
                     "service": "cred-gw/adapter-cred-gw",
                     "port": 9443,
@@ -2244,14 +2251,14 @@ class SchemaSuiteTest(unittest.TestCase):
             (
                 "chart-no-digest",
                 lambda d: d["installation"]["core"]["adapters"].__setitem__(
-                    "adapterChart", "oci://registry.nordwerk.example.org/charts/adapter:0.1.0"
+                    "adapterChart", "oci://registry.nordwerk.example.org/charts/adapter:0.2.0"
                 ),
             ),
             (
                 "chart-zero-digest",
                 lambda d: d["installation"]["core"]["adapters"].__setitem__(
                     "adapterChart",
-                    "oci://registry.nordwerk.example.org/charts/adapter:0.1.0@sha256:" + "0" * 64,
+                    "oci://registry.nordwerk.example.org/charts/adapter:0.2.0@sha256:" + "0" * 64,
                 ),
             ),
             (
@@ -2294,6 +2301,12 @@ class SchemaSuiteTest(unittest.TestCase):
                 ),
             ),
             (
+                "declared-invalid-kind",
+                lambda d: d["installation"]["core"]["adapters"].__setitem__(
+                    "declared", [{"name": "bestand-pg", "port": 8443, "kind": "custom"}]
+                ),
+            ),
+            (
                 "declared-duplicate",
                 lambda d: d["installation"]["core"]["adapters"].__setitem__(
                     "declared",
@@ -2320,9 +2333,9 @@ class SchemaSuiteTest(unittest.TestCase):
                 errs = list(inst_validator.iter_errors(doc))
                 self.assertTrue(errs, f"expected installation.schema.json to reject core.adapters case `{label}`")
 
-        # 4. Positive matrix for `adapter.schema.json` across two disjoint vocabularies.
-        valid_adapters = {
-            "nordwerk": {
+        # 4. Positive matrix for `adapter.schema.json` across all 4 kinds and 2 disjoint vocabularies.
+        valid_adapters: dict[str, dict[str, Any]] = {
+            "nordwerk-reference-pg": {
                 "schema": "workspaces/v1",
                 "adapter": {
                     "name": "bestand-pg",
@@ -2344,7 +2357,7 @@ class SchemaSuiteTest(unittest.TestCase):
                     "databaseCaConfigMap": {"name": "bestand-pg-ca", "key": "ca.crt"},
                 },
             },
-            "suedlicht": {
+            "suedlicht-reference-pg": {
                 "schema": "workspaces/v1",
                 "adapter": {
                     "name": "a" * 45,
@@ -2365,47 +2378,150 @@ class SchemaSuiteTest(unittest.TestCase):
                     "databaseCaConfigMap": {"name": "ledger-db-ca", "key": "root.pem"},
                 },
             },
+            "nordwerk-schema-pg": {
+                "schema": "workspaces/v1",
+                "adapter": {
+                    "name": "records-pg",
+                    "kind": "schema-pg",
+                    "lifecycle": "active",
+                    "image": "registry.nordwerk.example.org/mirror/nexus/schema-pg-adapter:1.0.0@sha256:5555555555555555555555555555555555555555555555555555555555555555",
+                    "port": 8444,
+                    "replicas": 2,
+                    "resources": {
+                        "requests": {"cpu": "50m", "memory": "64Mi", "ephemeralStorage": "64Mi"},
+                        "limits": {"cpu": "250m", "memory": "256Mi", "ephemeralStorage": "256Mi"},
+                    },
+                    "extraCallers": [
+                        {
+                            "namespace": "scheduler-core",
+                            "podSelector": {"app.kubernetes.io/name": "schedule-ticker"},
+                            "spiffeId": "spiffe://trust.nordwerk.example.org/core/schedule-ticker",
+                        }
+                    ],
+                    "databaseImage": "registry.nordwerk.example.org/mirror/library/postgres:18.0-alpine@sha256:6666666666666666666666666666666666666666666666666666666666666666",
+                    "databaseTarget": {"service": "adapter-records-pg/postgres", "port": 5432},
+                    "databaseStorage": {"size": "20Gi", "storageClassName": "gp3-retain"},
+                    "databaseSecret": {"name": "records-api-db", "key": "url", "passwordKey": "password"},
+                    "databaseTlsSecret": {"name": "records-db-tls"},
+                    "databaseCaConfigMap": {"name": "records-db-ca", "key": "ca.pem"},
+                    "schemaBundleConfigMap": {"name": "records-schema-bundle", "key": "schema-bundle.json"},
+                    "catalogBundleConfigMap": {"name": "records-catalog-bundle", "key": "catalog.json"},
+                    "sealSecret": {"name": "records-seal-key", "key": "key"},
+                    "assertionKeysSecret": {"name": "records-assertion-keys", "key": "keys.json"},
+                    "migrationSecret": {"name": "records-owner-db", "key": "url"},
+                    "catalogSecret": {"name": "records-catalog-writer-db", "key": "url"},
+                    "hooks": {"enabled": True, "migrationDeadlineSeconds": 240, "catalogSyncDeadlineSeconds": 240},
+                },
+            },
+            "suedlicht-schema-pg-rds": {
+                "schema": "workspaces/v1",
+                "adapter": {
+                    "name": "records-rds",
+                    "kind": "schema-pg-rds",
+                    "lifecycle": "active",
+                    "image": "mirror.suedlicht.example.net/library/schema-pg-adapter:1.0.0@sha256:7777777777777777777777777777777777777777777777777777777777777777",
+                    "port": 8445,
+                    "replicas": 2,
+                    "resources": {
+                        "requests": {"cpu": "50m", "memory": "64Mi", "ephemeralStorage": "64Mi"},
+                        "limits": {"cpu": "250m", "memory": "256Mi", "ephemeralStorage": "256Mi"},
+                    },
+                    "rdsTarget": {
+                        "host": "db.rds.suedlicht.example.net",
+                        "port": 5432,
+                        "cidrs": ["10.77.0.0/16"],
+                    },
+                    "databaseSecret": {"name": "enterprise-api-db", "key": "url"},
+                    "databaseCaConfigMap": {"name": "enterprise-rds-ca", "key": "ca.pem"},
+                    "schemaBundleConfigMap": {"name": "records-schema-bundle", "key": "schema-bundle.json"},
+                    "sealSecret": {"name": "enterprise-seal-key", "key": "key"},
+                    "assertionKeysSecret": {"name": "records-assertion-keys", "key": "keys.json"},
+                },
+            },
+            "nordwerk-gateway": {
+                "schema": "workspaces/v1",
+                "adapter": {
+                    "name": "idp-gw",
+                    "kind": "gateway",
+                    "lifecycle": "active",
+                    "image": "registry.nordwerk.example.org/mirror/nexus/idp-adapter:1.0.0@sha256:8888888888888888888888888888888888888888888888888888888888888888",
+                    "port": 8446,
+                    "replicas": 2,
+                    "resources": {
+                        "requests": {"cpu": "50m", "memory": "64Mi", "ephemeralStorage": "128Mi"},
+                        "limits": {"cpu": "250m", "memory": "256Mi", "ephemeralStorage": "256Mi"},
+                    },
+                    "env": {"TARGET_REALM": "nordwerk"},
+                },
+            },
         }
-        for vocab, ad_doc in valid_adapters.items():
-            with self.subTest(vocab=vocab, kind="adapter.schema.json"):
+        for label, ad_doc in valid_adapters.items():
+            with self.subTest(case=label, kind="adapter.schema.json"):
                 self.assertEqual(list(adapter_validator.iter_errors(ad_doc)), [])
 
-        # 5. Negative matrix for `adapter.schema.json` (including `kind: gateway` refused fail-closed in #104!).
-        ad_base = valid_adapters["nordwerk"]
-        bad_adapter_mutations: list[tuple[str, Any]] = [
-            ("kind-gateway-refused-in-104", lambda d: d["adapter"].__setitem__("kind", "gateway")),
-            ("kind-unknown", lambda d: d["adapter"].__setitem__("kind", "custom")),
-            ("bad-schema", lambda d: d.__setitem__("schema", "workspaces/v2")),
-            ("extra-top-level", lambda d: d.__setitem__("extra", {})),
-            ("extra-adapter-field", lambda d: d["adapter"].__setitem__("extra", 1)),
-            ("name-46-chars", lambda d: d["adapter"].__setitem__("name", "a" * 46)),
-            ("name-leading-digit", lambda d: d["adapter"].__setitem__("name", "1bad")),
-            ("bad-lifecycle", lambda d: d["adapter"].__setitem__("lifecycle", "sleeping")),
-            ("port-below-1024", lambda d: d["adapter"].__setitem__("port", 80)),
-            ("port-above-65535", lambda d: d["adapter"].__setitem__("port", 65536)),
-            ("replicas-zero", lambda d: d["adapter"].__setitem__("replicas", 0)),
-            ("replicas-over-4", lambda d: d["adapter"].__setitem__("replicas", 5)),
-            ("runAsUser-root", lambda d: d["adapter"].__setitem__("runAsUser", 0)),
-            ("image-zero-digest", lambda d: d["adapter"].__setitem__("image", "registry.nordwerk.example.org/img:1@sha256:" + "0" * 64)),
-            ("db-image-zero-digest", lambda d: d["adapter"].__setitem__("databaseImage", "registry.nordwerk.example.org/pg:17@sha256:" + "0" * 64)),
-            ("missing-schema", lambda d: d["adapter"].pop("schema")),
-            ("bad-pg-schema-hyphen", lambda d: d["adapter"].__setitem__("schema", "bad-schema")),
-            ("missing-databaseImage", lambda d: d["adapter"].pop("databaseImage")),
-            ("missing-databaseTarget", lambda d: d["adapter"].pop("databaseTarget")),
-            ("db-target-service-adapter-collision", lambda d: d["adapter"]["databaseTarget"].__setitem__("service", "adapter-bestand-pg/adapter")),
-            ("db-target-port-privileged", lambda d: d["adapter"]["databaseTarget"].__setitem__("port", 543)),
-            ("missing-databaseSecret", lambda d: d["adapter"].pop("databaseSecret")),
-            ("missing-databaseSecret-passwordKey", lambda d: d["adapter"]["databaseSecret"].pop("passwordKey")),
-            ("missing-databaseTlsSecret", lambda d: d["adapter"].pop("databaseTlsSecret")),
-            ("missing-databaseCaConfigMap", lambda d: d["adapter"].pop("databaseCaConfigMap")),
-            ("ca-cm-adapter-config-collision", lambda d: d["adapter"]["databaseCaConfigMap"].__setitem__("name", "adapter-config")),
-            ("ca-cm-spiffe-helper-collision", lambda d: d["adapter"]["databaseCaConfigMap"].__setitem__("name", "adapter-spiffe-helper")),
-            ("ca-cm-ref-pg-init-collision", lambda d: d["adapter"]["databaseCaConfigMap"].__setitem__("name", "reference-pg-init")),
-            ("ca-cm-kube-root-ca-collision", lambda d: d["adapter"]["databaseCaConfigMap"].__setitem__("name", "kube-root-ca.crt")),
+        # 5. Negative matrix for `adapter.schema.json` across all 4 kinds.
+        ad_ref = valid_adapters["nordwerk-reference-pg"]
+        ad_spg = valid_adapters["nordwerk-schema-pg"]
+        ad_rds = valid_adapters["suedlicht-schema-pg-rds"]
+        ad_gw = valid_adapters["nordwerk-gateway"]
+        bad_adapter_cases: list[tuple[str, dict[str, Any], Any]] = [
+            ("kind-unknown", ad_ref, lambda d: d["adapter"].__setitem__("kind", "custom")),
+            ("bad-schema", ad_ref, lambda d: d.__setitem__("schema", "workspaces/v2")),
+            ("extra-top-level", ad_ref, lambda d: d.__setitem__("extra", {})),
+            ("extra-adapter-field", ad_ref, lambda d: d["adapter"].__setitem__("extra", 1)),
+            ("name-46-chars", ad_ref, lambda d: d["adapter"].__setitem__("name", "a" * 46)),
+            ("name-leading-digit", ad_ref, lambda d: d["adapter"].__setitem__("name", "1bad")),
+            ("bad-lifecycle", ad_ref, lambda d: d["adapter"].__setitem__("lifecycle", "sleeping")),
+            ("port-below-1024", ad_ref, lambda d: d["adapter"].__setitem__("port", 80)),
+            ("port-above-65535", ad_ref, lambda d: d["adapter"].__setitem__("port", 65536)),
+            ("replicas-zero", ad_ref, lambda d: d["adapter"].__setitem__("replicas", 0)),
+            ("replicas-over-4", ad_ref, lambda d: d["adapter"].__setitem__("replicas", 5)),
+            ("runAsUser-root", ad_ref, lambda d: d["adapter"].__setitem__("runAsUser", 0)),
+            ("image-zero-digest", ad_ref, lambda d: d["adapter"].__setitem__("image", "registry.nordwerk.example.org/img:1@sha256:" + "0" * 64)),
+            ("db-image-zero-digest", ad_ref, lambda d: d["adapter"].__setitem__("databaseImage", "registry.nordwerk.example.org/pg:17@sha256:" + "0" * 64)),
+            ("ref-missing-schema", ad_ref, lambda d: d["adapter"].pop("schema")),
+            ("bad-pg-schema-hyphen", ad_ref, lambda d: d["adapter"].__setitem__("schema", "bad-schema")),
+            ("ref-missing-databaseImage", ad_ref, lambda d: d["adapter"].pop("databaseImage")),
+            ("ref-missing-databaseTarget", ad_ref, lambda d: d["adapter"].pop("databaseTarget")),
+            ("db-target-service-adapter-collision", ad_ref, lambda d: d["adapter"]["databaseTarget"].__setitem__("service", "adapter-bestand-pg/adapter")),
+            ("db-target-port-privileged", ad_ref, lambda d: d["adapter"]["databaseTarget"].__setitem__("port", 543)),
+            ("ref-missing-databaseSecret", ad_ref, lambda d: d["adapter"].pop("databaseSecret")),
+            ("ref-missing-databaseSecret-passwordKey", ad_ref, lambda d: d["adapter"]["databaseSecret"].pop("passwordKey")),
+            ("ref-missing-databaseTlsSecret", ad_ref, lambda d: d["adapter"].pop("databaseTlsSecret")),
+            ("ref-missing-databaseCaConfigMap", ad_ref, lambda d: d["adapter"].pop("databaseCaConfigMap")),
+            ("ca-cm-adapter-config-collision", ad_ref, lambda d: d["adapter"]["databaseCaConfigMap"].__setitem__("name", "adapter-config")),
+            ("ca-cm-spiffe-helper-collision", ad_ref, lambda d: d["adapter"]["databaseCaConfigMap"].__setitem__("name", "adapter-spiffe-helper")),
+            ("ca-cm-ref-pg-init-collision", ad_ref, lambda d: d["adapter"]["databaseCaConfigMap"].__setitem__("name", "reference-pg-init")),
+            ("ca-cm-schema-pg-init-collision", ad_ref, lambda d: d["adapter"]["databaseCaConfigMap"].__setitem__("name", "schema-pg-init")),
+            ("ca-cm-kube-root-ca-collision", ad_ref, lambda d: d["adapter"]["databaseCaConfigMap"].__setitem__("name", "kube-root-ca.crt")),
+            ("ref-forbids-rdsTarget", ad_ref, lambda d: d["adapter"].__setitem__("rdsTarget", {"host": "a.b.c", "port": 5432, "cidrs": ["10.0.0.0/16"]})),
+            ("spg-missing-databaseStorage", ad_spg, lambda d: d["adapter"].pop("databaseStorage")),
+            ("spg-missing-sealSecret", ad_spg, lambda d: d["adapter"].pop("sealSecret")),
+            ("spg-missing-assertionKeysSecret", ad_spg, lambda d: d["adapter"].pop("assertionKeysSecret")),
+            ("spg-missing-migrationSecret", ad_spg, lambda d: d["adapter"].pop("migrationSecret")),
+            ("spg-unpaired-catalogBundle", ad_spg, lambda d: d["adapter"].pop("catalogSecret")),
+            ("spg-forbids-schema", ad_spg, lambda d: d["adapter"].__setitem__("schema", "legacy")),
+            ("spg-forbids-rdsTarget", ad_spg, lambda d: d["adapter"].__setitem__("rdsTarget", {"host": "a.b.c", "port": 5432, "cidrs": ["10.0.0.0/16"]})),
+            ("spg-dotdot-key-traversal", ad_spg, lambda d: d["adapter"]["schemaBundleConfigMap"].__setitem__("key", "..data")),
+            ("extra-caller-stream-ns", ad_spg, lambda d: d["adapter"]["extraCallers"][0].__setitem__("namespace", "stream-versand")),
+            ("extra-caller-default-ns", ad_spg, lambda d: d["adapter"]["extraCallers"][0].__setitem__("namespace", "default")),
+            ("rds-wildcard-ipv4-cidr", ad_rds, lambda d: d["adapter"]["rdsTarget"].__setitem__("cidrs", ["0.0.0.0/0"])),
+            ("rds-wildcard-ipv6-cidr", ad_rds, lambda d: d["adapter"]["rdsTarget"].__setitem__("cidrs", ["::/0"])),
+            ("rds-non-5432-port", ad_rds, lambda d: d["adapter"]["rdsTarget"].__setitem__("port", 5433)),
+            ("rds-wildcard-host", ad_rds, lambda d: d["adapter"]["rdsTarget"].__setitem__("host", "*.rds.example.net")),
+            ("rds-ip-literal-host", ad_rds, lambda d: d["adapter"]["rdsTarget"].__setitem__("host", "10.77.1.5")),
+            ("rds-forbids-passwordKey", ad_rds, lambda d: d["adapter"]["databaseSecret"].__setitem__("passwordKey", "password")),
+            ("rds-forbids-databaseStorage", ad_rds, lambda d: d["adapter"].__setitem__("databaseStorage", {"size": "10Gi"})),
+            ("rds-forbids-databaseImage", ad_rds, lambda d: d["adapter"].__setitem__("databaseImage", ad_spg["adapter"]["databaseImage"])),
+            ("gw-forbids-databaseSecret", ad_gw, lambda d: d["adapter"].__setitem__("databaseSecret", {"name": "s", "key": "url"})),
+            ("gw-forbids-rdsTarget", ad_gw, lambda d: d["adapter"].__setitem__("rdsTarget", {"host": "a.b.c", "port": 5432, "cidrs": ["10.0.0.0/16"]})),
+            ("gw-forbids-adapter-env-override", ad_gw, lambda d: d["adapter"]["env"].__setitem__("ADAPTER_LISTEN", "0.0.0.0:1")),
+            ("gw-forbids-secret-env-name", ad_gw, lambda d: d["adapter"]["env"].__setitem__("API_SECRET", "nope")),
+            ("gw-forbids-pg-env-name", ad_gw, lambda d: d["adapter"]["env"].__setitem__("PGPASSWORD", "nope")),
         ]
-        for label, mutate in bad_adapter_mutations:
+        for label, base_doc, mutate in bad_adapter_cases:
             with self.subTest(bad_adapter=label):
-                doc = copy.deepcopy(ad_base)
+                doc = copy.deepcopy(base_doc)
                 mutate(doc)
                 errs = list(adapter_validator.iter_errors(doc))
                 self.assertTrue(errs, f"expected adapter.schema.json to reject case `{label}`")

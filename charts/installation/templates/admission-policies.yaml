@@ -585,7 +585,7 @@ spec:
 {{- $zeroDigestSuffix := "@sha256:0000000000000000000000000000000000000000000000000000000000000000" }}
 ---
 {{/* =========================================================================
-    A9 (1/3): Binding-adapter namespace guard (SPEC.md §§5.5 A9, 8.5)
+    A9 (1/4): Binding-adapter namespace guard (SPEC.md §§5.5 A9, 8.5; NW-1)
    ========================================================================= */ -}}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -596,18 +596,17 @@ metadata:
 spec:
   failurePolicy: Fail
   matchConstraints:
-    namespaceSelector:
-      matchExpressions:
-        - key: {{ $adapterLabelKey | quote }}
-          operator: Exists
     resourceRules:
       - apiGroups: [""]
         apiVersions: ["v1"]
         operations: ["CREATE", "UPDATE", "DELETE"]
         resources: ["namespaces"]
+  matchConditions:
+    - name: is-adapter-namespace
+      expression: {{ printf "(object != null && (object.metadata.name.startsWith(\"adapter-\") || (has(object.metadata.labels) && %s in object.metadata.labels))) || (oldObject != null && (oldObject.metadata.name.startsWith(\"adapter-\") || (has(oldObject.metadata.labels) && %s in oldObject.metadata.labels)))" ($adapterLabelKey | toJson) ($adapterLabelKey | toJson) | quote }}
   validations:
-    - expression: {{ printf "request.operation == \"DELETE\" ? (oldObject != null && has(oldObject.metadata.labels) && %s in oldObject.metadata.labels && oldObject.metadata.labels[%s] == \"true\") : (object != null && has(object.metadata.labels) && %s in object.metadata.labels && object.metadata.labels[%s].matches(\"^[a-z]([a-z0-9-]{0,43}[a-z0-9])?$\") && object.metadata.name == \"adapter-\" + object.metadata.labels[%s] && %s in object.metadata.labels && object.metadata.labels[%s] in [\"gateway\", \"reference-pg\"] && !(%s in object.metadata.labels))" ($deletionApprovedLabelKey | toJson) ($deletionApprovedLabelKey | toJson) ($adapterLabelKey | toJson) ($adapterLabelKey | toJson) ($adapterLabelKey | toJson) ($adapterKindLabelKey | toJson) ($adapterKindLabelKey | toJson) ($streamLabelKey | toJson) | quote }}
-      message: "A9 adapter namespaces: adapter namespace must match adapter-<name>, carry a valid adapter-kind (gateway or reference-pg), carry no stream label, and require deletion-approved=true on DELETE."
+    - expression: {{ printf "request.operation == \"DELETE\" ? (oldObject != null && has(oldObject.metadata.labels) && %s in oldObject.metadata.labels && oldObject.metadata.labels[%s] == \"true\") : (object != null && has(object.metadata.labels) && %s in object.metadata.labels && object.metadata.labels[%s].matches(\"^[a-z]([a-z0-9-]{0,43}[a-z0-9])?$\") && object.metadata.name == \"adapter-\" + object.metadata.labels[%s] && %s in object.metadata.labels && object.metadata.labels[%s] in [\"gateway\", \"reference-pg\", \"schema-pg\", \"schema-pg-rds\"] && !(%s in object.metadata.labels) && (request.operation != \"UPDATE\" || (oldObject != null && has(oldObject.metadata.labels) && %s in oldObject.metadata.labels && object.metadata.labels[%s] == oldObject.metadata.labels[%s])))" ($deletionApprovedLabelKey | toJson) ($deletionApprovedLabelKey | toJson) ($adapterLabelKey | toJson) ($adapterLabelKey | toJson) ($adapterLabelKey | toJson) ($adapterKindLabelKey | toJson) ($adapterKindLabelKey | toJson) ($streamLabelKey | toJson) ($adapterKindLabelKey | toJson) ($adapterKindLabelKey | toJson) ($adapterKindLabelKey | toJson) | quote }}
+      message: "A9 adapter namespaces: adapter namespace must match adapter-<name>, carry an immutable valid adapter-kind (gateway, reference-pg, schema-pg, or schema-pg-rds), carry no stream label, and require deletion-approved=true on DELETE."
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1
@@ -620,14 +619,9 @@ spec:
   policyName: workspace-admission-a9-adapter-namespaces
   validationActions:
     - Deny
-  matchResources:
-    namespaceSelector:
-      matchExpressions:
-        - key: {{ $adapterLabelKey | quote }}
-          operator: Exists
 ---
 {{/* =========================================================================
-    A9 (2/3): Binding-adapter pod & ephemeralContainers isolation (SPEC.md §§5.5 A9, 8.5)
+    A9 (2/4): Binding-adapter pod & ephemeralContainers isolation (SPEC.md §§5.5 A9, 8.5; NW-1)
    ========================================================================= */ -}}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -638,15 +632,14 @@ metadata:
 spec:
   failurePolicy: Fail
   matchConstraints:
-    namespaceSelector:
-      matchExpressions:
-        - key: {{ $adapterLabelKey | quote }}
-          operator: Exists
     resourceRules:
       - apiGroups: [""]
         apiVersions: ["v1"]
         operations: ["CREATE", "UPDATE"]
         resources: ["pods", "pods/ephemeralcontainers"]
+  matchConditions:
+    - name: in-adapter-namespace
+      expression: {{ printf "namespaceObject.metadata.name.startsWith(\"adapter-\") || (has(namespaceObject.metadata.labels) && %s in namespaceObject.metadata.labels)" ($adapterLabelKey | toJson) | quote }}
   variables:
     - name: nsLabels
       expression: "has(namespaceObject.metadata.labels) ? namespaceObject.metadata.labels : {}"
@@ -674,8 +667,14 @@ spec:
       expression: "has(object.spec.securityContext) && has(object.spec.securityContext.runAsNonRoot) && object.spec.securityContext.runAsNonRoot == true"
     - name: podSeccompValid
       expression: "has(object.spec.securityContext) && has(object.spec.securityContext.seccompProfile) && has(object.spec.securityContext.seccompProfile.type) && object.spec.securityContext.seccompProfile.type in [\"RuntimeDefault\", \"Localhost\"]"
+    - name: noEnvFromSecret
+      expression: "variables.stdContainers.all(c, !has(c.envFrom) || c.envFrom.all(ef, !has(ef.secretRef))) && variables.ephContainers.all(c, !has(c.envFrom) || c.envFrom.all(ef, !has(ef.secretRef)))"
+    - name: noPrivilegedDbSecretEnv
+      expression: "variables.stdContainers.all(c, !has(c.env) || c.env.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef) || (has(e.valueFrom.secretKeyRef.name) && !(e.valueFrom.secretKeyRef.name in [\"enterprise-owner-db\", \"catalog-writer-db\"] || e.valueFrom.secretKeyRef.name.endsWith(\"-owner-db\") || e.valueFrom.secretKeyRef.name.endsWith(\"-migration-db\") || e.valueFrom.secretKeyRef.name.endsWith(\"-catalog-writer-db\") || e.valueFrom.secretKeyRef.name.endsWith(\"-catalog-db\"))))) && variables.ephContainers.all(c, !has(c.env) || c.env.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef)))"
+    - name: noOwnerDbSecretEnv
+      expression: "variables.stdContainers.all(c, !has(c.env) || c.env.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef) || (has(e.valueFrom.secretKeyRef.name) && !(e.valueFrom.secretKeyRef.name == \"enterprise-owner-db\" || e.valueFrom.secretKeyRef.name.endsWith(\"-owner-db\") || e.valueFrom.secretKeyRef.name.endsWith(\"-migration-db\"))))) && variables.ephContainers.all(c, !has(c.env) || c.env.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef)))"
   validations:
-    - expression: {{ printf "variables.adapterName != \"\" && namespaceObject.metadata.name == \"adapter-\" + variables.adapterName && variables.adapterKind in [\"gateway\", \"reference-pg\"] && !(%s in variables.nsLabels)" ($streamLabelKey | toJson) | quote }}
+    - expression: {{ printf "variables.adapterName != \"\" && namespaceObject.metadata.name == \"adapter-\" + variables.adapterName && variables.adapterKind in [\"gateway\", \"reference-pg\", \"schema-pg\", \"schema-pg-rds\"] && !(%s in variables.nsLabels)" ($streamLabelKey | toJson) | quote }}
       message: "A9 adapter pods: namespace must be a valid adapter-<name> namespace carrying adapter-kind and no stream label."
       reason: Forbidden
     - expression: {{ printf "(%s) && ((!has(object.spec.nodeName) || object.spec.nodeName == \"\") || (request.operation == \"UPDATE\" && oldObject != null && has(oldObject.spec.nodeName) && oldObject.spec.nodeName != \"\" && object.spec.nodeName == oldObject.spec.nodeName))" $adapterNodeSelectorCel | quote }}
@@ -699,8 +698,8 @@ spec:
     - expression: {{ printf "variables.stdContainers.all(c, has(c.image) && c.image.startsWith(%s) && c.image.matches(\"^.*@sha256:[0-9a-f]{64}$\") && !c.image.endsWith(%s)) && variables.ephContainers.all(c, has(c.image) && c.image.startsWith(%s) && c.image.matches(\"^.*@sha256:[0-9a-f]{64}$\") && !c.image.endsWith(%s))" ($regImagePrefix | toJson) ($zeroDigestSuffix | toJson) ($regImagePrefix | toJson) ($zeroDigestSuffix | toJson) | quote }}
       message: "A9 adapter pods: every container, initContainer, and ephemeralContainer image must start with installation registry prefix and pin a non-zero @sha256 digest."
       reason: Forbidden
-    - expression: "(variables.sa == \"binding-adapter\" && variables.volumes.all(v, !has(v.hostPath) && !has(v.secret) && !has(v.persistentVolumeClaim) && (has(v.configMap) || has(v.emptyDir) || (has(v.csi) && has(v.csi.driver) && v.csi.driver == \"csi.spiffe.io\" && has(v.csi.readOnly) && v.csi.readOnly == true && !has(v.csi.nodePublishSecretRef)))) && variables.initContainers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m, !variables.volumes.exists(v, v.name == m.name && has(v.csi)) || (has(m.readOnly) && m.readOnly == true))) && variables.containers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m, !variables.volumes.exists(v, v.name == m.name && has(v.csi)))) && variables.ephContainers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m, !variables.volumes.exists(v, v.name == m.name && has(v.csi)))) && (variables.adapterKind != \"gateway\" || (variables.stdContainers.all(c, (!has(c.envFrom) || c.envFrom.all(ef, !has(ef.secretRef))) && (!has(c.env) || c.env.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef)))) && variables.ephContainers.all(c, (!has(c.envFrom) || c.envFrom.all(ef, !has(ef.secretRef))) && (!has(c.env) || c.env.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef))))))) || (variables.sa == \"reference-pg-db\" && variables.adapterKind == \"reference-pg\" && variables.volumes.all(v, !has(v.hostPath) && !has(v.csi) && !has(v.persistentVolumeClaim) && (has(v.configMap) || has(v.emptyDir) || has(v.secret))) && variables.initContainers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m, !variables.volumes.exists(v, v.name == m.name && has(v.secret)) || (has(m.readOnly) && m.readOnly == true))) && variables.containers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m, !variables.volumes.exists(v, v.name == m.name && has(v.secret)))) && variables.ephContainers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m, !variables.volumes.exists(v, v.name == m.name && has(v.secret)))))"
-      message: "A9 adapter pods: serviceAccountName, volume allow-lists, CSI/Secret mount confinement, and gateway Secret-env prohibition violated."
+    - expression: "(variables.sa == \"binding-adapter\" && variables.noEnvFromSecret && variables.volumes.all(v, !has(v.hostPath) && !has(v.persistentVolumeClaim) && (has(v.configMap) || has(v.emptyDir) || (has(v.csi) && has(v.csi.driver) && v.csi.driver == \"csi.spiffe.io\" && has(v.csi.readOnly) && v.csi.readOnly == true && !has(v.csi.nodePublishSecretRef)) || (variables.adapterKind in [\"schema-pg\", \"schema-pg-rds\"] && has(v.secret) && has(v.secret.secretName) && !(v.secret.secretName in [\"enterprise-owner-db\", \"catalog-writer-db\"] || v.secret.secretName.endsWith(\"-owner-db\") || v.secret.secretName.endsWith(\"-migration-db\") || v.secret.secretName.endsWith(\"-catalog-writer-db\") || v.secret.secretName.endsWith(\"-catalog-db\") || v.secret.secretName.endsWith(\"-tls\") || v.secret.secretName.endsWith(\"-db\"))))) && variables.initContainers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m, (!variables.volumes.exists(v, v.name == m.name && has(v.csi)) || (has(m.readOnly) && m.readOnly == true)) && !variables.volumes.exists(v, v.name == m.name && has(v.secret)))) && variables.containers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m, !variables.volumes.exists(v, v.name == m.name && has(v.csi)) && (!variables.volumes.exists(v, v.name == m.name && has(v.secret)) || (has(m.readOnly) && m.readOnly == true)))) && variables.ephContainers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m, !variables.volumes.exists(v, v.name == m.name && (has(v.csi) || has(v.secret))))) && (variables.adapterKind != \"gateway\" || (variables.stdContainers.all(c, !has(c.env) || c.env.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef))) && variables.ephContainers.all(c, !has(c.env) || c.env.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef))))) && (!(variables.adapterKind in [\"schema-pg\", \"schema-pg-rds\"]) || variables.noPrivilegedDbSecretEnv)) || (variables.sa == \"reference-pg-db\" && variables.adapterKind == \"reference-pg\" && variables.noEnvFromSecret && variables.volumes.all(v, !has(v.hostPath) && !has(v.csi) && !has(v.persistentVolumeClaim) && (has(v.configMap) || has(v.emptyDir) || has(v.secret))) && variables.initContainers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m, !variables.volumes.exists(v, v.name == m.name && has(v.secret)) || (has(m.readOnly) && m.readOnly == true))) && variables.containers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m, !variables.volumes.exists(v, v.name == m.name && has(v.secret)))) && variables.ephContainers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m, !variables.volumes.exists(v, v.name == m.name && has(v.secret))))) || (variables.sa == \"schema-pg-db\" && variables.adapterKind == \"schema-pg\" && variables.noEnvFromSecret && variables.volumes.all(v, !has(v.hostPath) && !has(v.csi) && (has(v.configMap) || has(v.emptyDir) || has(v.secret) || (has(v.persistentVolumeClaim) && has(v.persistentVolumeClaim.claimName) && v.persistentVolumeClaim.claimName.startsWith(\"data-schema-pg-db-\")))) && variables.initContainers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m, !variables.volumes.exists(v, v.name == m.name && has(v.secret)) || (has(m.readOnly) && m.readOnly == true))) && variables.containers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m, !variables.volumes.exists(v, v.name == m.name && has(v.secret)))) && variables.ephContainers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m, !variables.volumes.exists(v, v.name == m.name && has(v.secret))))) || (variables.sa == \"schema-migrate\" && variables.adapterKind in [\"schema-pg\", \"schema-pg-rds\"] && variables.noEnvFromSecret && variables.volumes.all(v, !has(v.hostPath) && !has(v.csi) && !has(v.persistentVolumeClaim) && (has(v.configMap) || has(v.emptyDir) || (has(v.secret) && has(v.secret.secretName) && !v.secret.secretName.endsWith(\"-tls\")))) && variables.stdContainers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m, !variables.volumes.exists(v, v.name == m.name && has(v.secret)) || (has(m.readOnly) && m.readOnly == true))) && variables.ephContainers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m, !variables.volumes.exists(v, v.name == m.name && has(v.secret))))) || (variables.sa == \"catalog-sync\" && variables.adapterKind in [\"schema-pg\", \"schema-pg-rds\"] && variables.noEnvFromSecret && variables.noOwnerDbSecretEnv && variables.volumes.all(v, !has(v.hostPath) && !has(v.csi) && !has(v.persistentVolumeClaim) && (has(v.configMap) || has(v.emptyDir) || (has(v.secret) && has(v.secret.secretName) && !(v.secret.secretName == \"enterprise-owner-db\" || v.secret.secretName.endsWith(\"-owner-db\") || v.secret.secretName.endsWith(\"-migration-db\") || v.secret.secretName.endsWith(\"-tls\"))))) && variables.stdContainers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m, !variables.volumes.exists(v, v.name == m.name && has(v.secret)) || (has(m.readOnly) && m.readOnly == true))) && variables.ephContainers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m, !variables.volumes.exists(v, v.name == m.name && has(v.secret)))))"
+      message: "A9 adapter pods: serviceAccountName, volume allow-lists, CSI/Secret/PVC mount confinement, and Secret-env separation violated."
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1
@@ -713,14 +712,9 @@ spec:
   policyName: workspace-admission-a9-adapter-pods
   validationActions:
     - Deny
-  matchResources:
-    namespaceSelector:
-      matchExpressions:
-        - key: {{ $adapterLabelKey | quote }}
-          operator: Exists
 ---
 {{/* =========================================================================
-    A9 (3/3): Binding-adapter Service restrictions (SPEC.md §§5.5 A9, 8.5)
+    A9 (3/4): Binding-adapter Service restrictions (SPEC.md §§5.5 A9, 8.5)
    ========================================================================= */ -}}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -731,15 +725,14 @@ metadata:
 spec:
   failurePolicy: Fail
   matchConstraints:
-    namespaceSelector:
-      matchExpressions:
-        - key: {{ $adapterLabelKey | quote }}
-          operator: Exists
     resourceRules:
       - apiGroups: [""]
         apiVersions: ["v1"]
         operations: ["CREATE", "UPDATE"]
         resources: ["services"]
+  matchConditions:
+    - name: in-adapter-namespace
+      expression: {{ printf "namespaceObject.metadata.name.startsWith(\"adapter-\") || (has(namespaceObject.metadata.labels) && %s in namespaceObject.metadata.labels)" ($adapterLabelKey | toJson) | quote }}
   validations:
     - expression: "!has(object.spec.externalIPs) || size(object.spec.externalIPs) == 0"
       message: "A9 adapter services: Services in adapter namespaces must not set spec.externalIPs."
@@ -758,11 +751,55 @@ spec:
   policyName: workspace-admission-a9-adapter-services
   validationActions:
     - Deny
-  matchResources:
-    namespaceSelector:
-      matchExpressions:
-        - key: {{ $adapterLabelKey | quote }}
-          operator: Exists
+---
+{{/* =========================================================================
+    A9 (4/4): Binding-adapter bounded PVC guard (SPEC.md §§5.5 A9, 8.5; NW-1)
+   ========================================================================= */ -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: workspace-admission-a9-adapter-pvcs
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["persistentvolumeclaims"]
+  matchConditions:
+    - name: in-adapter-namespace
+      expression: {{ printf "namespaceObject.metadata.name.startsWith(\"adapter-\") || (has(namespaceObject.metadata.labels) && %s in namespaceObject.metadata.labels)" ($adapterLabelKey | toJson) | quote }}
+  variables:
+    - name: nsLabels
+      expression: "has(namespaceObject.metadata.labels) ? namespaceObject.metadata.labels : {}"
+    - name: adapterName
+      expression: {{ printf "(%s in variables.nsLabels) ? variables.nsLabels[%s] : \"\"" ($adapterLabelKey | toJson) ($adapterLabelKey | toJson) | quote }}
+    - name: adapterKind
+      expression: {{ printf "(%s in variables.nsLabels) ? variables.nsLabels[%s] : \"\"" ($adapterKindLabelKey | toJson) ($adapterKindLabelKey | toJson) | quote }}
+  validations:
+    - expression: {{ printf "variables.adapterName != \"\" && namespaceObject.metadata.name == \"adapter-\" + variables.adapterName && variables.adapterKind == \"schema-pg\" && !(%s in variables.nsLabels)" ($streamLabelKey | toJson) | quote }}
+      message: "A9 adapter pvcs: PersistentVolumeClaims are admitted strictly inside kind: schema-pg adapter namespaces."
+      reason: Forbidden
+    - expression: "object.metadata.name.startsWith(\"data-schema-pg-db-\") && has(object.spec.accessModes) && size(object.spec.accessModes) == 1 && object.spec.accessModes[0] == \"ReadWriteOnce\" && !has(object.spec.dataSource) && !has(object.spec.dataSourceRef) && ((!has(object.spec.volumeName) || object.spec.volumeName == \"\") || (request.operation == \"UPDATE\" && oldObject != null && has(oldObject.spec.volumeName) && oldObject.spec.volumeName != \"\" && object.spec.volumeName == oldObject.spec.volumeName))"
+      message: "A9 adapter pvcs: PVC must be named data-schema-pg-db-*, use ReadWriteOnce only, omit dataSource/dataSourceRef, and keep spec.volumeName unset on CREATE and immutable on UPDATE."
+      reason: Forbidden
+    - expression: "has(object.spec.resources) && has(object.spec.resources.requests) && \"storage\" in object.spec.resources.requests && isQuantity(object.spec.resources.requests[\"storage\"]) && quantity(object.spec.resources.requests[\"storage\"]).compareTo(quantity(\"0\")) > 0 && quantity(object.spec.resources.requests[\"storage\"]).compareTo(quantity(\"50Gi\")) <= 0"
+      message: "A9 adapter pvcs: PVC storage request must be a valid Kubernetes quantity strictly > 0 and <= 50Gi."
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: workspace-admission-a9-adapter-pvcs
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+spec:
+  policyName: workspace-admission-a9-adapter-pvcs
+  validationActions:
+    - Deny
 {{- end }}
 {{- if and (eq (include "installation.hasCore" .) "true") (eq (include "installation.hasBudgets" .) "true") }}
 {{- $inst := .Values.installation }}

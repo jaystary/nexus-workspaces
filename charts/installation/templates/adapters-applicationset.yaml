@@ -72,8 +72,9 @@ spec:
     {{- if and (ne .adapter.lifecycle "active") (ne .adapter.lifecycle "disabled") -}}
       {{- fail (printf "invalid adapter.lifecycle %q (expected active or disabled)" .adapter.lifecycle) -}}
     {{- end -}}
-    {{- if ne .adapter.kind "reference-pg" -}}
-      {{- fail (printf "adapter.kind %q is refused fail-closed in W1 (#104): only kind: reference-pg is implemented" .adapter.kind) -}}
+    {{- $adKind := .adapter.kind -}}
+    {{- if and (ne $adKind "reference-pg") (ne $adKind "schema-pg") (ne $adKind "schema-pg-rds") (ne $adKind "gateway") -}}
+      {{- fail (printf "adapter.kind %q is refused fail-closed: admitted kinds are reference-pg, schema-pg, schema-pg-rds, and gateway (SPEC.md section 8.5)" $adKind) -}}
     {{- end -}}
     {{- if not (hasKey .installation "core") -}}
       {{- fail "installation.core is required for workspace-adapters" -}}
@@ -85,6 +86,11 @@ spec:
     {{- $coreAdapters := index $coreVal "adapters" -}}
     {{- if or (eq $coreAdapters nil) (ne (printf "%T" $coreAdapters) "map[string]interface {}") -}}
       {{- fail "installation.core.adapters must be a non-empty map" -}}
+    {{- end -}}
+    {{- if eq $adKind "gateway" -}}
+      {{- if or (not (hasKey $coreAdapters "credentialGateway")) (eq (index $coreAdapters "credentialGateway") nil) (ne (printf "%T" (index $coreAdapters "credentialGateway")) "map[string]interface {}") -}}
+        {{- fail "installation.core.adapters.credentialGateway is required when adapter.kind is gateway" -}}
+      {{- end -}}
     {{- end -}}
     {{- $chartRef := index $coreAdapters "adapterChart" -}}
     {{- if not (regexMatch "^oci://.+:[^:/]+@sha256:[0-9a-f]{64}$" $chartRef) -}}
@@ -166,6 +172,13 @@ spec:
       {{- end -}}
       {{- $adapterTols = $rawTols -}}
     {{- end -}}
+    {{- $extraCallers := list -}}
+    {{- if hasKey .adapter "extraCallers" -}}
+      {{- $rawCallers := index .adapter "extraCallers" -}}
+      {{- if ne $rawCallers nil -}}
+        {{- $extraCallers = $rawCallers -}}
+      {{- end -}}
+    {{- end -}}
     spec:
       sources:
         - repoURL: {{ .installation.git.declarationRepo | quote }}
@@ -211,16 +224,20 @@ spec:
                     spiffeHelperImage: {{ $coreAdapters.spiffeHelperImage | quote }}
                     podSecurityVersion: {{ $coreAdapters.podSecurityVersion | quote }}
                     declared: {{- $coreAdapters.declared | toYaml | nindent 18 }}
+                    {{- if and (hasKey $coreAdapters "credentialGateway") (ne (index $coreAdapters "credentialGateway") nil) }}
+                    credentialGateway: {{- (index $coreAdapters "credentialGateway") | toYaml | nindent 18 }}
+                    {{- end }}
                     nodeSelector: {{- $coreAdapters.nodeSelector | toYaml | nindent 18 }}
                     tolerations: {{- $adapterTols | toYaml | nindent 18 }}
               adapter:
                 name: {{ .adapter.name | quote }}
                 lifecycle: {{ .adapter.lifecycle | quote }}
-                kind: {{ .adapter.kind | quote }}
+                kind: {{ $adKind | quote }}
                 image: {{ .adapter.image | quote }}
                 port: {{ int .adapter.port }}
                 replicas: {{ int .adapter.replicas }}
                 runAsUser: {{ $runAsUser }}
+                extraCallers: {{- $extraCallers | toYaml | nindent 18 }}
                 resources:
                   requests:
                     cpu: {{ .adapter.resources.requests.cpu | quote }}
@@ -230,19 +247,72 @@ spec:
                     cpu: {{ .adapter.resources.limits.cpu | quote }}
                     memory: {{ .adapter.resources.limits.memory | quote }}
                     ephemeralStorage: {{ .adapter.resources.limits.ephemeralStorage | quote }}
-                schema: {{ .adapter.schema | quote }}
-                databaseImage: {{ .adapter.databaseImage | quote }}
-                databaseTarget:
-                  service: {{ .adapter.databaseTarget.service | quote }}
-                  port: {{ int .adapter.databaseTarget.port }}
-                databaseSecret:
-                  name: {{ .adapter.databaseSecret.name | quote }}
-                  key: {{ .adapter.databaseSecret.key | quote }}
-                  passwordKey: {{ .adapter.databaseSecret.passwordKey | quote }}
-                databaseTlsSecret:
-                  name: {{ .adapter.databaseTlsSecret.name | quote }}
-                databaseCaConfigMap:
-                  name: {{ .adapter.databaseCaConfigMap.name | quote }}
-                  key: {{ .adapter.databaseCaConfigMap.key | quote }}
+                {{- $ad := .adapter }}
+                {{- if eq $adKind "reference-pg" }}
+                {{- range $reqKey := list "schema" "databaseImage" "databaseTarget" "databaseSecret" "databaseTlsSecret" "databaseCaConfigMap" }}
+                  {{- if or (not (hasKey $ad $reqKey)) (eq (index $ad $reqKey) nil) }}
+                    {{- fail (printf "adapter.%s is required when adapter.kind is reference-pg" $reqKey) }}
+                  {{- end }}
+                {{- end }}
+                schema: {{ index $ad "schema" | quote }}
+                databaseImage: {{ index $ad "databaseImage" | quote }}
+                databaseTarget: {{- (index $ad "databaseTarget") | toYaml | nindent 18 }}
+                databaseSecret: {{- (index $ad "databaseSecret") | toYaml | nindent 18 }}
+                databaseTlsSecret: {{- (index $ad "databaseTlsSecret") | toYaml | nindent 18 }}
+                databaseCaConfigMap: {{- (index $ad "databaseCaConfigMap") | toYaml | nindent 18 }}
+                {{- else if eq $adKind "schema-pg" }}
+                {{- range $reqKey := list "databaseImage" "databaseTarget" "databaseStorage" "databaseSecret" "databaseTlsSecret" "databaseCaConfigMap" "schemaBundleConfigMap" "sealSecret" "assertionKeysSecret" "migrationSecret" }}
+                  {{- if or (not (hasKey $ad $reqKey)) (eq (index $ad $reqKey) nil) }}
+                    {{- fail (printf "adapter.%s is required when adapter.kind is schema-pg" $reqKey) }}
+                  {{- end }}
+                {{- end }}
+                databaseImage: {{ index $ad "databaseImage" | quote }}
+                databaseTarget: {{- (index $ad "databaseTarget") | toYaml | nindent 18 }}
+                databaseStorage: {{- (index $ad "databaseStorage") | toYaml | nindent 18 }}
+                databaseSecret: {{- (index $ad "databaseSecret") | toYaml | nindent 18 }}
+                databaseTlsSecret: {{- (index $ad "databaseTlsSecret") | toYaml | nindent 18 }}
+                databaseCaConfigMap: {{- (index $ad "databaseCaConfigMap") | toYaml | nindent 18 }}
+                schemaBundleConfigMap: {{- (index $ad "schemaBundleConfigMap") | toYaml | nindent 18 }}
+                sealSecret: {{- (index $ad "sealSecret") | toYaml | nindent 18 }}
+                assertionKeysSecret: {{- (index $ad "assertionKeysSecret") | toYaml | nindent 18 }}
+                migrationSecret: {{- (index $ad "migrationSecret") | toYaml | nindent 18 }}
+                {{- if and (hasKey $ad "catalogBundleConfigMap") (ne (index $ad "catalogBundleConfigMap") nil) }}
+                catalogBundleConfigMap: {{- (index $ad "catalogBundleConfigMap") | toYaml | nindent 18 }}
+                {{- end }}
+                {{- if and (hasKey $ad "catalogSecret") (ne (index $ad "catalogSecret") nil) }}
+                catalogSecret: {{- (index $ad "catalogSecret") | toYaml | nindent 18 }}
+                {{- end }}
+                {{- if and (hasKey $ad "hooks") (ne (index $ad "hooks") nil) }}
+                hooks: {{- (index $ad "hooks") | toYaml | nindent 18 }}
+                {{- end }}
+                {{- else if eq $adKind "schema-pg-rds" }}
+                {{- range $reqKey := list "rdsTarget" "databaseSecret" "databaseCaConfigMap" "schemaBundleConfigMap" "sealSecret" "assertionKeysSecret" }}
+                  {{- if or (not (hasKey $ad $reqKey)) (eq (index $ad $reqKey) nil) }}
+                    {{- fail (printf "adapter.%s is required when adapter.kind is schema-pg-rds" $reqKey) }}
+                  {{- end }}
+                {{- end }}
+                rdsTarget: {{- (index $ad "rdsTarget") | toYaml | nindent 18 }}
+                databaseSecret: {{- (index $ad "databaseSecret") | toYaml | nindent 18 }}
+                databaseCaConfigMap: {{- (index $ad "databaseCaConfigMap") | toYaml | nindent 18 }}
+                schemaBundleConfigMap: {{- (index $ad "schemaBundleConfigMap") | toYaml | nindent 18 }}
+                sealSecret: {{- (index $ad "sealSecret") | toYaml | nindent 18 }}
+                assertionKeysSecret: {{- (index $ad "assertionKeysSecret") | toYaml | nindent 18 }}
+                {{- if and (hasKey $ad "migrationSecret") (ne (index $ad "migrationSecret") nil) }}
+                migrationSecret: {{- (index $ad "migrationSecret") | toYaml | nindent 18 }}
+                {{- end }}
+                {{- if and (hasKey $ad "catalogBundleConfigMap") (ne (index $ad "catalogBundleConfigMap") nil) }}
+                catalogBundleConfigMap: {{- (index $ad "catalogBundleConfigMap") | toYaml | nindent 18 }}
+                {{- end }}
+                {{- if and (hasKey $ad "catalogSecret") (ne (index $ad "catalogSecret") nil) }}
+                catalogSecret: {{- (index $ad "catalogSecret") | toYaml | nindent 18 }}
+                {{- end }}
+                {{- if and (hasKey $ad "hooks") (ne (index $ad "hooks") nil) }}
+                hooks: {{- (index $ad "hooks") | toYaml | nindent 18 }}
+                {{- end }}
+                {{- else if eq $adKind "gateway" }}
+                {{- if and (hasKey $ad "env") (ne (index $ad "env") nil) }}
+                env: {{- (index $ad "env") | toYaml | nindent 18 }}
+                {{- end }}
+                {{- end }}
 `}}
 {{- end }}

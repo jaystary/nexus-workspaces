@@ -1,8 +1,9 @@
 {{- /* Feature: WS-ENT-1 */ -}}
-{{- /* Active-only ConfigMaps: adapter-config (binding.json, keys.json), adapter-spiffe-helper, and reference-pg-init. */ -}}
+{{- /* Active-only ConfigMaps: adapter-config (binding.json, keys.json), adapter-spiffe-helper, and kind-specific DB init ConfigMap. */ -}}
 {{- include "adapter.requireInputs" . -}}
 {{- if eq .Values.adapter.lifecycle "active" }}
 {{- $ns := include "adapter.namespace" . -}}
+{{- $kind := .Values.adapter.kind -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -26,6 +27,7 @@ metadata:
 data:
   helper.conf: |
     {{- include "adapter.spiffeHelperConf" . | nindent 4 }}
+{{- if eq $kind "reference-pg" }}
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -38,4 +40,18 @@ metadata:
 data:
   01-init-adapter-db.sh: |
     {{- include "adapter.referencePgInitScript" . | nindent 4 }}
+{{- else if eq $kind "schema-pg" }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: schema-pg-init
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "adapter.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: schema-pg-db
+data:
+  01-init-schema-pg.sh: |
+    {{- include "adapter.schemaPgInitScript" . | nindent 4 }}
+{{- end }}
 {{- end }}

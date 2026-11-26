@@ -1,8 +1,8 @@
 # Feature: WS-ENT-1
 apiVersion: v2
 name: adapter
-description: Isolated W1 binding-adapter runtime chart (SPEC.md section 8.5, kind reference-pg).
+description: Isolated W1/NW-1 binding-adapter runtime chart (SPEC.md section 8.5; kinds reference-pg, schema-pg, schema-pg-rds, gateway).
 type: application
-version: 0.1.0
+version: 0.2.0
 appVersion: "1.0.0"
 dependencies: []
