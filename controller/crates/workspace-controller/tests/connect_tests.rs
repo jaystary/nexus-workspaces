@@ -1096,6 +1096,8 @@ async fn unified_portal_renders_role_gated_app_links_and_handles_paused_states()
 
     let cfg = loopback_config(None, None, 443)
         .with_app_domain(Some("apps.kestrel.example.org".to_owned()))
+        .unwrap()
+        .with_connect_client_id(Some("workspace-connect".to_owned()))
         .unwrap();
     let (stop_tx, stop_rx) = watch::channel(false);
     let server = ConnectServer::start_with_budget_cache(cfg, store, budget_cache, stop_rx)
@@ -1130,7 +1132,12 @@ async fn unified_portal_renders_role_gated_app_links_and_handles_paused_states()
             .body
             .contains("href=\"https://id.kestrel.example.org/realms/kestrel/account\"")
     );
-    assert!(resp_both.body.contains("href=\"/oauth2/sign_out\""));
+    assert!(
+        resp_both
+            .body
+            .contains("href=\"/oauth2/sign_out?rd=https%3A%2F%2Fid.kestrel.example.org")
+    );
+    assert!(resp_both.body.contains("client_id%3Dworkspace-connect"));
     assert!(resp_both.body.contains("/kestrel/orchard/planung"));
     assert!(resp_both.body.contains("href=\"/kubeconfig/orchard\""));
     assert!(resp_both.body.contains("paused (sleeping)"));
@@ -1187,7 +1194,7 @@ async fn unified_portal_renders_role_gated_app_links_and_handles_paused_states()
             .body
             .contains("<details class=\"profile-menu\">")
     );
-    assert!(resp_app_only.body.contains("href=\"/oauth2/sign_out\""));
+    assert!(resp_app_only.body.contains("href=\"/oauth2/sign_out?rd="));
     assert!(!resp_app_only.body.contains("Download kubeconfig"));
     assert!(!resp_app_only.body.contains("/kubeconfig/orchard"));
     assert!(!resp_app_only.body.contains("/kestrel/orchard/gitops"));

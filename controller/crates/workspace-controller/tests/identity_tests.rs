@@ -6510,7 +6510,7 @@ async fn app_login_client_created_repaired_removed_and_foreign_refused() {
     );
     assert_eq!(
         apps["attributes"][workspace_controller::identity::ATTR_POST_LOGOUT_REDIRECT_URIS],
-        "https://alpha.apps.nordwerk.example.org/"
+        "https://alpha.apps.nordwerk.example.org/oauth2/sign_in"
     );
     assert_eq!(
         mapper_names(&apps),
@@ -6595,7 +6595,7 @@ async fn app_login_client_created_repaired_removed_and_foreign_refused() {
     );
     assert_eq!(
         repaired["attributes"][workspace_controller::identity::ATTR_POST_LOGOUT_REDIRECT_URIS],
-        "https://alpha.apps.nordwerk.example.org/"
+        "https://alpha.apps.nordwerk.example.org/oauth2/sign_in"
     );
     assert!(mapper_names(&repaired).contains(MAPPER_APP_HUMAN));
 

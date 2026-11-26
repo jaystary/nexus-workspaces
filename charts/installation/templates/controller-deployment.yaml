@@ -51,7 +51,7 @@ monthly epic budget enforcement env wiring when `installation.budgets` is presen
 {{- $cookieSecretKey := "cookie-secret" -}}
 {{- $connectClientId := "" -}}
 {{- $connectRedirectUrl := "" -}}
-{{- $connectLogoutUrl := "" -}}
+{{- $connectLogoutWhitelist := "" -}}
 {{- if $hasConnect -}}
   {{- include "installation.validateConnectChartValues" . -}}
   {{- $connVals := .Values.connect | default dict -}}
@@ -81,7 +81,11 @@ monthly epic budget enforcement env wiring when `installation.budgets` is presen
     {{- $connectOrigin = printf "https://%s:%d" $connectHost $connectEntryPort -}}
   {{- end -}}
   {{- $connectRedirectUrl = printf "%s/oauth2/callback" $connectOrigin -}}
-  {{- $connectLogoutUrl = printf "%s/protocol/openid-connect/logout?client_id=%s&post_logout_redirect_uri=%s" (trimSuffix "/" (required "installation.identity.issuer is required" $inst.identity.issuer)) (urlquery $connectClientId) (urlquery (printf "%s/" $connectOrigin)) -}}
+  {{- $parsedConnectIssuer := urlParse (required "installation.identity.issuer is required" $inst.identity.issuer) -}}
+  {{- $connectLogoutWhitelist = get $parsedConnectIssuer "host" | default "" -}}
+  {{- if empty $connectLogoutWhitelist -}}
+    {{- fail (printf "cannot extract host[:port] from installation.identity.issuer (%q)" $inst.identity.issuer) -}}
+  {{- end -}}
 {{- end -}}
 {{- include "installation.validateControllerTopologySpreadConstraints" . -}}
 {{- $logLevel := include "installation.controllerLogLevel" . -}}
@@ -462,8 +466,15 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       {{- with $ctrlVals.topologySpreadConstraints }}
+      {{- $defaultTscSelector := fromYaml (include "installation.effectiveControllerSelectorYaml" $) }}
       topologySpreadConstraints:
-        {{- toYaml . | nindent 8 }}
+        {{- range $tsc := . }}
+        {{- $effectiveTsc := deepCopy $tsc }}
+        {{- if not (hasKey $effectiveTsc "labelSelector") }}
+          {{- $_ := set $effectiveTsc "labelSelector" (dict "matchLabels" $defaultTscSelector) }}
+        {{- end }}
+        - {{- toYaml $effectiveTsc | nindent 10 }}
+        {{- end }}
       {{- end }}
       {{- if ge $replicas 2 }}
       affinity:
@@ -570,6 +581,8 @@ spec:
               value: {{ printf "127.0.0.1:%d" $connectPort | quote }}
             - name: WORKSPACE_CONTROLLER_CONNECT_HOSTNAME
               value: {{ include "installation.connectHostname" . | quote }}
+            - name: WORKSPACE_CONTROLLER_CONNECT_CLIENT_ID
+              value: {{ $connectClientId | quote }}
             - name: WORKSPACE_CONTROLLER_CONNECT_ENTRY_PORT
               value: {{ include "installation.connectEntryPort" . | quote }}
             {{- with $inst.connect.rightsFile }}
@@ -644,6 +657,17 @@ spec:
             {{- end }}
             {{- if $hasCore }}
             {{- $rls := required "installation.core.gateway.tokenLimitService is required when installation.budgets is enabled with installation.core" $inst.core.gateway.tokenLimitService }}
+            {{- if not (hasKey $inst "modelTokensPerDay") }}
+              {{- fail "installation.modelTokensPerDay is required when installation.budgets is enabled with installation.core" }}
+            {{- end }}
+            {{- $instTokensRaw := index $inst "modelTokensPerDay" }}
+            {{- if or (kindIs "invalid" $instTokensRaw) (kindIs "bool" $instTokensRaw) (kindIs "string" $instTokensRaw) (kindIs "map" $instTokensRaw) (kindIs "slice" $instTokensRaw) }}
+              {{- fail (printf "installation.modelTokensPerDay must be an integer between 0 and 4294967295, got %v" $instTokensRaw) }}
+            {{- end }}
+            {{- $instTokens := int64 $instTokensRaw }}
+            {{- if or (ne (float64 $instTokens) (float64 $instTokensRaw)) (lt $instTokens 0) (gt $instTokens 4294967295) }}
+              {{- fail (printf "installation.modelTokensPerDay must be an integer between 0 and 4294967295, got %v" $instTokensRaw) }}
+            {{- end }}
             - name: WORKSPACE_CONTROLLER_BUDGET_TRUST_DOMAIN
               value: {{ $inst.core.trustDomain | quote }}
             - name: WORKSPACE_CONTROLLER_BUDGET_RLS_NAME
@@ -652,6 +676,8 @@ spec:
               value: {{ include "installation.validatePort" (dict "name" "installation.core.gateway.tokenLimitService.port" "value" $rls.port) | quote }}
             - name: WORKSPACE_CONTROLLER_BUDGET_RLS_DOMAIN
               value: {{ required "installation.core.gateway.tokenLimitService.domain is required" $rls.domain | quote }}
+            - name: WORKSPACE_CONTROLLER_BUDGET_INSTALLATION_TOKENS_PER_DAY
+              value: {{ printf "%d" $instTokens | quote }}
             {{- end }}
             {{- end }}
           livenessProbe:
@@ -755,7 +781,7 @@ spec:
             - --client-secret-file=/var/run/oauth2-proxy/secrets/client-secret
             - --cookie-secret-file=/var/run/oauth2-proxy/secrets/cookie-secret
             - {{ printf "--redirect-url=%s" $connectRedirectUrl | quote }}
-            - {{ printf "--backend-logout-url=%s" $connectLogoutUrl | quote }}
+            - {{ printf "--whitelist-domain=%s" $connectLogoutWhitelist | quote }}
             - --oidc-email-claim=sub
             - {{ printf "--oidc-groups-claim=%s" $groupClaim | quote }}
             - --scope=openid profile email

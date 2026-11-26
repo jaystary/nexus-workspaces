@@ -53,7 +53,7 @@
     reason = "integration test helpers and assertions"
 )]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -66,8 +66,9 @@ use tokio::sync::watch;
 use workspace_controller::budget::{
     BUDGET_SUSPEND_QUOTA_NAME, BudgetClusterOps, BudgetConfig, BudgetError, BudgetGatewayConfig,
     BudgetGitOps, BudgetQuiesceOps, BudgetReconciler, BudgetStatusCache, BudgetStreamInfo,
-    GatewayBudgetMode, StreamBudgetCard, build_gateway_budget_policy_manifest,
-    build_suspend_quota_manifest, warning_comment_marker,
+    GatewayBudgetMode, StreamBudgetCard, SuspendQuotaRecord, budget_gateway_policy_name,
+    build_gateway_budget_policy_manifest, build_suspend_quota_manifest, incomplete_comment_marker,
+    stale_comment_marker, suspended_comment_marker, warning_comment_marker,
 };
 use workspace_controller::check::{CheckStatus, run_check};
 use workspace_controller::cli::{CheckArgs, OutputFormat};
@@ -84,7 +85,9 @@ use workspace_controller::git::adapter::{
     BoardIssue, CommitStatusState, CommitStatusWrite, DeclarationTreeSnapshot, GitAdapter,
     GitError, GitSha, PullRequestMetadata, StatusContext,
 };
-use workspace_model::budgets::{BudgetCurrency, BudgetState};
+use workspace_model::budgets::{
+    BudgetCurrency, BudgetState, DEFAULT_SPEND_MAX_AGE_SECS, parse_rfc3339_utc_epoch_secs,
+};
 use workspace_model::domain::{AccessMode, DnsLabel, Lifecycle, StreamName};
 
 fn repo_root() -> PathBuf {
@@ -439,8 +442,8 @@ fn check_cli_enforces_budgets_schema_presence_and_four_eyes_raise_rules() {
         )
         .unwrap();
         let rep_ok = run_check(&CheckArgs {
-            base,
-            head,
+            base: base.clone(),
+            head: head.clone(),
             format: OutputFormat::Json,
             u18_matrix: None,
             host_k8s_minor: None,
@@ -451,6 +454,111 @@ fn check_cli_enforces_budgets_schema_presence_and_four_eyes_raise_rules() {
             CheckStatus::Ok,
             "expected pass, got {:?}",
             rep_ok.findings
+        );
+
+        // 5e. Q-WS4 bypasses without fresh `raiseApproval` must all fail closed (`W61`):
+        //     removing `allocations[]`, changing `allocationKey` off a capped allocation,
+        //     changing `budgets.currency`, and raising `thresholds.suspendPercent`.
+        fs::write(
+            head.join("budgets.yaml"),
+            sample_budgets_yaml("enterprise", 100_000, None, None),
+        )
+        .unwrap();
+        let rep_rm_alloc = run_check(&CheckArgs {
+            base: base.clone(),
+            head: head.clone(),
+            format: OutputFormat::Json,
+            u18_matrix: None,
+            host_k8s_minor: None,
+        })
+        .unwrap();
+        assert_eq!(rep_rm_alloc.status, CheckStatus::Failed);
+        assert!(
+            rep_rm_alloc
+                .findings
+                .iter()
+                .any(|f| f.code == "budget-raise-approval-missing"),
+            "removing allocations[] must fail closed: {:?}",
+            rep_rm_alloc.findings
+        );
+
+        fs::write(
+            head.join("budgets.yaml"),
+            sample_budgets_yaml("enterprise", 100_000, Some(300_000), None).replace(
+                "allocationKey: \"ALLOC-17\"\n      monthlyBudgetCents: 100000",
+                "allocationKey: \"ALLOC-OTHER\"\n      monthlyBudgetCents: 100000",
+            ),
+        )
+        .unwrap();
+        let rep_key_change = run_check(&CheckArgs {
+            base: base.clone(),
+            head: head.clone(),
+            format: OutputFormat::Json,
+            u18_matrix: None,
+            host_k8s_minor: None,
+        })
+        .unwrap();
+        assert_eq!(rep_key_change.status, CheckStatus::Failed);
+        assert!(
+            rep_key_change
+                .findings
+                .iter()
+                .any(|f| f.code == "budget-raise-approval-missing"),
+            "changing allocationKey off capped allocation must fail closed: {:?}",
+            rep_key_change.findings
+        );
+
+        fs::write(
+            head.join("budgets.yaml"),
+            sample_budgets_yaml("enterprise", 100_000, Some(300_000), None)
+                .replace("currency: EUR", "currency: USD"),
+        )
+        .unwrap();
+        let rep_curr = run_check(&CheckArgs {
+            base: base.clone(),
+            head: head.clone(),
+            format: OutputFormat::Json,
+            u18_matrix: None,
+            host_k8s_minor: None,
+        })
+        .unwrap();
+        assert_eq!(rep_curr.status, CheckStatus::Failed);
+        assert!(
+            rep_curr
+                .findings
+                .iter()
+                .any(|f| f.code == "budget-raise-approval-missing"),
+            "changing budgets.currency without raiseApproval must fail closed: {:?}",
+            rep_curr.findings
+        );
+
+        fs::write(
+            base.join("budgets.yaml"),
+            sample_budgets_yaml("enterprise", 100_000, Some(300_000), Some(initial_raise))
+                .replace("suspendPercent: 100", "suspendPercent: 95"),
+        )
+        .unwrap();
+        fs::write(
+            head.join("budgets.yaml"),
+            sample_budgets_yaml("enterprise", 100_000, Some(300_000), None),
+        )
+        .unwrap();
+        let rep_susp_pct = run_check(&CheckArgs {
+            base,
+            head,
+            format: OutputFormat::Json,
+            u18_matrix: None,
+            host_k8s_minor: None,
+        })
+        .unwrap();
+        assert_eq!(rep_susp_pct.status, CheckStatus::Failed);
+        assert!(
+            rep_susp_pct
+                .findings
+                .iter()
+                .any(|f| f.code == "budget-raise-approval-missing"),
+            "raising suspendPercent without raiseApproval must fail closed: {:?}",
+            rep_susp_pct.findings
         );
         let _ = fs::remove_dir_all(&root);
     }
@@ -724,10 +832,11 @@ async fn pr_gate_enforces_board_item_not_epic_and_emits_budgets_yaml_gate_object
 struct MockClusterState {
     streams: Vec<BudgetStreamInfo>,
     spend_cm_json: Option<String>,
-    suspend_quotas: BTreeSet<String>,
-    gateway_policies: BTreeMap<String, GatewayBudgetMode>,
+    suspend_quotas: BTreeMap<String, SuspendQuotaRecord>,
+    gateway_policies: BTreeMap<String, (bool, GatewayBudgetMode)>,
     synced_pods: BTreeMap<String, usize>,
     deleted_pod_calls: Vec<(String, i64)>,
+    fail_stream: Option<String>,
 }
 
 struct MockCluster {
@@ -747,21 +856,30 @@ impl BudgetClusterOps for MockCluster {
         Ok(self.state.lock().unwrap().spend_cm_json.clone())
     }
 
-    async fn has_suspend_quota(&self, stream: &StreamName) -> Result<bool, BudgetError> {
-        Ok(self
-            .state
-            .lock()
-            .unwrap()
-            .suspend_quotas
-            .contains(stream.as_str()))
+    async fn get_suspend_quota(
+        &self,
+        stream: &StreamName,
+    ) -> Result<Option<SuspendQuotaRecord>, BudgetError> {
+        let st = self.state.lock().unwrap();
+        if st.fail_stream.as_deref() == Some(stream.as_str()) {
+            return Err(BudgetError::ClusterFailed {
+                operation: "get_suspend_quota",
+                detail: "injected per-stream fault".to_owned(),
+            });
+        }
+        Ok(st.suspend_quotas.get(stream.as_str()).cloned())
     }
 
-    async fn apply_suspend_quota(&self, stream: &StreamName) -> Result<(), BudgetError> {
+    async fn apply_suspend_quota(
+        &self,
+        stream: &StreamName,
+        record: &SuspendQuotaRecord,
+    ) -> Result<(), BudgetError> {
         self.state
             .lock()
             .unwrap()
             .suspend_quotas
-            .insert(stream.as_str().to_owned());
+            .insert(stream.as_str().to_owned(), record.clone());
         Ok(())
     }
 
@@ -771,7 +889,8 @@ impl BudgetClusterOps for MockCluster {
             .lock()
             .unwrap()
             .suspend_quotas
-            .remove(stream.as_str()))
+            .remove(stream.as_str())
+            .is_some())
     }
 
     async fn delete_synced_workload_pods(
@@ -789,13 +908,14 @@ impl BudgetClusterOps for MockCluster {
     async fn apply_gateway_budget_policy(
         &self,
         stream: &StreamName,
+        hosted_models_allowed: bool,
         mode: GatewayBudgetMode,
     ) -> Result<(), BudgetError> {
         self.state
             .lock()
             .unwrap()
             .gateway_policies
-            .insert(stream.as_str().to_owned(), mode);
+            .insert(stream.as_str().to_owned(), (hosted_models_allowed, mode));
         Ok(())
     }
 
@@ -907,6 +1027,7 @@ fn test_budget_config() -> BudgetConfig {
         default_board_repo: "nordwerk/board".to_owned(),
         declaration_branch: "main".to_owned(),
         reconcile_interval: Duration::from_secs(60),
+        spend_max_age: Duration::from_secs(DEFAULT_SPEND_MAX_AGE_SECS),
         pod_grace_period_secs: 30,
         gateway: Some(BudgetGatewayConfig {
             gateway_namespace: DnsLabel::parse("ws-core", "gw").unwrap(),
@@ -914,18 +1035,29 @@ fn test_budget_config() -> BudgetConfig {
             rls_service_name: "ratelimit".to_owned(),
             rls_service_port: 8081,
             rls_domain: "workspace-models".to_owned(),
+            installation_tokens_per_day: Some(50_000_000),
         }),
     }
 }
 
-fn spend_json(installation: &str, month: &str, epic17_total: i64, epic18_total: i64) -> String {
+fn spend_json_at(
+    installation: &str,
+    month: &str,
+    as_of: &str,
+    epic17_total: i64,
+    epic18_total: i64,
+) -> String {
     serde_json::json!({
         "schema": "workspace-epic-spend/v1",
         "installation": installation,
         "month": month,
-        "asOf": "2026-11-26T08:00:00Z",
+        "asOf": as_of,
+        "checkedAt": as_of,
+        "throughDate": format!("{month}-25"),
         "currency": "EUR",
         "provisional": true,
+        "complete": true,
+        "refusedCalls": 0,
         "priceTable": {
             "currency": "EUR",
             "models": {
@@ -949,7 +1081,9 @@ fn spend_json(installation: &str, month: &str, epic17_total: i64, epic18_total: 
                 "modelCents": epic17_total - (epic17_total / 2),
                 "inputTokens": 1000,
                 "cachedInputTokens": 0,
-                "outputTokens": 500
+                "outputTokens": 500,
+                "complete": true,
+                "refusedCalls": 0
             },
             {
                 "boardRepo": "nordwerk/board",
@@ -961,11 +1095,23 @@ fn spend_json(installation: &str, month: &str, epic17_total: i64, epic18_total: 
                 "modelCents": 0,
                 "inputTokens": 0,
                 "cachedInputTokens": 0,
-                "outputTokens": 0
+                "outputTokens": 0,
+                "complete": true,
+                "refusedCalls": 0
             }
         ]
     })
     .to_string()
+}
+
+fn spend_json(installation: &str, month: &str, epic17_total: i64, epic18_total: i64) -> String {
+    spend_json_at(
+        installation,
+        month,
+        "2026-11-26T08:00:00Z",
+        epic17_total,
+        epic18_total,
+    )
 }
 
 #[tokio::test]
@@ -979,6 +1125,7 @@ async fn reconciler_enforces_79_80_idempotent_100_quiesce_projection_lift_and_mo
                 uses_kernel: true,
                 board_item: Some(17),
                 model_tokens_per_day: Some(10_000_000),
+                hosted_models_allowed: true,
             },
             BudgetStreamInfo {
                 name: StreamName::parse("sleeper").unwrap(),
@@ -987,6 +1134,7 @@ async fn reconciler_enforces_79_80_idempotent_100_quiesce_projection_lift_and_mo
                 uses_kernel: true,
                 board_item: Some(17),
                 model_tokens_per_day: Some(10_000_000),
+                hosted_models_allowed: true,
             },
             BudgetStreamInfo {
                 name: StreamName::parse("beta").unwrap(),
@@ -995,6 +1143,7 @@ async fn reconciler_enforces_79_80_idempotent_100_quiesce_projection_lift_and_mo
                 uses_kernel: false,
                 board_item: Some(18),
                 model_tokens_per_day: Some(10_000_000),
+                hosted_models_allowed: false,
             },
         ],
         spend_cm_json: Some(spend_json("nordwerk-eu", "2026-11", 79_000, 10_000)),
@@ -1025,8 +1174,11 @@ async fn reconciler_enforces_79_80_idempotent_100_quiesce_projection_lift_and_mo
         cache.clone(),
     );
 
+    let now_nov26 = parse_rfc3339_utc_epoch_secs("2026-11-26T09:00:00Z").unwrap();
+    let now_dec01 = parse_rfc3339_utc_epoch_secs("2026-12-01T00:05:00Z").unwrap();
+
     // 1. 79% spend -> zero warning comment, zero suspension; alpha stays `Ok`, beta unaffected.
-    let s79 = rec.reconcile_once("2026-11").await.unwrap();
+    let s79 = rec.reconcile_once(now_nov26).await.unwrap();
     assert_eq!(s79.warnings_posted, 0);
     assert_eq!(s79.streams_suspended, 0);
     assert!(git_state.lock().unwrap().comments.is_empty());
@@ -1051,7 +1203,7 @@ async fn reconciler_enforces_79_80_idempotent_100_quiesce_projection_lift_and_mo
     //    brand-new reconciler instance (simulating controller restart/failover) post ZERO duplicates.
     cluster_state.lock().unwrap().spend_cm_json =
         Some(spend_json("nordwerk-eu", "2026-11", 80_000, 10_000));
-    let s80a = rec.reconcile_once("2026-11").await.unwrap();
+    let s80a = rec.reconcile_once(now_nov26).await.unwrap();
     assert_eq!(s80a.warnings_posted, 1);
     assert_eq!(s80a.streams_suspended, 0);
 
@@ -1066,7 +1218,7 @@ async fn reconciler_enforces_79_80_idempotent_100_quiesce_projection_lift_and_mo
     }
 
     // Second tick on same instance -> zero duplicate comments.
-    let s80b = rec.reconcile_once("2026-11").await.unwrap();
+    let s80b = rec.reconcile_once(now_nov26).await.unwrap();
     assert_eq!(s80b.warnings_posted, 0);
 
     // Brand-new reconciler instance (simulated restart/failover) -> still zero duplicate comments!
@@ -1083,7 +1235,7 @@ async fn reconciler_enforces_79_80_idempotent_100_quiesce_projection_lift_and_mo
         },
         cache.clone(),
     );
-    let s80c = rec_restarted.reconcile_once("2026-11").await.unwrap();
+    let s80c = rec_restarted.reconcile_once(now_nov26).await.unwrap();
     assert_eq!(s80c.warnings_posted, 0);
     assert_eq!(
         git_state.lock().unwrap().comments[&("nordwerk/board".to_owned(), 17)].len(),
@@ -1094,10 +1246,10 @@ async fn reconciler_enforces_79_80_idempotent_100_quiesce_projection_lift_and_mo
     //    projects tighter gateway token cap via `AgentgatewayPolicy` (`W64`).
     cluster_state.lock().unwrap().spend_cm_json =
         Some(spend_json("nordwerk-eu", "2026-11", 99_000, 10_000));
-    let s99 = rec.reconcile_once("2026-11").await.unwrap();
+    let s99 = rec.reconcile_once(now_nov26).await.unwrap();
     assert_eq!(s99.token_caps_projected, 1);
     match cluster_state.lock().unwrap().gateway_policies.get("alpha") {
-        Some(GatewayBudgetMode::ProjectedTokenCap(cap)) => {
+        Some((true, GatewayBudgetMode::ProjectedTokenCap(cap))) => {
             assert!(*cap > 0 && *cap < 10_000_000, "projected cap: {cap}");
         }
         other => panic!("expected ProjectedTokenCap, got {other:?}"),
@@ -1109,21 +1261,26 @@ async fn reconciler_enforces_79_80_idempotent_100_quiesce_projection_lift_and_mo
     //    `beta` (epic #18) is completely unaffected!
     cluster_state.lock().unwrap().spend_cm_json =
         Some(spend_json("nordwerk-eu", "2026-11", 100_000, 10_000));
-    let s100_wait = rec.reconcile_once("2026-11").await.unwrap();
+    let s100_wait = rec.reconcile_once(now_nov26).await.unwrap();
     assert_eq!(s100_wait.streams_waiting_drain, 1);
     assert_eq!(s100_wait.pods_deleted, 0);
     {
         let st = cluster_state.lock().unwrap();
-        assert!(st.suspend_quotas.contains("alpha"));
-        assert!(!st.suspend_quotas.contains("sleeper"));
-        assert!(!st.suspend_quotas.contains("beta"));
+        assert!(st.suspend_quotas.contains_key("alpha"));
+        assert!(!st.suspend_quotas.contains_key("sleeper"));
+        assert!(!st.suspend_quotas.contains_key("beta"));
         assert_eq!(
             st.gateway_policies.get("alpha"),
-            Some(&GatewayBudgetMode::Suspended429)
+            Some(&(true, GatewayBudgetMode::Suspended429))
         );
         assert!(!st.gateway_policies.contains_key("beta"));
         assert!(st.deleted_pod_calls.is_empty());
     }
+    assert!(
+        git_state.lock().unwrap().comments[&("nordwerk/board".to_owned(), 17)]
+            .iter()
+            .any(|c| c.contains(&suspended_comment_marker("nordwerk-eu", "2026-11", 17)))
+    );
     assert_eq!(
         quiesce_state.lock().unwrap().quiesced_streams,
         vec!["alpha"]
@@ -1131,7 +1288,7 @@ async fn reconciler_enforces_79_80_idempotent_100_quiesce_projection_lift_and_mo
 
     // Once K4 `stream-open` reports `drained == true`, synced workload pods are deleted (grace <= 30s).
     quiesce_state.lock().unwrap().drained = true;
-    let s100_done = rec.reconcile_once("2026-11").await.unwrap();
+    let s100_done = rec.reconcile_once(now_nov26).await.unwrap();
     assert_eq!(s100_done.streams_suspended, 1);
     assert_eq!(s100_done.pods_deleted, 3);
     assert_eq!(
@@ -1148,7 +1305,7 @@ async fn reconciler_enforces_79_80_idempotent_100_quiesce_projection_lift_and_mo
         None,
         Some(fresh_raise),
     ));
-    let s_lift = rec.reconcile_once("2026-11").await.unwrap();
+    let s_lift = rec.reconcile_once(now_nov26).await.unwrap();
     assert_eq!(s_lift.streams_lifted, 1);
     assert!(cluster_state.lock().unwrap().suspend_quotas.is_empty());
     assert!(
@@ -1168,19 +1325,27 @@ async fn reconciler_enforces_79_80_idempotent_100_quiesce_projection_lift_and_mo
         Some(100_000),
         Some(fresh_raise),
     ));
-    let s_alloc_susp = rec.reconcile_once("2026-11").await.unwrap();
+    let s_alloc_susp = rec.reconcile_once(now_nov26).await.unwrap();
     assert_eq!(s_alloc_susp.streams_suspended, 1);
     assert!(
         cluster_state
             .lock()
             .unwrap()
             .suspend_quotas
-            .contains("alpha")
+            .contains_key("alpha")
     );
 
-    // 7. UTC calendar-month turn (`"2026-12"` with `mtd.json` still from `"2026-11"`) resets
-    //    effective spend to 0 (`carryOver: false`) and lifts suspension automatically!
-    let s_new_month = rec.reconcile_once("2026-12").await.unwrap();
+    // 7. UTC calendar-month turn (`2026-12-01T00:05:00Z` with fresh `2026-11` snapshot from
+    //    `2026-11-30T23:55:00Z`) resets effective spend to 0 (`carryOver: false`) and lifts
+    //    suspension automatically!
+    cluster_state.lock().unwrap().spend_cm_json = Some(spend_json_at(
+        "nordwerk-eu",
+        "2026-11",
+        "2026-11-30T23:55:00Z",
+        100_000,
+        10_000,
+    ));
+    let s_new_month = rec.reconcile_once(now_dec01).await.unwrap();
     assert_eq!(s_new_month.streams_lifted, 1);
     assert!(cluster_state.lock().unwrap().suspend_quotas.is_empty());
     assert_eq!(
@@ -1192,24 +1357,366 @@ async fn reconciler_enforces_79_80_idempotent_100_quiesce_projection_lift_and_mo
     );
 
     // 8. Foreign installation `mtd.json` fails closed with ZERO mutations!
-    cluster_state.lock().unwrap().spend_cm_json = Some(spend_json(
+    cluster_state.lock().unwrap().spend_cm_json = Some(spend_json_at(
         "other-installation",
         "2026-12",
+        "2026-12-01T00:04:00Z",
         999_999,
         999_999,
     ));
-    let err = rec.reconcile_once("2026-12").await.unwrap_err();
+    let err = rec.reconcile_once(now_dec01).await.unwrap_err();
     assert_eq!(err.code(), "budget-spend-snapshot-invalid");
     assert!(cluster_state.lock().unwrap().suspend_quotas.is_empty());
+}
+
+#[tokio::test]
+async fn reconciler_fails_closed_on_missing_stale_or_unbudgeted_and_standby_refreshes_readonly() {
+    let now_nov26 = parse_rfc3339_utc_epoch_secs("2026-11-26T09:00:00Z").unwrap();
+    let now_dec01 = parse_rfc3339_utc_epoch_secs("2026-12-01T00:05:00Z").unwrap();
+
+    let cluster_state = Arc::new(Mutex::new(MockClusterState {
+        streams: vec![BudgetStreamInfo {
+            name: StreamName::parse("alpha").unwrap(),
+            namespace: "stream-alpha".to_owned(),
+            lifecycle: Lifecycle::Active,
+            uses_kernel: true,
+            board_item: Some(17),
+            model_tokens_per_day: Some(10_000_000),
+            hosted_models_allowed: true,
+        }],
+        spend_cm_json: Some(spend_json("nordwerk-eu", "2026-11", 100_000, 0)),
+        synced_pods: BTreeMap::from([("alpha".to_owned(), 1)]),
+        ..Default::default()
+    }));
+    let git_state = Arc::new(Mutex::new(MockGitState {
+        budgets_yaml: Some(sample_budgets_yaml("enterprise", 100_000, None, None)),
+        comments: BTreeMap::new(),
+    }));
+    let quiesce_state = Arc::new(Mutex::new(MockQuiesceState {
+        drained: true,
+        ..Default::default()
+    }));
+    let cache = BudgetStatusCache::new();
+    let rec = BudgetReconciler::new(
+        test_budget_config(),
+        MockCluster {
+            state: Arc::clone(&cluster_state),
+        },
+        MockGit {
+            state: Arc::clone(&git_state),
+        },
+        MockQuiesce {
+            state: Arc::clone(&quiesce_state),
+        },
+        cache.clone(),
+    );
+
+    // First suspend alpha at 100% spend.
+    let s1 = rec.reconcile_once(now_nov26).await.unwrap();
+    assert_eq!(s1.streams_suspended, 1);
+    assert!(
+        cluster_state
+            .lock()
+            .unwrap()
+            .suspend_quotas
+            .contains_key("alpha")
+    );
+
+    // M4a + Q-WS1: Deleting `workspace-epic-spend` ConfigMap MUST NOT lift active suspension or
+    // clear `Suspended` state on the Connect Page, and posts an idempotent stale alert comment!
+    cluster_state.lock().unwrap().spend_cm_json = None;
+    let s_missing_cm = rec.reconcile_once(now_nov26).await.unwrap();
+    assert_eq!(s_missing_cm.streams_lifted, 0);
+    assert!(
+        cluster_state
+            .lock()
+            .unwrap()
+            .suspend_quotas
+            .contains_key("alpha")
+    );
+    assert_eq!(
+        cluster_state.lock().unwrap().gateway_policies.get("alpha"),
+        Some(&(true, GatewayBudgetMode::Suspended429))
+    );
+    assert_eq!(
+        cache
+            .get(&StreamName::parse("alpha").unwrap())
+            .unwrap()
+            .state,
+        BudgetState::Suspended
+    );
+    assert!(
+        git_state.lock().unwrap().comments[&("nordwerk/board".to_owned(), 17)]
+            .iter()
+            .any(|c| c.contains(&stale_comment_marker("nordwerk-eu", "2026-11", 17)))
+    );
+
+    // M4b: Stale `mtd.json` (>48h old) on UTC month turn MUST NOT auto-lift suspension!
+    cluster_state.lock().unwrap().spend_cm_json = Some(spend_json_at(
+        "nordwerk-eu",
+        "2026-11",
+        "2026-11-26T08:00:00Z",
+        100_000,
+        0,
+    ));
+    let s_stale_turn = rec.reconcile_once(now_dec01).await.unwrap();
+    assert_eq!(s_stale_turn.streams_lifted, 0);
+    assert!(
+        cluster_state
+            .lock()
+            .unwrap()
+            .suspend_quotas
+            .contains_key("alpha")
+    );
+    assert_eq!(
+        cache
+            .get(&StreamName::parse("alpha").unwrap())
+            .unwrap()
+            .state,
+        BudgetState::Suspended
+    );
+
+    // M4c: Snapshot 2 months behind (`2026-10` when now is `2026-12`) even with recent `asOf`
+    // MUST NOT auto-lift suspension!
+    cluster_state.lock().unwrap().spend_cm_json = Some(spend_json_at(
+        "nordwerk-eu",
+        "2026-10",
+        "2026-11-30T23:55:00Z",
+        100_000,
+        0,
+    ));
+    let s_two_months_stale = rec.reconcile_once(now_dec01).await.unwrap();
+    assert_eq!(s_two_months_stale.streams_lifted, 0);
+    assert!(
+        cluster_state
+            .lock()
+            .unwrap()
+            .suspend_quotas
+            .contains_key("alpha")
+    );
+
+    // M4d: Missing `budgets.yaml` while `required == true` fails closed AND preserves `status_cache`!
+    let saved_yaml = git_state.lock().unwrap().budgets_yaml.take();
+    let err_missing_yaml = rec.reconcile_once(now_nov26).await.unwrap_err();
+    assert_eq!(err_missing_yaml.code(), "budget-declaration-invalid");
+    assert!(
+        cluster_state
+            .lock()
+            .unwrap()
+            .suspend_quotas
+            .contains_key("alpha")
+    );
+    assert_eq!(
+        cache
+            .get(&StreamName::parse("alpha").unwrap())
+            .unwrap()
+            .state,
+        BudgetState::Suspended
+    );
+    git_state.lock().unwrap().budgets_yaml = saved_yaml;
+
+    // M5: Standby replica read-only cache observer populates its own `BudgetStatusCache` with
+    // `Suspended` and performs ZERO mutations (no quiesce/resume/pod/comment calls)!
+    let standby_cache = BudgetStatusCache::new();
+    let standby_quiesce = Arc::new(Mutex::new(MockQuiesceState::default()));
+    let standby_rec = BudgetReconciler::new(
+        test_budget_config(),
+        MockCluster {
+            state: Arc::clone(&cluster_state),
+        },
+        MockGit {
+            state: Arc::clone(&git_state),
+        },
+        MockQuiesce {
+            state: Arc::clone(&standby_quiesce),
+        },
+        standby_cache.clone(),
+    );
+    let refreshed = standby_rec
+        .refresh_status_cache_readonly(now_dec01)
+        .await
+        .unwrap();
+    assert_eq!(refreshed, 1);
+    assert_eq!(
+        standby_cache
+            .get(&StreamName::parse("alpha").unwrap())
+            .unwrap()
+            .state,
+        BudgetState::Suspended
+    );
+    assert!(standby_quiesce.lock().unwrap().quiesced_streams.is_empty());
+    assert!(standby_quiesce.lock().unwrap().resumed_streams.is_empty());
+
+    // M4e + M12 + S5:
+    // - `orphan` (unbudgeted) fails closed under `required == true` AND lifts when `required == false`;
+    // - M12: an injected fault on `alpha` does NOT prevent `beta` from being evaluated and enforced;
+    // - S5: detaching `orphan` cleans up its gateway policy and suspend quota cleanly!
+    cluster_state
+        .lock()
+        .unwrap()
+        .streams
+        .push(BudgetStreamInfo {
+            name: StreamName::parse("beta").unwrap(),
+            namespace: "stream-beta".to_owned(),
+            lifecycle: Lifecycle::Active,
+            uses_kernel: false,
+            board_item: Some(18),
+            model_tokens_per_day: Some(1_000_000),
+            hosted_models_allowed: false,
+        });
+    cluster_state
+        .lock()
+        .unwrap()
+        .streams
+        .push(BudgetStreamInfo {
+            name: StreamName::parse("orphan").unwrap(),
+            namespace: "stream-orphan".to_owned(),
+            lifecycle: Lifecycle::Active,
+            uses_kernel: false,
+            board_item: Some(999),
+            model_tokens_per_day: Some(1_000_000),
+            hosted_models_allowed: true,
+        });
+    cluster_state
+        .lock()
+        .unwrap()
+        .synced_pods
+        .insert("orphan".to_owned(), 2);
+    cluster_state.lock().unwrap().spend_cm_json =
+        Some(spend_json("nordwerk-eu", "2026-11", 10_000, 10_000));
+    cluster_state.lock().unwrap().fail_stream = Some("alpha".to_owned());
+    let s_isolated = rec.reconcile_once(now_nov26).await.unwrap();
+    assert_eq!(s_isolated.stream_errors, 1);
+    assert_eq!(s_isolated.streams_suspended, 1);
+    assert!(
+        cluster_state
+            .lock()
+            .unwrap()
+            .suspend_quotas
+            .contains_key("orphan")
+    );
+    assert_eq!(
+        cache
+            .get(&StreamName::parse("beta").unwrap())
+            .unwrap()
+            .state,
+        BudgetState::Ok
+    );
+    cluster_state.lock().unwrap().fail_stream = None;
+
+    // Q-WS2 (`complete: false` / `refusedCalls > 0`): fails closed on model calls ONLY (`429`),
+    // keeps non-model workload pods running, posts idempotent incomplete alert comment!
+    cluster_state.lock().unwrap().spend_cm_json = Some(
+        serde_json::json!({
+            "schema": "workspace-epic-spend/v1",
+            "installation": "nordwerk-eu",
+            "month": "2026-11",
+            "asOf": "2026-11-26T08:00:00Z",
+            "checkedAt": "2026-11-26T08:00:00Z",
+            "throughDate": "2026-11-25",
+            "currency": "EUR",
+            "provisional": true,
+            "complete": false,
+            "refusedCalls": 2,
+            "epics": [
+                {
+                    "boardRepo": "nordwerk/board",
+                    "boardItem": 18,
+                    "totalCents": 10_000,
+                    "computeCents": 10_000,
+                    "volumesCents": 0,
+                    "snapshotsCents": 0,
+                    "modelCents": 0,
+                    "inputTokens": 0,
+                    "cachedInputTokens": 0,
+                    "outputTokens": 0,
+                    "complete": false,
+                    "refusedCalls": 2
+                }
+            ]
+        })
+        .to_string(),
+    );
+    let s_qws2 = rec.reconcile_once(now_nov26).await.unwrap();
+    assert_eq!(s_qws2.model_blocked_streams, 1);
+    assert!(
+        !cluster_state
+            .lock()
+            .unwrap()
+            .suspend_quotas
+            .contains_key("beta"),
+        "Q-WS2 must keep non-model workload pods running on incomplete spend"
+    );
+    assert_eq!(
+        cluster_state.lock().unwrap().gateway_policies.get("beta"),
+        Some(&(false, GatewayBudgetMode::IncompleteSpend429))
+    );
+    assert_eq!(
+        cache
+            .get(&StreamName::parse("beta").unwrap())
+            .unwrap()
+            .state,
+        BudgetState::ModelBlocked
+    );
+    assert!(
+        git_state.lock().unwrap().comments[&("nordwerk/board".to_owned(), 18)]
+            .iter()
+            .any(|c| c.contains(&incomplete_comment_marker("nordwerk-eu", "2026-11", 18)))
+    );
+
+    // S5: detaching `orphan` removes its gateway policy and suspend quota cleanly.
+    for s in &mut cluster_state.lock().unwrap().streams {
+        if s.name.as_str() == "orphan" {
+            s.lifecycle = Lifecycle::Detached;
+        }
+    }
+    let s_det = rec.reconcile_once(now_nov26).await.unwrap();
+    assert_eq!(s_det.detached_cleaned, 1);
+    assert!(
+        !cluster_state
+            .lock()
+            .unwrap()
+            .suspend_quotas
+            .contains_key("orphan")
+    );
+    assert!(
+        !cluster_state
+            .lock()
+            .unwrap()
+            .gateway_policies
+            .contains_key("orphan")
+    );
 }
 
 #[test]
 fn rendered_suspend_quota_and_gateway_budget_policy_manifests_match_spec() {
     let alpha = StreamName::parse("alpha").unwrap();
-    let quota = build_suspend_quota_manifest(&alpha, "nordwerk-eu", "ws.nordwerk.example");
+    let rec = SuspendQuotaRecord {
+        month: "2026-11".to_owned(),
+        epic: "nordwerk/board#17".to_owned(),
+        effective_cap_cents: 100_000,
+        budget_quiesced: true,
+    };
+    let quota = build_suspend_quota_manifest(&alpha, "nordwerk-eu", "ws.nordwerk.example", &rec);
     assert_eq!(quota["kind"], "ResourceQuota");
     assert_eq!(quota["metadata"]["name"], BUDGET_SUSPEND_QUOTA_NAME);
     assert_eq!(quota["metadata"]["namespace"], "stream-alpha");
+    assert_eq!(
+        quota["metadata"]["annotations"]["ws.nordwerk.example/budget-suspend-month"],
+        "2026-11"
+    );
+    assert_eq!(
+        quota["metadata"]["annotations"]["ws.nordwerk.example/budget-suspend-epic"],
+        "nordwerk/board#17"
+    );
+    assert_eq!(
+        quota["metadata"]["annotations"]["ws.nordwerk.example/budget-suspend-cap-cents"],
+        "100000"
+    );
+    assert_eq!(
+        quota["metadata"]["annotations"]["ws.nordwerk.example/budget-suspend-quiesced"],
+        "true"
+    );
     assert_eq!(quota["spec"]["hard"]["pods"], "0");
     assert_eq!(
         quota["spec"]["scopeSelector"]["matchExpressions"][0]["values"][0],
@@ -1222,29 +1729,96 @@ fn rendered_suspend_quota_and_gateway_budget_policy_manifests_match_spec() {
         rls_service_name: "ratelimit".to_owned(),
         rls_service_port: 8081,
         rls_domain: "workspace-models".to_owned(),
+        installation_tokens_per_day: Some(50_000_000),
     };
+    assert_eq!(
+        budget_gateway_policy_name(&alpha),
+        "workspace-budget-stream-alpha"
+    );
     let pol_429 = build_gateway_budget_policy_manifest(
         &alpha,
         "nordwerk-eu",
         "ws.nordwerk.example",
         &gw,
+        true,
         GatewayBudgetMode::Suspended429,
     );
     assert_eq!(pol_429["kind"], "AgentgatewayPolicy");
-    assert_eq!(pol_429["metadata"]["name"], "workspace-stream-alpha-budget");
+    assert_eq!(pol_429["metadata"]["name"], "workspace-budget-stream-alpha");
     assert_eq!(pol_429["metadata"]["namespace"], "ws-core");
+    assert_eq!(
+        pol_429["spec"]["targetRefs"],
+        serde_json::json!([
+            {
+                "group": "gateway.networking.k8s.io",
+                "kind": "HTTPRoute",
+                "name": "workspace-stream-alpha-models",
+                "sectionName": "hosted-models"
+            },
+            {
+                "group": "gateway.networking.k8s.io",
+                "kind": "HTTPRoute",
+                "name": "workspace-stream-alpha-models",
+                "sectionName": "self-hosted-models"
+            }
+        ])
+    );
     assert_eq!(pol_429["spec"]["traffic"]["directResponse"]["status"], 429);
+
+    // Restricted Stream (`hosted_models_allowed == false`): targets ONLY `self-hosted-models` so
+    // `workspace-<name>-hosted-deny` retains sole rule-level ownership of `hosted-models` (`SPEC.md` §9.8).
+    let pol_restricted = build_gateway_budget_policy_manifest(
+        &alpha,
+        "nordwerk-eu",
+        "ws.nordwerk.example",
+        &gw,
+        false,
+        GatewayBudgetMode::IncompleteSpend429,
+    );
+    assert_eq!(
+        pol_restricted["spec"]["targetRefs"],
+        serde_json::json!([
+            {
+                "group": "gateway.networking.k8s.io",
+                "kind": "HTTPRoute",
+                "name": "workspace-stream-alpha-models",
+                "sectionName": "self-hosted-models"
+            }
+        ])
+    );
+    assert!(
+        pol_restricted["spec"]["traffic"]["directResponse"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("epic_spend_incomplete")
+    );
 
     let pol_cap = build_gateway_budget_policy_manifest(
         &alpha,
         "nordwerk-eu",
         "ws.nordwerk.example",
         &gw,
+        true,
         GatewayBudgetMode::ProjectedTokenCap(250_000),
     );
     assert_eq!(
-        pol_cap["spec"]["traffic"]["rateLimit"]["global"]["descriptors"][0]["limitOverride"],
+        pol_cap["spec"]["traffic"]["transformation"]["response"]["set"][0]["name"],
+        "x-agw-verified-stream"
+    );
+    let descs = pol_cap["spec"]["traffic"]["rateLimit"]["global"]["descriptors"]
+        .as_array()
+        .unwrap();
+    assert_eq!(descs.len(), 2);
+    assert_eq!(descs[0]["entries"][0]["name"], "stream");
+    assert_eq!(
+        descs[0]["limitOverride"],
         "{\"unit\":\"day\",\"requestsPerUnit\":250000}"
+    );
+    assert_eq!(descs[1]["entries"][0]["name"], "installation");
+    assert_eq!(descs[1]["entries"][0]["expression"], "'all'");
+    assert_eq!(
+        descs[1]["limitOverride"],
+        "{\"unit\":\"day\",\"requestsPerUnit\":50000000}"
     );
 }
 

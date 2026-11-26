@@ -693,6 +693,9 @@ malformed `labelSelector` / `matchLabelKeys`.
       {{- fail (printf "%s.whenUnsatisfiable must be DoNotSchedule or ScheduleAnyway, got %v" $prefix $when) -}}
     {{- end -}}
     {{- if hasKey $item "minDomains" -}}
+      {{- if ne $when "DoNotSchedule" -}}
+        {{- fail (printf "%s.minDomains is only permitted when whenUnsatisfiable is DoNotSchedule, got %q" $prefix $when) -}}
+      {{- end -}}
       {{- $minDomRaw := index $item "minDomains" -}}
       {{- if or (kindIs "invalid" $minDomRaw) (kindIs "bool" $minDomRaw) (kindIs "string" $minDomRaw) (kindIs "map" $minDomRaw) (kindIs "slice" $minDomRaw) -}}
         {{- fail (printf "%s.minDomains must be an integer >= 1, got %v (%T)" $prefix $minDomRaw $minDomRaw) -}}

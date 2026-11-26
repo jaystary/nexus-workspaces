@@ -42,7 +42,7 @@ use crate::connect::kubeconfig::{
 };
 use crate::connect::links::{
     AppLaunchLink, build_account_console_url, build_app_launch_url, build_identity_group_url,
-    build_rights_file_link,
+    build_rights_file_link, build_sign_out_url,
 };
 use crate::connect::store::ConnectStreamStore;
 use crate::connect::{ConnectConfig, ConnectError};
@@ -522,6 +522,12 @@ async fn handle_index<S: ConnectStreamStore>(
         caller_user: caller.user.clone(),
         caller_groups,
         account_console_url: build_account_console_url(config.identity_issuer()),
+        sign_out_url: build_sign_out_url(
+            config.identity_issuer(),
+            config.connect_client_id(),
+            config.connect_hostname(),
+            config.entry_port(),
+        ),
         has_custom_identity_ca: config.identity_ca_b64().is_some(),
         streams: cards,
     };

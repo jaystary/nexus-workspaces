@@ -59,7 +59,7 @@ pub use kubeconfig::{
 };
 pub use links::{
     AppLaunchLink, RightsFileLink, build_account_console_url, build_app_launch_url,
-    build_identity_group_url, build_rights_file_link, is_safe_application_path,
+    build_identity_group_url, build_rights_file_link, build_sign_out_url, is_safe_application_path,
     validate_safe_https_link,
 };
 pub use store::{
@@ -146,6 +146,7 @@ pub struct ConnectConfig {
     app_domain: Option<String>,
     entry_port: u16,
     connect_hostname: String,
+    connect_client_id: Option<String>,
     git_declaration_repo: String,
     git_provider: String,
     rights_file: Option<String>,
@@ -318,6 +319,7 @@ impl ConnectConfig {
             app_domain: None,
             entry_port,
             connect_hostname,
+            connect_client_id: None,
             git_declaration_repo,
             git_provider,
             rights_file,
@@ -354,6 +356,7 @@ impl ConnectConfig {
             const CONNECT_ONLY_ENVS: &[&str] = &[
                 "WORKSPACE_CONTROLLER_CONNECT_HOSTNAME",
                 "WORKSPACE_CONTROLLER_CONNECT_ENTRY_PORT",
+                "WORKSPACE_CONTROLLER_CONNECT_CLIENT_ID",
                 "WORKSPACE_CONTROLLER_CONNECT_RIGHTS_FILE",
                 "WORKSPACE_CONTROLLER_CONNECT_IDENTITY_GROUP_URL_TEMPLATE",
             ];
@@ -471,6 +474,7 @@ impl ConnectConfig {
             identity_group_url_template,
             identity_ca_pem.as_deref(),
         )?
+        .with_connect_client_id(non_empty("WORKSPACE_CONTROLLER_CONNECT_CLIENT_ID"))?
         .with_app_domain(non_empty("WORKSPACE_CONTROLLER_APP_DOMAIN"))?;
         Ok(Some(cfg))
     }
@@ -497,6 +501,33 @@ impl ConnectConfig {
                     });
                 }
                 Some(normalized)
+            }
+            None => None,
+        };
+        Ok(self)
+    }
+
+    /// Configures `installation.connect.clientId` for browser RP-Initiated Logout links
+    /// (`/oauth2/sign_out?rd=<issuer>/protocol/openid-connect/logout?...`, `SPEC.md` §5.8).
+    pub fn with_connect_client_id(
+        mut self,
+        client_id: Option<String>,
+    ) -> Result<Self, ConnectError> {
+        self.connect_client_id = match client_id {
+            Some(raw) => {
+                let trimmed = raw.trim().to_owned();
+                if trimmed.is_empty()
+                    || trimmed.len() > 256
+                    || !trimmed
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                {
+                    return Err(ConnectError::InvalidConfig {
+                        field: "connectClientId",
+                        reason: "must match ^[A-Za-z0-9._-]{1,256}$",
+                    });
+                }
+                Some(trimmed)
             }
             None => None,
         };
@@ -551,6 +582,11 @@ impl ConnectConfig {
     #[must_use]
     pub fn connect_hostname(&self) -> &str {
         &self.connect_hostname
+    }
+
+    #[must_use]
+    pub fn connect_client_id(&self) -> Option<&str> {
+        self.connect_client_id.as_deref()
     }
 
     #[must_use]

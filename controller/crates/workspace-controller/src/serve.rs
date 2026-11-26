@@ -475,6 +475,13 @@ impl ServeSubsystemsConfig {
             }
         }
 
+        if budget.is_some() && git_gate.is_none() {
+            return Err(ControllerError::Model(ModelError::ConfigInvalid {
+                field: "budget",
+                reason: "budget enforcement requires Git declaration-repo configuration (git_gate)",
+            }));
+        }
+
         // In standalone mode (zero kernel/SPIRE configuration), fail closed if a stray
         // WORKSPACE_CONTROLLER_GATEWAY_NAMESPACE is set and align detached prune inspection
         // with standalone RBAC (which omits `spire.spiffe.io/clusterspiffeids`, `httproutes`,
@@ -875,6 +882,7 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
             .is_some_and(|g| g.kernel_gate.is_some()),
         quiesce = subsystems.quiesce.is_some(),
         metering = subsystems.metering.is_some(),
+        budget = subsystems.budget.is_some(),
         connect = subsystems.connect.is_some(),
     );
 
@@ -948,6 +956,15 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
         );
     }
     let budget_status_cache = BudgetStatusCache::new();
+    let budget_observer_inputs = if subsystems.connect.is_some() {
+        subsystems
+            .budget
+            .as_ref()
+            .zip(subsystems.git_gate.as_ref())
+            .map(|(b, g)| (b.clone(), g.clone()))
+    } else {
+        None
+    };
     let quiesce_context_for_gate = subsystems.quiesce.clone();
     let (leader_spawner, _) = build_in_cluster_leader_spawner_inner(
         client.clone(),
@@ -956,6 +973,34 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
         identity_prune_checker.clone(),
         budget_status_cache.clone(),
     );
+    let budget_observer_handle = match budget_observer_inputs {
+        Some((budget_cfg, git_gate_cfg)) => {
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let probe_for_observer = probe_state.clone();
+            let leader_check = Arc::new(move || probe_for_observer.is_leader());
+            match crate::budget::spawn_kube_budget_cache_observer(
+                client.clone(),
+                budget_cfg,
+                &git_gate_cfg,
+                budget_status_cache.clone(),
+                leader_check,
+                stop_rx,
+            ) {
+                Ok(handle) => Some((stop_tx, handle)),
+                Err(err) => {
+                    tracing::error!(
+                        event = "budget_cache_observer_init_failed",
+                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                        error_code = err.code(),
+                        error_class = err.class().as_str(),
+                        detail = %err,
+                    );
+                    return Err(ControllerError::RuntimeInitFailed);
+                }
+            }
+        }
+        None => None,
+    };
     let webhook_handle = match subsystems.git_gate {
         Some(cfg) => {
             let (stop_tx, stop_rx) = watch::channel(false);
@@ -1011,8 +1056,12 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
 
     let webhook_stop_on_signal = webhook_handle.as_ref().map(|(tx, _)| tx.clone());
     let connect_stop_on_signal = connect_handle.as_ref().map(|(tx, _)| tx.clone());
+    let budget_observer_stop_on_signal = budget_observer_handle.as_ref().map(|(tx, _)| tx.clone());
     let combined_shutdown = async move {
         shutdown_fut.await;
+        if let Some(tx) = budget_observer_stop_on_signal {
+            let _ = tx.send(true);
+        }
         if let Some(tx) = webhook_stop_on_signal {
             let _ = tx.send(true);
         }
@@ -1031,6 +1080,18 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
         probe_state,
     )
     .await;
+    if let Some((stop_tx, handle)) = budget_observer_handle {
+        let _ = stop_tx.send(true);
+        if tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                event = "budget_cache_observer_shutdown_timeout",
+                task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+            );
+        }
+    }
     stop_connect_server(connect_handle, Duration::from_secs(2)).await;
     stop_webhook_server(webhook_handle, Duration::from_secs(2)).await;
     serve_result

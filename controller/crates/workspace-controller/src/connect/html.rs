@@ -11,8 +11,8 @@
 //!   (a) Identity group link (Keycloak realm groups console), and
 //!   (b) Rights file link (`main` branch of `git.declarationRepo`).
 //!
-//! Lists zero members and joins nothing (`nexus-enterprise#14`). Styled strictly with the dark v3
-//! design tokens, chip forms, and button forms copied from Werkbank (`nexus-enterprise`).
+//! Lists zero members and joins nothing. Styled strictly with dark v3 design tokens, chip forms,
+//! and button forms.
 
 use workspace_model::budgets::BudgetState;
 use workspace_model::domain::{AccessMode, Lifecycle};
@@ -53,6 +53,7 @@ pub struct ConnectPageView {
     pub caller_user: String,
     pub caller_groups: Vec<String>,
     pub account_console_url: Option<String>,
+    pub sign_out_url: String,
     pub has_custom_identity_ca: bool,
     pub streams: Vec<StreamConnectCard>,
 }
@@ -155,7 +156,19 @@ pub fn render_connect_page_html(view: &ConnectPageView) -> String {
         html.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\">Account &amp; Profile &nearr;</a>\n</div>\n");
     }
     html.push_str("</div>\n</details>\n");
-    html.push_str("<a class=\"fx-btn signout-btn\" href=\"/oauth2/sign_out\">Sign out</a>\n");
+    let safe_sign_out = if view.sign_out_url.starts_with("/oauth2/sign_out")
+        && !view
+            .sign_out_url
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'"' | b'\'' | b'<' | b'>'))
+    {
+        view.sign_out_url.as_str()
+    } else {
+        "/oauth2/sign_out"
+    };
+    html.push_str("<a class=\"fx-btn signout-btn\" href=\"");
+    html.push_str(&escape_html(safe_sign_out));
+    html.push_str("\">Sign out</a>\n");
     html.push_str("</div>\n</div>\n</header>\n");
 
     html.push_str("<main class=\"wrap\">\n");
@@ -265,9 +278,19 @@ fn render_stream_card(html: &mut String, card: &StreamConnectCard) {
             BudgetState::Ok => {
                 html.push_str("<span class=\"fx-chip\" data-tone=\"accent\">budget: ok</span>\n");
             }
+            BudgetState::Stale => {
+                html.push_str(
+                    "<span class=\"fx-chip\" data-tone=\"attention\">budget: stale</span>\n",
+                );
+            }
             BudgetState::Warning => {
                 html.push_str(
                     "<span class=\"fx-chip\" data-tone=\"attention\">budget: warning</span>\n",
+                );
+            }
+            BudgetState::ModelBlocked => {
+                html.push_str(
+                    "<span class=\"fx-chip\" data-tone=\"attention\">budget: models paused</span>\n",
                 );
             }
             BudgetState::Suspended => {
@@ -305,6 +328,20 @@ fn render_stream_card(html: &mut String, card: &StreamConnectCard) {
             html.push_str(" of ");
             html.push_str(&budget_str);
             html.push_str("). Workload pods and model calls are paused until the monthly budget is raised via a four-eyes-approved pull request or the UTC calendar month resets.</div>\n");
+        } else if b.state == BudgetState::ModelBlocked {
+            html.push_str("<div class=\"notice notice-budget-warn\"><strong>Model calls paused</strong> for <code class=\"fx-code\">");
+            html.push_str(&month_str);
+            html.push_str(
+                "</code>: unpriced or refused model calls were reported for this epic (spent ",
+            );
+            html.push_str(&spent_str);
+            html.push_str(" of ");
+            html.push_str(&budget_str);
+            html.push_str("). Non-model workload pods remain running while gateway model routes fail closed.</div>\n");
+        } else if b.state == BudgetState::Stale {
+            html.push_str("<div class=\"notice notice-budget-warn\"><strong>Budget data stale</strong> for <code class=\"fx-code\">");
+            html.push_str(&month_str);
+            html.push_str("</code>: the spend snapshot is missing or older than the freshness window. Existing limits are held fail-closed until a fresh statement arrives.</div>\n");
         } else if b.state == BudgetState::Warning {
             html.push_str("<div class=\"notice notice-budget-warn\"><strong>Budget warning</strong> for <code class=\"fx-code\">");
             html.push_str(&month_str);
@@ -444,7 +481,7 @@ fn is_safe_relative_kubeconfig_path(path: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-const CONNECT_PAGE_CSS: &str = r#"/* Dark v3 tokens, chips, and buttons from jaystary/nexus-enterprise@9cbaae07f54916ce223f2faef158813235ab5bfc: apps/werkbank/src/theme/{tokens.css,base.css,werkbank.css}. */
+const CONNECT_PAGE_CSS: &str = r#"/* Dark v3 workspace portal design tokens, chips, and buttons (zero motion, zero external assets). */
 :root {
   --db-adaptive-bg-basic-level-1-default: #121212;
   --db-adaptive-bg-basic-level-2-default: #181818;
@@ -944,6 +981,7 @@ mod tests {
             caller_user: "uid-<xss>".to_owned(),
             caller_groups: vec!["/kestrel/orchard/gitops".to_owned()],
             account_console_url: Some("https://id.kestrel.example.org/realms/kestrel/account".to_owned()),
+            sign_out_url: "/oauth2/sign_out?rd=https%3A%2F%2Fid.kestrel.example.org%2Frealms%2Fkestrel%2Fprotocol%2Fopenid-connect%2Flogout".to_owned(),
             has_custom_identity_ca: false,
             streams: vec![StreamConnectCard {
                 name: "orchard".to_owned(),
@@ -984,12 +1022,12 @@ mod tests {
         assert!(html.contains("uid-&lt;xss&gt;"));
         assert!(html.contains("/kestrel/orchard/gitops"));
         assert!(html.contains("href=\"https://id.kestrel.example.org/realms/kestrel/account\""));
-        assert!(html.contains("href=\"/oauth2/sign_out\""));
+        assert!(html.contains("href=\"/oauth2/sign_out?rd=https%3A%2F%2Fid.kestrel.example.org"));
         // Internal labels removed per owner/coordinator design review.
         assert!(!html.contains("(D19)"));
         assert!(!html.contains("Workspace Layer"));
         assert!(!html.contains("Kubeconfig CA pending"));
-        // Dark v3 Werkbank tokens present, zero animations or external font requests.
+        // Dark v3 design tokens present, zero animations or external font requests.
         assert!(html.contains("--db-adaptive-bg-basic-level-1-default: #121212;"));
         assert!(html.contains("--fx-accent: #3FA9A1;"));
         assert!(!html.contains("@font-face"));
@@ -1033,6 +1071,7 @@ mod tests {
             account_console_url: Some(
                 "https://id.kestrel.example.org/realms/kestrel/account".to_owned(),
             ),
+            sign_out_url: "/oauth2/sign_out".to_owned(),
             has_custom_identity_ca: false,
             streams: vec![
                 make_card(

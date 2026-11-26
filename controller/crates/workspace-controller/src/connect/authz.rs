@@ -170,9 +170,12 @@ pub fn parse_groups_header_value(
 
     for part in trimmed.split(',') {
         let token = part.trim();
-        if let Some(stream) = match_stream_from_group_token(group_scheme, factory, token) {
+        let matches = match_all_streams_and_roles_from_group_token(group_scheme, factory, token);
+        if !matches.is_empty() {
             out_groups.insert(token.to_owned());
-            out_streams.insert(stream);
+            for (stream, _) in matches {
+                out_streams.insert(stream);
+            }
         }
     }
     Ok(())
@@ -201,20 +204,42 @@ pub fn match_stream_and_role_from_group_token(
     factory: &str,
     token: &str,
 ) -> Option<(StreamName, String)> {
+    match_all_streams_and_roles_from_group_token(group_scheme, factory, token)
+        .into_iter()
+        .next()
+}
+
+/// Returns every valid `(StreamName, role)` split matching `group_scheme` for `(factory, token)`
+/// (`admin`/`gitops` first, then all general DNS-label role splits). Trying all valid splits
+/// avoids ambiguity on flat hyphen-separated schemes such as `{factory}-{stream}-{role}` (`SPEC.md` §9.8).
+#[must_use]
+pub fn match_all_streams_and_roles_from_group_token(
+    group_scheme: &str,
+    factory: &str,
+    token: &str,
+) -> Vec<(StreamName, String)> {
+    let mut matches = Vec::new();
     if token.is_empty() || token.len() > MAX_SINGLE_GROUP_LEN {
-        return None;
+        return matches;
     }
     let with_factory = group_scheme.replace("{factory}", factory);
     for role in [AccessMode::Admin.as_str(), AccessMode::Gitops.as_str()] {
         if let Some(stream) =
             match_stream_for_fixed_role(group_scheme, &with_factory, factory, role, token)
         {
-            return Some((stream, role.to_owned()));
+            let pair = (stream, role.to_owned());
+            if !matches.contains(&pair) {
+                matches.push(pair);
+            }
         }
     }
 
-    let stream_pos = with_factory.find("{stream}")?;
-    let role_pos = with_factory.find("{role}")?;
+    let Some(stream_pos) = with_factory.find("{stream}") else {
+        return matches;
+    };
+    let Some(role_pos) = with_factory.find("{role}") else {
+        return matches;
+    };
     let (first_is_stream, first_pos, first_len, second_pos, second_len) = if stream_pos < role_pos {
         (true, stream_pos, "{stream}".len(), role_pos, "{role}".len())
     } else {
@@ -230,9 +255,11 @@ pub fn match_stream_and_role_from_group_token(
     let sep = &with_factory[first_pos + first_len..second_pos];
     let suffix = &with_factory[second_pos + second_len..];
     if sep.is_empty() || sep.contains("{stream}") || sep.contains("{role}") {
-        return None;
+        return matches;
     }
-    let after_prefix = token.strip_prefix(prefix)?;
+    let Some(after_prefix) = token.strip_prefix(prefix) else {
+        return matches;
+    };
     // When `suffix` itself contains additional placeholders (uncommon custom schemes), match up to
     // the next literal segment; otherwise strip the exact trailing literal suffix.
     let middle = if suffix.contains("{stream}") || suffix.contains("{role}") {
@@ -244,11 +271,17 @@ pub fn match_stream_and_role_from_group_token(
             .unwrap_or(suffix.len());
         let tail_lit = &suffix[..next_ph];
         if tail_lit.is_empty() {
-            return None;
+            return matches;
         }
-        after_prefix.split_once(tail_lit)?.0
+        let Some((head, _)) = after_prefix.split_once(tail_lit) else {
+            return matches;
+        };
+        head
     } else {
-        after_prefix.strip_suffix(suffix)?
+        let Some(head) = after_prefix.strip_suffix(suffix) else {
+            return matches;
+        };
+        head
     };
     for (idx, _) in middle.match_indices(sep) {
         let first_val = &middle[..idx];
@@ -262,10 +295,13 @@ pub fn match_stream_and_role_from_group_token(
             && let Ok(stream) = StreamName::parse(stream_cand)
             && render_stream_group(group_scheme, factory, &stream, role_cand) == token
         {
-            return Some((stream, role_cand.to_owned()));
+            let pair = (stream, role_cand.to_owned());
+            if !matches.contains(&pair) {
+                matches.push(pair);
+            }
         }
     }
-    None
+    matches
 }
 
 fn match_stream_for_fixed_role(
@@ -617,5 +653,32 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["orchard"]
         );
+    }
+
+    #[test]
+    fn resolves_all_valid_splits_for_hyphen_separated_group_scheme() {
+        let scheme = "{factory}-{stream}-{role}";
+        let headers = vec![
+            hdr("x-forwarded-user", "uid-hyphen"),
+            hdr("x-forwarded-groups", "kestrel-foo-bar-baz"),
+        ];
+        let caller = extract_caller_identity(&headers, scheme, "kestrel").unwrap();
+        assert_eq!(
+            caller
+                .candidate_streams
+                .iter()
+                .map(StreamName::as_str)
+                .collect::<Vec<_>>(),
+            vec!["foo", "foo-bar"]
+        );
+        let foo_bar = StreamName::parse("foo-bar").unwrap();
+        assert!(is_stream_app_authorized(
+            scheme,
+            "kestrel",
+            &caller,
+            &foo_bar,
+            Lifecycle::Active,
+            &["baz".to_owned()],
+        ));
     }
 }

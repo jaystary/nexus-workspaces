@@ -2191,12 +2191,13 @@ class InstallationControllerChartTests(unittest.TestCase):
                     else f"https://{expected_host}:{entry_port}"
                 )
                 expected_redirect = f"{expected_origin}/oauth2/callback"
-                expected_logout = (
-                    f"{inst['identity']['issuer'].rstrip('/')}/protocol/openid-connect/logout"
-                    f"?client_id={urllib.parse.quote_plus(connect_cfg['clientId'])}"
-                    f"&post_logout_redirect_uri={urllib.parse.quote_plus(expected_origin + '/')}"
+                expected_whitelist = urllib.parse.urlsplit(inst["identity"]["issuer"]).netloc
+                self.assertEqual(
+                    ctrl_envs["WORKSPACE_CONTROLLER_CONNECT_CLIENT_ID"]["value"],
+                    connect_cfg["clientId"],
                 )
                 self.assertFalse(any(a.startswith("--user-id-claim=") for a in args))
+                self.assertFalse(any(a.startswith("--backend-logout-url=") for a in args))
                 for required_arg in (
                     "--provider=oidc",
                     f"--oidc-issuer-url={inst['identity']['issuer']}",
@@ -2204,7 +2205,7 @@ class InstallationControllerChartTests(unittest.TestCase):
                     "--client-secret-file=/var/run/oauth2-proxy/secrets/client-secret",
                     "--cookie-secret-file=/var/run/oauth2-proxy/secrets/cookie-secret",
                     f"--redirect-url={expected_redirect}",
-                    f"--backend-logout-url={expected_logout}",
+                    f"--whitelist-domain={expected_whitelist}",
                     "--oidc-email-claim=sub",
                     f"--oidc-groups-claim={inst['identity']['groupClaim']}",
                     "--code-challenge-method=S256",
@@ -2505,6 +2506,24 @@ class InstallationControllerChartTests(unittest.TestCase):
             expr_constraints,
         )
 
+        # Omitted `labelSelector` defaults automatically to the controller's effective selector (S8).
+        no_sel_constraint = [
+            {
+                "maxSkew": 1,
+                "topologyKey": "topology.kubernetes.io/zone",
+                "whenUnsatisfiable": "ScheduleAnyway",
+            }
+        ]
+        mutated_default_sel = copy.deepcopy(self.standalone_doc)
+        mutated_default_sel["controller"] = {"topologySpreadConstraints": no_sel_constraint}
+        default_sel_dep = one_by_kind(render_mutated(mutated_default_sel), "Deployment")
+        rendered_default_tsc = default_sel_dep["spec"]["template"]["spec"]["topologySpreadConstraints"]
+        self.assertEqual(len(rendered_default_tsc), 1)
+        self.assertEqual(
+            rendered_default_tsc[0]["labelSelector"],
+            {"matchLabels": default_sel_dep["spec"]["selector"]["matchLabels"]},
+        )
+
     def test_controller_topology_spread_constraints_fail_closed(self) -> None:
         base_constraint = {
             "maxSkew": 1,
@@ -2530,6 +2549,10 @@ class InstallationControllerChartTests(unittest.TestCase):
             ),
             ("bad-whenUnsatisfiable", [{**base_constraint, "whenUnsatisfiable": "Never"}]),
             ("zero-minDomains", [{**base_constraint, "minDomains": 0}]),
+            (
+                "minDomains-with-ScheduleAnyway",
+                [{**base_constraint, "whenUnsatisfiable": "ScheduleAnyway", "minDomains": 2}],
+            ),
             ("bad-nodeTaintsPolicy", [{**base_constraint, "nodeTaintsPolicy": "Drop"}]),
             ("bad-nodeAffinityPolicy", [{**base_constraint, "nodeAffinityPolicy": "Drop"}]),
             ("empty-matchLabelKeys", [{**base_constraint, "matchLabelKeys": []}]),
@@ -2612,6 +2635,8 @@ class InstallationControllerChartTests(unittest.TestCase):
         sa_docs = render_mutated(sa)
         sa_roles = {r["metadata"]["name"]: r for r in by_kind(sa_docs, "Role")}
         self.assertEqual(set(sa_roles.keys()), {"workspace-controller-local", "workspace-controller-delivery"})
+        sa_vaps = {v["metadata"]["name"] for v in by_kind(sa_docs, "ValidatingAdmissionPolicy")}
+        self.assertNotIn("workspace-admission-gateway-budget-policies", sa_vaps)
         sa_dep = one_by_kind(sa_docs, "Deployment")
         sa_c = next(c for c in sa_dep["spec"]["template"]["spec"]["containers"] if c["name"] == "workspace-controller")
         sa_envs = env_map(sa_c)
@@ -2620,6 +2645,7 @@ class InstallationControllerChartTests(unittest.TestCase):
         self.assertEqual(sa_envs["WORKSPACE_CONTROLLER_BUDGET_SPEND_CM_NAMESPACE"]["value"], "kosten")
         self.assertEqual(sa_envs["WORKSPACE_CONTROLLER_BUDGET_SPEND_CM_NAME"]["value"], "workspace-epic-spend")
         self.assertNotIn("WORKSPACE_CONTROLLER_BUDGET_TRUST_DOMAIN", sa_envs)
+        self.assertNotIn("WORKSPACE_CONTROLLER_BUDGET_INSTALLATION_TOKENS_PER_DAY", sa_envs)
 
         # 2. Kernel-integrated with installation.budgets -> emits gateway Role/RoleBinding + gateway budget envs.
         nw = copy.deepcopy(self.nordwerk_doc)
@@ -2644,6 +2670,20 @@ class InstallationControllerChartTests(unittest.TestCase):
         nw_rbs = {rb["metadata"]["name"]: rb for rb in by_kind(nw_docs, "RoleBinding")}
         self.assertIn("workspace-controller-gateway-budget", nw_rbs)
         self.assertEqual(nw_rbs["workspace-controller-gateway-budget"]["metadata"]["namespace"], gw_ns)
+        nw_vaps = {v["metadata"]["name"]: v for v in by_kind(nw_docs, "ValidatingAdmissionPolicy")}
+        nw_vapbs = {b["metadata"]["name"]: b for b in by_kind(nw_docs, "ValidatingAdmissionPolicyBinding")}
+        self.assertIn("workspace-admission-gateway-budget-policies", nw_vaps)
+        self.assertIn("workspace-admission-gateway-budget-policies", nw_vapbs)
+        gw_vap = nw_vaps["workspace-admission-gateway-budget-policies"]
+        self.assertEqual(gw_vap["spec"]["failurePolicy"], "Fail")
+        self.assertEqual(
+            gw_vap["spec"]["matchConstraints"]["namespaceSelector"]["matchLabels"],
+            {"kubernetes.io/metadata.name": gw_ns},
+        )
+        self.assertEqual(
+            nw_vapbs["workspace-admission-gateway-budget-policies"]["spec"]["validationActions"],
+            ["Deny"],
+        )
         nw_dep = one_by_kind(nw_docs, "Deployment")
         nw_c = next(c for c in nw_dep["spec"]["template"]["spec"]["containers"] if c["name"] == "workspace-controller")
         nw_envs = env_map(nw_c)
@@ -2660,6 +2700,10 @@ class InstallationControllerChartTests(unittest.TestCase):
         self.assertEqual(nw_envs["WORKSPACE_CONTROLLER_BUDGET_RLS_NAME"]["value"], rls["name"])
         self.assertEqual(nw_envs["WORKSPACE_CONTROLLER_BUDGET_RLS_PORT"]["value"], str(rls["port"]))
         self.assertEqual(nw_envs["WORKSPACE_CONTROLLER_BUDGET_RLS_DOMAIN"]["value"], rls["domain"])
+        self.assertEqual(
+            nw_envs["WORKSPACE_CONTROLLER_BUDGET_INSTALLATION_TOKENS_PER_DAY"]["value"],
+            str(nw["installation"]["modelTokensPerDay"]),
+        )
 
     def test_budgets_invalid_configuration_fails_closed(self) -> None:
         bad_cases: list[tuple[str, dict[str, Any], Any]] = [

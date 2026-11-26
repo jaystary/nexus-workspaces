@@ -45,7 +45,7 @@ spec:
                 - path: "streams/*.yaml"
   template:
     metadata:
-      name: {{`'stream-{{ .stream.name }}-gateway'`}}
+      name: {{`'gateway-stream-{{ .stream.name }}'`}}
       namespace: {{ $deliveryNs | quote }}
       labels:
         {{`'{{ .installation.labelPrefix }}/installation': '{{ .installation.name }}'`}}

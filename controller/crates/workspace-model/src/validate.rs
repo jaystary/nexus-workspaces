@@ -351,9 +351,11 @@ fn check_budgets(
         }
     }
 
-    // Four-eyes raise approval (`W61`): any increase in `monthlyBudgetCents` relative to merge
-    // `base` requires a fresh `raiseApproval` (with `requestedBy != approvedBy`, already checked
-    // per-file in `validate_budgets_value`).
+    // Four-eyes raise approval (`W61`): any increase in effective spending headroom
+    // relative to merge `base` requires a fresh four-eyes `raiseApproval` (`requestedBy !=
+    // approvedBy`, differing from merge `base`), closing direct raises AND bypass paths
+    // (removing `allocations[]`, changing `allocationKey` off a capped allocation, changing
+    // `currency`, raising `thresholds.suspendPercent`, or switching a Stream to a higher-cap epic).
     if let (Some(base_b), Some(head_b)) = (base.budgets.as_ref(), head.budgets.as_ref()) {
         let base_default_repo = base
             .installation
@@ -369,16 +371,132 @@ fn check_budgets(
                 .unwrap_or("");
             base_epics.insert((repo.to_owned(), b_epic.board_item), b_epic);
         }
+        let base_allocs: BTreeMap<&str, &crate::budgets::AllocationBudgetEntry> = base_b
+            .doc
+            .budgets
+            .allocations
+            .iter()
+            .map(|a| (a.allocation_key.as_str(), a))
+            .collect();
+        let head_allocs: BTreeMap<&str, &crate::budgets::AllocationBudgetEntry> = head_b
+            .doc
+            .budgets
+            .allocations
+            .iter()
+            .map(|a| (a.allocation_key.as_str(), a))
+            .collect();
+
+        let currency_changed = base_b.doc.budgets.currency != head_b.doc.budgets.currency;
+        let suspend_pct_raised = head_b.doc.budgets.thresholds.suspend_percent
+            > base_b.doc.budgets.thresholds.suspend_percent;
+
+        // Track head epics referenced by a non-detached Stream whose `boardItem` switched from a
+        // lower-cap base epic (`SPEC.md` §9.8).
+        let base_stream_items: BTreeMap<&str, u64> = base
+            .streams
+            .iter()
+            .filter_map(|s| {
+                s.loaded
+                    .doc
+                    .stream
+                    .board_item
+                    .map(|item| (s.loaded.doc.stream.name.as_str(), item))
+            })
+            .collect();
+        let effective_base_cap = |repo: &str, item: u64| -> Option<u64> {
+            let e = base_epics.get(&(repo.to_owned(), item))?;
+            let shared = base_allocs
+                .get(e.allocation_key.as_str())
+                .map(|a| a.monthly_budget_cents);
+            Some(shared.map_or(e.monthly_budget_cents, |s| e.monthly_budget_cents.min(s)))
+        };
+        let effective_head_cap = |e: &crate::budgets::EpicBudgetEntry| -> u64 {
+            let shared = head_allocs
+                .get(e.allocation_key.as_str())
+                .map(|a| a.monthly_budget_cents);
+            shared.map_or(e.monthly_budget_cents, |s| e.monthly_budget_cents.min(s))
+        };
+        let mut repointed_higher_epics: BTreeSet<(String, u64)> = BTreeSet::new();
+        if let (Some(b_def), Some(h_def)) = (base_default_repo.as_deref(), default_repo.as_deref())
+        {
+            for entry in &head.streams {
+                let s = &entry.loaded.doc.stream;
+                if s.lifecycle == Lifecycle::Detached {
+                    continue;
+                }
+                if let (Some(&old_item), Some(new_item)) =
+                    (base_stream_items.get(s.name.as_str()), s.board_item)
+                    && old_item != new_item
+                    && let Some(old_cap) = effective_base_cap(b_def, old_item)
+                    && let Some(&h_idx) = head_epics_by_key.get(&(h_def.to_owned(), new_item))
+                    && let Some(h_epic) = head_b.doc.budgets.epics.get(h_idx)
+                    && effective_head_cap(h_epic) > old_cap
+                {
+                    repointed_higher_epics.insert((h_def.to_owned(), new_item));
+                }
+            }
+        }
+
         for (idx, h_epic) in head_b.doc.budgets.epics.iter().enumerate() {
             let repo = h_epic
                 .board_repo
                 .as_deref()
                 .or(default_repo.as_deref())
                 .unwrap_or("");
-            if let Some(b_epic) = base_epics.get(&(repo.to_owned(), h_epic.board_item))
-                && h_epic.monthly_budget_cents > b_epic.monthly_budget_cents
-            {
+            let key = (repo.to_owned(), h_epic.board_item);
+            let b_epic = base_epics.get(&key).copied();
+            let reason_for_approval: Option<String> = if let Some(b_e) = b_epic {
+                if h_epic.monthly_budget_cents > b_e.monthly_budget_cents {
+                    Some(format!(
+                        "raising epic `{repo}`#{} `monthlyBudgetCents` from {} to {}",
+                        h_epic.board_item, b_e.monthly_budget_cents, h_epic.monthly_budget_cents
+                    ))
+                } else if currency_changed {
+                    Some(format!(
+                        "changing `budgets.currency` from {:?} to {:?} for existing epic `{repo}`#{}",
+                        base_b.doc.budgets.currency, head_b.doc.budgets.currency, h_epic.board_item
+                    ))
+                } else if suspend_pct_raised {
+                    Some(format!(
+                        "raising `budgets.thresholds.suspendPercent` from {} to {} for existing epic `{repo}`#{}",
+                        base_b.doc.budgets.thresholds.suspend_percent,
+                        head_b.doc.budgets.thresholds.suspend_percent,
+                        h_epic.board_item
+                    ))
+                } else if b_e.allocation_key != h_epic.allocation_key
+                    && base_allocs.contains_key(b_e.allocation_key.as_str())
+                {
+                    Some(format!(
+                        "changing epic `{repo}`#{} `allocationKey` from capped `{}` to `{}`",
+                        h_epic.board_item, b_e.allocation_key, h_epic.allocation_key
+                    ))
+                } else if base_allocs.contains_key(h_epic.allocation_key.as_str())
+                    && !head_allocs.contains_key(h_epic.allocation_key.as_str())
+                {
+                    Some(format!(
+                        "removing shared `allocations[]` cap for `{}` used by epic `{repo}`#{}",
+                        h_epic.allocation_key, h_epic.board_item
+                    ))
+                } else if repointed_higher_epics.contains(&key) {
+                    Some(format!(
+                        "re-pointing a Stream to higher-cap epic `{repo}`#{}",
+                        h_epic.board_item
+                    ))
+                } else {
+                    None
+                }
+            } else if repointed_higher_epics.contains(&key) {
+                Some(format!(
+                    "re-pointing a Stream to newly declared higher-cap epic `{repo}`#{}",
+                    h_epic.board_item
+                ))
+            } else {
+                None
+            };
+
+            if let Some(action_desc) = reason_for_approval {
                 let item_ptr = join_index("/budgets/epics", idx);
+                let base_approval = b_epic.and_then(|e| e.raise_approval.as_ref());
                 match &h_epic.raise_approval {
                     None => push_head(
                         findings,
@@ -387,23 +505,17 @@ fn check_budgets(
                         "budget-raise-approval-missing",
                         "W61",
                         format!(
-                            "raising epic `{repo}`#{} `monthlyBudgetCents` from {} to {} requires a four-eyes `raiseApproval` (`SPEC.md` §9.8)",
-                            h_epic.board_item,
-                            b_epic.monthly_budget_cents,
-                            h_epic.monthly_budget_cents
+                            "{action_desc} requires a four-eyes `raiseApproval` (`SPEC.md` §9.8)"
                         ),
                     ),
-                    Some(h_app) if b_epic.raise_approval.as_ref() == Some(h_app) => push_head(
+                    Some(h_app) if base_approval == Some(h_app) => push_head(
                         findings,
                         head_b,
                         &join_pointer(&item_ptr, "raiseApproval"),
                         "budget-raise-approval-reused",
                         "W61",
                         format!(
-                            "raising epic `{repo}`#{} `monthlyBudgetCents` from {} to {} cannot reuse merge-base `raiseApproval`; provide a fresh four-eyes approval (`SPEC.md` §9.8)",
-                            h_epic.board_item,
-                            b_epic.monthly_budget_cents,
-                            h_epic.monthly_budget_cents
+                            "{action_desc} cannot reuse merge-base `raiseApproval`; provide a fresh four-eyes approval (`SPEC.md` §9.8)"
                         ),
                     ),
                     Some(_) => {}
@@ -411,46 +523,39 @@ fn check_budgets(
             }
         }
 
-        let base_allocs: BTreeMap<&str, &crate::budgets::AllocationBudgetEntry> = base_b
-            .doc
-            .budgets
-            .allocations
-            .iter()
-            .map(|a| (a.allocation_key.as_str(), a))
-            .collect();
         for (idx, h_alloc) in head_b.doc.budgets.allocations.iter().enumerate() {
-            if let Some(b_alloc) = base_allocs.get(h_alloc.allocation_key.as_str())
-                && h_alloc.monthly_budget_cents > b_alloc.monthly_budget_cents
-            {
-                let item_ptr = join_index("/budgets/allocations", idx);
-                match &h_alloc.raise_approval {
-                    None => push_head(
-                        findings,
-                        head_b,
-                        &join_pointer(&item_ptr, "monthlyBudgetCents"),
-                        "budget-raise-approval-missing",
-                        "W61",
-                        format!(
-                            "raising allocation `{}` `monthlyBudgetCents` from {} to {} requires a four-eyes `raiseApproval` (`SPEC.md` §9.8)",
-                            h_alloc.allocation_key,
-                            b_alloc.monthly_budget_cents,
-                            h_alloc.monthly_budget_cents
+            if let Some(b_alloc) = base_allocs.get(h_alloc.allocation_key.as_str()) {
+                let needs_approval =
+                    h_alloc.monthly_budget_cents > b_alloc.monthly_budget_cents || currency_changed;
+                if needs_approval {
+                    let item_ptr = join_index("/budgets/allocations", idx);
+                    match &h_alloc.raise_approval {
+                        None => push_head(
+                            findings,
+                            head_b,
+                            &join_pointer(&item_ptr, "monthlyBudgetCents"),
+                            "budget-raise-approval-missing",
+                            "W61",
+                            format!(
+                                "raising or changing currency on allocation `{}` (`{}` -> `{}`) requires a four-eyes `raiseApproval` (`SPEC.md` §9.8)",
+                                h_alloc.allocation_key,
+                                b_alloc.monthly_budget_cents,
+                                h_alloc.monthly_budget_cents
+                            ),
                         ),
-                    ),
-                    Some(h_app) if b_alloc.raise_approval.as_ref() == Some(h_app) => push_head(
-                        findings,
-                        head_b,
-                        &join_pointer(&item_ptr, "raiseApproval"),
-                        "budget-raise-approval-reused",
-                        "W61",
-                        format!(
-                            "raising allocation `{}` `monthlyBudgetCents` from {} to {} cannot reuse merge-base `raiseApproval`; provide a fresh four-eyes approval (`SPEC.md` §9.8)",
-                            h_alloc.allocation_key,
-                            b_alloc.monthly_budget_cents,
-                            h_alloc.monthly_budget_cents
+                        Some(h_app) if b_alloc.raise_approval.as_ref() == Some(h_app) => push_head(
+                            findings,
+                            head_b,
+                            &join_pointer(&item_ptr, "raiseApproval"),
+                            "budget-raise-approval-reused",
+                            "W61",
+                            format!(
+                                "raising or changing currency on allocation `{}` cannot reuse merge-base `raiseApproval`; provide a fresh four-eyes approval (`SPEC.md` §9.8)",
+                                h_alloc.allocation_key
+                            ),
                         ),
-                    ),
-                    Some(_) => {}
+                        Some(_) => {}
+                    }
                 }
             }
         }
@@ -662,6 +767,37 @@ fn check_names_and_tombstones(head: &DeclarationSet, findings: &mut Vec<Validati
                     "Stream name `{name}` collides with the application login client ID `stream-{base_name}-apps` of Stream `{base_name}` (`SPEC.md` §§5.7, 5.9)"
                 ),
             );
+        }
+        if let Some(base_name) = name.strip_suffix("-root")
+            && (seen_names.contains(base_name) || head_tombstones.contains(base_name))
+        {
+            push_head(
+                findings,
+                &entry.loaded,
+                "/stream/name",
+                "stream-object-name-collision",
+                "W6",
+                format!(
+                    "Stream name `{name}` collides with delivery root Application `stream-{base_name}-root` of Stream `{base_name}` (`SPEC.md` §4.4)"
+                ),
+            );
+        }
+        if has_core && let Some(inner) = name.strip_suffix("-hosted-deny") {
+            let colliding_stream = format!("stream-{inner}");
+            if seen_names.contains(colliding_stream.as_str())
+                || head_tombstones.contains(colliding_stream.as_str())
+            {
+                push_head(
+                    findings,
+                    &entry.loaded,
+                    "/stream/name",
+                    "stream-object-name-collision",
+                    "W6",
+                    format!(
+                        "Stream name `{name}` (`workspace-stream-{name}`) collides with `AgentgatewayPolicy/workspace-{colliding_stream}-hosted-deny` (`SPEC.md` §4.4)"
+                    ),
+                );
+            }
         }
         let workload_id = format!("stream-{name}");
         let login_id = format!("stream-{name}-login");

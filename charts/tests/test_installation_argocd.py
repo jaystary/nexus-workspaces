@@ -1951,6 +1951,7 @@ class InstallationArgoCDChartTests(unittest.TestCase):
         ):
             with self.subTest(fixture=label):
                 appproj = extract_manifest_by_kind(manifests, "AppProject", name="workspace-host")
+                self.assertEqual(appproj["metadata"]["annotations"]["argocd.argoproj.io/sync-wave"], "-1")
                 self.assertEqual(list(self.appproject_validator.iter_errors(appproj)), [])
                 self.assertEqual(audit_host_appproject(appproj, inst_doc["installation"]), [])
                 self.assertEqual(
@@ -1961,6 +1962,7 @@ class InstallationArgoCDChartTests(unittest.TestCase):
                     ],
                 )
                 gw_proj = extract_manifest_by_kind(manifests, "AppProject", name="workspace-gateway")
+                self.assertEqual(gw_proj["metadata"]["annotations"]["argocd.argoproj.io/sync-wave"], "-1")
                 self.assertEqual(list(self.appproject_validator.iter_errors(gw_proj)), [])
                 self.assertEqual(audit_gateway_appproject(gw_proj, inst_doc["installation"]), [])
                 self.assertEqual(
@@ -1971,6 +1973,10 @@ class InstallationArgoCDChartTests(unittest.TestCase):
                     manifests, "ApplicationSet", name="workspace-stream-gateway"
                 )
                 self.assertEqual(list(self.appset_validator.iter_errors(gw_appset)), [])
+                self.assertEqual(
+                    gw_appset["spec"]["template"]["metadata"]["name"],
+                    "gateway-stream-{{ .stream.name }}",
+                )
                 self.assertEqual(gw_appset["spec"]["template"]["spec"]["project"], "workspace-gateway")
                 self.assertEqual(
                     gw_appset["spec"]["template"]["spec"]["destination"]["namespace"],

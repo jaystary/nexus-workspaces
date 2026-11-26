@@ -2450,12 +2450,9 @@ class ApplicationsRenderTests(unittest.TestCase):
                 args = pod["containers"][0]["args"]
                 self.assertIn("--client-id=stream-lagerplanung-apps", args)
                 self.assertIn(f"--redirect-url=https://lagerplanung.{APP_DOMAIN}/oauth2/callback", args)
-                self.assertIn(
-                    f"--backend-logout-url={inst['identity']['issuer'].rstrip('/')}/protocol/openid-connect/logout"
-                    f"?client_id=stream-lagerplanung-apps"
-                    f"&post_logout_redirect_uri=https%3A%2F%2Flagerplanung.{APP_DOMAIN}%2F",
-                    args,
-                )
+                expected_issuer_host = inst["identity"]["issuer"].split("://", 1)[1].split("/", 1)[0]
+                self.assertIn(f"--whitelist-domain={expected_issuer_host}", args)
+                self.assertFalse(any(a.startswith("--backend-logout-url=") for a in args))
                 self.assertIn("--allowed-group=/nordwerk/lagerplanung/planung", args)
                 self.assertIn("--pass-access-token=true", args)
                 # The proxy's identity headers overwrite any client copy (SPEC.md section 5.9).
@@ -2514,15 +2511,12 @@ class ApplicationsRenderTests(unittest.TestCase):
 
         port_inst, port_stream = self._docs([APP_UI])
         port_inst["installation"]["connect"] = {"clientId": "workspace-connect", "entryPort": 8443}
+        port_inst["installation"]["identity"]["issuer"] = "https://id.nordwerk.example.org:8443/realms/nordwerk"
         port_docs, _ = self._render(port_inst, port_stream)
         port_args = self._by_key(port_docs)[("Deployment", "apps-login")]["spec"]["template"]["spec"]["containers"][0]["args"]
         self.assertIn(f"--redirect-url=https://lagerplanung.{APP_DOMAIN}:8443/oauth2/callback", port_args)
-        self.assertIn(
-            f"--backend-logout-url={port_inst['installation']['identity']['issuer'].rstrip('/')}/protocol/openid-connect/logout"
-            f"?client_id=stream-lagerplanung-apps"
-            f"&post_logout_redirect_uri=https%3A%2F%2Flagerplanung.{APP_DOMAIN}%3A8443%2F",
-            port_args,
-        )
+        self.assertIn("--whitelist-domain=id.nordwerk.example.org:8443", port_args)
+        self.assertFalse(any(a.startswith("--backend-logout-url=") for a in port_args))
 
     def test_applications_undeclared_port_stays_closed(self) -> None:
         docs, _ = self._render_apps([APP_UI])

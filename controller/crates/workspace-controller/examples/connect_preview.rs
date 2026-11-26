@@ -193,16 +193,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .unwrap_or(8082)
     };
 
-    let werkbank_apps = || {
+    let portal_apps = || {
         vec![ConnectStreamApplication {
-            service: "werkbank".to_owned(),
+            service: "board-ui".to_owned(),
             path: "/".to_owned(),
         }]
     };
     let planung_roles = || vec!["planung".to_owned()];
 
     let mut streams = BTreeMap::new();
-    // 1. Active kernel Stream with Werkbank launch link + healthy epic budget (`ok`).
+    // 1. Active kernel Stream with browser app launch links + healthy epic budget (`ok`).
     add_stream(
         &mut streams,
         "orchard",
@@ -211,11 +211,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         true,
         vec![
             ConnectStreamApplication {
-                service: "werkbank".to_owned(),
+                service: "board-ui".to_owned(),
                 path: "/".to_owned(),
             },
             ConnectStreamApplication {
-                service: "werkbank-api".to_owned(),
+                service: "board-api".to_owned(),
                 path: "/api/".to_owned(),
             },
         ],
@@ -228,7 +228,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Lifecycle::Active,
         AccessMode::Gitops,
         true,
-        werkbank_apps(),
+        portal_apps(),
         planung_roles(),
     )?;
     // 3. Sleeping admin Stream with declared app -> renders non-clickable `paused (sleeping)` badge.
@@ -238,7 +238,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Lifecycle::Sleeping,
         AccessMode::Admin,
         true,
-        werkbank_apps(),
+        portal_apps(),
         planung_roles(),
     )?;
     // 4. App-only Stream (`planung` role without `gitops`/`admin`) at 100% budget (`suspended`):
@@ -249,7 +249,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Lifecycle::Active,
         AccessMode::Gitops,
         true,
-        werkbank_apps(),
+        portal_apps(),
         planung_roles(),
     )?;
     // 5. Unauthorized Stream present in store to verify zero leakage on `/` and `404` on `/kubeconfig/linden`.
@@ -325,7 +325,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None,
         Some(SAMPLE_CERT_PEM),
     )?
-    .with_app_domain(Some("apps.falken.example.org".to_owned()))?;
+    .with_app_domain(Some("apps.falken.example.org".to_owned()))?
+    .with_connect_client_id(Some("workspace-connect".to_owned()))?;
 
     let (stop_tx, stop_rx) = watch::channel(false);
     let backend = ConnectServer::start_with_budget_cache(cfg, store, budget_cache, stop_rx).await?;

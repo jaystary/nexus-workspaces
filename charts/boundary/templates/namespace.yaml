@@ -17,6 +17,20 @@ metadata:
     {{- if and (hasKey .Values.stream "modelTokensPerDay") (not (kindIs "invalid" (index .Values.stream "modelTokensPerDay"))) }}
     {{ $prefix }}/model-tokens-per-day: {{ printf "%d" (int64 (index .Values.stream "modelTokensPerDay")) | quote }}
     {{- end }}
+    {{- if eq (include "boundary.hasCore" .) "true" }}
+    {{- $dataClasses := .Values.installation.dataClasses | default list }}
+    {{- $clearance := index .Values.installation "hostedModelClearance" | default "" }}
+    {{- $streamDataClass := index .Values.stream "dataClass" | default "" }}
+    {{- $sIdx := -1 }}
+    {{- $cIdx := -1 }}
+    {{- range $idx, $cls := $dataClasses }}
+      {{- if eq (toString $cls) (toString $streamDataClass) }}{{- $sIdx = $idx }}{{- end }}
+      {{- if eq (toString $cls) (toString $clearance) }}{{- $cIdx = $idx }}{{- end }}
+    {{- end }}
+    {{- if and (ge $sIdx 0) (ge $cIdx 0) }}
+    {{ $prefix }}/hosted-models-allowed: {{ (le $sIdx $cIdx) | toString | quote }}
+    {{- end }}
+    {{- end }}
     {{- $appsList := index .Values.stream "applications" | default list }}
     {{- if and (gt (len $appsList) 0) (ne .Values.stream.lifecycle "detached") }}
     {{- $portalApps := list }}

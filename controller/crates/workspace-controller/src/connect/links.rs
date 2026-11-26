@@ -106,6 +106,53 @@ pub fn build_account_console_url(identity_issuer: &str) -> Option<String> {
     validate_safe_https_link(&format!("{trimmed}/account"))
 }
 
+/// Builds the browser RP-Initiated Logout link (`/oauth2/sign_out?rd=...`) for the Connect Page
+/// Sign out button (`SPEC.md` §5.8, `WS-UX-3`).
+///
+/// Directs `oauth2-proxy` (with `--whitelist-domain=<issuer-host[:port]>`) to clear
+/// `__Host-ws_connect` and `302`-redirect the browser (carrying its identity-provider SSO cookie)
+/// to `<issuer>/protocol/openid-connect/logout?client_id=<id>&post_logout_redirect_uri=<origin/>`.
+/// Falls back to `/oauth2/sign_out` if `client_id` is omitted or the issuer URL fails validation.
+#[must_use]
+pub fn build_sign_out_url(
+    identity_issuer: &str,
+    client_id: Option<&str>,
+    connect_hostname: &str,
+    entry_port: u16,
+) -> String {
+    let Some(cid) = client_id.map(str::trim).filter(|c| !c.is_empty()) else {
+        return "/oauth2/sign_out".to_owned();
+    };
+    let trimmed_issuer = identity_issuer.trim().trim_end_matches('/');
+    if trimmed_issuer.is_empty()
+        || trimmed_issuer.contains('?')
+        || trimmed_issuer.contains('#')
+        || entry_port == 0
+    {
+        return "/oauth2/sign_out".to_owned();
+    }
+    let post_logout = if entry_port == 443 {
+        format!("https://{connect_hostname}/")
+    } else {
+        format!("https://{connect_hostname}:{entry_port}/")
+    };
+    if validate_safe_https_link(&post_logout).is_none() {
+        return "/oauth2/sign_out".to_owned();
+    }
+    let idp_logout = format!(
+        "{trimmed_issuer}/protocol/openid-connect/logout?client_id={}&post_logout_redirect_uri={}",
+        percent_encode_component(cid),
+        percent_encode_component(&post_logout),
+    );
+    let Some(safe_idp_logout) = validate_safe_https_link(&idp_logout) else {
+        return "/oauth2/sign_out".to_owned();
+    };
+    format!(
+        "/oauth2/sign_out?rd={}",
+        percent_encode_component(&safe_idp_logout)
+    )
+}
+
 /// Derives the identity-service Groups console URL for a Stream (`SPEC.md` §5.8).
 ///
 /// - When `template` (`installation.connect.identityGroupUrlTemplate`) is configured, substitutes
@@ -395,5 +442,24 @@ mod tests {
                 .is_none()
         );
         assert!(build_account_console_url("javascript:alert(1)").is_none());
+
+        let sign_out = build_sign_out_url(
+            "https://id.kestrel.example.org/realms/kestrel/",
+            Some("workspace-connect"),
+            "connect.streams.kestrel.example.org",
+            443,
+        );
+        assert!(sign_out.starts_with("/oauth2/sign_out?rd=https%3A%2F%2Fid.kestrel.example.org"));
+        assert!(sign_out.contains("client_id%3Dworkspace-connect"));
+        assert!(sign_out.contains("post_logout_redirect_uri%3Dhttps%253A%252F%252Fconnect.streams.kestrel.example.org%252F"));
+        assert_eq!(
+            build_sign_out_url(
+                "https://id.kestrel.example.org/realms/kestrel",
+                None,
+                "connect.streams.kestrel.example.org",
+                443,
+            ),
+            "/oauth2/sign_out"
+        );
     }
 }

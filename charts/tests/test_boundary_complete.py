@@ -1038,8 +1038,6 @@ def audit_complete_boundary_objects(
                 "kind": "HTTPRoute",
                 "name": route_name,
             }
-            if not expected_hosted_allowed:
-                base_target_entry["sectionName"] = "self-hosted-models"
             expected_base_target = [base_target_entry]
             if (base_pol.get("spec") or {}).get("targetRefs") != expected_base_target:
                 violations.append(

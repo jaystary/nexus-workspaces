@@ -25,7 +25,11 @@
 {{- $appOrigin = printf "https://%s:%d" $host $appEntryPort -}}
 {{- end -}}
 {{- $appRedirectUrl := printf "%s/oauth2/callback" $appOrigin -}}
-{{- $appLogoutUrl := printf "%s/protocol/openid-connect/logout?client_id=%s&post_logout_redirect_uri=%s" (trimSuffix "/" (required "installation.identity.issuer is required" $inst.identity.issuer)) (urlquery (printf "stream-%s-apps" $stream.name)) (urlquery (printf "%s/" $appOrigin)) -}}
+{{- $parsedIssuer := urlParse (required "installation.identity.issuer is required" $inst.identity.issuer) -}}
+{{- $issuerHostPort := get $parsedIssuer "host" | default "" -}}
+{{- if empty $issuerHostPort -}}
+{{- fail (printf "cannot extract host[:port] from installation.identity.issuer (%q)" $inst.identity.issuer) -}}
+{{- end -}}
 {{- $roles := index $stream "applicationRoles" | default list -}}
 {{- /* `required` lets `[]` through; without a role the proxy would admit every person of the realm. */ -}}
 {{- if empty $roles -}}
@@ -181,7 +185,7 @@ spec:
             - --client-secret=public-client
             - --cookie-secret-file=/var/run/apps-login/cookie-secret
             - {{ printf "--redirect-url=%s" $appRedirectUrl | quote }}
-            - {{ printf "--backend-logout-url=%s" $appLogoutUrl | quote }}
+            - {{ printf "--whitelist-domain=%s" $issuerHostPort | quote }}
             - --oidc-email-claim=sub
             - {{ printf "--oidc-groups-claim=%s" $groupClaim | quote }}
             {{- range $role := $roles }}

@@ -1593,17 +1593,20 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
                 field: "appDomain",
                 reason: "a Stream declares applications but WORKSPACE_CONTROLLER_APP_DOMAIN (installation.entry.appDomain) is not configured",
             })?;
-            let post_logout_root = if self.app_entry_port == 443 {
-                format!("https://{}.{app_domain}/", stream.as_str())
+            let app_origin = if self.app_entry_port == 443 {
+                format!("https://{}.{app_domain}", stream.as_str())
             } else {
                 format!(
-                    "https://{}.{app_domain}:{}/",
+                    "https://{}.{app_domain}:{}",
                     stream.as_str(),
                     self.app_entry_port
                 )
             };
-            let redirect = format!("{post_logout_root}oauth2/callback");
-            Some((vec![redirect], post_logout_root))
+            let redirect = format!("{app_origin}/oauth2/callback");
+            // Target `/oauth2/sign_in` (always routed by HTTPRoute/apps-login even for sub-path
+            // apps without a root `/` route; SPEC.md §5.9).
+            let post_logout_uri = format!("{app_origin}/oauth2/sign_in");
+            Some((vec![redirect], post_logout_uri))
         } else {
             None
         };

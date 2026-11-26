@@ -48,6 +48,8 @@ kind: AppProject
 metadata:
   name: {{ include "installation.hostProjectName" . | quote }}
   namespace: {{ $deliveryNs | quote }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
   labels:
     {{- include "installation.labels" . | nindent 4 }}
 spec:
@@ -133,6 +135,8 @@ kind: AppProject
 metadata:
   name: {{ include "installation.gatewayProjectName" . | quote }}
   namespace: {{ $deliveryNs | quote }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
   labels:
     {{- include "installation.labels" . | nindent 4 }}
 spec:

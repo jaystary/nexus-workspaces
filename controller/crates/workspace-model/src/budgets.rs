@@ -41,6 +41,13 @@ pub const DEFAULT_SPEND_CONFIGMAP_NAME: &str = "workspace-epic-spend";
 /// Data key inside the MTD spend ConfigMap (`SPEC.md` §9.5 B10).
 pub const SPEND_CONFIGMAP_KEY: &str = "mtd.json";
 
+/// Default maximum age in seconds for `mtd.json` (`checkedAt`/`asOf`) before the budget reconciler
+/// treats spend data as stale and refuses to lift existing suspensions (48 h *(Vorschlag)*).
+pub const DEFAULT_SPEND_MAX_AGE_SECS: u64 = 48 * 3600;
+
+/// Small forward clock-skew tolerance in seconds when checking `mtd.json` freshness (5 min *(Vorschlag)*).
+pub const SPEND_FUTURE_SKEW_SECS: i64 = 300;
+
 /// Schema identifier required inside `mtd.json` (`SPEC.md` §9.5 B10).
 pub const EPIC_SPEND_SCHEMA_VERSION: &str = "workspace-epic-spend/v1";
 
@@ -225,6 +232,140 @@ pub fn is_valid_utc_month(raw: &str) -> bool {
     raw[5..7]
         .parse::<u32>()
         .is_ok_and(|m| (1..=12).contains(&m))
+}
+
+/// Returns the immediately preceding UTC calendar month (`YYYY-MM`) for a valid `YYYY-MM` string
+/// (e.g. `"2026-01"` -> `Some("2025-12")`).
+#[must_use]
+pub fn previous_utc_month(month: &str) -> Option<String> {
+    if !is_valid_utc_month(month) {
+        return None;
+    }
+    let year: i32 = month[0..4].parse().ok()?;
+    let m: u32 = month[5..7].parse().ok()?;
+    if m == 1 {
+        if year <= 0 {
+            return None;
+        }
+        Some(format!("{:04}-12", year - 1))
+    } else {
+        Some(format!("{year:04}-{:02}", m - 1))
+    }
+}
+
+/// Formats a Unix UTC epoch timestamp (seconds) as `YYYY-MM` using exact civil calendar arithmetic.
+#[must_use]
+pub fn utc_month_from_epoch_secs(epoch_secs: i64) -> String {
+    let days = epoch_secs.div_euclid(86_400);
+    let (year, month, _) = civil_from_days(days);
+    format!("{year:04}-{month:02}")
+}
+
+/// Parses an RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SS[.frac](Z|+HH:MM|-HH:MM)`) into Unix
+/// epoch seconds without external date-crate dependencies.
+#[must_use]
+pub fn parse_rfc3339_utc_epoch_secs(raw: &str) -> Option<i64> {
+    let b = raw.as_bytes();
+    if b.len() < 20 {
+        return None;
+    }
+    if b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    if !is_valid_calendar_date(&raw[0..10]) {
+        return None;
+    }
+    let year: i64 = raw[0..4].parse().ok()?;
+    let month: u32 = raw[5..7].parse().ok()?;
+    let day: u32 = raw[8..10].parse().ok()?;
+    let hour: u32 = raw[11..13].parse().ok()?;
+    let minute: u32 = raw[14..16].parse().ok()?;
+    let second: u32 = raw[17..19].parse().ok()?;
+    if hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let mut rest = &raw[19..];
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let frac_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        if frac_len == 0 || frac_len > 9 {
+            return None;
+        }
+        rest = &after_dot[frac_len..];
+    }
+    let offset_secs: i64 = if rest == "Z" || rest == "z" {
+        0
+    } else if rest.len() == 6
+        && matches!(rest.as_bytes()[0], b'+' | b'-')
+        && rest.as_bytes()[3] == b':'
+    {
+        let oh: i64 = rest[1..3].parse().ok()?;
+        let om: i64 = rest[4..6].parse().ok()?;
+        if !(0..=23).contains(&oh) || !(0..=59).contains(&om) {
+            return None;
+        }
+        let mag = oh * 3600 + om * 60;
+        if rest.as_bytes()[0] == b'-' {
+            -mag
+        } else {
+            mag
+        }
+    } else {
+        return None;
+    };
+    let days = days_from_civil(year, month, day);
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second))?
+        .checked_sub(offset_secs)?;
+    Some(secs)
+}
+
+const fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+const fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    (year, m as u32, d as u32)
+}
+
+/// Returns `true` when `snapshot`'s freshness timestamp (`checkedAt` falling back to `asOf`)
+/// parses as a valid RFC 3339 UTC timestamp within `[now_utc_secs - max_age_secs, now_utc_secs + SPEND_FUTURE_SKEW_SECS]`.
+#[must_use]
+pub fn is_spend_snapshot_fresh(
+    snapshot: &EpicSpendSnapshot,
+    now_utc_secs: i64,
+    max_age_secs: u64,
+) -> bool {
+    let ts_raw = snapshot.checked_at.as_deref().unwrap_or(&snapshot.as_of);
+    let Some(ts_secs) = parse_rfc3339_utc_epoch_secs(ts_raw) else {
+        return false;
+    };
+    if ts_secs > now_utc_secs.saturating_add(SPEND_FUTURE_SKEW_SECS) {
+        return false;
+    }
+    let max_age = i64::try_from(max_age_secs).unwrap_or(i64::MAX);
+    now_utc_secs.saturating_sub(ts_secs) <= max_age
 }
 
 struct BudgetValidatorCtx<'a> {
@@ -1003,6 +1144,41 @@ pub struct EpicSpendEntry {
     pub refused_calls: u64,
 }
 
+fn deserialize_rate_as_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    match val {
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            let parsed = trimmed.parse::<f64>().map_err(|_| {
+                serde::de::Error::custom("exchangeRate.rate must be a decimal number")
+            })?;
+            if !parsed.is_finite() || parsed <= 0.0 {
+                return Err(serde::de::Error::custom(
+                    "exchangeRate.rate must be finite and > 0",
+                ));
+            }
+            Ok(trimmed.to_owned())
+        }
+        serde_json::Value::Number(n) => {
+            let parsed = n
+                .as_f64()
+                .ok_or_else(|| serde::de::Error::custom("exchangeRate.rate must be finite"))?;
+            if !parsed.is_finite() || parsed <= 0.0 {
+                return Err(serde::de::Error::custom(
+                    "exchangeRate.rate must be finite and > 0",
+                ));
+            }
+            Ok(n.to_string())
+        }
+        _ => Err(serde::de::Error::custom(
+            "exchangeRate.rate must be a positive JSON number or decimal string",
+        )),
+    }
+}
+
 /// Optional FX rate metadata carried in `mtd.json` when provider/price currencies are converted
 /// into the installation's target currency (`nexus_iac#108`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1010,6 +1186,7 @@ pub struct EpicSpendEntry {
 pub struct SpendExchangeRate {
     pub from: BudgetCurrency,
     pub to: BudgetCurrency,
+    #[serde(deserialize_with = "deserialize_rate_as_string")]
     pub rate: String,
     pub source: String,
     pub date: String,
@@ -1034,6 +1211,13 @@ pub struct EpicSpendSnapshot {
     pub provisional: bool,
     #[serde(default)]
     pub snapshot_id: Option<String>,
+    /// `false` when any model call (including `unreferenced` calls) was refused in this snapshot
+    /// (`nexus_iac#114` `ledger/publish.py`).
+    #[serde(default = "default_true")]
+    pub complete: bool,
+    /// Total refused model calls across all epics plus unreferenced calls (`nexus_iac#114`).
+    #[serde(default)]
+    pub refused_calls: u64,
     pub currency: BudgetCurrency,
     #[serde(default)]
     pub compute_cents: Option<i64>,
@@ -1087,13 +1271,18 @@ pub fn parse_and_validate_epic_spend_json(
             snapshot.month
         ));
     }
-    if snapshot.as_of.trim().is_empty() {
-        return Err("mtd.json asOf timestamp must be non-empty".to_owned());
+    if parse_rfc3339_utc_epoch_secs(&snapshot.as_of).is_none() {
+        return Err(format!(
+            "mtd.json asOf `{}` is not a valid RFC 3339 UTC timestamp",
+            snapshot.as_of
+        ));
     }
     if let Some(ref ca) = snapshot.checked_at
-        && ca.trim().is_empty()
+        && parse_rfc3339_utc_epoch_secs(ca).is_none()
     {
-        return Err("mtd.json checkedAt timestamp must be non-empty when present".to_owned());
+        return Err(format!(
+            "mtd.json checkedAt `{ca}` is not a valid RFC 3339 UTC timestamp"
+        ));
     }
     if let Some(ref td) = snapshot.through_date
         && !is_valid_calendar_date(td)
@@ -1132,6 +1321,8 @@ pub fn parse_and_validate_epic_spend_json(
     }
     let mut seen_epics = BTreeSet::new();
     let mut sum_total: i128 = 0;
+    let mut sum_epic_refused: u128 = 0;
+    let mut any_epic_incomplete = false;
     for entry in &snapshot.epics {
         if !is_board_repo(&entry.board_repo) || entry.board_item == 0 {
             return Err(format!(
@@ -1161,7 +1352,28 @@ pub fn parse_and_validate_epic_spend_json(
                 entry.board_repo, entry.board_item, entry.refused_calls
             ));
         }
+        if !entry.complete {
+            any_epic_incomplete = true;
+        }
+        sum_epic_refused = sum_epic_refused.saturating_add(u128::from(entry.refused_calls));
         sum_total += i128::from(entry.total_cents);
+    }
+    if snapshot.refused_calls > 0 && snapshot.complete {
+        return Err(format!(
+            "mtd.json top-level refusedCalls ({}) > 0 but complete is true",
+            snapshot.refused_calls
+        ));
+    }
+    if any_epic_incomplete && snapshot.complete {
+        return Err(
+            "mtd.json contains an incomplete epic entry but top-level complete is true".to_owned(),
+        );
+    }
+    if u128::from(snapshot.refused_calls) < sum_epic_refused {
+        return Err(format!(
+            "mtd.json top-level refusedCalls ({}) < sum of epic refusedCalls ({sum_epic_refused})",
+            snapshot.refused_calls
+        ));
     }
     if let Some(top_total) = snapshot.total_cents
         && i128::from(top_total) != sum_total
@@ -1175,10 +1387,12 @@ pub fn parse_and_validate_epic_spend_json(
 
 /// Operational budget state for a Stream's epic (`SPEC.md` §§4.6, 5.8, 9.8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum BudgetState {
     Ok,
+    Stale,
     Warning,
+    ModelBlocked,
     Suspended,
 }
 
@@ -1187,7 +1401,9 @@ impl BudgetState {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Ok => "ok",
+            Self::Stale => "stale",
             Self::Warning => "warning",
+            Self::ModelBlocked => "model-blocked",
             Self::Suspended => "suspended",
         }
     }
@@ -1202,6 +1418,9 @@ pub struct EpicBudgetEvaluation {
     pub currency: BudgetCurrency,
     pub month: String,
     pub monthly_budget_cents: u64,
+    /// Tightest effective monthly money cap (`min(epic, shared allocation)`), recorded on
+    /// `ResourceQuota/workspace-budget-suspend` for the clean lift invariant (`SPEC.md` §9.8).
+    pub effective_cap_cents: u64,
     pub spent_cents: u64,
     pub effective_remaining_cents: u64,
     pub provisional: bool,
@@ -1273,6 +1492,7 @@ pub fn evaluate_epic_budget(
     let epic_state =
         evaluate_threshold_state(spent_cents, entry.monthly_budget_cents, budgets.thresholds);
 
+    let mut effective_cap_cents = entry.monthly_budget_cents;
     let mut effective_remaining_cents = epic_remaining;
     let mut state = epic_state;
     let mut shared_cap_triggered = false;
@@ -1283,6 +1503,7 @@ pub fn evaluate_epic_budget(
         .iter()
         .find(|a| a.allocation_key == entry.allocation_key)
     {
+        effective_cap_cents = effective_cap_cents.min(shared.monthly_budget_cents);
         let mut shared_spent: u64 = 0;
         for other in &budgets.epics {
             if other.allocation_key == entry.allocation_key {
@@ -1306,11 +1527,14 @@ pub fn evaluate_epic_budget(
         }
     }
 
-    // Fail closed for this epic (or shared allocation group) only when the ledger reported
-    // unpriced/refused model calls (`complete: false` / `refusedCalls > 0`, `nexus_iac#114` M5).
+    // Fail closed on model calls only (`ModelBlocked` -> `429`) when the ledger reported
+    // unpriced/refused model calls (`complete: false` / `refusedCalls > 0`), while
+    // keeping full `Suspended` when priced spend itself has already reached 100%.
     if incomplete_spend {
-        state = BudgetState::Suspended;
         effective_remaining_cents = 0;
+        if state < BudgetState::Suspended {
+            state = BudgetState::ModelBlocked;
+        }
     }
 
     Some(EpicBudgetEvaluation {
@@ -1320,6 +1544,7 @@ pub fn evaluate_epic_budget(
         currency: budgets.currency,
         month: now_utc_month.to_owned(),
         monthly_budget_cents: entry.monthly_budget_cents,
+        effective_cap_cents,
         spent_cents,
         effective_remaining_cents,
         provisional,
@@ -1481,6 +1706,8 @@ budgets:
             bill_through: None,
             provisional: true,
             snapshot_id: Some("snap-1".to_owned()),
+            complete: true,
+            refused_calls: 0,
             currency: BudgetCurrency::Usd,
             compute_cents: Some(7_000),
             volumes_cents: Some(500),
@@ -1588,6 +1815,8 @@ budgets:
             bill_through: Some("2026-11-24".to_owned()),
             provisional: true,
             snapshot_id: Some("sha256:abc".to_owned()),
+            complete: true,
+            refused_calls: 0,
             currency: BudgetCurrency::Usd,
             compute_cents: Some(300),
             volumes_cents: Some(100),
@@ -1659,21 +1888,46 @@ budgets:
             "exchangeRate": {
                 "from": "USD",
                 "to": "EUR",
-                "rate": "0.92",
+                "rate": 0.92,
                 "source": "ecb",
                 "date": "2026-12-01"
             }
         }"#;
         let parsed_day1 =
             parse_and_validate_epic_spend_json(day1_json, "kestrel-eu", BudgetCurrency::Eur)
-                .expect("day-1 payload must validate");
+                .expect("day-1 payload with numeric exchangeRate.rate must validate");
         assert!(parsed_day1.epics.is_empty());
         assert!(parsed_day1.through_date.is_none());
         assert!(parsed_day1.price_table.is_none());
+        assert_eq!(
+            parsed_day1.exchange_rate.as_ref().map(|r| r.rate.as_str()),
+            Some("0.92")
+        );
+        // String decimal `exchangeRate.rate` is also accepted; zero/boolean rates fail closed.
+        let string_rate_json = day1_json.replace("\"rate\": 0.92", "\"rate\": \"0.95\"");
+        let parsed_str_rate = parse_and_validate_epic_spend_json(
+            &string_rate_json,
+            "kestrel-eu",
+            BudgetCurrency::Eur,
+        )
+        .expect("string exchangeRate.rate must validate");
+        assert_eq!(
+            parsed_str_rate
+                .exchange_rate
+                .as_ref()
+                .map(|r| r.rate.as_str()),
+            Some("0.95")
+        );
+        let zero_rate_json = day1_json.replace("\"rate\": 0.92", "\"rate\": 0");
+        assert!(
+            parse_and_validate_epic_spend_json(&zero_rate_json, "kestrel-eu", BudgetCurrency::Eur)
+                .is_err()
+        );
 
-        // M5 (`nexus_iac#114`): `complete: false` + `refusedCalls > 0` fails closed for that epic
-        // ONLY while leaving sibling complete epics unaffected; `refusedCalls > 0` with `complete: true`
-        // fails closed at parse time; `checkedAt` / `billThrough` validate cleanly.
+        // M1 + M5 (`nexus_iac#114`): full golden `publish.py` wire payload with top-level
+        // `complete`/`refusedCalls`/`snapshotId`/cost totals and per-epic `complete: false` +
+        // `refusedCalls > 0` fails closed for that epic ONLY while leaving sibling complete epics
+        // unaffected; inconsistent top-level/per-epic flags and bad timestamps fail closed.
         let m5_json = r#"{
             "schema": "workspace-epic-spend/v1",
             "installation": "kestrel-eu",
@@ -1685,7 +1939,17 @@ budgets:
             "throughDate": "2026-11-25",
             "billThrough": "2026-11-24",
             "provisional": true,
+            "snapshotId": "snap-2026-11-26T000500Z",
+            "complete": false,
+            "refusedCalls": 3,
+            "computeCents": 1000,
+            "volumesCents": 0,
+            "snapshotsCents": 0,
+            "modelCents": 0,
             "totalCents": 1000,
+            "inputTokens": 0,
+            "cachedInputTokens": 0,
+            "outputTokens": 0,
             "epics": [
                 {
                     "boardRepo": "org/board",
@@ -1721,12 +1985,49 @@ budgets:
         }"#;
         let parsed_m5 =
             parse_and_validate_epic_spend_json(m5_json, "kestrel-eu", BudgetCurrency::Usd)
-                .expect("M5 partial-refusal payload must parse");
+                .expect("M1/M5 golden publish.py payload must parse");
+        assert!(!parsed_m5.complete);
+        assert_eq!(parsed_m5.refused_calls, 3);
         assert_eq!(
             parsed_m5.checked_at.as_deref(),
             Some("2026-11-26T00:05:00Z")
         );
         assert_eq!(parsed_m5.bill_through.as_deref(), Some("2026-11-24"));
+
+        // M4 freshness and UTC calendar helpers (including Python `isoformat()` `+00:00` + microseconds).
+        assert_eq!(
+            parse_rfc3339_utc_epoch_secs("2026-11-26T00:05:00.123456+00:00"),
+            parse_rfc3339_utc_epoch_secs("2026-11-26T00:05:00Z")
+        );
+        let iso_plus_zero = m5_json.replace(
+            "\"checkedAt\": \"2026-11-26T00:05:00Z\"",
+            "\"checkedAt\": \"2026-11-26T00:05:00.123456+00:00\"",
+        );
+        assert!(
+            parse_and_validate_epic_spend_json(&iso_plus_zero, "kestrel-eu", BudgetCurrency::Usd)
+                .is_ok()
+        );
+        let now_fresh = parse_rfc3339_utc_epoch_secs("2026-11-26T12:00:00Z").expect("fresh ts");
+        let now_stale = parse_rfc3339_utc_epoch_secs("2026-11-29T00:00:00Z").expect("stale ts");
+        let now_past = parse_rfc3339_utc_epoch_secs("2026-11-25T23:50:00Z").expect("past ts");
+        assert!(is_spend_snapshot_fresh(
+            &parsed_m5,
+            now_fresh,
+            DEFAULT_SPEND_MAX_AGE_SECS
+        ));
+        assert!(!is_spend_snapshot_fresh(
+            &parsed_m5,
+            now_stale,
+            DEFAULT_SPEND_MAX_AGE_SECS
+        ));
+        assert!(!is_spend_snapshot_fresh(
+            &parsed_m5,
+            now_past,
+            DEFAULT_SPEND_MAX_AGE_SECS
+        ));
+        assert_eq!(utc_month_from_epoch_secs(now_fresh), "2026-11");
+        assert_eq!(previous_utc_month("2026-01").as_deref(), Some("2025-12"));
+        assert_eq!(previous_utc_month("2026-12").as_deref(), Some("2026-11"));
 
         let budgets = BudgetsSpec {
             single_writer: BudgetSingleWriter::Declarations,
@@ -1764,7 +2065,7 @@ budgets:
             17,
         )
         .expect("epic 17 eval");
-        assert_eq!(eval_refused.state, BudgetState::Suspended);
+        assert_eq!(eval_refused.state, BudgetState::ModelBlocked);
         assert!(eval_refused.incomplete_spend);
         assert_eq!(eval_refused.effective_remaining_cents, 0);
 
@@ -1781,9 +2082,39 @@ budgets:
         assert!(!eval_healthy.incomplete_spend);
         assert_eq!(eval_healthy.effective_remaining_cents, 9_500);
 
-        let inconsistent_m5 = m5_json.replace("\"complete\": false", "\"complete\": true");
+        // Inconsistent per-epic and top-level `complete` / `refusedCalls` must fail closed.
+        let inconsistent_epic = m5_json.replace("\"complete\": false", "\"complete\": true");
         assert!(
-            parse_and_validate_epic_spend_json(&inconsistent_m5, "kestrel-eu", BudgetCurrency::Usd)
+            parse_and_validate_epic_spend_json(
+                &inconsistent_epic,
+                "kestrel-eu",
+                BudgetCurrency::Usd
+            )
+            .is_err()
+        );
+        let inconsistent_top_complete =
+            m5_json.replacen("\"complete\": false", "\"complete\": true", 1);
+        assert!(
+            parse_and_validate_epic_spend_json(
+                &inconsistent_top_complete,
+                "kestrel-eu",
+                BudgetCurrency::Usd
+            )
+            .is_err()
+        );
+        let inconsistent_top_refused =
+            m5_json.replacen("\"refusedCalls\": 3", "\"refusedCalls\": 1", 1);
+        assert!(
+            parse_and_validate_epic_spend_json(
+                &inconsistent_top_refused,
+                "kestrel-eu",
+                BudgetCurrency::Usd
+            )
+            .is_err()
+        );
+        let bad_checked_at = m5_json.replace("2026-11-26T00:05:00Z", "not-a-timestamp");
+        assert!(
+            parse_and_validate_epic_spend_json(&bad_checked_at, "kestrel-eu", BudgetCurrency::Usd)
                 .is_err()
         );
     }

@@ -249,9 +249,6 @@ spec:
     - group: gateway.networking.k8s.io
       kind: HTTPRoute
       name: {{ $routeName | quote }}
-      {{- if not $hostedModelsAllowed }}
-      sectionName: self-hosted-models
-      {{- end }}
   traffic:
     authorization:
       action: Require
