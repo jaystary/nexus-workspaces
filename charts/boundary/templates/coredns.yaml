@@ -1,6 +1,7 @@
 {{- /* Feature: WS1c */ -}}
 {{- /* SPEC.md sections 4.4 (item 3), 4.6, 5.2, 5.3, and U9/U10/U19: host-side CoreDNS without forwarder. */ -}}
 {{- include "boundary.requireInputs" . -}}
+{{- if eq (include "boundary.includeStream" .) "true" }}
 {{- $ns := include "boundary.namespace" . -}}
 {{- $release := include "boundary.releaseName" . -}}
 {{- $prefix := include "boundary.labelPrefix" . -}}
@@ -199,3 +200,4 @@ spec:
       port: 53
       targetPort: 1053
       protocol: TCP
+{{- end }}

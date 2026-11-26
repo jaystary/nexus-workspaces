@@ -1,6 +1,6 @@
 //! Offline `check` subcommand (`SPEC.md` §§4.1–4.3, 4.6, 5.7, 8.4, 8.5, 10.3, 12, 14 part 4; `WS4a`, `WS4b`, `WS-ENT-2`, `WS-ENT-1`).
 //!
-//! Feature: WS4a, WS4b, WS-ENT-2, WS-ENT-1
+//! Feature: WS4a, WS4b, WS-ENT-2, WS-ENT-1, WS-COST-6
 //!
 //! Runs completely offline with zero Kubernetes client, async runtime, or network I/O. Validates
 //! strict-YAML syntax (`D20`), Draft 2020-12 schema invariants (`WS1b`), W2 enterprise/kernel
@@ -23,6 +23,7 @@ use workspace_model::adapter::{
     MAX_ADAPTER_KEYS_FILE_BYTES, validate_adapter_binding_json, validate_adapter_keys_json,
     validate_adapter_yaml_value,
 };
+use workspace_model::budgets::{BUDGETS_REPO_PATH, validate_budgets_value};
 use workspace_model::declarations::{
     validate_installation_value, validate_stream_value, validate_tombstones_value,
 };
@@ -257,6 +258,7 @@ fn load_tree(
             match name.as_ref() {
                 "installation.yaml" => set.has_installation_file = true,
                 "tombstones.yaml" => set.has_tombstones_file = true,
+                BUDGETS_REPO_PATH => set.has_budgets_file = true,
                 "enterprise" => set.has_enterprise_entries = true,
                 "kernel" => set.has_kernel_entries = true,
                 "adapters" => set.has_adapters_entries = true,
@@ -333,7 +335,36 @@ fn load_tree(
                     }
                 }
             }
-            "installation.yml" | "tombstones.yml" => {
+            BUDGETS_REPO_PATH => {
+                set.has_budgets_file = true;
+                if !file_type.is_file() {
+                    findings.push(CheckFinding::new(
+                        "unexpected-declaration-file",
+                        side,
+                        BUDGETS_REPO_PATH,
+                        1,
+                        1,
+                        "W59",
+                        "`budgets.yaml` must be a regular file",
+                    ));
+                    continue;
+                }
+                if let Some((value, spans)) =
+                    read_and_parse_strict(&path, BUDGETS_REPO_PATH, side, &mut checked, findings)
+                {
+                    let (doc, schema_findings) =
+                        validate_budgets_value(&value, &spans, BUDGETS_REPO_PATH, side);
+                    findings.extend(schema_findings);
+                    if let Some(doc) = doc {
+                        set.budgets = Some(LoadedDoc {
+                            path: BUDGETS_REPO_PATH.to_owned(),
+                            doc,
+                            spans,
+                        });
+                    }
+                }
+            }
+            "installation.yml" | "tombstones.yml" | "budgets.yml" => {
                 set.has_unknown_root_entries = true;
                 findings.push(CheckFinding::new(
                     "unexpected-declaration-file",
@@ -421,7 +452,7 @@ fn load_tree(
                     1,
                     "W6",
                     format!(
-                        "unexpected root entry `{name}`; declaration repository admits only `installation.yaml`, `tombstones.yaml`, `streams/`, and (when `installation.core` is present) `enterprise/`, `kernel/`, and (when `installation.core.adapters` is present) `adapters/` (`SPEC.md` §§4.1, 8.4, 8.5)"
+                        "unexpected root entry `{name}`; declaration repository admits only `installation.yaml`, `tombstones.yaml`, optional `budgets.yaml`, `streams/`, and (when `installation.core` is present) `enterprise/`, `kernel/`, and (when `installation.core.adapters` is present) `adapters/` (`SPEC.md` §§4.1, 8.4, 8.5, 9.8)"
                     ),
                 ));
             }

@@ -1,6 +1,6 @@
 //! Pure declaration and runtime configuration model for the workspace controller.
 //!
-//! Feature: WS4a, WS4b, WS-ENT-2, WS-ENT-1
+//! Feature: WS4a, WS4b, WS-ENT-2, WS-ENT-1, WS-COST-6
 //!
 //! This crate is intentionally free of Kubernetes client, async runtime, and network I/O
 //! dependencies so declaration parsing and validation remain deterministic and offline-testable.
@@ -15,6 +15,7 @@
 )]
 
 pub mod adapter;
+pub mod budgets;
 pub mod canonical;
 pub mod config;
 pub mod declarations;

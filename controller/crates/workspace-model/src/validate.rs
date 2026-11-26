@@ -1,6 +1,6 @@
 //! Deterministic cross-file and PR-diff declaration validator (`SPEC.md` §§4.1–4.3, 4.6, 5.7, 8.4, 8.5, 10.3, 12).
 //!
-//! Feature: WS4b, WS-ENT-2, WS-ENT-1
+//! Feature: WS4b, WS-ENT-2, WS-ENT-1, WS-COST-6
 //!
 //! Pure offline validation over `base` and `head` declaration snapshots with zero Kubernetes,
 //! filesystem, or network dependencies. Enforces `W2`, `W6`, `W10`, `W15`, `W31`, `W34`, `W35`,
@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::adapter::{
     AdapterBindingFile, AdapterFile, AdapterKeysFile, AdapterKind, AdapterLifecycle,
 };
+use crate::budgets::{BUDGETS_REPO_PATH, BudgetSingleWriter, BudgetsFile};
 use crate::declarations::{
     CANONICAL_CPU_USAGE_UNIT, CANONICAL_MEMORY_USAGE_UNIT, CANONICAL_OWN_NODE_USAGE_UNIT,
     CANONICAL_STORAGE_USAGE_UNIT, IdentityTarget, InstallationFile, StreamFile, TombstonesFile,
@@ -65,6 +66,9 @@ pub struct DeclarationSet {
     pub installation: Option<LoadedDoc<InstallationFile>>,
     pub has_tombstones_file: bool,
     pub tombstones: Option<LoadedDoc<TombstonesFile>>,
+    /// True whenever root `budgets.yaml` (regular file or symlink) exists on this side (`SPEC.md` §9.8).
+    pub has_budgets_file: bool,
+    pub budgets: Option<LoadedDoc<BudgetsFile>>,
     /// Every `streams/<stem>.yaml` stem physically present on disk (even if YAML/schema failed),
     /// preventing broken files from triggering false-positive Stream deletion findings.
     pub present_stream_stems: BTreeSet<String>,
@@ -92,6 +96,8 @@ impl DeclarationSet {
     pub fn is_empty_bootstrap(&self) -> bool {
         !self.has_installation_file
             && !self.has_tombstones_file
+            && !self.has_budgets_file
+            && self.budgets.is_none()
             && self.present_stream_stems.is_empty()
             && self.streams.is_empty()
             && !self.has_enterprise_entries
@@ -132,6 +138,7 @@ pub fn validate_declaration_pr(
     check_installation_consistency_and_w31(head, &mut findings);
     check_enterprise_and_kernel_slots(base, head, &mut findings);
     check_binding_adapters_slots(base, head, &mut findings);
+    check_budgets(base, head, &mut findings);
     check_board_items(head, &mut findings);
     check_applications(head, &mut findings);
     sort_findings(&mut findings);
@@ -216,6 +223,236 @@ fn check_board_items(head: &DeclarationSet, findings: &mut Vec<ValidationFinding
                 "W43",
                 "`stream.boardItem` is required: the number of the one epic or task the Stream's cost is referred to",
             );
+        }
+    }
+}
+
+fn default_board_repo_for_installation(
+    inst: &crate::declarations::InstallationSpec,
+) -> Option<String> {
+    if let Some(repo) = inst.board.as_ref().and_then(|b| b.repo.as_deref()) {
+        return Some(repo.to_owned());
+    }
+    let trimmed = inst.git.declaration_repo.trim().trim_end_matches('/');
+    let after_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))?;
+    let (_, raw_path) = after_scheme.split_once('/')?;
+    let clean = raw_path
+        .trim_matches('/')
+        .strip_suffix(".git")
+        .unwrap_or(raw_path.trim_matches('/'));
+    let mut parts = clean.split('/');
+    let owner = parts.next()?;
+    let name = parts.next()?;
+    if parts.next().is_some() || owner.is_empty() || name.is_empty() {
+        return None;
+    }
+    Some(format!("{owner}/{name}"))
+}
+
+/// Validates root `budgets.yaml`, `installation.budgets.required`, and four-eyes raise approvals
+/// (`SPEC.md` §§4.2, 9.8; `W59`, `W60`, `W61`).
+fn check_budgets(
+    base: &DeclarationSet,
+    head: &DeclarationSet,
+    findings: &mut Vec<ValidationFinding>,
+) {
+    for (side, set) in [(TreeSide::Base, base), (TreeSide::Head, head)] {
+        if side == TreeSide::Base && set.is_empty_bootstrap() {
+            continue;
+        }
+        let has_core = set
+            .installation
+            .as_ref()
+            .is_some_and(|i| i.doc.installation.core.is_some());
+        if let Some(ref b_doc) = set.budgets
+            && b_doc.doc.budgets.single_writer == BudgetSingleWriter::Enterprise
+            && !has_core
+        {
+            push_side(
+                findings,
+                side,
+                b_doc,
+                "/budgets/singleWriter",
+                "budgets-enterprise-requires-core",
+                "W59",
+                "`budgets.singleWriter: enterprise` requires `installation.core` (`SPEC.md` §9.8)",
+            );
+        }
+    }
+
+    let Some(head_inst) = head.installation.as_ref() else {
+        return;
+    };
+    let inst = &head_inst.doc.installation;
+    let default_repo = default_board_repo_for_installation(inst);
+
+    let mut head_epics_by_key: BTreeMap<(String, u64), usize> = BTreeMap::new();
+    if let Some(ref b_doc) = head.budgets {
+        for (idx, epic) in b_doc.doc.budgets.epics.iter().enumerate() {
+            let eff_repo = epic
+                .board_repo
+                .as_deref()
+                .or(default_repo.as_deref())
+                .unwrap_or("");
+            let key = (eff_repo.to_owned(), epic.board_item);
+            if head_epics_by_key.insert(key, idx).is_some() {
+                push_head(
+                    findings,
+                    b_doc,
+                    &join_index("/budgets/epics", idx),
+                    "budget-duplicate-epic",
+                    "W59",
+                    format!(
+                        "duplicate epic budget entry for `{eff_repo}`#{} in `budgets.epics[]` (`SPEC.md` §9.8)",
+                        epic.board_item
+                    ),
+                );
+            }
+        }
+    }
+
+    if inst.budgets.as_ref().is_some_and(|b| b.required) {
+        if !head.has_budgets_file {
+            findings.push(ValidationFinding::new(
+                "budgets-file-missing",
+                TreeSide::Head,
+                BUDGETS_REPO_PATH,
+                1,
+                1,
+                "W60",
+                "`installation.budgets.required` is `true` but root `budgets.yaml` is missing (`SPEC.md` §9.8)",
+            ));
+        } else if head.budgets.is_some()
+            && let Some(ref def_repo) = default_repo
+        {
+            for entry in &head.streams {
+                let s = &entry.loaded.doc.stream;
+                if s.lifecycle == Lifecycle::Detached {
+                    continue;
+                }
+                if let Some(board_item) = s.board_item
+                    && !head_epics_by_key.contains_key(&(def_repo.clone(), board_item))
+                {
+                    push_head(
+                        findings,
+                        &entry.loaded,
+                        "/stream/boardItem",
+                        "epic-budget-missing",
+                        "W60",
+                        format!(
+                            "Stream `{}` references epic `{def_repo}`#{board_item} which has no monthly budget entry in `budgets.yaml` (`SPEC.md` §9.8)",
+                            s.name
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    // Four-eyes raise approval (`W61`): any increase in `monthlyBudgetCents` relative to merge
+    // `base` requires a fresh `raiseApproval` (with `requestedBy != approvedBy`, already checked
+    // per-file in `validate_budgets_value`).
+    if let (Some(base_b), Some(head_b)) = (base.budgets.as_ref(), head.budgets.as_ref()) {
+        let base_default_repo = base
+            .installation
+            .as_ref()
+            .and_then(|i| default_board_repo_for_installation(&i.doc.installation));
+        let mut base_epics: BTreeMap<(String, u64), &crate::budgets::EpicBudgetEntry> =
+            BTreeMap::new();
+        for b_epic in &base_b.doc.budgets.epics {
+            let repo = b_epic
+                .board_repo
+                .as_deref()
+                .or(base_default_repo.as_deref())
+                .unwrap_or("");
+            base_epics.insert((repo.to_owned(), b_epic.board_item), b_epic);
+        }
+        for (idx, h_epic) in head_b.doc.budgets.epics.iter().enumerate() {
+            let repo = h_epic
+                .board_repo
+                .as_deref()
+                .or(default_repo.as_deref())
+                .unwrap_or("");
+            if let Some(b_epic) = base_epics.get(&(repo.to_owned(), h_epic.board_item))
+                && h_epic.monthly_budget_cents > b_epic.monthly_budget_cents
+            {
+                let item_ptr = join_index("/budgets/epics", idx);
+                match &h_epic.raise_approval {
+                    None => push_head(
+                        findings,
+                        head_b,
+                        &join_pointer(&item_ptr, "monthlyBudgetCents"),
+                        "budget-raise-approval-missing",
+                        "W61",
+                        format!(
+                            "raising epic `{repo}`#{} `monthlyBudgetCents` from {} to {} requires a four-eyes `raiseApproval` (`SPEC.md` §9.8)",
+                            h_epic.board_item,
+                            b_epic.monthly_budget_cents,
+                            h_epic.monthly_budget_cents
+                        ),
+                    ),
+                    Some(h_app) if b_epic.raise_approval.as_ref() == Some(h_app) => push_head(
+                        findings,
+                        head_b,
+                        &join_pointer(&item_ptr, "raiseApproval"),
+                        "budget-raise-approval-reused",
+                        "W61",
+                        format!(
+                            "raising epic `{repo}`#{} `monthlyBudgetCents` from {} to {} cannot reuse merge-base `raiseApproval`; provide a fresh four-eyes approval (`SPEC.md` §9.8)",
+                            h_epic.board_item,
+                            b_epic.monthly_budget_cents,
+                            h_epic.monthly_budget_cents
+                        ),
+                    ),
+                    Some(_) => {}
+                }
+            }
+        }
+
+        let base_allocs: BTreeMap<&str, &crate::budgets::AllocationBudgetEntry> = base_b
+            .doc
+            .budgets
+            .allocations
+            .iter()
+            .map(|a| (a.allocation_key.as_str(), a))
+            .collect();
+        for (idx, h_alloc) in head_b.doc.budgets.allocations.iter().enumerate() {
+            if let Some(b_alloc) = base_allocs.get(h_alloc.allocation_key.as_str())
+                && h_alloc.monthly_budget_cents > b_alloc.monthly_budget_cents
+            {
+                let item_ptr = join_index("/budgets/allocations", idx);
+                match &h_alloc.raise_approval {
+                    None => push_head(
+                        findings,
+                        head_b,
+                        &join_pointer(&item_ptr, "monthlyBudgetCents"),
+                        "budget-raise-approval-missing",
+                        "W61",
+                        format!(
+                            "raising allocation `{}` `monthlyBudgetCents` from {} to {} requires a four-eyes `raiseApproval` (`SPEC.md` §9.8)",
+                            h_alloc.allocation_key,
+                            b_alloc.monthly_budget_cents,
+                            h_alloc.monthly_budget_cents
+                        ),
+                    ),
+                    Some(h_app) if b_alloc.raise_approval.as_ref() == Some(h_app) => push_head(
+                        findings,
+                        head_b,
+                        &join_pointer(&item_ptr, "raiseApproval"),
+                        "budget-raise-approval-reused",
+                        "W61",
+                        format!(
+                            "raising allocation `{}` `monthlyBudgetCents` from {} to {} cannot reuse merge-base `raiseApproval`; provide a fresh four-eyes approval (`SPEC.md` §9.8)",
+                            h_alloc.allocation_key,
+                            b_alloc.monthly_budget_cents,
+                            h_alloc.monthly_budget_cents
+                        ),
+                    ),
+                    Some(_) => {}
+                }
+            }
         }
     }
 }
@@ -1878,6 +2115,12 @@ fn check_installation_consistency_and_w31(
     }
     if let IdentityTarget::InCluster { service, .. } = &inst.identity.target {
         system_namespaces.push(("/installation/identity/service", namespace_prefix(service)));
+    }
+    if let Some(ref b) = inst.budgets {
+        system_namespaces.push((
+            "/installation/budgets/spendConfigMap/namespace",
+            b.effective_spend_cm_namespace(),
+        ));
     }
     for (ptr, ns) in system_namespaces {
         if ns.starts_with(STREAM_NAMESPACE_PREFIX) {

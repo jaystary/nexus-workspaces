@@ -1,6 +1,6 @@
 //! Single Rust controller binary and runtime library (`SPEC.md` D9, D11, §14.2).
 //!
-//! Feature: WS4a, WS5, WS6, WS7, WS8a, WS8b, WS8c, WS-UX-1
+//! Feature: WS4a, WS5, WS6, WS7, WS8a, WS8b, WS8c, WS-UX-1, WS-COST-6
 //!
 //! Defines zero custom resources (`W8`), zero hardcoded installation/Factory/Stream names (`W7`),
 //! and zero model clients (`AGENTS.md` rule 4).
@@ -14,6 +14,7 @@
     reason = "Kani verification harnesses are gated behind #[cfg(kani)] without editing Cargo.toml"
 )]
 
+pub mod budget;
 pub mod check;
 pub mod cli;
 pub mod connect;

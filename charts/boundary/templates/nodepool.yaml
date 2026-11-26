@@ -1,6 +1,7 @@
 {{- /* Feature: WS3b */ -}}
 {{- /* SPEC.md sections 4.4 (item 3), 4.6, 5.4, U13, U15, W22, and W30: Karpenter v1 NodePool for pool: own Streams. */ -}}
 {{- include "boundary.requireInputs" . -}}
+{{- if eq (include "boundary.includeStream" .) "true" }}
 {{- $inst := .Values.installation -}}
 {{- $stream := .Values.stream -}}
 {{- $name := required "stream.name is required" $stream.name -}}
@@ -176,4 +177,5 @@ spec:
     # Scale-to-zero delay once empty (Vorschlag).
     consolidateAfter: 1m
   {{- end -}}
+{{- end }}
 {{- end }}

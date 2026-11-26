@@ -7,7 +7,11 @@ are universal chart constants (Vorschlag) with zero unschema'd installation inpu
 
 {{- define "installation.hostProjectName" -}}workspace-host{{- end -}}
 
+{{- define "installation.gatewayProjectName" -}}workspace-gateway{{- end -}}
+
 {{- define "installation.applicationSetName" -}}workspace-streams{{- end -}}
+
+{{- define "installation.gatewayApplicationSetName" -}}workspace-stream-gateway{{- end -}}
 
 {{- define "installation.adaptersApplicationSetName" -}}workspace-adapters{{- end -}}
 
@@ -114,6 +118,49 @@ Version 1 supports CiliumNetworkPolicy only under D8/W32 (SPEC.md §§4.2, 5.2).
 {{- end -}}
 {{- $repos := concat (list $declRepo) $chartRepos | uniq -}}
 {{- range $idx, $repo := $repos -}}
+{{- if $idx }}
+{{ end -}}
+- {{ $repo | quote }}
+{{- end -}}
+{{- end -}}
+
+{{- /*
+Restricted OCI sourceRepos for AppProject/workspace-gateway: admits ONLY the installation's
+boundaryChart OCI repository URLs under installation.registry.url (never vclusterChart,
+adapterChart, or declarationRepo).
+*/ -}}
+{{- define "installation.gatewaySourceRepos" -}}
+{{- $registryBase := include "installation.registryOciBase" . -}}
+{{- $registryPrefix := printf "%s/" $registryBase -}}
+{{- $placeholderBase := "oci://registry.example.invalid" -}}
+{{- $placeholderPrefix := printf "%s/" $placeholderBase -}}
+{{- $chartRepos := list -}}
+{{- range $ringKey, $ring := .Values.installation.rings -}}
+  {{- $ref := index $ring "boundaryChart" -}}
+  {{- if not $ref -}}
+    {{- fail (printf "installation.rings.%s.boundaryChart is required" $ringKey) -}}
+  {{- end -}}
+  {{- if and (ne $registryBase $placeholderBase) (hasPrefix $placeholderPrefix $ref) -}}
+    {{- /* Ignore untouched values.yaml placeholder ring after Helm map merge. */ -}}
+  {{- else -}}
+    {{- if not (regexMatch "^oci://.+:[^:/]+@sha256:[0-9a-f]{64}$" $ref) -}}
+      {{- fail (printf "installation.rings.%s.boundaryChart must be a digest-pinned oci:// chart ref, got %q" $ringKey $ref) -}}
+    {{- end -}}
+    {{- $repoURL := regexReplaceAll ":[^:/]+@sha256:[0-9a-f]{64}$" $ref "" -}}
+    {{- if not (hasPrefix $registryPrefix $repoURL) -}}
+      {{- fail (printf "installation.rings.%s.boundaryChart (%q) must lie under installation.registry.url (%q)" $ringKey $repoURL $registryBase) -}}
+    {{- end -}}
+    {{- if contains "*" $repoURL -}}
+      {{- fail (printf "chart repository URL must not contain wildcards: %q" $repoURL) -}}
+    {{- end -}}
+    {{- $chartRepos = append $chartRepos $repoURL -}}
+  {{- end -}}
+{{- end -}}
+{{- $chartRepos = uniq $chartRepos | sortAlpha -}}
+{{- if eq (len $chartRepos) 0 -}}
+  {{- fail "installation.rings must declare at least one boundaryChart under installation.registry.url" -}}
+{{- end -}}
+{{- range $idx, $repo := $chartRepos -}}
 {{- if $idx }}
 {{ end -}}
 - {{ $repo | quote }}
@@ -329,6 +376,7 @@ strip the untouched values.yaml default key when a real overlay provides another
 {{- end -}}
 {{- end -}}
 
+
 {{- define "installation.controllerPodLabelsYaml" -}}
 {{- $base := fromYaml (include "installation.labels" .) -}}
 {{- $sel := fromYaml (include "installation.effectiveControllerSelectorYaml" .) -}}
@@ -371,6 +419,7 @@ strip the untouched values.yaml default key when a real overlay provides another
 {{ $k | quote }}: {{ index $effective $k | quote }}
 {{- end -}}
 {{- end -}}
+
 
 {{- /*
 shortcut: Helm deep-merges default identity.service/podSelector from values.yaml into -f overlays;
@@ -430,6 +479,7 @@ service
 {{ $k | quote }}: {{ index $effective $k | quote }}
 {{- end -}}
 {{- end -}}
+
 
 {{- define "installation.serviceNamespace" -}}
 {{- $svc := .value -}}
@@ -587,6 +637,148 @@ service
   {{- fail (printf "controller.logLevel must be one of error, warn, info, debug; got %q" $lvl) -}}
 {{- end -}}
 {{- $lvl -}}
+{{- end -}}
+
+{{- /*
+Validates `controller.topologySpreadConstraints` against Kubernetes core/v1 TopologySpreadConstraint
+schema rules (SPEC.md WS-INST-1, #139). Fails closed on non-list values, unknown keys, missing
+required fields (`maxSkew`, `topologyKey`, `whenUnsatisfiable`), invalid enums/label keys, or
+malformed `labelSelector` / `matchLabelKeys`.
+*/ -}}
+{{- define "installation.validateControllerTopologySpreadConstraints" -}}
+{{- $ctrl := .Values.controller | default dict -}}
+{{- if hasKey $ctrl "topologySpreadConstraints" -}}
+  {{- $raw := index $ctrl "topologySpreadConstraints" -}}
+  {{- if not (kindIs "slice" $raw) -}}
+    {{- fail (printf "controller.topologySpreadConstraints must be a list of TopologySpreadConstraint objects, got %T" $raw) -}}
+  {{- end -}}
+  {{- if gt (len $raw) 8 -}}
+    {{- fail (printf "controller.topologySpreadConstraints admits at most 8 constraints, got %d" (len $raw)) -}}
+  {{- end -}}
+  {{- $allowedKeys := list "maxSkew" "topologyKey" "whenUnsatisfiable" "labelSelector" "minDomains" "nodeAffinityPolicy" "nodeTaintsPolicy" "matchLabelKeys" -}}
+  {{- $labelKeyRe := "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*/)?[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$" -}}
+  {{- range $idx, $item := $raw -}}
+    {{- $prefix := printf "controller.topologySpreadConstraints[%d]" $idx -}}
+    {{- if not (kindIs "map" $item) -}}
+      {{- fail (printf "%s must be a map, got %T" $prefix $item) -}}
+    {{- end -}}
+    {{- range $k, $_ := $item -}}
+      {{- if not (has $k $allowedKeys) -}}
+        {{- fail (printf "unexpected key %q in %s" $k $prefix) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if not (hasKey $item "maxSkew") -}}
+      {{- fail (printf "%s.maxSkew is required and must be an integer >= 1" $prefix) -}}
+    {{- end -}}
+    {{- $skewRaw := index $item "maxSkew" -}}
+    {{- if or (kindIs "invalid" $skewRaw) (kindIs "bool" $skewRaw) (kindIs "string" $skewRaw) (kindIs "map" $skewRaw) (kindIs "slice" $skewRaw) -}}
+      {{- fail (printf "%s.maxSkew must be an integer >= 1, got %v (%T)" $prefix $skewRaw $skewRaw) -}}
+    {{- end -}}
+    {{- $skew := int64 $skewRaw -}}
+    {{- if or (ne (float64 $skew) (float64 $skewRaw)) (lt $skew 1) -}}
+      {{- fail (printf "%s.maxSkew must be an integer >= 1, got %v" $prefix $skewRaw) -}}
+    {{- end -}}
+    {{- if not (hasKey $item "topologyKey") -}}
+      {{- fail (printf "%s.topologyKey is required" $prefix) -}}
+    {{- end -}}
+    {{- $topKey := index $item "topologyKey" -}}
+    {{- if or (not (kindIs "string" $topKey)) (empty $topKey) (gt (len $topKey) 317) (not (regexMatch $labelKeyRe $topKey)) -}}
+      {{- fail (printf "%s.topologyKey must be a valid Kubernetes label key, got %v" $prefix $topKey) -}}
+    {{- end -}}
+    {{- if not (hasKey $item "whenUnsatisfiable") -}}
+      {{- fail (printf "%s.whenUnsatisfiable is required (DoNotSchedule or ScheduleAnyway)" $prefix) -}}
+    {{- end -}}
+    {{- $when := index $item "whenUnsatisfiable" -}}
+    {{- if or (not (kindIs "string" $when)) (not (has $when (list "DoNotSchedule" "ScheduleAnyway"))) -}}
+      {{- fail (printf "%s.whenUnsatisfiable must be DoNotSchedule or ScheduleAnyway, got %v" $prefix $when) -}}
+    {{- end -}}
+    {{- if hasKey $item "minDomains" -}}
+      {{- $minDomRaw := index $item "minDomains" -}}
+      {{- if or (kindIs "invalid" $minDomRaw) (kindIs "bool" $minDomRaw) (kindIs "string" $minDomRaw) (kindIs "map" $minDomRaw) (kindIs "slice" $minDomRaw) -}}
+        {{- fail (printf "%s.minDomains must be an integer >= 1, got %v (%T)" $prefix $minDomRaw $minDomRaw) -}}
+      {{- end -}}
+      {{- $minDom := int64 $minDomRaw -}}
+      {{- if or (ne (float64 $minDom) (float64 $minDomRaw)) (lt $minDom 1) -}}
+        {{- fail (printf "%s.minDomains must be an integer >= 1, got %v" $prefix $minDomRaw) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- range $polKey := list "nodeAffinityPolicy" "nodeTaintsPolicy" -}}
+      {{- if hasKey $item $polKey -}}
+        {{- $polVal := index $item $polKey -}}
+        {{- if or (not (kindIs "string" $polVal)) (not (has $polVal (list "Honor" "Ignore"))) -}}
+          {{- fail (printf "%s.%s must be Honor or Ignore, got %v" $prefix $polKey $polVal) -}}
+        {{- end -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if hasKey $item "matchLabelKeys" -}}
+      {{- $mlk := index $item "matchLabelKeys" -}}
+      {{- if or (not (kindIs "slice" $mlk)) (eq (len $mlk) 0) -}}
+        {{- fail (printf "%s.matchLabelKeys must be a non-empty list of Kubernetes label keys" $prefix) -}}
+      {{- end -}}
+      {{- range $kIdx, $lk := $mlk -}}
+        {{- if or (not (kindIs "string" $lk)) (empty $lk) (gt (len $lk) 317) (not (regexMatch $labelKeyRe $lk)) -}}
+          {{- fail (printf "%s.matchLabelKeys[%d] must be a valid Kubernetes label key, got %v" $prefix $kIdx $lk) -}}
+        {{- end -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if hasKey $item "labelSelector" -}}
+      {{- $ls := index $item "labelSelector" -}}
+      {{- if or (not (kindIs "map" $ls)) (eq (len $ls) 0) -}}
+        {{- fail (printf "%s.labelSelector must be a non-empty LabelSelector map" $prefix) -}}
+      {{- end -}}
+      {{- range $lsK, $_ := $ls -}}
+        {{- if and (ne $lsK "matchLabels") (ne $lsK "matchExpressions") -}}
+          {{- fail (printf "unexpected key %q in %s.labelSelector (only matchLabels and matchExpressions are allowed)" $lsK $prefix) -}}
+        {{- end -}}
+      {{- end -}}
+      {{- if hasKey $ls "matchLabels" -}}
+        {{- $ml := index $ls "matchLabels" -}}
+        {{- if or (not (kindIs "map" $ml)) (eq (len $ml) 0) -}}
+          {{- fail (printf "%s.labelSelector.matchLabels must be a non-empty map" $prefix) -}}
+        {{- end -}}
+        {{- range $mk, $mv := $ml -}}
+          {{- include "installation.validateLabelEntry" (dict "field" (printf "%s.labelSelector.matchLabels" $prefix) "key" $mk "value" $mv) -}}
+        {{- end -}}
+      {{- end -}}
+      {{- if hasKey $ls "matchExpressions" -}}
+        {{- $me := index $ls "matchExpressions" -}}
+        {{- if or (not (kindIs "slice" $me)) (eq (len $me) 0) -}}
+          {{- fail (printf "%s.labelSelector.matchExpressions must be a non-empty list" $prefix) -}}
+        {{- end -}}
+        {{- range $eIdx, $expr := $me -}}
+          {{- $ep := printf "%s.labelSelector.matchExpressions[%d]" $prefix $eIdx -}}
+          {{- if not (kindIs "map" $expr) -}}
+            {{- fail (printf "%s must be a map" $ep) -}}
+          {{- end -}}
+          {{- range $ek, $_ := $expr -}}
+            {{- if not (has $ek (list "key" "operator" "values")) -}}
+              {{- fail (printf "unexpected key %q in %s" $ek $ep) -}}
+            {{- end -}}
+          {{- end -}}
+          {{- $exKey := index $expr "key" -}}
+          {{- if or (not (kindIs "string" $exKey)) (empty $exKey) (gt (len $exKey) 317) (not (regexMatch $labelKeyRe $exKey)) -}}
+            {{- fail (printf "%s.key must be a valid Kubernetes label key, got %v" $ep $exKey) -}}
+          {{- end -}}
+          {{- $exOp := index $expr "operator" -}}
+          {{- if or (not (kindIs "string" $exOp)) (not (has $exOp (list "In" "NotIn" "Exists" "DoesNotExist"))) -}}
+            {{- fail (printf "%s.operator must be In, NotIn, Exists, or DoesNotExist, got %v" $ep $exOp) -}}
+          {{- end -}}
+          {{- if has $exOp (list "In" "NotIn") -}}
+            {{- $exVals := index $expr "values" -}}
+            {{- if or (not (kindIs "slice" $exVals)) (eq (len $exVals) 0) -}}
+              {{- fail (printf "%s.values must be a non-empty list when operator is %s" $ep $exOp) -}}
+            {{- end -}}
+            {{- range $vIdx, $ev := $exVals -}}
+              {{- include "installation.validateLabelEntry" (dict "field" (printf "%s.values[%d]" $ep $vIdx) "key" $exKey "value" $ev) -}}
+            {{- end -}}
+          {{- else if and (hasKey $expr "values") (not (empty (index $expr "values"))) -}}
+            {{- fail (printf "%s.values must be omitted or empty when operator is %s" $ep $exOp) -}}
+          {{- end -}}
+        {{- end -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "installation.validatedControllerSpiffeId" -}}
@@ -911,6 +1103,9 @@ Fail-closed helpers for W1 binding-adapter runtime placement (`installation.core
   {{- if and (kindIs "string" $core.spiffeTrustBundleConfigMap) (contains "/" $core.spiffeTrustBundleConfigMap) -}}
     {{- $sysNsChecks = append $sysNsChecks (dict "field" "installation.core.spiffeTrustBundleConfigMap" "ns" (index (splitList "/" $core.spiffeTrustBundleConfigMap) 0)) -}}
   {{- end -}}
+{{- end -}}
+{{- if eq (include "installation.hasBudgets" .) "true" -}}
+  {{- $sysNsChecks = append $sysNsChecks (dict "field" "installation.budgets.spendConfigMap.namespace" "ns" (include "installation.budgetSpendConfigMapNamespace" .)) -}}
 {{- end -}}
 {{- range $item := $sysNsChecks -}}
   {{- $ns := toString (index $item "ns") -}}
@@ -1373,3 +1568,76 @@ strip the untouched values.yaml placeholder key when a real overlay supplies ano
 {{ $k | quote }}: {{ index $effective $k | quote }}
 {{- end -}}
 {{- end -}}
+
+{{/*
+Feature: WS-COST-6
+Fail-closed validators and helpers for optional `installation.budgets` (SPEC.md §§4.2, 5.6, 9.8).
+Returns "false" with zero side effects when `installation.budgets` is omitted.
+*/}}
+{{- define "installation.hasBudgets" -}}
+{{- $inst := .Values.installation -}}
+{{- if not (hasKey $inst "budgets") -}}
+false
+{{- else -}}
+  {{- $budgets := index $inst "budgets" -}}
+  {{- if or (not (kindIs "map" $budgets)) (empty $budgets) -}}
+    {{- fail "installation.budgets must be omitted or a non-empty mapping" -}}
+  {{- end -}}
+  {{- range $k, $_ := $budgets -}}
+    {{- if not (has $k (list "required" "spendConfigMap")) -}}
+      {{- fail (printf "unexpected key %q in installation.budgets" $k) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if not (hasKey $budgets "required") -}}
+    {{- fail "installation.budgets.required is required when installation.budgets is present" -}}
+  {{- end -}}
+  {{- $req := index $budgets "required" -}}
+  {{- if not (kindIs "bool" $req) -}}
+    {{- fail (printf "installation.budgets.required must be a boolean, got %v (%T)" $req $req) -}}
+  {{- end -}}
+  {{- if hasKey $budgets "spendConfigMap" -}}
+    {{- $scm := index $budgets "spendConfigMap" -}}
+    {{- if not (kindIs "map" $scm) -}}
+      {{- fail "installation.budgets.spendConfigMap must be a mapping when present" -}}
+    {{- end -}}
+    {{- range $sk, $_ := $scm -}}
+      {{- if and (ne $sk "namespace") (ne $sk "name") -}}
+        {{- fail (printf "unexpected key %q in installation.budgets.spendConfigMap" $sk) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if hasKey $scm "namespace" -}}
+      {{- $scmNs := index $scm "namespace" -}}
+      {{- include "installation.validateDnsLabel" (dict "name" "installation.budgets.spendConfigMap.namespace" "value" $scmNs) -}}
+      {{- if or (hasPrefix "stream-" $scmNs) (hasPrefix "adapter-" $scmNs) -}}
+        {{- fail (printf "installation.budgets.spendConfigMap.namespace %q must not use reserved stream-* or adapter-* prefix" $scmNs) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if hasKey $scm "name" -}}
+      {{- $scmName := index $scm "name" -}}
+      {{- include "installation.validateDnsSubdomain" (dict "name" "installation.budgets.spendConfigMap.name" "value" $scmName) -}}
+    {{- end -}}
+  {{- end -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{- define "installation.budgetSpendConfigMapNamespace" -}}
+{{- $budgets := .Values.installation.budgets | default dict -}}
+{{- $scm := $budgets.spendConfigMap | default dict -}}
+{{- if hasKey $scm "namespace" -}}
+{{- index $scm "namespace" -}}
+{{- else -}}
+kosten
+{{- end -}}
+{{- end -}}
+
+{{- define "installation.budgetSpendConfigMapName" -}}
+{{- $budgets := .Values.installation.budgets | default dict -}}
+{{- $scm := $budgets.spendConfigMap | default dict -}}
+{{- if hasKey $scm "name" -}}
+{{- index $scm "name" -}}
+{{- else -}}
+workspace-epic-spend
+{{- end -}}
+{{- end -}}
+

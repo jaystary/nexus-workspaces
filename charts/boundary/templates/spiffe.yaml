@@ -2,6 +2,7 @@
 {{- /* SPEC.md sections 4.4 (item 4), 4.6, 5.7, 8.3 (K2), W17, and U23: per-Stream ClusterSPIFFEID scoped strictly to synced workload pods. */ -}}
 {{- /* Exact 2-segment path spiffe://<trustDomain>/stream/<name> (zero wildcard or trailing segments) matching kernel subject-pattern spiffe://<td>/stream/{stream}; omitted in standalone mode (installation.core absent) and when detached. */ -}}
 {{- include "boundary.requireInputs" . -}}
+{{- if eq (include "boundary.includeStream" .) "true" }}
 {{- $hasCore := eq (include "boundary.hasCore" .) "true" -}}
 {{- $name := required "stream.name is required" .Values.stream.name -}}
 {{- $ns := include "boundary.namespace" . -}}
@@ -23,4 +24,5 @@ spec:
   podSelector:
     matchLabels:
       vcluster.loft.sh/managed-by: {{ $release | quote }}
+{{- end }}
 {{- end }}

@@ -475,6 +475,18 @@ impl DeclarationTreeSnapshot {
         }
     }
 
+    /// Attaches a regular UTF-8 root `budgets.yaml` entry (`SPEC.md` §9.8).
+    #[must_use]
+    pub fn with_budgets_file(mut self, body: impl Into<String>) -> Self {
+        self.root_entries
+            .retain(|e| e.name != workspace_model::budgets::BUDGETS_REPO_PATH);
+        self.root_entries.push(TreeFileEntry::regular_utf8(
+            workspace_model::budgets::BUDGETS_REPO_PATH,
+            body,
+        ));
+        self
+    }
+
     /// Attaches a regular UTF-8 `enterprise/<file_name>` entry (ensuring `enterprise` exists at root).
     #[must_use]
     pub fn with_enterprise_file(
@@ -911,6 +923,39 @@ pub trait GitAdapter: Send + Sync {
         sha: &GitSha,
         status: &CommitStatusWrite,
     ) -> impl Future<Output = Result<(), GitError>> + Send;
+
+    /// Fetches a regular UTF-8 file at `repo_path` from branch `branch` of the declaration
+    /// repository (`Ok(None)` on 404). Used by the budget reconciler to read `budgets.yaml`
+    /// (`SPEC.md` §9.8).
+    fn fetch_branch_file(
+        &self,
+        _branch: &str,
+        _repo_path: &str,
+    ) -> impl Future<Output = Result<Option<String>, GitError>> + Send {
+        async { Ok(None) }
+    }
+
+    /// Lists ONLY the comment bodies on board issue `number` of `repo` (`owner/name`) for
+    /// idempotent budget-warning marker deduplication (`SPEC.md` §9.8, `W62`). Never reads
+    /// comment authors or personal fields.
+    fn list_issue_comment_bodies(
+        &self,
+        _repo: &str,
+        _number: u64,
+    ) -> impl Future<Output = Result<Vec<String>, GitError>> + Send {
+        async { Ok(Vec::new()) }
+    }
+
+    /// Posts one impersonal comment body on board issue `number` of `repo` (`owner/name`)
+    /// (`SPEC.md` §9.8, `W62`).
+    fn create_issue_comment(
+        &self,
+        _repo: &str,
+        _number: u64,
+        _body: &str,
+    ) -> impl Future<Output = Result<(), GitError>> + Send {
+        async { Ok(()) }
+    }
 }
 
 /// Parsed HTTP(S) endpoint URL enforcing HTTPS in production and rejecting credentials in authority.

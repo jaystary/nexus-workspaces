@@ -318,7 +318,7 @@ impl<T: TokenProvider> ForgejoGitAdapter<T> {
             let kind = classify_git_tree_kind(item.mode.as_deref(), item.entry_type.as_deref());
 
             match item.path.as_str() {
-                "installation.yaml" | "tombstones.yaml" => {
+                "installation.yaml" | "tombstones.yaml" | "budgets.yaml" => {
                     if kind != TreeEntryKind::File {
                         root_entries.push(TreeFileEntry {
                             name: item.path,
@@ -995,6 +995,145 @@ impl<T: TokenProvider> GitAdapter for ForgejoGitAdapter<T> {
         }
         Ok(())
     }
+
+    async fn fetch_branch_file(
+        &self,
+        branch: &str,
+        repo_path: &str,
+    ) -> Result<Option<String>, GitError> {
+        if branch.is_empty()
+            || branch.bytes().any(|b| b.is_ascii_control() || b == b' ')
+            || repo_path.is_empty()
+            || repo_path.contains("..")
+            || repo_path.bytes().any(|b| b.is_ascii_control())
+        {
+            return Err(GitError::InvalidConfig {
+                field: "branchFile",
+                reason: "invalid branch or repository file path",
+            });
+        }
+        let encoded_path = percent_encode_repo_path(repo_path);
+        let encoded_branch = percent_encode_repo_path(branch);
+        let url_path = format!(
+            "/repos/{}/{}/raw/{encoded_path}?ref={encoded_branch}",
+            self.config.owner, self.config.repo
+        );
+        let max_bytes = usize::try_from(MAX_DECLARATION_FILE_BYTES).unwrap_or(1024 * 1024);
+        let resp = self
+            .send_request("get_branch_raw_file", "GET", &url_path, None, max_bytes)
+            .await?;
+        match resp.status_code {
+            200 => {
+                String::from_utf8(resp.body)
+                    .map(Some)
+                    .map_err(|_| GitError::MalformedResponse {
+                        operation: "get_branch_raw_file",
+                        reason: "raw declaration file is not valid UTF-8",
+                    })
+            }
+            404 => Ok(None),
+            status_code => Err(GitError::HttpStatus {
+                operation: "get_branch_raw_file",
+                status_code,
+            }),
+        }
+    }
+
+    async fn list_issue_comment_bodies(
+        &self,
+        repo: &str,
+        number: u64,
+    ) -> Result<Vec<String>, GitError> {
+        if !is_board_repo(repo) || number == 0 {
+            return Err(GitError::InvalidConfig {
+                field: "board",
+                reason: "board repository must be `owner/name` and the issue number >= 1",
+            });
+        }
+        let mut bodies = Vec::new();
+        for page in 1..=MAX_OPEN_PR_PAGES {
+            let path = format!(
+                "/repos/{repo}/issues/{number}/comments?limit={OPEN_PR_PAGE_LIMIT}&page={page}"
+            );
+            let resp = self
+                .send_request(
+                    "list_issue_comments",
+                    "GET",
+                    &path,
+                    None,
+                    MAX_GIT_JSON_RESPONSE_BYTES,
+                )
+                .await?;
+            if resp.status_code != 200 {
+                return Err(GitError::HttpStatus {
+                    operation: "list_issue_comments",
+                    status_code: resp.status_code,
+                });
+            }
+            let items: Vec<ForgejoIssueCommentBodyOnly> = serde_json::from_slice(&resp.body)
+                .map_err(|_| GitError::MalformedResponse {
+                    operation: "list_issue_comments",
+                    reason: "invalid JSON array in issue comments response",
+                })?;
+            if items.is_empty() {
+                break;
+            }
+            let page_len = items.len();
+            for item in items {
+                bodies.push(item.body);
+            }
+            if page_len < OPEN_PR_PAGE_LIMIT {
+                break;
+            }
+        }
+        Ok(bodies)
+    }
+
+    async fn create_issue_comment(
+        &self,
+        repo: &str,
+        number: u64,
+        body: &str,
+    ) -> Result<(), GitError> {
+        if !is_board_repo(repo) || number == 0 {
+            return Err(GitError::InvalidConfig {
+                field: "board",
+                reason: "board repository must be `owner/name` and the issue number >= 1",
+            });
+        }
+        let payload = ForgejoCreateIssueCommentBody { body };
+        let body_bytes = serde_json::to_vec(&payload).map_err(|_| GitError::MalformedResponse {
+            operation: "create_issue_comment",
+            reason: "failed to serialize issue comment body",
+        })?;
+        let resp = self
+            .send_request(
+                "create_issue_comment",
+                "POST",
+                &format!("/repos/{repo}/issues/{number}/comments"),
+                Some(&body_bytes),
+                MAX_GIT_JSON_RESPONSE_BYTES,
+            )
+            .await?;
+        if !matches!(resp.status_code, 200 | 201) {
+            return Err(GitError::HttpStatus {
+                operation: "create_issue_comment",
+                status_code: resp.status_code,
+            });
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ForgejoIssueCommentBodyOnly {
+    #[serde(default)]
+    body: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ForgejoCreateIssueCommentBody<'a> {
+    body: &'a str,
 }
 
 /// RFC 7523 short-lived OIDC token provider exchanging the controller's projected Kubernetes

@@ -69,10 +69,13 @@ def _helm_template(
     chart_dir: Path,
     release_name: str,
     value_files: list[Path] | None = None,
+    extra_args: list[str] | None = None,
 ) -> str:
     cmd = ["helm", "template", release_name, str(chart_dir)]
     for vf in value_files or []:
         cmd.extend(["-f", str(vf)])
+    if extra_args:
+        cmd.extend(extra_args)
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise AssertionError(
@@ -84,8 +87,9 @@ def _helm_template(
 def render_boundary(
     value_files: list[Path],
     release_name: str = "pre-ci-check",
+    extra_args: list[str] | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
-    raw = _helm_template(BOUNDARY_CHART, release_name, value_files)
+    raw = _helm_template(BOUNDARY_CHART, release_name, value_files, extra_args=extra_args)
     docs = [d for d in yaml.safe_load_all(raw) if d is not None]
     return raw, docs
 
@@ -2347,6 +2351,8 @@ class ApplicationsRenderTests(unittest.TestCase):
             [],
         )
         self.assertNotIn(f"{NORDWERK_PREFIX}/applications", base[("Namespace", "stream-lagerplanung")]["metadata"]["labels"])
+        self.assertNotIn(f"{NORDWERK_PREFIX}/applications-json", base[("Namespace", "stream-lagerplanung")]["metadata"]["annotations"])
+        self.assertNotIn(f"{NORDWERK_PREFIX}/application-roles-json", base[("Namespace", "stream-lagerplanung")]["metadata"]["annotations"])
 
         for apps in ([APP_UI], [APP_UI, APP_BFF]):
             with self.subTest(apps=[a["service"] for a in apps]):
@@ -2362,6 +2368,18 @@ class ApplicationsRenderTests(unittest.TestCase):
                 self.assertEqual(
                     got[("Namespace", "stream-lagerplanung")]["metadata"]["labels"][f"{NORDWERK_PREFIX}/applications"],
                     "true",
+                )
+                self.assertEqual(
+                    json.loads(
+                        got[("Namespace", "stream-lagerplanung")]["metadata"]["annotations"][f"{NORDWERK_PREFIX}/applications-json"]
+                    ),
+                    [{"path": a["path"], "service": a["service"]} for a in apps],
+                )
+                self.assertEqual(
+                    json.loads(
+                        got[("Namespace", "stream-lagerplanung")]["metadata"]["annotations"][f"{NORDWERK_PREFIX}/application-roles-json"]
+                    ),
+                    ["planung"],
                 )
                 # Quota 1 grows by exactly the proxy: one pod, 25m and 64Mi (SPEC.md section 5.1).
                 base_hard = base[("ResourceQuota", "control-plane-quota")]["spec"]["hard"]
@@ -2432,6 +2450,12 @@ class ApplicationsRenderTests(unittest.TestCase):
                 args = pod["containers"][0]["args"]
                 self.assertIn("--client-id=stream-lagerplanung-apps", args)
                 self.assertIn(f"--redirect-url=https://lagerplanung.{APP_DOMAIN}/oauth2/callback", args)
+                self.assertIn(
+                    f"--backend-logout-url={inst['identity']['issuer'].rstrip('/')}/protocol/openid-connect/logout"
+                    f"?client_id=stream-lagerplanung-apps"
+                    f"&post_logout_redirect_uri=https%3A%2F%2Flagerplanung.{APP_DOMAIN}%2F",
+                    args,
+                )
                 self.assertIn("--allowed-group=/nordwerk/lagerplanung/planung", args)
                 self.assertIn("--pass-access-token=true", args)
                 # The proxy's identity headers overwrite any client copy (SPEC.md section 5.9).
@@ -2478,6 +2502,27 @@ class ApplicationsRenderTests(unittest.TestCase):
         # of an installation that never declared applications.
         self.assertEqual(none, base_docs)
         self.assertEqual(none_vals, base_vals)
+
+        # Detached Stream omits portal annotations (`WS-UX-3`, #141), and non-443 connect.entryPort
+        # aligns `--redirect-url` on `apps-login`.
+        det_inst, det_stream = self._docs([APP_UI])
+        det_stream["stream"]["lifecycle"] = "detached"
+        det_docs, _ = self._render(det_inst, det_stream)
+        det_ns_anns = self._by_key(det_docs)[("Namespace", "stream-lagerplanung")]["metadata"]["annotations"]
+        self.assertNotIn(f"{NORDWERK_PREFIX}/applications-json", det_ns_anns)
+        self.assertNotIn(f"{NORDWERK_PREFIX}/application-roles-json", det_ns_anns)
+
+        port_inst, port_stream = self._docs([APP_UI])
+        port_inst["installation"]["connect"] = {"clientId": "workspace-connect", "entryPort": 8443}
+        port_docs, _ = self._render(port_inst, port_stream)
+        port_args = self._by_key(port_docs)[("Deployment", "apps-login")]["spec"]["template"]["spec"]["containers"][0]["args"]
+        self.assertIn(f"--redirect-url=https://lagerplanung.{APP_DOMAIN}:8443/oauth2/callback", port_args)
+        self.assertIn(
+            f"--backend-logout-url={port_inst['installation']['identity']['issuer'].rstrip('/')}/protocol/openid-connect/logout"
+            f"?client_id=stream-lagerplanung-apps"
+            f"&post_logout_redirect_uri=https%3A%2F%2Flagerplanung.{APP_DOMAIN}%3A8443%2F",
+            port_args,
+        )
 
     def test_applications_undeclared_port_stays_closed(self) -> None:
         docs, _ = self._render_apps([APP_UI])

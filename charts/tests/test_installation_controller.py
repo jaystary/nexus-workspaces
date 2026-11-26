@@ -20,6 +20,7 @@ import tempfile
 import tomllib
 from typing import Any
 import unittest
+import urllib.parse
 
 import yaml
 
@@ -2015,10 +2016,10 @@ class InstallationControllerChartTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError, msg=f"expected fail-closed render for {label}"):
                     render_mutated(mutated)
 
-    def test_chart_version_bumped_to_0_1_5_for_connect_page(self) -> None:
+    def test_chart_version_bumped_to_0_1_6_for_controller_spread_and_budgets(self) -> None:
         chart_meta = yaml.safe_load((CHART_DIR / "Chart.yaml").read_text(encoding="utf-8"))
         self.assertEqual(chart_meta["name"], "installation")
-        self.assertEqual(chart_meta["version"], "0.1.5")
+        self.assertEqual(chart_meta["version"], "0.1.6")
 
     def test_connect_omitted_renders_zero_connect_objects_and_zero_drift(self) -> None:
         for label, docs in (
@@ -2184,10 +2185,16 @@ class InstallationControllerChartTests(unittest.TestCase):
                 )
                 args = pc["args"]
                 entry_port = connect_cfg.get("entryPort", 443)
-                expected_redirect = (
-                    f"https://{expected_host}/oauth2/callback"
+                expected_origin = (
+                    f"https://{expected_host}"
                     if entry_port == 443
-                    else f"https://{expected_host}:{entry_port}/oauth2/callback"
+                    else f"https://{expected_host}:{entry_port}"
+                )
+                expected_redirect = f"{expected_origin}/oauth2/callback"
+                expected_logout = (
+                    f"{inst['identity']['issuer'].rstrip('/')}/protocol/openid-connect/logout"
+                    f"?client_id={urllib.parse.quote_plus(connect_cfg['clientId'])}"
+                    f"&post_logout_redirect_uri={urllib.parse.quote_plus(expected_origin + '/')}"
                 )
                 self.assertFalse(any(a.startswith("--user-id-claim=") for a in args))
                 for required_arg in (
@@ -2197,6 +2204,7 @@ class InstallationControllerChartTests(unittest.TestCase):
                     "--client-secret-file=/var/run/oauth2-proxy/secrets/client-secret",
                     "--cookie-secret-file=/var/run/oauth2-proxy/secrets/cookie-secret",
                     f"--redirect-url={expected_redirect}",
+                    f"--backend-logout-url={expected_logout}",
                     "--oidc-email-claim=sub",
                     f"--oidc-groups-claim={inst['identity']['groupClaim']}",
                     "--code-challenge-method=S256",
@@ -2436,6 +2444,253 @@ class InstallationControllerChartTests(unittest.TestCase):
                     extra.extend(["--set", arg])
                 with self.assertRaises(RuntimeError, msg=f"expected fail-closed for {label}"):
                     render_mutated(sa_with_connect, extra_args=extra)
+
+    def test_controller_topology_spread_constraints_default_and_rendered(self) -> None:
+        # Default renders identically to before: no topologySpreadConstraints key, preferred anti-affinity intact.
+        default_docs = render_chart(self.standalone_path, release_name="tsc-default")
+        default_dep = one_by_kind(default_docs, "Deployment")
+        default_pod_spec = default_dep["spec"]["template"]["spec"]
+        self.assertNotIn("topologySpreadConstraints", default_pod_spec)
+        self.assertIn("affinity", default_pod_spec)
+
+        # Explicit hostname spread reaches Deployment/workspace-controller verbatim.
+        constraints = [
+            {
+                "maxSkew": 1,
+                "topologyKey": "kubernetes.io/hostname",
+                "whenUnsatisfiable": "DoNotSchedule",
+                "nodeTaintsPolicy": "Honor",
+                "minDomains": 2,
+                "matchLabelKeys": ["pod-template-hash"],
+                "labelSelector": {
+                    "matchLabels": {"app.kubernetes.io/name": "workspace-controller"},
+                },
+            }
+        ]
+        mutated = copy.deepcopy(self.standalone_doc)
+        mutated["controller"] = {"topologySpreadConstraints": constraints}
+        rendered_docs = render_mutated(mutated)
+        rendered_dep = one_by_kind(rendered_docs, "Deployment")
+        rendered_pod_spec = rendered_dep["spec"]["template"]["spec"]
+        self.assertEqual(rendered_pod_spec.get("topologySpreadConstraints"), constraints)
+        self.assertIn("affinity", rendered_pod_spec)
+
+        # matchExpressions form also renders cleanly.
+        expr_constraints = [
+            {
+                "maxSkew": 1,
+                "topologyKey": "topology.kubernetes.io/zone",
+                "whenUnsatisfiable": "ScheduleAnyway",
+                "nodeAffinityPolicy": "Honor",
+                "labelSelector": {
+                    "matchExpressions": [
+                        {
+                            "key": "app.kubernetes.io/name",
+                            "operator": "In",
+                            "values": ["workspace-controller"],
+                        },
+                        {
+                            "key": "app.kubernetes.io/part-of",
+                            "operator": "Exists",
+                        },
+                    ]
+                },
+            }
+        ]
+        mutated_expr = copy.deepcopy(self.nordwerk_doc)
+        mutated_expr["controller"] = {"topologySpreadConstraints": expr_constraints}
+        expr_dep = one_by_kind(render_mutated(mutated_expr), "Deployment")
+        self.assertEqual(
+            expr_dep["spec"]["template"]["spec"].get("topologySpreadConstraints"),
+            expr_constraints,
+        )
+
+    def test_controller_topology_spread_constraints_fail_closed(self) -> None:
+        base_constraint = {
+            "maxSkew": 1,
+            "topologyKey": "kubernetes.io/hostname",
+            "whenUnsatisfiable": "DoNotSchedule",
+            "labelSelector": {
+                "matchLabels": {"app.kubernetes.io/name": "workspace-controller"},
+            },
+        }
+        bad_cases: list[tuple[str, Any]] = [
+            ("not-a-list", {"maxSkew": 1}),
+            ("too-many-items", [copy.deepcopy(base_constraint) for _ in range(9)]),
+            ("item-not-map", ["kubernetes.io/hostname"]),
+            ("unknown-key", [{**base_constraint, "extraField": "bad"}]),
+            ("missing-maxSkew", [{k: v for k, v in base_constraint.items() if k != "maxSkew"}]),
+            ("zero-maxSkew", [{**base_constraint, "maxSkew": 0}]),
+            ("float-maxSkew", [{**base_constraint, "maxSkew": 1.5}]),
+            ("missing-topologyKey", [{k: v for k, v in base_constraint.items() if k != "topologyKey"}]),
+            ("bad-topologyKey", [{**base_constraint, "topologyKey": "not a valid key!"}]),
+            (
+                "missing-whenUnsatisfiable",
+                [{k: v for k, v in base_constraint.items() if k != "whenUnsatisfiable"}],
+            ),
+            ("bad-whenUnsatisfiable", [{**base_constraint, "whenUnsatisfiable": "Never"}]),
+            ("zero-minDomains", [{**base_constraint, "minDomains": 0}]),
+            ("bad-nodeTaintsPolicy", [{**base_constraint, "nodeTaintsPolicy": "Drop"}]),
+            ("bad-nodeAffinityPolicy", [{**base_constraint, "nodeAffinityPolicy": "Drop"}]),
+            ("empty-matchLabelKeys", [{**base_constraint, "matchLabelKeys": []}]),
+            ("empty-labelSelector", [{**base_constraint, "labelSelector": {}}]),
+            ("unknown-labelSelector-key", [{**base_constraint, "labelSelector": {"foo": "bar"}}]),
+            (
+                "bad-matchExpression-operator",
+                [
+                    {
+                        **base_constraint,
+                        "labelSelector": {
+                            "matchExpressions": [
+                                {"key": "app", "operator": "Equals", "values": ["x"]}
+                            ]
+                        },
+                    }
+                ],
+            ),
+            (
+                "exists-with-values",
+                [
+                    {
+                        **base_constraint,
+                        "labelSelector": {
+                            "matchExpressions": [
+                                {"key": "app", "operator": "Exists", "values": ["x"]}
+                            ]
+                        },
+                    }
+                ],
+            ),
+            (
+                "in-without-values",
+                [
+                    {
+                        **base_constraint,
+                        "labelSelector": {
+                            "matchExpressions": [{"key": "app", "operator": "In"}]
+                        },
+                    }
+                ],
+            ),
+        ]
+        for label, value in bad_cases:
+            with self.subTest(bad_tsc=label):
+                mutated = copy.deepcopy(self.standalone_doc)
+                mutated["controller"] = {"topologySpreadConstraints": value}
+                with self.assertRaises(RuntimeError, msg=f"expected fail-closed for {label}"):
+                    render_mutated(mutated)
+
+    def test_budgets_omitted_renders_zero_budget_objects_and_zero_drift(self) -> None:
+        for label, docs in (
+            ("standalone", self.standalone_docs),
+            ("default", self.default_docs),
+            ("nordwerk", self.nordwerk_docs),
+            ("suedlicht", self.suedlicht_docs),
+        ):
+            with self.subTest(fixture=label):
+                roles = {r["metadata"]["name"] for r in by_kind(docs, "Role")}
+                self.assertNotIn("workspace-controller-gateway-budget", roles)
+                dep = one_by_kind(docs, "Deployment")
+                ctrl_c = next(
+                    c for c in dep["spec"]["template"]["spec"]["containers"] if c["name"] == "workspace-controller"
+                )
+                envs = env_map(ctrl_c)
+                for env_name in envs:
+                    self.assertFalse(
+                        env_name.startswith("WORKSPACE_CONTROLLER_BUDGET"),
+                        f"{label}: leaked budget env {env_name}",
+                    )
+                self.assertNotIn("WORKSPACE_CONTROLLER_BOARD_REPO", envs)
+
+    def test_budgets_enabled_renders_env_and_conditional_gateway_rbac_in_standalone_and_kernel(self) -> None:
+        # 1. Standalone with installation.budgets -> emits budget envs, ZERO gateway Role/envs.
+        sa = copy.deepcopy(self.standalone_doc)
+        sa["installation"]["budgets"] = {
+            "required": True,
+            "spendConfigMap": {"namespace": "kosten", "name": "workspace-epic-spend"},
+        }
+        sa_docs = render_mutated(sa)
+        sa_roles = {r["metadata"]["name"]: r for r in by_kind(sa_docs, "Role")}
+        self.assertEqual(set(sa_roles.keys()), {"workspace-controller-local", "workspace-controller-delivery"})
+        sa_dep = one_by_kind(sa_docs, "Deployment")
+        sa_c = next(c for c in sa_dep["spec"]["template"]["spec"]["containers"] if c["name"] == "workspace-controller")
+        sa_envs = env_map(sa_c)
+        self.assertEqual(sorted(set(sa_envs.keys()) - self.rust_env_vars), [])
+        self.assertEqual(sa_envs["WORKSPACE_CONTROLLER_BUDGETS_REQUIRED"]["value"], "true")
+        self.assertEqual(sa_envs["WORKSPACE_CONTROLLER_BUDGET_SPEND_CM_NAMESPACE"]["value"], "kosten")
+        self.assertEqual(sa_envs["WORKSPACE_CONTROLLER_BUDGET_SPEND_CM_NAME"]["value"], "workspace-epic-spend")
+        self.assertNotIn("WORKSPACE_CONTROLLER_BUDGET_TRUST_DOMAIN", sa_envs)
+
+        # 2. Kernel-integrated with installation.budgets -> emits gateway Role/RoleBinding + gateway budget envs.
+        nw = copy.deepcopy(self.nordwerk_doc)
+        nw["installation"]["budgets"] = {"required": True}
+        nw["installation"]["board"] = {"repo": "nordwerk/board", "epicLabel": "epic", "taskLabel": "task"}
+        nw_docs = render_mutated(nw)
+        nw_roles = {r["metadata"]["name"]: r for r in by_kind(nw_docs, "Role")}
+        self.assertIn("workspace-controller-gateway-budget", nw_roles)
+        gw_ns = nw["installation"]["core"]["gateway"]["service"].split("/", 1)[0]
+        gw_role = nw_roles["workspace-controller-gateway-budget"]
+        self.assertEqual(gw_role["metadata"]["namespace"], gw_ns)
+        self.assertEqual(
+            gw_role["rules"],
+            [
+                {
+                    "apiGroups": ["agentgateway.dev"],
+                    "resources": ["agentgatewaypolicies"],
+                    "verbs": ["get", "list", "watch", "create", "update", "patch", "delete"],
+                }
+            ],
+        )
+        nw_rbs = {rb["metadata"]["name"]: rb for rb in by_kind(nw_docs, "RoleBinding")}
+        self.assertIn("workspace-controller-gateway-budget", nw_rbs)
+        self.assertEqual(nw_rbs["workspace-controller-gateway-budget"]["metadata"]["namespace"], gw_ns)
+        nw_dep = one_by_kind(nw_docs, "Deployment")
+        nw_c = next(c for c in nw_dep["spec"]["template"]["spec"]["containers"] if c["name"] == "workspace-controller")
+        nw_envs = env_map(nw_c)
+        self.assertEqual(sorted(set(nw_envs.keys()) - self.rust_env_vars), [])
+        self.assertEqual(nw_envs["WORKSPACE_CONTROLLER_BUDGETS_REQUIRED"]["value"], "true")
+        self.assertEqual(nw_envs["WORKSPACE_CONTROLLER_BUDGET_SPEND_CM_NAMESPACE"]["value"], "kosten")
+        self.assertEqual(nw_envs["WORKSPACE_CONTROLLER_BUDGET_SPEND_CM_NAME"]["value"], "workspace-epic-spend")
+        self.assertEqual(nw_envs["WORKSPACE_CONTROLLER_BOARD_REPO"]["value"], "nordwerk/board")
+        self.assertEqual(
+            nw_envs["WORKSPACE_CONTROLLER_BUDGET_TRUST_DOMAIN"]["value"],
+            nw["installation"]["core"]["trustDomain"],
+        )
+        rls = nw["installation"]["core"]["gateway"]["tokenLimitService"]
+        self.assertEqual(nw_envs["WORKSPACE_CONTROLLER_BUDGET_RLS_NAME"]["value"], rls["name"])
+        self.assertEqual(nw_envs["WORKSPACE_CONTROLLER_BUDGET_RLS_PORT"]["value"], str(rls["port"]))
+        self.assertEqual(nw_envs["WORKSPACE_CONTROLLER_BUDGET_RLS_DOMAIN"]["value"], rls["domain"])
+
+    def test_budgets_invalid_configuration_fails_closed(self) -> None:
+        bad_cases: list[tuple[str, dict[str, Any], Any]] = [
+            ("empty-map", self.standalone_doc, {}),
+            ("null-budgets", self.standalone_doc, None),
+            ("unknown-key", self.standalone_doc, {"required": True, "extra": 1}),
+            ("non-bool-required", self.standalone_doc, {"required": "true"}),
+            ("spend-cm-not-map", self.standalone_doc, {"required": True, "spendConfigMap": "kosten/cm"}),
+            ("spend-cm-unknown-key", self.nordwerk_doc, {"required": True, "spendConfigMap": {"key": "mtd.json"}}),
+            (
+                "reserved-stream-namespace",
+                self.nordwerk_doc,
+                {"required": True, "spendConfigMap": {"namespace": "stream-a", "name": "cm"}},
+            ),
+            (
+                "reserved-adapter-namespace",
+                self.nordwerk_doc,
+                {"required": True, "spendConfigMap": {"namespace": "adapter-a", "name": "cm"}},
+            ),
+            (
+                "invalid-cm-name",
+                self.nordwerk_doc,
+                {"required": True, "spendConfigMap": {"name": "BAD_NAME"}},
+            ),
+        ]
+        for label, base, budgets_val in bad_cases:
+            with self.subTest(bad_budgets=label):
+                mutated = copy.deepcopy(base)
+                mutated["installation"]["budgets"] = budgets_val
+                with self.assertRaises(RuntimeError, msg=f"expected fail-closed for {label}"):
+                    render_mutated(mutated)
 
 
 if __name__ == "__main__":

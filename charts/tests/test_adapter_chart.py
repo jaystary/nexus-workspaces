@@ -208,7 +208,11 @@ class AdapterAndInstallationW1ChartTest(unittest.TestCase):
                 ):
                     self.assertNotIn(("ValidatingAdmissionPolicy", a9_name), names)
                     self.assertNotIn(("ValidatingAdmissionPolicyBinding", a9_name), names)
-                proj = next(d for d in docs if d.get("kind") == "AppProject")
+                proj = next(
+                    d
+                    for d in docs
+                    if d.get("kind") == "AppProject" and (d.get("metadata") or {}).get("name") == "workspace-host"
+                )
                 dests = [d["namespace"] for d in proj["spec"]["destinations"]]
                 self.assertNotIn("adapter-*", dests)
                 ns_wl = {(w["group"], w["kind"]) for w in proj["spec"]["namespaceResourceWhitelist"]}

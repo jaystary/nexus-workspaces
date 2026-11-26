@@ -815,6 +815,33 @@
             }
           }
         },
+        "budgets": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Optional monthly epic budget enforcement switch and spend ConfigMap coordinates (SPEC.md sections 4.2, 9.8, #137, WS-COST-6). Omitted by default with zero drift in existing standalone or kernel-integrated installations.",
+          "required": [
+            "required"
+          ],
+          "properties": {
+            "required": {
+              "type": "boolean",
+              "description": "When true, check requires root budgets.yaml, requires every non-detached Stream to reference an epic (refusing taskLabel items), and requires a positive monthly budget and opaque allocationKey for that epic."
+            },
+            "spendConfigMap": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "Optional namespace/name of the installation-base-written ConfigMap carrying key mtd.json (workspace-epic-spend/v1). Defaults to namespace 'kosten', name 'workspace-epic-spend'.",
+              "properties": {
+                "namespace": {
+                  "$ref": "#/$defs/dnsLabel"
+                },
+                "name": {
+                  "$ref": "#/$defs/dnsSubdomain"
+                }
+              }
+            }
+          }
+        },
         "labelPrefix": {
           "$ref": "#/$defs/qualifiedDnsName"
         }

@@ -1,8 +1,10 @@
 # Feature: WS-INST-4
 # Schema-valid `workspaces/v1` kernel-integrated installation declaration for the single-node
 # throwaway host (`deploy/throwaway-host/`). Zero secrets, host IPv4 literals, or fixture names.
-# On a single-node Flannel host without Cilium CRDs, `core-up.sh` dynamically overlays
-# `host.apiServerEgress: cidrs` with the cluster's live API server endpoint CIDR at apply time.
+# Cilium runs on the throwaway host (`host.cniPolicyKind: CiliumNetworkPolicy`,
+# `host.apiServerEgress: cniEntity`), matching a real installation (#123, D8/W32).
+# `core-up.sh` pushes the pinned `boundary` and `vcluster` charts into `oci-registry` and supplies
+# their real OCI manifest digests to `render-core.py` at apply time.
 schema: workspaces/v1
 installation:
   name: throwaway-host

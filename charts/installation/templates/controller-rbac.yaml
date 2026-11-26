@@ -1,6 +1,6 @@
 {{- /*
-Feature: WS-INST-1
-Least-privilege Kubernetes identity and RBAC for `workspace-controller` (SPEC.md §5.6 items 2–4; W37):
+Feature: WS-INST-1, WS-COST-6
+Least-privilege Kubernetes identity and RBAC for `workspace-controller` (SPEC.md §5.6 items 2–5; W37):
   - ServiceAccount in `installation.controller.namespace` (`automountServiceAccountToken: true`)
   - Namespace Role + RoleBinding in `installation.controller.namespace`:
       * WS4a: `coordination.k8s.io/leases` leader election (`create` cannot use resourceNames in Kubernetes RBAC)
@@ -10,14 +10,20 @@ Least-privilege Kubernetes identity and RBAC for `workspace-controller` (SPEC.md
       * WS7: read-only `argoproj.io` `applications` and `appprojects` for detached-prune checks
       * WS5: write-only (`create`, `patch`, `delete`; strictly NO `get`/`list`/`watch`) on `secrets`,
         bounded by `workspace-admission-delivery-secrets` ValidatingAdmissionPolicy (SPEC.md §§5.5, 5.6)
+  - Optional Namespace Role + RoleBinding in `<installation.core.gateway.service namespace>` (ONLY when
+    both `installation.core` and `installation.budgets` are present):
+      * WS-COST-6: `agentgateway.dev/agentgatewaypolicies` (`get`, `list`, `watch`, `create`, `update`,
+        `patch`, `delete`) for `AgentgatewayPolicy/workspace-stream-<name>-budget` overrides (429 / projected cap).
   - Cluster-wide read-only ClusterRole + ClusterRoleBinding:
       * Strictly `get`/`list`/`watch` ONLY (zero write/delete verbs, zero Secrets, zero `*` wildcards,
         zero `cluster-admin`, zero delete on Namespace/PV/PVC per W37)
       * Per-Stream `stream-<name>` permissions (`vc-<name>-access` Secret get/watch by resourceNames,
-        synced Pod get/list/watch/delete, and read-only PersistentVolumeClaim get/list/watch) remain
-        scoped to each Stream namespace via `charts/boundary` per SPEC.md §5.6 item 1.
+        synced Pod get/list/watch/delete, read-only PersistentVolumeClaim get/list/watch, and
+        `workspace-budget-suspend` ResourceQuota) remain scoped to each Stream namespace via
+        `charts/boundary` per SPEC.md §5.6 item 1.
 */ -}}
 {{- $hasCore := eq (include "installation.hasCore" .) "true" -}}
+{{- $hasBudgets := eq (include "installation.hasBudgets" .) "true" -}}
 {{- $ctrlNs := required "installation.controller.namespace is required" .Values.installation.controller.namespace -}}
 {{- include "installation.validateDnsLabel" (dict "name" "installation.controller.namespace" "value" $ctrlNs) -}}
 {{- $ctrlSa := required "installation.controller.serviceAccount is required" .Values.installation.controller.serviceAccount -}}
@@ -255,3 +261,46 @@ subjects:
   - kind: ServiceAccount
     name: {{ $ctrlSa | quote }}
     namespace: {{ $ctrlNs | quote }}
+{{- if and $hasCore $hasBudgets }}
+{{- $gwNs := include "installation.serviceNamespace" (dict "name" "installation.core.gateway.service" "value" .Values.installation.core.gateway.service) }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: workspace-controller-gateway-budget
+  namespace: {{ $gwNs | quote }}
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+    app.kubernetes.io/component: workspace-controller
+rules:
+  # Feature: WS-COST-6 — budget suspension (429) and projected token-cap AgentgatewayPolicy overrides in core.gateway.namespace (SPEC.md §§4.6, 5.6 item 5, 9.8).
+  - apiGroups:
+      - agentgateway.dev
+    resources:
+      - agentgatewaypolicies
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - update
+      - patch
+      - delete
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: workspace-controller-gateway-budget
+  namespace: {{ $gwNs | quote }}
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+    app.kubernetes.io/component: workspace-controller
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: workspace-controller-gateway-budget
+subjects:
+  - kind: ServiceAccount
+    name: {{ $ctrlSa | quote }}
+    namespace: {{ $ctrlNs | quote }}
+{{- end }}

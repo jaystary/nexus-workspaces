@@ -71,6 +71,7 @@ pub const ALLOWED_AUTHORITY_KEYS: &[&str] = &[
     "groups",
     "exceptions",
     "longest_term",
+    "units",
 ];
 
 /// Allowed capability-scoped enterprise calls in `declarations.calls` (`capability != ""`,
@@ -782,21 +783,23 @@ pub fn validate_enterprise_binding_value(
     let Some(ent_obj) = ctx.require_object(ent_val, "/enterprise") else {
         return (None, ctx.findings);
     };
-    ctx.check_closed_keys(
-        ent_obj,
-        "/enterprise",
-        &[
-            "capabilities",
-            "roles",
-            "accounts",
-            "longestTerm",
-            "principles",
-            "emergency",
-            "adapters",
-        ],
-        "schema-unknown-field",
-        "schema",
-    );
+    // Enterprise-owned extension keys on `/enterprise` (outside the workspace-boundary keys
+    // validated below) are admitted opaquely as long as they are non-null, so enterprise-domain
+    // evolutions never leak enterprise domain concepts into `nexus-workspaces` (`W6`, `W7`).
+    for (k, v) in ent_obj {
+        if v.is_null() {
+            let child_ptr = join_pointer("/enterprise", k);
+            ctx.err_val(
+                &child_ptr,
+                "schema-invalid-type",
+                "schema",
+                format!(
+                    "`{}` must not be null in `enterprise/<enterprise>.yaml`",
+                    display_ptr(&child_ptr)
+                ),
+            );
+        }
+    }
 
     let capabilities =
         validate_enterprise_stream_map(&mut ctx, ent_obj, "/enterprise", "capabilities");
@@ -839,7 +842,7 @@ pub fn validate_enterprise_binding_value(
                     ctx.check_closed_keys(
                         acc_obj,
                         &item_ptr,
-                        &["id", "memberships", "forge", "person"],
+                        &["id", "memberships", "forge", "person", "units"],
                         "schema-unknown-field",
                         "schema",
                     );
@@ -920,6 +923,34 @@ pub fn validate_enterprise_binding_value(
                         }
                     }
 
+                    if let Some(units_val) = acc_obj.get("units") {
+                        let units_ptr = join_pointer(&item_ptr, "units");
+                        match units_val.as_array() {
+                            Some(u_items) => {
+                                for (u_idx, u_item) in u_items.iter().enumerate() {
+                                    let up = join_index(&units_ptr, u_idx);
+                                    if let Some(u_str) =
+                                        ctx.as_trimmed_non_empty_string(u_item, &up)
+                                        && contains_spiffe_scheme_ci(&u_str)
+                                    {
+                                        ctx.err_val(
+                                            &up,
+                                            "enterprise-spiffe-subject-forbidden",
+                                            "W6",
+                                            "`enterprise.accounts[].units[]` must not carry a `spiffe://` subject (`SPEC.md` §8.4)",
+                                        );
+                                    }
+                                }
+                            }
+                            None => ctx.err_val(
+                                &units_ptr,
+                                "schema-invalid-type",
+                                "schema",
+                                format!("`{}` must be a YAML sequence", display_ptr(&units_ptr)),
+                            ),
+                        }
+                    }
+
                     let mut memberships = Vec::new();
                     if let Some(mem_val) = ctx.require_field(acc_obj, &item_ptr, "memberships") {
                         let mem_ptr = join_pointer(&item_ptr, "memberships");
@@ -933,10 +964,24 @@ pub fn validate_enterprise_binding_value(
                                     ctx.check_closed_keys(
                                         m_obj,
                                         &mp,
-                                        &["role", "from", "until", "record"],
+                                        &["role", "from", "until", "record", "unit"],
                                         "schema-unknown-field",
                                         "schema",
                                     );
+                                    if let Some(unit_val) = m_obj.get("unit") {
+                                        let unit_ptr = join_pointer(&mp, "unit");
+                                        if let Some(unit_str) =
+                                            ctx.as_trimmed_non_empty_string(unit_val, &unit_ptr)
+                                            && contains_spiffe_scheme_ci(&unit_str)
+                                        {
+                                            ctx.err_val(
+                                                &unit_ptr,
+                                                "enterprise-spiffe-subject-forbidden",
+                                                "W6",
+                                                "`enterprise.accounts[].memberships[].unit` must not carry a `spiffe://` subject (`SPEC.md` §8.4)",
+                                            );
+                                        }
+                                    }
                                     let role = ctx.require_non_empty_string(m_obj, &mp, "role");
                                     if let Some(ref r) = role
                                         && validate_rfc1035_label(r, MAX_DNS_LABEL_LEN).is_err()
@@ -2528,39 +2573,42 @@ fn validate_authority_section(
                             }
                         }
                     }
-                    // Forward-compatible `nexus_v2#210` optional `accounts[].person` field.
+                    // Forward-compatible `nexus_v2#210` optional `accounts[].person` and `accounts[].units` fields.
                     check_subject_field_no_spiffe(ctx, obj, &ip, "person");
+                    check_subject_field_no_spiffe(ctx, obj, &ip, "units");
                     if let Some(mem_val) = ctx.require_field(obj, &ip, "memberships") {
                         let mp = join_pointer(&ip, "memberships");
                         match mem_val.as_array() {
                             Some(m_items) => {
                                 for (m_idx, m_item) in m_items.iter().enumerate() {
                                     let mip = join_index(&mp, m_idx);
-                                    if let Some(m_obj) = ctx.require_object(m_item, &mip)
-                                        && let Some(subj_val) =
+                                    if let Some(m_obj) = ctx.require_object(m_item, &mip) {
+                                        check_subject_field_no_spiffe(ctx, m_obj, &mip, "unit");
+                                        if let Some(subj_val) =
                                             ctx.require_field(m_obj, &mip, "subject")
-                                    {
-                                        let subj_ptr = join_pointer(&mip, "subject");
-                                        if let Some(subj_str) =
-                                            ctx.as_trimmed_non_empty_string(subj_val, &subj_ptr)
                                         {
-                                            if contains_spiffe_scheme_ci(&subj_str) {
-                                                ctx.err_val(
-                                                    &subj_ptr,
-                                                    "authority-spiffe-subject-forbidden",
-                                                    "W6",
-                                                    format!(
-                                                        "`{}` must not carry a `spiffe://` subject (`SPEC.md` §8.4)",
-                                                        display_ptr(&subj_ptr)
-                                                    ),
-                                                );
-                                            } else {
-                                                membership_subjects.push(
-                                                    KernelAuthorityMembershipSubject {
-                                                        pointer: subj_ptr,
-                                                        subject: subj_str,
-                                                    },
-                                                );
+                                            let subj_ptr = join_pointer(&mip, "subject");
+                                            if let Some(subj_str) =
+                                                ctx.as_trimmed_non_empty_string(subj_val, &subj_ptr)
+                                            {
+                                                if contains_spiffe_scheme_ci(&subj_str) {
+                                                    ctx.err_val(
+                                                        &subj_ptr,
+                                                        "authority-spiffe-subject-forbidden",
+                                                        "W6",
+                                                        format!(
+                                                            "`{}` must not carry a `spiffe://` subject (`SPEC.md` §8.4)",
+                                                            display_ptr(&subj_ptr)
+                                                        ),
+                                                    );
+                                                } else {
+                                                    membership_subjects.push(
+                                                        KernelAuthorityMembershipSubject {
+                                                            pointer: subj_ptr,
+                                                            subject: subj_str,
+                                                        },
+                                                    );
+                                                }
                                             }
                                         }
                                     }
@@ -2664,6 +2712,28 @@ fn validate_authority_section(
                 "schema-invalid-type",
                 "schema",
                 "`/declarations/authority/exceptions` must be a YAML sequence",
+            ),
+        }
+    }
+
+    if let Some(units_val) = auth_obj.get("units") {
+        let up = "/declarations/authority/units";
+        match units_val.as_array() {
+            Some(items) => {
+                for (idx, item) in items.iter().enumerate() {
+                    let ip = join_index(up, idx);
+                    if let Some(obj) = ctx.require_object(item, &ip) {
+                        for field in ["id", "name", "parent", "subject"] {
+                            check_subject_field_no_spiffe(ctx, obj, &ip, field);
+                        }
+                    }
+                }
+            }
+            None => ctx.err_val(
+                up,
+                "schema-invalid-type",
+                "schema",
+                "`/declarations/authority/units` must be a YAML sequence",
             ),
         }
     }

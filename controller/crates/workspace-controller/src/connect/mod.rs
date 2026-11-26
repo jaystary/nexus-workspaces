@@ -46,7 +46,8 @@ use crate::rbac::validate_group_scheme;
 pub use authz::{
     CallerAuthError, CallerIdentity, HEADER_FORWARDED_EMAIL, HEADER_FORWARDED_GROUPS,
     HEADER_FORWARDED_PREFERRED_USERNAME, HEADER_FORWARDED_USER, MAX_GROUPS_HEADER_LEN,
-    extract_caller_identity, is_stream_authorized, match_stream_from_group_token,
+    extract_caller_identity, is_stream_app_authorized, is_stream_authorized,
+    match_stream_and_role_from_group_token, match_stream_from_group_token,
     parse_groups_header_value, render_stream_group,
 };
 pub use html::{
@@ -57,12 +58,14 @@ pub use kubeconfig::{
     stream_entry_host, stream_kubeconfig_filename, stream_login_client_id, stream_server_url,
 };
 pub use links::{
-    RightsFileLink, build_identity_group_url, build_rights_file_link, validate_safe_https_link,
+    AppLaunchLink, RightsFileLink, build_account_console_url, build_app_launch_url,
+    build_identity_group_url, build_rights_file_link, is_safe_application_path,
+    validate_safe_https_link,
 };
 pub use store::{
-    ConnectStreamRecord, ConnectStreamStore, extract_public_ca_b64_from_access_secret,
-    extract_public_ca_b64_from_kubeconfig_yaml, parse_connect_stream_namespace,
-    validate_and_canonicalize_public_ca_b64,
+    ConnectStreamApplication, ConnectStreamRecord, ConnectStreamStore,
+    extract_public_ca_b64_from_access_secret, extract_public_ca_b64_from_kubeconfig_yaml,
+    parse_connect_stream_namespace, validate_and_canonicalize_public_ca_b64,
 };
 
 /// Typed errors for the self-service Stream connect page subsystem (never carry secret bytes).
@@ -140,6 +143,7 @@ pub struct ConnectConfig {
     group_scheme: String,
     identity_issuer: String,
     entry_domain: String,
+    app_domain: Option<String>,
     entry_port: u16,
     connect_hostname: String,
     git_declaration_repo: String,
@@ -311,6 +315,7 @@ impl ConnectConfig {
             group_scheme,
             identity_issuer,
             entry_domain,
+            app_domain: None,
             entry_port,
             connect_hostname,
             git_declaration_repo,
@@ -465,8 +470,37 @@ impl ConnectConfig {
             rights_file,
             identity_group_url_template,
             identity_ca_pem.as_deref(),
-        )?;
+        )?
+        .with_app_domain(non_empty("WORKSPACE_CONTROLLER_APP_DOMAIN"))?;
         Ok(Some(cfg))
+    }
+
+    /// Configures optional `installation.entry.appDomain` for Unified Portal browser application
+    /// launch links (`SPEC.md` §§5.8, 5.9). Fails closed if invalid or overlapping `entry.domain`.
+    pub fn with_app_domain(mut self, app_domain: Option<String>) -> Result<Self, ConnectError> {
+        self.app_domain = match app_domain {
+            Some(raw) => {
+                let normalized = raw.trim().to_ascii_lowercase();
+                if !is_entry_domain(&normalized) {
+                    return Err(ConnectError::InvalidConfig {
+                        field: "appDomain",
+                        reason: "must be a valid qualified DNS app domain (<= 214 chars)",
+                    });
+                }
+                let overlaps = normalized == self.entry_domain
+                    || normalized.ends_with(&format!(".{}", self.entry_domain))
+                    || self.entry_domain.ends_with(&format!(".{normalized}"));
+                if overlaps {
+                    return Err(ConnectError::InvalidConfig {
+                        field: "appDomain",
+                        reason: "installation.entry.appDomain must not equal or overlap installation.entry.domain",
+                    });
+                }
+                Some(normalized)
+            }
+            None => None,
+        };
+        Ok(self)
     }
 
     #[must_use]
@@ -502,6 +536,11 @@ impl ConnectConfig {
     #[must_use]
     pub fn entry_domain(&self) -> &str {
         &self.entry_domain
+    }
+
+    #[must_use]
+    pub fn app_domain(&self) -> Option<&str> {
+        self.app_domain.as_deref()
     }
 
     #[must_use]
@@ -581,8 +620,24 @@ pub async fn start_kube_connect_server(
     config: ConnectConfig,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<ConnectServer, ConnectError> {
+    start_kube_connect_server_with_budget_cache(
+        client,
+        config,
+        crate::budget::BudgetStatusCache::new(),
+        shutdown_rx,
+    )
+    .await
+}
+
+/// Starts the in-cluster read-only connect HTTP listener with a shared [`crate::budget::BudgetStatusCache`].
+pub async fn start_kube_connect_server_with_budget_cache(
+    client: kube::Client,
+    config: ConnectConfig,
+    budget_cache: crate::budget::BudgetStatusCache,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<ConnectServer, ConnectError> {
     let store = Arc::new(KubeConnectStreamStore::new(client, &config));
-    ConnectServer::start(config, store, shutdown_rx).await
+    ConnectServer::start_with_budget_cache(config, store, budget_cache, shutdown_rx).await
 }
 
 /// Gracefully stops an optional running [`ConnectServer`] within `timeout`.

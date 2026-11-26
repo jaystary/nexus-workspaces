@@ -391,3 +391,26 @@ app.kubernetes.io/managed-by: {{ .Release.Service | quote }}
   {{- join "\n" $lines -}}
 {{- end -}}
 {{- end -}}
+
+{{- /*
+Render scope selector allowing charts/installation to split per-Stream gateway objects
+(HTTPRoute + AgentgatewayPolicy in installation.core.gateway.service's namespace) into a dedicated
+gateway-only AppProject (SPEC.md §§4.4, 7.3) while keeping direct chart renders ("all") unchanged.
+*/ -}}
+{{- define "boundary.renderScope" -}}
+{{- $scope := .Values.renderScope | default "all" -}}
+{{- if not (or (eq $scope "all") (eq $scope "stream") (eq $scope "gateway")) -}}
+  {{- fail (printf "renderScope must be one of all, stream, or gateway, got %q" (toString $scope)) -}}
+{{- end -}}
+{{- $scope -}}
+{{- end -}}
+
+{{- define "boundary.includeStream" -}}
+{{- $scope := include "boundary.renderScope" . -}}
+{{- if or (eq $scope "all") (eq $scope "stream") -}}true{{- else -}}false{{- end -}}
+{{- end -}}
+
+{{- define "boundary.includeGateway" -}}
+{{- $scope := include "boundary.renderScope" . -}}
+{{- if or (eq $scope "all") (eq $scope "gateway") -}}true{{- else -}}false{{- end -}}
+{{- end -}}

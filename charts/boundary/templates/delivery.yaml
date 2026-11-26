@@ -1,6 +1,7 @@
 {{- /* Feature: WS3b */ -}}
 {{- /* SPEC.md sections 4.4 (item 5), 4.5, 4.6, 7.3, W19, W37, and U17: per-Stream Argo CD AppProject and non-cascading root Application. */ -}}
 {{- include "boundary.requireInputs" . -}}
+{{- if eq (include "boundary.includeStream" .) "true" }}
 {{- $inst := .Values.installation -}}
 {{- $stream := .Values.stream -}}
 {{- $name := required "stream.name is required" $stream.name -}}
@@ -88,5 +89,6 @@ spec:
     automated:
       prune: false
       selfHeal: true
+{{- end }}
 {{- end }}
 {{- end }}

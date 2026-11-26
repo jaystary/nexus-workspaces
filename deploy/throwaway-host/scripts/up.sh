@@ -21,6 +21,12 @@ NS_GIT="${THROWAWAY_NS_GIT:-git-sys}"
 NS_ID="${THROWAWAY_NS_IDENTITY:-id-sys}"
 NS_DELIVERY="${THROWAWAY_NS_DELIVERY:-argocd-sys}"
 NS_OBS="${THROWAWAY_NS_OBSERVABILITY:-obs-sys}"
+CILIUM_CHART_VERSION="1.20.5"
+CILIUM_CHART_TGZ="${THROWAWAY_CILIUM_CHART_TGZ:-}"
+CILIUM_AGENT_DIGEST="sha256:aa72499f075ad729947ea91b026218aceba24f1a8e4534bf36b8368c7c561526"
+CILIUM_OPERATOR_DIGEST="sha256:c6e7de6665aa9701db86c4fe46828a75a0d167afe084a9ffb5bce34b2c4fa8c4"
+CILIUM_ENVOY_TAG="v1.39.6-1794557904-dee711ff0e84b106edd0abcdd71961af1b870359"
+CILIUM_ENVOY_DIGEST="sha256:bdef13043ebaa7b9dcd8e3a86be41080bb5369e017cd759a12daf89e2b8fafe7"
 
 for cmd in kubectl helm openssl; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
@@ -34,14 +40,50 @@ if [ -z "${KUBECONFIG:-}" ] && [ ! -f "${HOME}/.kube/config" ]; then
   exit 1
 fi
 
-printf '==> [1/5] Verifying cluster connectivity and applying pinned CRDs (server-side)\n'
+printf '==> [1/6] Ensuring pinned Cilium %s CNI and CiliumNetworkPolicy CRD are Ready (#123)\n' "$CILIUM_CHART_VERSION"
 kubectl get nodes >/dev/null
+CILIUM_CHART_REF="oci://quay.io/cilium/charts/cilium"
+CILIUM_HELM_ARGS=(
+  upgrade --install cilium
+)
+if [ -n "$CILIUM_CHART_TGZ" ]; then
+  if [ ! -f "$CILIUM_CHART_TGZ" ]; then
+    printf 'error: THROWAWAY_CILIUM_CHART_TGZ=%q not found\n' "$CILIUM_CHART_TGZ" >&2
+    exit 1
+  fi
+  CILIUM_HELM_ARGS+=("$CILIUM_CHART_TGZ")
+else
+  CILIUM_HELM_ARGS+=("$CILIUM_CHART_REF" --version "$CILIUM_CHART_VERSION")
+fi
+CILIUM_HELM_ARGS+=(
+  --namespace kube-system
+  --set "image.repository=quay.io/cilium/cilium"
+  --set "image.tag=v${CILIUM_CHART_VERSION}"
+  --set "image.digest=${CILIUM_AGENT_DIGEST}"
+  --set "image.useDigest=true"
+  --set "operator.replicas=1"
+  --set "operator.image.repository=quay.io/cilium/operator"
+  --set "operator.image.tag=v${CILIUM_CHART_VERSION}"
+  --set "operator.image.genericDigest=${CILIUM_OPERATOR_DIGEST}"
+  --set "operator.image.useDigest=true"
+  --set "envoy.image.repository=quay.io/cilium/cilium-envoy"
+  --set "envoy.image.tag=${CILIUM_ENVOY_TAG}"
+  --set "envoy.image.digest=${CILIUM_ENVOY_DIGEST}"
+  --set "envoy.image.useDigest=true"
+  --set "hubble.enabled=false"
+)
+helm "${CILIUM_HELM_ARGS[@]}"
+kubectl wait --for=condition=Established --timeout="$WAIT_TIMEOUT" crd/ciliumnetworkpolicies.cilium.io
+kubectl -n kube-system rollout status daemonset/cilium --timeout="$WAIT_TIMEOUT"
+kubectl -n kube-system rollout status deployment/cilium-operator --timeout="$WAIT_TIMEOUT"
+
+printf '==> [2/6] Applying pinned base CRDs (server-side)\n'
 for crd in "${CHART_DIR}/crds/"*.yaml; do
   [ -f "$crd" ] || continue
   kubectl apply --server-side --force-conflicts -f "$crd"
 done
 
-printf '==> [2/5] Ensuring base namespaces exist\n'
+printf '==> [3/6] Ensuring base namespaces exist\n'
 for ns in "$NS_REG" "$NS_DB" "$NS_SPIRE" "$NS_GIT" "$NS_ID" "$NS_DELIVERY" "$NS_OBS"; do
   if ! kubectl get namespace "$ns" >/dev/null 2>&1; then
     kubectl create namespace "$ns"
@@ -53,7 +95,7 @@ for ns in "$NS_REG" "$NS_DB" "$NS_SPIRE" "$NS_GIT" "$NS_ID" "$NS_DELIVERY" "$NS_
     --overwrite >/dev/null
 done
 
-printf '==> [3/5] Bootstrapping ephemeral throwaway PKI and service credentials (idempotent)\n'
+printf '==> [4/6] Bootstrapping ephemeral throwaway PKI and service credentials (idempotent)\n'
 TMPDIR_PKI="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR_PKI"' EXIT
 chmod 0700 "$TMPDIR_PKI"
@@ -197,7 +239,7 @@ if ! kubectl -n "$NS_SPIRE" get configmap spire-bundle >/dev/null 2>&1; then
   kubectl -n "$NS_SPIRE" create configmap spire-bundle
 fi
 
-printf '==> [4/5] Installing/upgrading throwaway-host-base Helm chart\n'
+printf '==> [5/6] Installing/upgrading throwaway-host-base Helm chart\n'
 if [ -n "$TRUST_DOMAIN" ] && kubectl -n "$NS_SPIRE" get configmap spire-server >/dev/null 2>&1; then
   EXISTING_TD="$(kubectl -n "$NS_SPIRE" get configmap spire-server -o jsonpath='{.data.server\.conf}' 2>/dev/null | sed -n 's/.*trust_domain[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
   if [ -n "$EXISTING_TD" ] && [ "$EXISTING_TD" != "$TRUST_DOMAIN" ]; then
@@ -226,7 +268,7 @@ if [ -n "$VALUES_FILE" ]; then
 fi
 helm "${HELM_ARGS[@]}"
 
-printf '==> [5/5] Waiting for base composition components to become Ready\n'
+printf '==> [6/6] Waiting for base composition components to become Ready\n'
 kubectl -n "$NS_REG" rollout status statefulset/oci-registry --timeout="$WAIT_TIMEOUT"
 kubectl -n "$NS_DB" rollout status statefulset/postgres --timeout="$WAIT_TIMEOUT"
 kubectl -n "$NS_SPIRE" rollout status statefulset/spire-server --timeout="$WAIT_TIMEOUT"

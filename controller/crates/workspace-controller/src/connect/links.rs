@@ -34,6 +34,78 @@ pub struct RightsFileLink {
     pub url: String,
 }
 
+/// Validated read-only portal launch link to one browser application declared on a Stream
+/// (`SPEC.md` §§5.8, 5.9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppLaunchLink {
+    /// Declared Kubernetes Service name (RFC 1035 label, 1..=59 chars).
+    pub service: String,
+    /// Declared URL path prefix (starts and ends with `/`, never under `/oauth2/`).
+    pub path: String,
+    /// Verified `https://<stream>.<entry.appDomain>[:<entryPort>]<path>` launch URL.
+    pub url: String,
+}
+
+/// Validates `stream.applications[].path` against `SPEC.md` §5.9 rules:
+/// `/` or `/`-delimited URL-safe segments (`[A-Za-z0-9._~-]`), <= 256 bytes, no empty segments,
+/// no segment starting with `.`, and never under `/oauth2/`.
+#[must_use]
+pub fn is_safe_application_path(path: &str) -> bool {
+    if path == "/" {
+        return true;
+    }
+    path.len() <= 256
+        && path.starts_with('/')
+        && path.ends_with('/')
+        && !path.starts_with("/oauth2/")
+        && path[1..path.len() - 1].split('/').all(|seg| {
+            !seg.is_empty()
+                && !seg.starts_with('.')
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-'))
+        })
+}
+
+/// Builds a strictly validated `https://<stream>.<app_domain>[:<entry_port>]<path>` launch URL
+/// (omitting `:443`) for a declared Stream browser application (`SPEC.md` §§5.8, 5.9).
+#[must_use]
+pub fn build_app_launch_url(
+    stream: &StreamName,
+    app_domain: &str,
+    entry_port: u16,
+    path: &str,
+) -> Option<String> {
+    if entry_port == 0 || !is_safe_application_path(path) {
+        return None;
+    }
+    let domain = app_domain.trim().to_ascii_lowercase();
+    if !workspace_model::quantities::is_entry_domain(&domain) {
+        return None;
+    }
+    let host = format!("{}.{domain}", stream.as_str());
+    if host.len() > 253 {
+        return None;
+    }
+    let raw = if entry_port == 443 {
+        format!("https://{host}{path}")
+    } else {
+        format!("https://{host}:{entry_port}{path}")
+    };
+    validate_safe_https_link(&raw)
+}
+
+/// Builds the identity-provider self-service Account Console URL (`<issuer>/account`) for the
+/// top-bar Profile & Groups menu (`SPEC.md` §5.8, `WS-UX-3`).
+#[must_use]
+pub fn build_account_console_url(identity_issuer: &str) -> Option<String> {
+    let trimmed = identity_issuer.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.contains('?') || trimmed.contains('#') {
+        return None;
+    }
+    validate_safe_https_link(&format!("{trimmed}/account"))
+}
+
 /// Derives the identity-service Groups console URL for a Stream (`SPEC.md` §5.8).
 ///
 /// - When `template` (`installation.connect.identityGroupUrlTemplate`) is configured, substitutes
@@ -307,5 +379,21 @@ mod tests {
             github.url,
             "https://github.example.org/kestrel/declarations/blob/main/streams/orchard.yaml"
         );
+    }
+
+    #[test]
+    fn builds_and_validates_identity_account_console_url() {
+        assert_eq!(
+            build_account_console_url("https://id.kestrel.example.org/realms/kestrel/").as_deref(),
+            Some("https://id.kestrel.example.org/realms/kestrel/account")
+        );
+        assert!(
+            build_account_console_url("http://id.kestrel.example.org/realms/kestrel").is_none()
+        );
+        assert!(
+            build_account_console_url("https://id.kestrel.example.org/realms/kestrel?x=1")
+                .is_none()
+        );
+        assert!(build_account_console_url("javascript:alert(1)").is_none());
     }
 }

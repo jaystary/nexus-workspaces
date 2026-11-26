@@ -1,6 +1,7 @@
 {{- /* Feature: WS1c */ -}}
 {{- /* SPEC.md section 5.1 and W23: three ResourceQuotas isolating control plane, workloads, and storage/objects. */ -}}
 {{- include "boundary.requireInputs" . -}}
+{{- if eq (include "boundary.includeStream" .) "true" }}
 {{- $ns := include "boundary.namespace" . -}}
 {{- $sizeName := required "stream.size is required" .Values.stream.size -}}
 {{- $size := index .Values.installation.sizes $sizeName -}}
@@ -89,3 +90,4 @@ spec:
     configmaps: {{ $wl.objects | toString | quote }}
     services.loadbalancers: "0"
     services.nodeports: "0"
+{{- end }}

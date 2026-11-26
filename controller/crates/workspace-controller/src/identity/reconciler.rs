@@ -1367,6 +1367,15 @@ impl IdentityRuntimeConfig {
         }
 
         keycloak.app_domain = non_empty("WORKSPACE_CONTROLLER_APP_DOMAIN");
+        if let Some(raw_port) = non_empty("WORKSPACE_CONTROLLER_CONNECT_ENTRY_PORT") {
+            let port = raw_port.parse::<u16>().ok().filter(|&p| p >= 1).ok_or(
+                IdentityError::InvalidConfig {
+                    field: "appEntryPort",
+                    reason: "WORKSPACE_CONTROLLER_CONNECT_ENTRY_PORT must be an integer between 1 and 65535",
+                },
+            )?;
+            keycloak.app_entry_port = port;
+        }
 
         if let Some(kernel_audience) = non_empty("WORKSPACE_CONTROLLER_KERNEL_AUDIENCE") {
             keycloak.kernel_audience = Some(kernel_audience);

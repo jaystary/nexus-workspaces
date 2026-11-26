@@ -243,6 +243,8 @@ fn sample_record(
         lifecycle,
         access,
         uses_kernel,
+        applications: Vec::new(),
+        application_roles: Vec::new(),
     }
 }
 
@@ -1035,4 +1037,257 @@ fn declaration_check_validates_installation_connect_across_standalone_and_kernel
         );
         let _ = fs::remove_dir_all(&root);
     }
+}
+
+#[tokio::test]
+async fn unified_portal_renders_role_gated_app_links_and_handles_paused_states() {
+    use workspace_controller::budget::{BudgetStatusCache, StreamBudgetCard};
+    use workspace_controller::connect::{ConnectStreamApplication, parse_connect_stream_namespace};
+    use workspace_model::budgets::{BudgetCurrency, BudgetState};
+
+    let mut orchard = sample_record("orchard", Lifecycle::Active, AccessMode::Gitops, true);
+    orchard.applications = vec![
+        ConnectStreamApplication {
+            service: "werkbank".to_owned(),
+            path: "/".to_owned(),
+        },
+        ConnectStreamApplication {
+            service: "werkbank-api".to_owned(),
+            path: "/api/".to_owned(),
+        },
+    ];
+    orchard.application_roles = vec!["planung".to_owned()];
+
+    let mut cedar = sample_record("cedar", Lifecycle::Sleeping, AccessMode::Admin, false);
+    cedar.applications = vec![ConnectStreamApplication {
+        service: "dashboard".to_owned(),
+        path: "/".to_owned(),
+    }];
+    cedar.application_roles = vec!["planung".to_owned()];
+
+    let mut birch = sample_record("birch", Lifecycle::Active, AccessMode::Gitops, true);
+    birch.applications = vec![ConnectStreamApplication {
+        service: "werkbank".to_owned(),
+        path: "/".to_owned(),
+    }];
+    birch.application_roles = vec!["planung".to_owned()];
+
+    let store = Arc::new(MockConnectStore {
+        streams: vec![orchard, cedar, birch],
+        secrets: BTreeMap::new(),
+        fail_get: false,
+        get_stream_calls: AtomicU64::new(0),
+        get_ca_calls: AtomicU64::new(0),
+    });
+    let budget_cache = BudgetStatusCache::new();
+    budget_cache.insert(
+        StreamName::parse("birch").unwrap(),
+        StreamBudgetCard {
+            board_item: 42,
+            allocation_key: "ALLOC-42".to_owned(),
+            currency: BudgetCurrency::Eur,
+            month: "2026-11".to_owned(),
+            monthly_budget_cents: 100_000,
+            spent_cents: 100_000,
+            provisional: false,
+            state: BudgetState::Suspended,
+        },
+    );
+
+    let cfg = loopback_config(None, None, 443)
+        .with_app_domain(Some("apps.kestrel.example.org".to_owned()))
+        .unwrap();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let server = ConnectServer::start_with_budget_cache(cfg, store, budget_cache, stop_rx)
+        .await
+        .unwrap();
+    let addr = server.local_addr();
+
+    // 1. Caller with BOTH kubectl (`gitops`) and app (`planung`) groups sees clickable links for
+    //    active `orchard`, paused badge (no broken link) for sleeping `cedar`, and suspended badge
+    //    (no broken link) for budget-suspended `birch`.
+    let resp_both = send_raw_http(
+        addr,
+        "GET / HTTP/1.1\r\nHost: connect.streams.kestrel.example.org\r\nX-Forwarded-User: u-1\r\nX-Forwarded-Groups: /kestrel/orchard/gitops,/kestrel/orchard/planung,/kestrel/cedar/planung,/kestrel/birch/planung\r\n\r\n",
+    )
+    .await;
+    assert_eq!(resp_both.status, 200);
+    assert_security_headers(&resp_both);
+    assert!(
+        resp_both
+            .body
+            .contains("href=\"https://orchard.apps.kestrel.example.org/\"")
+    );
+    assert!(
+        resp_both
+            .body
+            .contains("href=\"https://orchard.apps.kestrel.example.org/api/\"")
+    );
+    assert!(resp_both.body.contains("rel=\"noopener noreferrer\""));
+    assert!(resp_both.body.contains("<details class=\"profile-menu\">"));
+    assert!(
+        resp_both
+            .body
+            .contains("href=\"https://id.kestrel.example.org/realms/kestrel/account\"")
+    );
+    assert!(resp_both.body.contains("href=\"/oauth2/sign_out\""));
+    assert!(resp_both.body.contains("/kestrel/orchard/planung"));
+    assert!(resp_both.body.contains("href=\"/kubeconfig/orchard\""));
+    assert!(resp_both.body.contains("paused (sleeping)"));
+    assert!(
+        !resp_both
+            .body
+            .contains("href=\"https://cedar.apps.kestrel.example.org/\"")
+    );
+    assert!(resp_both.body.contains("suspended (budget)"));
+    assert!(
+        !resp_both
+            .body
+            .contains("href=\"https://birch.apps.kestrel.example.org/\"")
+    );
+    assert!(!resp_both.body.contains("<script"));
+
+    // 2. Caller with ONLY kubectl group (`gitops`) and NO `planung` role sees kubeconfig,
+    //    ZERO app launch links.
+    let resp_kubectl_only = send_raw_http(
+        addr,
+        "GET / HTTP/1.1\r\nHost: connect.streams.kestrel.example.org\r\nX-Forwarded-User: u-2\r\nX-Forwarded-Groups: /kestrel/orchard/gitops\r\n\r\n",
+    )
+    .await;
+    assert_eq!(resp_kubectl_only.status, 200);
+    assert_security_headers(&resp_kubectl_only);
+    assert!(
+        resp_kubectl_only
+            .body
+            .contains("href=\"/kubeconfig/orchard\"")
+    );
+    assert!(
+        !resp_kubectl_only
+            .body
+            .contains("orchard.apps.kestrel.example.org")
+    );
+    assert!(!resp_kubectl_only.body.contains("Applications"));
+
+    // 3. App-only business user holding ONLY `/kestrel/orchard/planung` sees clickable launch link,
+    //    ZERO kubeconfig button / kubectl command, and gets 404 on `/kubeconfig/orchard`.
+    let resp_app_only = send_raw_http(
+        addr,
+        "GET / HTTP/1.1\r\nHost: connect.streams.kestrel.example.org\r\nX-Forwarded-User: u-3\r\nX-Forwarded-Groups: /kestrel/orchard/planung\r\n\r\n",
+    )
+    .await;
+    assert_eq!(resp_app_only.status, 200);
+    assert_security_headers(&resp_app_only);
+    assert!(
+        resp_app_only
+            .body
+            .contains("href=\"https://orchard.apps.kestrel.example.org/\"")
+    );
+    assert!(
+        resp_app_only
+            .body
+            .contains("<details class=\"profile-menu\">")
+    );
+    assert!(resp_app_only.body.contains("href=\"/oauth2/sign_out\""));
+    assert!(!resp_app_only.body.contains("Download kubeconfig"));
+    assert!(!resp_app_only.body.contains("/kubeconfig/orchard"));
+    assert!(!resp_app_only.body.contains("/kestrel/orchard/gitops"));
+
+    let resp_kubeconfig_denied = send_raw_http(
+        addr,
+        "GET /kubeconfig/orchard HTTP/1.1\r\nHost: connect.streams.kestrel.example.org\r\nX-Forwarded-User: u-3\r\nX-Forwarded-Groups: /kestrel/orchard/planung\r\n\r\n",
+    )
+    .await;
+    assert_eq!(resp_kubeconfig_denied.status, 404);
+
+    let _ = stop_tx.send(true);
+    server.join(Duration::from_secs(2)).await;
+
+    // 4. Non-443 entry port includes explicit `:<port>` on launch links.
+    let store_port = Arc::new(MockConnectStore {
+        streams: vec![{
+            let mut s = sample_record("orchard", Lifecycle::Active, AccessMode::Gitops, true);
+            s.applications = vec![ConnectStreamApplication {
+                service: "werkbank".to_owned(),
+                path: "/".to_owned(),
+            }];
+            s.application_roles = vec!["planung".to_owned()];
+            s
+        }],
+        secrets: BTreeMap::new(),
+        fail_get: false,
+        get_stream_calls: AtomicU64::new(0),
+        get_ca_calls: AtomicU64::new(0),
+    });
+    let cfg_port = loopback_config(None, None, 8443)
+        .with_app_domain(Some("apps.kestrel.example.org".to_owned()))
+        .unwrap();
+    let (stop_tx2, stop_rx2) = watch::channel(false);
+    let server2 = ConnectServer::start(cfg_port, store_port, stop_rx2)
+        .await
+        .unwrap();
+    let resp_port = send_raw_http(
+        server2.local_addr(),
+        "GET / HTTP/1.1\r\nHost: connect.streams.kestrel.example.org\r\nX-Forwarded-User: u-4\r\nX-Forwarded-Groups: /kestrel/orchard/planung\r\n\r\n",
+    )
+    .await;
+    assert_eq!(resp_port.status, 200);
+    assert!(
+        resp_port
+            .body
+            .contains("href=\"https://orchard.apps.kestrel.example.org:8443/\"")
+    );
+    let _ = stop_tx2.send(true);
+    server2.join(Duration::from_secs(2)).await;
+
+    // 5. Namespace annotation parser fails closed on `/oauth2/` or traversal injection.
+    let mut labels = std::collections::BTreeMap::new();
+    labels.insert("ws.kestrel.example/stream".to_owned(), "orchard".to_owned());
+    labels.insert(
+        "ws.kestrel.example/installation".to_owned(),
+        "kestrel-eu".to_owned(),
+    );
+    labels.insert(
+        "ws.kestrel.example/lifecycle".to_owned(),
+        "active".to_owned(),
+    );
+    labels.insert("ws.kestrel.example/access".to_owned(), "gitops".to_owned());
+    labels.insert(
+        "ws.kestrel.example/uses-kernel".to_owned(),
+        "true".to_owned(),
+    );
+    labels.insert(
+        "ws.kestrel.example/applications".to_owned(),
+        "true".to_owned(),
+    );
+
+    let mut bad_anns = std::collections::BTreeMap::new();
+    bad_anns.insert(
+        "ws.kestrel.example/applications-json".to_owned(),
+        r#"[{"service":"werkbank","path":"/oauth2/evil/"}]"#.to_owned(),
+    );
+    bad_anns.insert(
+        "ws.kestrel.example/application-roles-json".to_owned(),
+        r#"["planung"]"#.to_owned(),
+    );
+    let bad_ns = k8s_openapi::api::core::v1::Namespace {
+        metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+            name: Some("stream-orchard".to_owned()),
+            labels: Some(labels),
+            annotations: Some(bad_anns),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let parsed = parse_connect_stream_namespace(
+        "kestrel-eu",
+        "ws.kestrel.example/stream",
+        "ws.kestrel.example/installation",
+        "ws.kestrel.example/lifecycle",
+        "ws.kestrel.example/access",
+        "ws.kestrel.example/uses-kernel",
+        &bad_ns,
+    )
+    .unwrap();
+    assert!(parsed.applications.is_empty());
+    assert!(parsed.application_roles.is_empty());
 }

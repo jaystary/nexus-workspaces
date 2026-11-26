@@ -25,7 +25,7 @@ if [ "$TEARDOWN_STREAMS" = "1" ] || [ "$TEARDOWN_STREAMS" = "true" ]; then
   printf '==> [1/5] Removing ApplicationSet/workspace-streams and temporary stream-* / adapter-* namespaces (A6/A9 guarded approval)\n'
   # Remove ApplicationSets first so argocd-applicationset-controller cannot recreate per-Stream or
   # per-adapter Applications during teardown.
-  kubectl -n "$NS_DELIVERY" delete applicationset workspace-streams workspace-adapters --ignore-not-found 2>/dev/null || true
+  kubectl -n "$NS_DELIVERY" delete applicationset workspace-streams workspace-stream-gateway workspace-adapters --ignore-not-found 2>/dev/null || true
 
   # Discover workspace-managed stream-* and adapter-* namespaces across ANY labelPrefix so tearing
   # down a parameterized installation (e.g. `harbor` / `workspaces.harbor.example`) never leaks
@@ -63,7 +63,7 @@ for item in data.get("items") or []:
       kubectl delete nodepool "workspace-own-${stream}" --ignore-not-found 2>/dev/null || true
       kubectl delete clusterrolebinding "vc-${vc}-v-${ns}" --ignore-not-found 2>/dev/null || true
       kubectl delete clusterrole "vc-${vc}-v-${ns}" --ignore-not-found 2>/dev/null || true
-      kubectl -n "$NS_DELIVERY" delete application "stream-${stream}" "stream-${stream}-root" --ignore-not-found 2>/dev/null || true
+      kubectl -n "$NS_DELIVERY" delete application "stream-${stream}" "stream-${stream}-gateway" "stream-${stream}-root" --ignore-not-found 2>/dev/null || true
       kubectl -n "$NS_DELIVERY" delete appproject "$ns" --ignore-not-found 2>/dev/null || true
       kubectl -n "$NS_DELIVERY" delete secret "workspace-cluster-${stream}" --ignore-not-found 2>/dev/null || true
       kubectl label namespace "$ns" "${eff_prefix}/deletion-approved=true" --overwrite >/dev/null 2>&1 || true
@@ -140,8 +140,8 @@ kubectl delete prioritylevelconfiguration workspace-syncers --ignore-not-found
 kubectl delete clusterrolebinding workspace-controller-readonly --ignore-not-found
 kubectl delete clusterrole workspace-controller-readonly --ignore-not-found
 kubectl delete clusterspiffeid workspace-controller nexus-kernel --ignore-not-found
-kubectl -n "$NS_DELIVERY" delete applicationset workspace-streams workspace-adapters --ignore-not-found 2>/dev/null || true
-kubectl -n "$NS_DELIVERY" delete appproject workspace-host --ignore-not-found 2>/dev/null || true
+kubectl -n "$NS_DELIVERY" delete applicationset workspace-streams workspace-stream-gateway workspace-adapters --ignore-not-found 2>/dev/null || true
+kubectl -n "$NS_DELIVERY" delete appproject workspace-host workspace-gateway --ignore-not-found 2>/dev/null || true
 kubectl -n "$NS_DELIVERY" delete rolebinding workspace-controller-delivery --ignore-not-found 2>/dev/null || true
 kubectl -n "$NS_DELIVERY" delete role workspace-controller-delivery --ignore-not-found 2>/dev/null || true
 kubectl -n "$NS_DELIVERY" delete secret repo-declarations --ignore-not-found 2>/dev/null || true

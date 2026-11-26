@@ -27,7 +27,6 @@ hostProject:
   allowedNamespacePatterns:
     - stream-*
     - argocd-sys
-    - edge-gw
 streamProject:
   onePerStream: true
   admitsOnlyStreamAndCatalogSources: true

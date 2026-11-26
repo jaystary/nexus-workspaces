@@ -46,12 +46,13 @@ signer:
   key: node-1
 declarations:
   gate:
-    digest: sha256:105423a907c6b0860db4e8e58e4a345f11a526e33be95a2ed3480381e2d90cba
+    digest: sha256:16bc00a429eed3f820e18e25a09ced0429c8390e6b3e4f3ba8a123c5440e4116
     rules:
       classes:
         adapters/*/adapter.yaml: 3
         adapters/*/binding.json: 2
         adapters/*/keys.json: 2
+        budgets.yaml: 3
         docs/readme.md: 0
         enterprise/*: 3
         installation.yaml: 3

@@ -1,17 +1,19 @@
 {{- /*
-Feature: WS-INST-1
+Feature: WS-INST-1, WS-COST-6
 Hardened `restricted`-profile Deployment, conditional spiffe-helper and identity-CA ConfigMaps, and
 PodDisruptionBudget for `workspace-controller` supporting both Standalone (`installation.core`
 absent: zero kernel/SPIFFE/metering/OTLP env vars, zero sidecar, zero SPIRE CSI or installation
 key-list mounts) and Kernel-Integrated (`installation.core` present: SPIRE X.509-SVID delivery via
 `csi.spiffe.io` + `spiffe-helper` sidecar or `spiffe.csi.cert-manager.io`, installation key-list
-ConfigMap mount, full WS8a/WS8b/WS8c SPIFFE mTLS and OTLP configuration) modes (SPEC.md §§4.2, 5.6,
-5.7, 10.2).
+ConfigMap mount, full WS8a/WS8b/WS8c SPIFFE mTLS and OTLP configuration) modes, plus optional
+monthly epic budget enforcement env wiring when `installation.budgets` is present (SPEC.md §§4.2,
+5.6, 5.7, 9.8, 10.2).
 */ -}}
 {{- $inst := .Values.installation -}}
 {{- $ctrlVals := .Values.controller | default dict -}}
 {{- $hasCore := eq (include "installation.hasCore" .) "true" -}}
 {{- $hasConnect := eq (include "installation.hasConnect" .) "true" -}}
+{{- $hasBudgets := eq (include "installation.hasBudgets" .) "true" -}}
 {{- $ctrlNs := required "installation.controller.namespace is required" $inst.controller.namespace -}}
 {{- include "installation.validateDnsLabel" (dict "name" "installation.controller.namespace" "value" $ctrlNs) -}}
 {{- $ctrlSa := required "installation.controller.serviceAccount is required" $inst.controller.serviceAccount -}}
@@ -49,6 +51,7 @@ ConfigMap mount, full WS8a/WS8b/WS8c SPIFFE mTLS and OTLP configuration) modes (
 {{- $cookieSecretKey := "cookie-secret" -}}
 {{- $connectClientId := "" -}}
 {{- $connectRedirectUrl := "" -}}
+{{- $connectLogoutUrl := "" -}}
 {{- if $hasConnect -}}
   {{- include "installation.validateConnectChartValues" . -}}
   {{- $connVals := .Values.connect | default dict -}}
@@ -73,11 +76,14 @@ ConfigMap mount, full WS8a/WS8b/WS8c SPIFFE mTLS and OTLP configuration) modes (
   {{- $connectClientId = required "installation.connect.clientId is required" $inst.connect.clientId -}}
   {{- $connectHost := include "installation.connectHostname" . -}}
   {{- $connectEntryPort := int (include "installation.connectEntryPort" .) -}}
-  {{- $connectRedirectUrl = printf "https://%s/oauth2/callback" $connectHost -}}
+  {{- $connectOrigin := printf "https://%s" $connectHost -}}
   {{- if ne $connectEntryPort 443 -}}
-    {{- $connectRedirectUrl = printf "https://%s:%d/oauth2/callback" $connectHost $connectEntryPort -}}
+    {{- $connectOrigin = printf "https://%s:%d" $connectHost $connectEntryPort -}}
   {{- end -}}
+  {{- $connectRedirectUrl = printf "%s/oauth2/callback" $connectOrigin -}}
+  {{- $connectLogoutUrl = printf "%s/protocol/openid-connect/logout?client_id=%s&post_logout_redirect_uri=%s" (trimSuffix "/" (required "installation.identity.issuer is required" $inst.identity.issuer)) (urlquery $connectClientId) (urlquery (printf "%s/" $connectOrigin)) -}}
 {{- end -}}
+{{- include "installation.validateControllerTopologySpreadConstraints" . -}}
 {{- $logLevel := include "installation.controllerLogLevel" . -}}
 {{- $termGraceRaw := 30 -}}
 {{- if hasKey $ctrlVals "terminationGracePeriodSeconds" -}}
@@ -455,6 +461,10 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- with $ctrlVals.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       {{- if ge $replicas 2 }}
       affinity:
         podAntiAffinity:
@@ -621,6 +631,29 @@ spec:
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: {{ $telemetryUrl | quote }}
             {{- end }}
+            {{- if $hasBudgets }}
+            - name: WORKSPACE_CONTROLLER_BUDGETS_REQUIRED
+              value: {{ index $inst.budgets "required" | toString | quote }}
+            - name: WORKSPACE_CONTROLLER_BUDGET_SPEND_CM_NAMESPACE
+              value: {{ include "installation.budgetSpendConfigMapNamespace" . | quote }}
+            - name: WORKSPACE_CONTROLLER_BUDGET_SPEND_CM_NAME
+              value: {{ include "installation.budgetSpendConfigMapName" . | quote }}
+            {{- if and (hasKey $inst "board") (kindIs "map" $inst.board) (hasKey $inst.board "repo") (not (empty (index $inst.board "repo"))) }}
+            - name: WORKSPACE_CONTROLLER_BOARD_REPO
+              value: {{ index $inst.board "repo" | quote }}
+            {{- end }}
+            {{- if $hasCore }}
+            {{- $rls := required "installation.core.gateway.tokenLimitService is required when installation.budgets is enabled with installation.core" $inst.core.gateway.tokenLimitService }}
+            - name: WORKSPACE_CONTROLLER_BUDGET_TRUST_DOMAIN
+              value: {{ $inst.core.trustDomain | quote }}
+            - name: WORKSPACE_CONTROLLER_BUDGET_RLS_NAME
+              value: {{ required "installation.core.gateway.tokenLimitService.name is required" $rls.name | quote }}
+            - name: WORKSPACE_CONTROLLER_BUDGET_RLS_PORT
+              value: {{ include "installation.validatePort" (dict "name" "installation.core.gateway.tokenLimitService.port" "value" $rls.port) | quote }}
+            - name: WORKSPACE_CONTROLLER_BUDGET_RLS_DOMAIN
+              value: {{ required "installation.core.gateway.tokenLimitService.domain is required" $rls.domain | quote }}
+            {{- end }}
+            {{- end }}
           livenessProbe:
             httpGet:
               path: /healthz
@@ -722,6 +755,7 @@ spec:
             - --client-secret-file=/var/run/oauth2-proxy/secrets/client-secret
             - --cookie-secret-file=/var/run/oauth2-proxy/secrets/cookie-secret
             - {{ printf "--redirect-url=%s" $connectRedirectUrl | quote }}
+            - {{ printf "--backend-logout-url=%s" $connectLogoutUrl | quote }}
             - --oidc-email-claim=sub
             - {{ printf "--oidc-groups-claim=%s" $groupClaim | quote }}
             - --scope=openid profile email

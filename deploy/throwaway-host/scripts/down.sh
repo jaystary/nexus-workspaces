@@ -7,6 +7,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CHART_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 RELEASE_NAME="${THROWAWAY_RELEASE_NAME:-throwaway-base}"
 DELETE_CRDS="${THROWAWAY_DELETE_CRDS:-0}"
+DELETE_CILIUM="${THROWAWAY_DELETE_CILIUM:-0}"
 RETAIN_SC="${THROWAWAY_RETAIN_SC:-local-path-retain}"
 
 NS_REG="${THROWAWAY_NS_REGISTRY:-registry-sys}"
@@ -53,6 +54,11 @@ if [ "$DELETE_CRDS" = "1" ] || [ "$DELETE_CRDS" = "true" ]; then
     [ -f "$crd" ] || continue
     kubectl delete -f "$crd" --ignore-not-found
   done
+fi
+
+if [ "$DELETE_CILIUM" = "1" ] || [ "$DELETE_CILIUM" = "true" ]; then
+  printf '==> Uninstalling throwaway Cilium release in kube-system (if present)\n'
+  helm uninstall cilium --namespace kube-system --ignore-not-found
 fi
 
 printf '==> throwaway-host-base teardown complete.\n'

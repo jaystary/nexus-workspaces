@@ -27,6 +27,7 @@ EXPECTED_SCHEMAS: frozenset[str] = frozenset(
         "installation.schema.json",
         "stream.schema.json",
         "tombstones.schema.json",
+        "budgets.schema.json",
         "adapter.schema.json",
         "contracts/identity.schema.json",
         "contracts/git.schema.json",
@@ -38,9 +39,19 @@ EXPECTED_SCHEMAS: frozenset[str] = frozenset(
 # Lookarounds and numeric backreferences are forbidden so patterns stay portable across validators.
 UNPORTABLE_REGEX_RE = re.compile(r"\(\?[=!<]|\\[1-9]")
 
-# W21: declarations hold no Task budget and no price.
+# W21: declarations hold no Task budget and no model price (`stream`/`tombstones` hold zero budget
+# or price keys; `installation.schema.json` carries at most the `installation.budgets` switch;
+# `budgets.schema.json` holds monthly epic caps & opaque allocation keys, never prices/rates/Task budgets).
 W21_FORBIDDEN_KEY_RE = re.compile(
     r"(?:budget|price|cost|currency|usd|eur|billing|rate)",
+    re.IGNORECASE,
+)
+W21_BUDGETS_FORBIDDEN_KEY_RE = re.compile(
+    r"(?:price|cost|billing|rate|taskbudget|invoice|tariff)",
+    re.IGNORECASE,
+)
+W6_ENTERPRISE_DOMAIN_KEY_RE = re.compile(
+    r"(?:psp|kostenstelle|auftrag|sachkonto)",
     re.IGNORECASE,
 )
 
@@ -1063,13 +1074,31 @@ class SchemaSuiteTest(unittest.TestCase):
                     )
                     re.compile(pat)
 
-        # W21: scan every property name in the three declaration schemas for budget/price terms.
-        for decl_schema in ("installation.schema.json", "stream.schema.json", "tombstones.schema.json"):
+        # W21: stream & tombstones hold zero budget/price keys; installation holds at most the
+        # `installation.budgets` enforcement switch; budgets.yaml holds zero price/rate/Task-budget
+        # keys and zero enterprise domain concepts (W6/W7).
+        for decl_schema in ("stream.schema.json", "tombstones.schema.json"):
             for prop_name in collect_property_names(self.schemas[decl_schema]):
                 self.assertIsNone(
                     W21_FORBIDDEN_KEY_RE.search(prop_name),
                     f"{decl_schema} declares forbidden budget/price property `{prop_name}` (W21)",
                 )
+        for prop_name in collect_property_names(self.schemas["installation.schema.json"]):
+            if prop_name == "budgets":
+                continue
+            self.assertIsNone(
+                W21_FORBIDDEN_KEY_RE.search(prop_name),
+                f"installation.schema.json declares forbidden budget/price property `{prop_name}` (W21)",
+            )
+        for prop_name in collect_property_names(self.schemas["budgets.schema.json"]):
+            self.assertIsNone(
+                W21_BUDGETS_FORBIDDEN_KEY_RE.search(prop_name),
+                f"budgets.schema.json declares forbidden price/rate/Task-budget property `{prop_name}` (W21)",
+            )
+            self.assertIsNone(
+                W6_ENTERPRISE_DOMAIN_KEY_RE.search(prop_name),
+                f"budgets.schema.json leaks enterprise domain concept `{prop_name}` (W6/W7)",
+            )
 
     def test_shared_defs_are_identical_across_schemas(self) -> None:
         defs_by_name: dict[str, dict[str, Any]] = {}
@@ -2523,6 +2552,129 @@ class SchemaSuiteTest(unittest.TestCase):
                 doc = copy.deepcopy(inst_doc)
                 doc["installation"]["board"] = bad
                 self.assertTrue(list(inst_validator.iter_errors(doc)), f"accepted board {label}")
+
+    def test_budgets_schema_and_installation_budgets_ws_cost_6(self) -> None:
+        # Optional `installation.budgets` switch works in both standalone and kernel modes.
+        inst_validator = self.validators["installation.schema.json"]
+        for fixture_name in ("standalone", "nordwerk"):
+            base_doc = load_yaml(FIXTURES_DIR / fixture_name / "installation.yaml")
+            self.assertNotIn("budgets", base_doc["installation"])
+            for good in (
+                {"required": False},
+                {"required": True},
+                {"required": True, "spendConfigMap": {}},
+                {"required": True, "spendConfigMap": {"namespace": "kosten", "name": "workspace-epic-spend"}},
+            ):
+                doc = copy.deepcopy(base_doc)
+                doc["installation"]["budgets"] = good
+                self.assertEqual(list(inst_validator.iter_errors(doc)), [], (fixture_name, good))
+
+        sa_doc = load_yaml(FIXTURES_DIR / "standalone" / "installation.yaml")
+        for label, bad in (
+            ("null", None),
+            ("empty", {}),
+            ("required-string", {"required": "true"}),
+            ("unknown-key", {"required": True, "monthlyBudgetCents": 100}),
+            ("spend-cm-null", {"required": True, "spendConfigMap": None}),
+            ("spend-cm-unknown", {"required": True, "spendConfigMap": {"key": "mtd.json"}}),
+            ("spend-cm-bad-ns", {"required": True, "spendConfigMap": {"namespace": "Bad_NS"}}),
+            ("spend-cm-bad-name", {"required": True, "spendConfigMap": {"name": "Bad Name"}}),
+        ):
+            with self.subTest(bad_inst_budgets=label):
+                doc = copy.deepcopy(sa_doc)
+                doc["installation"]["budgets"] = bad
+                self.assertTrue(list(inst_validator.iter_errors(doc)), f"accepted installation.budgets={label}")
+
+        budgets_validator = self.validators["budgets.schema.json"]
+        valid_min = {
+            "schema": "workspaces/v1",
+            "budgets": {
+                "singleWriter": "declarations",
+                "monthReset": "utc-calendar-month",
+                "carryOver": False,
+                "currency": "USD",
+                "epics": [
+                    {
+                        "boardItem": 17,
+                        "allocationKey": "ALLOC-2026-001",
+                        "monthlyBudgetCents": 50000,
+                    }
+                ],
+            },
+        }
+        self.assertEqual(list(budgets_validator.iter_errors(valid_min)), [])
+
+        valid_full = {
+            "schema": "workspaces/v1",
+            "budgets": {
+                "singleWriter": "enterprise",
+                "monthReset": "utc-calendar-month",
+                "carryOver": False,
+                "currency": "EUR",
+                "thresholds": {"warnPercent": 75, "suspendPercent": 100},
+                "sourceDigest": "sha256:" + "a" * 64,
+                "epics": [
+                    {
+                        "boardItem": 42,
+                        "boardRepo": "org_a/board.v2",
+                        "allocationKey": "K-100.200",
+                        "monthlyBudgetCents": 120000,
+                        "currency": "EUR",
+                        "raiseApproval": {
+                            "requestedBy": "acct:req-01",
+                            "approvedBy": "acct:app-02",
+                            "approvedAt": "2026-11-26",
+                            "reason": "Expanded workload scope for Q4 release",
+                        },
+                    }
+                ],
+                "allocations": [
+                    {
+                        "allocationKey": "K-100.200",
+                        "monthlyBudgetCents": 200000,
+                        "currency": "EUR",
+                    }
+                ],
+            },
+        }
+        self.assertEqual(list(budgets_validator.iter_errors(valid_full)), [])
+
+        invalid_cases: list[tuple[str, Any]] = [
+            ("wrong-schema", lambda d: d.__setitem__("schema", "workspaces/v2")),
+            ("extra-root", lambda d: d.__setitem__("extra", 1)),
+            ("bad-single-writer", lambda d: d["budgets"].__setitem__("singleWriter", "controller")),
+            ("bad-month-reset", lambda d: d["budgets"].__setitem__("monthReset", "rolling-30d")),
+            ("carry-over-true", lambda d: d["budgets"].__setitem__("carryOver", True)),
+            ("bad-currency", lambda d: d["budgets"].__setitem__("currency", "GBP")),
+            ("warn-0", lambda d: d["budgets"].__setitem__("thresholds", {"warnPercent": 0})),
+            ("warn-100", lambda d: d["budgets"].__setitem__("thresholds", {"warnPercent": 100})),
+            ("suspend-1", lambda d: d["budgets"].__setitem__("thresholds", {"suspendPercent": 1})),
+            ("suspend-101", lambda d: d["budgets"].__setitem__("thresholds", {"suspendPercent": 101})),
+            ("bad-digest", lambda d: d["budgets"].__setitem__("sourceDigest", "sha256:short")),
+            ("zero-budget", lambda d: d["budgets"]["epics"][0].__setitem__("monthlyBudgetCents", 0)),
+            ("float-budget", lambda d: d["budgets"]["epics"][0].__setitem__("monthlyBudgetCents", 10.5)),
+            ("empty-allocation-key", lambda d: d["budgets"]["epics"][0].__setitem__("allocationKey", "")),
+            ("padded-allocation-key", lambda d: d["budgets"]["epics"][0].__setitem__("allocationKey", " A-1 ")),
+            ("board-item-0", lambda d: d["budgets"]["epics"][0].__setitem__("boardItem", 0)),
+            ("unknown-epic-key", lambda d: d["budgets"]["epics"][0].__setitem__("pspElement", "X")),
+            ("short-reason", lambda d: d["budgets"]["epics"][0].__setitem__(
+                "raiseApproval",
+                {"requestedBy": "u1", "approvedBy": "u2", "approvedAt": "2026-11-26", "reason": "ok"},
+            )),
+            ("bad-date", lambda d: d["budgets"]["epics"][0].__setitem__(
+                "raiseApproval",
+                {"requestedBy": "u1", "approvedBy": "u2", "approvedAt": "2026/11/26", "reason": "valid reason"},
+            )),
+            ("space-in-account", lambda d: d["budgets"]["epics"][0].__setitem__(
+                "raiseApproval",
+                {"requestedBy": "Jane Doe", "approvedBy": "u2", "approvedAt": "2026-11-26", "reason": "valid reason"},
+            )),
+        ]
+        for label, mutate in invalid_cases:
+            with self.subTest(bad_budgets=label):
+                doc = copy.deepcopy(valid_min)
+                mutate(doc)
+                self.assertTrue(list(budgets_validator.iter_errors(doc)), f"accepted budgets case {label}")
 
 
 if __name__ == "__main__":

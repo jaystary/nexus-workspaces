@@ -6509,6 +6509,10 @@ async fn app_login_client_created_repaired_removed_and_foreign_refused() {
         CLIENT_ROLE_APP_LOGIN
     );
     assert_eq!(
+        apps["attributes"][workspace_controller::identity::ATTR_POST_LOGOUT_REDIRECT_URIS],
+        "https://alpha.apps.nordwerk.example.org/"
+    );
+    assert_eq!(
         mapper_names(&apps),
         BTreeSet::from([
             MAPPER_APP_GROUPS.to_owned(),
@@ -6559,12 +6563,20 @@ async fn app_login_client_created_repaired_removed_and_foreign_refused() {
         )
     );
 
-    // 3. Drift (a widened redirect URI, a dropped mapper) is repaired.
+    // 3. Drift (a widened redirect URI, a widened post-logout URI, a dropped mapper) is repaired.
     server.mutate_client_by_client_id("stream-alpha-apps", |c| {
         c.insert(
             "redirectUris".to_owned(),
             json!(["https://*.apps.nordwerk.example.org/*"]),
         );
+        c.get_mut("attributes")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert(
+                workspace_controller::identity::ATTR_POST_LOGOUT_REDIRECT_URIS.to_owned(),
+                json!("*"),
+            );
         let mappers = c
             .get_mut("protocolMappers")
             .unwrap()
@@ -6580,6 +6592,10 @@ async fn app_login_client_created_repaired_removed_and_foreign_refused() {
     assert_eq!(
         repaired["redirectUris"],
         json!(["https://alpha.apps.nordwerk.example.org/oauth2/callback"])
+    );
+    assert_eq!(
+        repaired["attributes"][workspace_controller::identity::ATTR_POST_LOGOUT_REDIRECT_URIS],
+        "https://alpha.apps.nordwerk.example.org/"
     );
     assert!(mapper_names(&repaired).contains(MAPPER_APP_HUMAN));
 

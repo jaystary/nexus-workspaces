@@ -1,6 +1,6 @@
 //! Bounded, strictly read-only HTTP/1.1 connect server (`SPEC.md` §5.8, `WS-UX-1`).
 //!
-//! Feature: WS-UX-1
+//! Feature: WS-UX-1, WS-COST-6
 //!
 //! Binds strictly to pod loopback (`127.0.0.1:<connect.controllerPort>`, default `8082`) so only
 //! the co-located `oauth2-proxy` sidecar container inside the same pod network namespace can
@@ -28,7 +28,11 @@ use tokio::task::JoinHandle;
 use workspace_model::LOCAL_OPERATIONAL_TASK_LABEL;
 use workspace_model::domain::{AccessMode, StreamName};
 
-use crate::connect::authz::{extract_caller_identity, is_stream_authorized, render_stream_group};
+use crate::budget::BudgetStatusCache;
+use crate::connect::authz::{
+    extract_caller_identity, is_stream_app_authorized, is_stream_authorized,
+    match_stream_from_group_token, render_stream_group,
+};
 use crate::connect::html::{
     CONNECT_HTML_CSP, ConnectPageView, StreamConnectCard, render_connect_page_html,
 };
@@ -36,7 +40,10 @@ use crate::connect::kubeconfig::{
     contains_forbidden_secret_marker, render_stream_kubeconfig_yaml, stream_connect_command,
     stream_entry_host, stream_kubeconfig_filename, stream_login_client_id, stream_server_url,
 };
-use crate::connect::links::{build_identity_group_url, build_rights_file_link};
+use crate::connect::links::{
+    AppLaunchLink, build_account_console_url, build_app_launch_url, build_identity_group_url,
+    build_rights_file_link,
+};
 use crate::connect::store::ConnectStreamStore;
 use crate::connect::{ConnectConfig, ConnectError};
 use crate::git::webhook::{ParsedHttpHead, ReadRequestError, read_bounded_http_request_head};
@@ -70,6 +77,20 @@ impl ConnectServer {
     pub async fn start<S>(
         config: ConnectConfig,
         store: Arc<S>,
+        shutdown_rx: watch::Receiver<bool>,
+    ) -> Result<Self, ConnectError>
+    where
+        S: ConnectStreamStore + 'static,
+    {
+        Self::start_with_budget_cache(config, store, BudgetStatusCache::new(), shutdown_rx).await
+    }
+
+    /// Binds loopback `config.listen_addr()` with a shared read-only [`BudgetStatusCache`]
+    /// displaying per-Stream epic budget status on the connect page (`SPEC.md` §§5.8, 9.8, `W65`).
+    pub async fn start_with_budget_cache<S>(
+        config: ConnectConfig,
+        store: Arc<S>,
+        budget_cache: BudgetStatusCache,
         mut shutdown_rx: watch::Receiver<bool>,
     ) -> Result<Self, ConnectError>
     where
@@ -115,8 +136,9 @@ impl ConnectServer {
                                 let permit_sem = Arc::clone(&sem);
                                 let cfg = Arc::clone(&shared_cfg);
                                 let st = Arc::clone(&store);
+                                let bc = budget_cache.clone();
                                 active.spawn(async move {
-                                    handle_connect_connection(stream, &cfg, st.as_ref(), permit_sem)
+                                    handle_connect_connection(stream, &cfg, st.as_ref(), &bc, permit_sem)
                                         .await;
                                 });
                             }
@@ -201,6 +223,7 @@ async fn handle_connect_connection<S: ConnectStreamStore>(
     mut stream: TcpStream,
     config: &ConnectConfig,
     store: &S,
+    budget_cache: &BudgetStatusCache,
     sem: Arc<Semaphore>,
 ) {
     let permit = match tokio::time::timeout(CONNECT_PERMIT_WAIT, sem.acquire_owned()).await {
@@ -262,7 +285,7 @@ async fn handle_connect_connection<S: ConnectStreamStore>(
 
     let response = match tokio::time::timeout(
         CONNECT_HANDLER_TIMEOUT,
-        route_connect_request(config, store, &req),
+        route_connect_request(config, store, budget_cache, &req),
     )
     .await
     {
@@ -281,6 +304,7 @@ async fn handle_connect_connection<S: ConnectStreamStore>(
 async fn route_connect_request<S: ConnectStreamStore>(
     config: &ConnectConfig,
     store: &S,
+    budget_cache: &BudgetStatusCache,
     req: &ParsedHttpHead,
 ) -> HttpResponse {
     let head_only = match req.method.as_str() {
@@ -328,7 +352,7 @@ async fn route_connect_request<S: ConnectStreamStore>(
     };
 
     if req.path == "/" {
-        return handle_index(config, store, &caller, head_only).await;
+        return handle_index(config, store, budget_cache, &caller, head_only).await;
     }
 
     if let Some(raw_stream) = req.path.strip_prefix("/kubeconfig/") {
@@ -341,6 +365,7 @@ async fn route_connect_request<S: ConnectStreamStore>(
 async fn handle_index<S: ConnectStreamStore>(
     config: &ConnectConfig,
     store: &S,
+    budget_cache: &BudgetStatusCache,
     caller: &crate::connect::authz::CallerIdentity,
     head_only: bool,
 ) -> HttpResponse {
@@ -354,15 +379,26 @@ async fn handle_index<S: ConnectStreamStore>(
         for result in fetched {
             match result {
                 Ok(Some(rec)) => {
-                    if is_stream_authorized(
+                    let has_kubectl = is_stream_authorized(
                         config.group_scheme(),
                         config.factory_name().as_str(),
                         caller,
                         &rec.name,
                         rec.lifecycle,
                         rec.access,
-                    ) {
-                        authorized_streams.push(rec);
+                    );
+                    let has_apps = config.app_domain().is_some()
+                        && !rec.applications.is_empty()
+                        && is_stream_app_authorized(
+                            config.group_scheme(),
+                            config.factory_name().as_str(),
+                            caller,
+                            &rec.name,
+                            rec.lifecycle,
+                            &rec.application_roles,
+                        );
+                    if has_kubectl || has_apps {
+                        authorized_streams.push((rec, has_kubectl, has_apps));
                     }
                 }
                 Ok(None) => {}
@@ -384,35 +420,86 @@ async fn handle_index<S: ConnectStreamStore>(
         }
     }
 
+    let authorized_names: std::collections::BTreeSet<StreamName> = authorized_streams
+        .iter()
+        .map(|(rec, _, _)| rec.name.clone())
+        .collect();
+    let caller_groups: Vec<String> = caller
+        .groups
+        .iter()
+        .filter(|token| {
+            match_stream_from_group_token(
+                config.group_scheme(),
+                config.factory_name().as_str(),
+                token,
+            )
+            .is_some_and(|stream| authorized_names.contains(&stream))
+        })
+        .cloned()
+        .collect();
+
     let mut cards = Vec::with_capacity(authorized_streams.len());
-    for rec in authorized_streams {
+    for (rec, has_kubectl, has_apps) in authorized_streams {
         let access_group = render_stream_group(
             config.group_scheme(),
             config.factory_name().as_str(),
             &rec.name,
             rec.access.as_str(),
         );
-        let identity_group_url = build_identity_group_url(
-            config.identity_issuer(),
-            config.identity_group_url_template(),
-            config.factory_name().as_str(),
-            &rec.name,
-            rec.access,
-            &access_group,
-        );
-        let rights_file_link = build_rights_file_link(
-            config.git_declaration_repo(),
-            config.git_provider(),
-            &rec.name,
-            rec.uses_kernel,
-            config.rights_file(),
-        );
+        let identity_group_url = if has_kubectl {
+            build_identity_group_url(
+                config.identity_issuer(),
+                config.identity_group_url_template(),
+                config.factory_name().as_str(),
+                &rec.name,
+                rec.access,
+                &access_group,
+            )
+        } else {
+            None
+        };
+        let rights_file_link = if has_kubectl {
+            build_rights_file_link(
+                config.git_declaration_repo(),
+                config.git_provider(),
+                &rec.name,
+                rec.uses_kernel,
+                config.rights_file(),
+            )
+        } else {
+            None
+        };
+        let (app_host, applications) = if has_apps && let Some(app_domain) = config.app_domain() {
+            let host = format!("{}.{app_domain}", rec.name.as_str());
+            let links = rec
+                .applications
+                .iter()
+                .filter_map(|app| {
+                    let url = build_app_launch_url(
+                        &rec.name,
+                        app_domain,
+                        config.entry_port(),
+                        &app.path,
+                    )?;
+                    Some(AppLaunchLink {
+                        service: app.service.clone(),
+                        path: app.path.clone(),
+                        url,
+                    })
+                })
+                .collect();
+            (Some(host), links)
+        } else {
+            (None, Vec::new())
+        };
         cards.push(StreamConnectCard {
             name: rec.name.as_str().to_owned(),
             lifecycle: rec.lifecycle,
             access: rec.access,
+            has_kubectl_access: has_kubectl,
             uses_kernel: rec.uses_kernel,
             entry_host: stream_entry_host(&rec.name, config.entry_domain()),
+            app_host,
             server_url: stream_server_url(&rec.name, config.entry_domain(), config.entry_port()),
             login_client_id: stream_login_client_id(&rec.name),
             access_group,
@@ -421,6 +508,8 @@ async fn handle_index<S: ConnectStreamStore>(
             kubeconfig_path: format!("/kubeconfig/{}", rec.name.as_str()),
             identity_group_url,
             rights_file_link,
+            applications,
+            budget: budget_cache.get(&rec.name),
         });
     }
 
@@ -430,6 +519,9 @@ async fn handle_index<S: ConnectStreamStore>(
         connect_hostname: config.connect_hostname().to_owned(),
         identity_issuer: config.identity_issuer().to_owned(),
         caller_display_name: caller.display_name.clone(),
+        caller_user: caller.user.clone(),
+        caller_groups,
+        account_console_url: build_account_console_url(config.identity_issuer()),
         has_custom_identity_ca: config.identity_ca_b64().is_some(),
         streams: cards,
     };
