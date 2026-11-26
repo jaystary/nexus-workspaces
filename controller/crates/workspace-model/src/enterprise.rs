@@ -1413,7 +1413,9 @@ fn validate_enterprise_stream_map(
 ///   `spiffe://` exclusion across all subject fields, unique non-empty optional `accounts[].forge`,
 ///   extracted `accounts[].memberships[].subject` entries for cross-file two-spelling validation,
 ///   exact RFC 8785 canonical JSON serializability, and `<= 786,423` bytes cap on `head`.
-/// - `declarations.capabilities[]`: `carrier == "dispatch/1"`, no `module` key, and path-spelled
+/// - `declarations.capabilities[]`: `carrier == "dispatch/1"` with no `module` key, OR
+///   `carrier == "wasm-core/1"` with a required confined `module` path under
+///   `/var/run/nexus/modules/<safe-basename>.wasm` (no `..` or nested slashes), plus path-spelled
 ///   `<groupScheme>` roles on `consent.roles[]` and `ask` `roles[]` (refusing `group:` and
 ///   `spiffe://`).
 /// - `declarations.new_runs`: deeply zero `null`s, YAML mapping `{ <capability>: <version> }` of

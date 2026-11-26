@@ -1,9 +1,9 @@
 {
   "schema": "nexus-workspaces/kernel-contract-pin/v1",
   "repository": "jaystary/nexus_v2",
-  "commit": "84a131fefdb4e421f5f71ba495c3fcd6a28383c1",
-  "short_commit": "84a131fe",
-  "pr": 250,
+  "commit": "e91d8e064203493dc288b13484c86234a773a49c",
+  "short_commit": "e91d8e06",
+  "pr": 259,
   "merged_prs_included": [
     143,
     157,
@@ -39,7 +39,9 @@
     236,
     245,
     247,
-    250
+    250,
+    257,
+    259
   ],
   "openapi": {
     "source_path": "kernel/crates/kernel-node/openapi.json",
@@ -53,7 +55,7 @@
     "handover_root": "/opt/nexus-kernel",
     "binary_handover_status": "bare-and-multi-arch-oci-handover",
     "kernel_node_sha256": "abe761fb8bdcc845c0bf199f3ff2b0b4e18ac0e29da593bef30fff87ed922717",
-    "kernel_worker_sha256": "82937e11d21fc2575510ac2fe61291fb7f18f3e24c4304c669cc2d5bda3ab72b",
+    "kernel_worker_sha256": "f37c06f1a2647de9c8bfae34fd3485c8f707641419703d2736d99d3312e6f6f6",
     "key_stand_in_sha256": "06f083efc3bf695211a8341f2a65266663d87f4440419946ca5e77c937006cf8",
     "decl_sha256": "9dfc841d68075f8fa11729bf21195aabaf6a606ad47567609a7360d6bec8ece4",
     "image_handover_root": "/opt/nexus-kernel-image",
@@ -234,8 +236,8 @@
   },
   "chart": {
     "source_path": "kernel/deploy",
-    "version": "0.2.2",
+    "version": "0.2.3",
     "values_schema_path": "fixtures/kernel-contract/kernel-values.schema.json",
-    "values_schema_sha256": "8302921e8b74bbb48c053c908d115e83782651b85bc4ad78d66c598462d46b39"
+    "values_schema_sha256": "5fa64ed1cd6a3d305b8ea99c884a2f954817ccab3150cdc503fe7c389a54080a"
   }
 }

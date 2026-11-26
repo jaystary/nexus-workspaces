@@ -66,6 +66,10 @@ if [ "$WITH_SNAPSHOTS" = "1" ] || [ "$WITH_SNAPSHOTS" = "true" ]; then
   export THROWAWAY_STORAGE_CLASS="${THROWAWAY_STORAGE_CLASS:-csi-hostpath-retain}"
   export THROWAWAY_SNAPSHOT_CLASS="${THROWAWAY_SNAPSHOT_CLASS:-csi-hostpath-snapclass}"
 fi
+if [ -n "${THROWAWAY_MODULES_DIR:-}" ] && { [ -L "${THROWAWAY_MODULES_DIR}" ] || [ ! -d "${THROWAWAY_MODULES_DIR}" ]; }; then
+  printf 'error: THROWAWAY_MODULES_DIR=%q must be a real non-symlink directory\n' "${THROWAWAY_MODULES_DIR}" >&2
+  exit 1
+fi
 
 printf '==> [acceptance 1/4] Bringing up throwaway-host-base (trustDomain=%s)\n' "$TRUST_DOMAIN"
 bash "${SCRIPT_DIR}/up.sh"

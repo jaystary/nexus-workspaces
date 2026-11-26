@@ -1,6 +1,6 @@
 # Feature: WS-INST-4, WS-ENT-1, WS-ENT-2
 # Installation-owned Layer-2 Helm valuesObject for `nexus_v2` `kernel/deploy/` (pinned at commit
-# `84a131fefdb4e421f5f71ba495c3fcd6a28383c1` (chart `0.2.2`) in `fixtures/kernel-contract/kernel-pin.json`,
+# `e91d8e064203493dc288b13484c86234a773a49c` (chart `0.2.3`) in `fixtures/kernel-contract/kernel-pin.json`,
 # validated against `fixtures/kernel-contract/kernel-values.schema.json`).
 #
 # W2 two-layer GitOps contract (`SPEC.md` §8.4):
@@ -96,7 +96,7 @@ declarations:
     chain: authority/blobs
     task: betrieb/authority
     max: 786423
-# Installation-owned operator & governance rights (`nexus_v2@84a131fe` chart `0.2.2`, N13i, W2 `SPEC.md` §8.4).
+# Installation-owned operator & governance rights (`nexus_v2@e91d8e06` chart `0.2.3`, N13i, W2 `SPEC.md` §8.4).
 # Parameterized at install time by `render-core.py` (factory, operator subject, capability reads,
 # and standing capability Tasks `c-<capability>`). Never writes `declarations.calls`.
 installationCalls:
@@ -200,6 +200,8 @@ edgeKeys:
   everyMs: 60000
 telemetry:
   endpoint: ""
+modules:
+  configMaps: []
 callers:
   - namespaceSelector:
       matchLabels:

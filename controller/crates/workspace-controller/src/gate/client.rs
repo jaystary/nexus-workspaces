@@ -853,7 +853,8 @@ fn is_kernel_system_refusal_code(code: &str) -> bool {
         || code.starts_with("facts-")
 }
 
-/// Authorized key usage kinds matching `nexus_v2` `kernel-keys::Kind`.
+/// Authorized key usage kinds matching `nexus_v2` `kernel-keys::Kind` (including `rule-release`
+/// from `nexus_v2#238` for DSSE-signed rule-set verification).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CellKeyKind {
     Gate,
@@ -861,6 +862,7 @@ pub enum CellKeyKind {
     Checkpoint,
     Report,
     Statement,
+    RuleRelease,
 }
 
 impl CellKeyKind {
@@ -873,6 +875,7 @@ impl CellKeyKind {
             "checkpoint" => Some(Self::Checkpoint),
             "report" => Some(Self::Report),
             "statement" => Some(Self::Statement),
+            "rule-release" => Some(Self::RuleRelease),
             _ => None,
         }
     }
@@ -2032,6 +2035,97 @@ mod tests {
             resp.detailed_reason().contains("gate-authority-behind"),
             "detailed_reason must surface `gate-authority-behind`, got `{}`",
             resp.detailed_reason()
+        );
+    }
+
+    #[test]
+    fn cell_key_list_admits_rule_release_keys_but_refuses_them_for_gate_receipts() {
+        let rng = SystemRandom::new();
+        let gate_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let gate_kp = Ed25519KeyPair::from_pkcs8(gate_pkcs8.as_ref()).unwrap();
+        let gate_pub_hex: String = gate_kp
+            .public_key()
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+
+        let rr_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let rr_kp = Ed25519KeyPair::from_pkcs8(rr_pkcs8.as_ref()).unwrap();
+        let rr_pub_hex: String = rr_kp
+            .public_key()
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+
+        let raw_json = format!(
+            r#"{{
+              "keys": [
+                {{
+                  "id": "node-1",
+                  "scheme": "ed25519",
+                  "public": "{gate_pub_hex}",
+                  "kinds": ["gate", "checkpoint", "report"],
+                  "from": "2026-01-01T00:00:00Z"
+                }},
+                {{
+                  "id": "key:regelautor/team-a-1",
+                  "scheme": "ed25519",
+                  "public": "{rr_pub_hex}",
+                  "kinds": ["rule-release"],
+                  "from": "2026-01-01T00:00:00Z",
+                  "until": "2028-01-01T00:00:00Z"
+                }}
+              ]
+            }}"#
+        );
+
+        let key_list = CellKeyList::from_json_bytes(raw_json.as_bytes())
+            .expect("mixed gate + rule-release CellKeyList must load cleanly");
+        assert_eq!(key_list.keys.len(), 2);
+        assert!(key_list.keys[1].kinds.contains(&CellKeyKind::RuleRelease));
+        assert!(!key_list.keys[1].signs(CellKeyKind::Gate));
+
+        let now_ms: u64 = 1_780_000_000_000;
+        let msg = [0x5a_u8; 32];
+        let gate_sig = gate_kp.sign(&msg);
+        let rr_sig = rr_kp.sign(&msg);
+
+        assert_eq!(
+            key_list
+                .verify(CellKeyKind::Gate, None, &msg, gate_sig.as_ref(), now_ms)
+                .unwrap(),
+            "node-1"
+        );
+        assert_eq!(
+            key_list
+                .verify(
+                    CellKeyKind::RuleRelease,
+                    None,
+                    &msg,
+                    rr_sig.as_ref(),
+                    now_ms
+                )
+                .unwrap(),
+            "key:regelautor/team-a-1"
+        );
+        // A Gate receipt signed by a rule-release-only key MUST be refused (named and unnamed).
+        assert_eq!(
+            key_list.verify(
+                CellKeyKind::Gate,
+                Some("key:regelautor/team-a-1"),
+                &msg,
+                rr_sig.as_ref(),
+                now_ms,
+            ),
+            Err("key-kind")
+        );
+        assert!(
+            key_list
+                .verify(CellKeyKind::Gate, None, &msg, rr_sig.as_ref(), now_ms)
+                .is_err(),
+            "rule-release-only key must never verify a Gate receipt"
         );
     }
 }

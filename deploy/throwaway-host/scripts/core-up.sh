@@ -51,6 +51,7 @@ DATA_CLASSES="${THROWAWAY_DATA_CLASSES:-}"
 EXTRA_GATE_RULES_FILE="${THROWAWAY_GATE_RULES_FILE:-}"
 EXTRA_GATE_CLASSES_JSON="${THROWAWAY_GATE_CLASSES_JSON:-}"
 EXTRA_KEYS_FILE="${THROWAWAY_EXTRA_KEYS_FILE:-}"
+MODULES_DIR="${THROWAWAY_MODULES_DIR:-}"
 
 WITH_SNAPSHOTS="${THROWAWAY_WITH_SNAPSHOTS:-0}"
 STORAGE_CLASS="${THROWAWAY_STORAGE_CLASS:-}"
@@ -144,12 +145,18 @@ fi
 if [ -n "$EXTRA_KEYS_FILE" ]; then
   IFS=',' read -r -a _extra_key_files <<< "$EXTRA_KEYS_FILE"
   for _kf in "${_extra_key_files[@]}"; do
+    _kf="${_kf#"${_kf%%[![:space:]]*}"}"
+    _kf="${_kf%"${_kf##*[![:space:]]}"}"
     [ -n "$_kf" ] || continue
     if [ ! -s "$_kf" ]; then
       printf 'error: THROWAWAY_EXTRA_KEYS_FILE entry %q is missing or empty\n' "$_kf" >&2
       exit 1
     fi
   done
+fi
+if [ -n "$MODULES_DIR" ] && { [ -L "$MODULES_DIR" ] || [ ! -d "$MODULES_DIR" ]; }; then
+  printf 'error: THROWAWAY_MODULES_DIR=%q must be a real non-symlink directory\n' "$MODULES_DIR" >&2
+  exit 1
 fi
 case "$CONFIGURE_FORGEJO_HOOKS" in
   auto|0|1|true|false) ;;
@@ -784,6 +791,8 @@ RENDER_ARGS=(
   --extra-gate-rules-file "$EXTRA_GATE_RULES_FILE"
   --extra-gate-classes-json "$EXTRA_GATE_CLASSES_JSON"
   --extra-keys-file "$EXTRA_KEYS_FILE"
+  --modules-dir "$MODULES_DIR"
+  --out-module-configmaps "${TMPDIR_CORE}/module-configmaps.yaml"
   --boundary-chart-digest "$BOUNDARY_CHART_DIGEST"
   --vcluster-chart-digest "$VCLUSTER_CHART_DIGEST"
   --vcluster-ring1-chart-digest "$VCLUSTER_RING1_CHART_DIGEST"
@@ -797,6 +806,11 @@ python3 "${SCRIPT_DIR}/render-core.py" "${RENDER_ARGS[@]}"
 if [ -n "$VALUES_OBJECT_OUT" ]; then
   cp "${TMPDIR_CORE}/kernel-values-object.yaml" "$VALUES_OBJECT_OUT"
   chmod 0644 "$VALUES_OBJECT_OUT"
+fi
+
+if [ -s "${TMPDIR_CORE}/module-configmaps.yaml" ]; then
+  printf '    applying sharded wasm-core/1 module ConfigMaps in %s (server-side apply)\n' "$NS_CORE"
+  kubectl apply --server-side --field-manager=throwaway-core-modules -f "${TMPDIR_CORE}/module-configmaps.yaml"
 fi
 
 printf '==> [5/8] Applying declarative multi-source Argo CD Application/kernel in %s and awaiting Synced+Healthy\n' "$NS_DELIVERY"
@@ -822,6 +836,22 @@ if [ "$SYNC_OK" -ne 1 ]; then
   exit 1
 fi
 kubectl -n "$NS_CORE" rollout status "deploy/${CORE_RELEASE}-node" --timeout="$WAIT_TIMEOUT"
+
+# Prune superseded wasm-core/1 module ConfigMaps only after the new node Deployment rollout succeeds.
+ACTIVE_MODULE_CMS="$(python3 - "${TMPDIR_CORE}/kernel-values-object.yaml" <<'PY'
+import sys, yaml
+doc = yaml.safe_load(open(sys.argv[1], encoding="utf-8")) or {}
+for cm in (doc.get("modules") or {}).get("configMaps") or []:
+    print(cm)
+PY
+)"
+EXISTING_MODULE_CMS="$(kubectl -n "$NS_CORE" get configmap -l "app.kubernetes.io/part-of=throwaway-core,app.kubernetes.io/component=wasm-modules" -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null || true)"
+while IFS= read -r existing_cm; do
+  [ -n "$existing_cm" ] || continue
+  if ! printf '%s\n' "$ACTIVE_MODULE_CMS" | grep -Fxq "$existing_cm"; then
+    kubectl -n "$NS_CORE" delete configmap "$existing_cm" --ignore-not-found >/dev/null
+  fi
+done <<< "$EXISTING_MODULE_CMS"
 
 printf '==> [6/8] Preparing %s namespace and deploying charts/installation (2x workspace-controller)\n' "$NS_CTRL"
 kubectl create namespace "$NS_CTRL" --dry-run=client -o yaml | kubectl apply -f -

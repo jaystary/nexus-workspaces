@@ -287,9 +287,16 @@ def reconcile_branch_protection(
 ) -> str:
     """Idempotently creates or recreates Forgejo branch protection on `branch`.
 
-    Deletes and recreates any existing rule for `branch` so stale fields (such as
-    `enable_merge_whitelist` or `apply_to_admins: false`) cannot survive across re-runs.
+    Validates and builds the target payload BEFORE touching Forgejo so an invalid context can
+    never delete an existing branch protection rule and leave `branch` unprotected. Deletes and
+    recreates any existing rule for `branch` so stale fields (such as `enable_merge_whitelist`
+    or `apply_to_admins: false`) cannot survive across re-runs.
     """
+    payload = build_branch_protection_payload(
+        branch=branch,
+        status_context=status_context,
+        extra_status_contexts=extra_status_contexts,
+    )
     bp_path = f"/api/v1/repos/{repo_slug}/branch_protections"
     status, existing = api.request("GET", bp_path)
     if status != 200 or not isinstance(existing, list):
@@ -310,11 +317,6 @@ def reconcile_branch_protection(
         if d_status not in (200, 204):
             raise RuntimeError(f"DELETE {del_path} failed with HTTP {d_status}")
 
-    payload = build_branch_protection_payload(
-        branch=branch,
-        status_context=status_context,
-        extra_status_contexts=extra_status_contexts,
-    )
     c_status, _ = api.request("POST", bp_path, payload)
     if c_status not in (200, 201):
         raise RuntimeError(f"POST {bp_path} failed with HTTP {c_status}")

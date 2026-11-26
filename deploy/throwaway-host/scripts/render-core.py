@@ -4,7 +4,7 @@
 
 Reads the committed throwaway templates (`kernel-values.yaml`, `installation-kernel.yaml`,
 `controller-values.yaml`), validates all parameterized Factory/trust-domain/operator/adapter inputs
-fail-closed against `nexus_v2` (`84a131fe`, chart `0.2.2`) and `workspaces/v1` rules, and writes:
+fail-closed against `nexus_v2` (`e91d8e06`, chart `0.2.3`) and `workspaces/v1` rules, and writes:
   1. `kernel-application.yaml`: multi-source Argo CD `Application/kernel` (Source 0 declaration repo
      `$declaration/kernel/enterprise.generated.yaml` beneath Source 1 OCI `nexus-kernel` chart
      `valuesObject`, matching `SPEC.md` §8.4 and E2E Property 6).
@@ -13,12 +13,16 @@ fail-closed against `nexus_v2` (`84a131fe`, chart `0.2.2`) and `workspaces/v1` r
   3. `installation-overlay.yaml`: parameterized `installation` + `controller` overlay for
      `charts/installation`.
   4. `key-list.json`: canonical CellKeyList JSON for `ws-ctrl/nexus-cell-key-list`.
+  5. Optional `module-configmaps.yaml`: deterministic <= 700 KiB sharded `ConfigMap` manifests for
+     compiled `wasm-core/1` modules (`modules.configMaps` mounted read-only at `/var/run/nexus/modules`).
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import copy
+from datetime import datetime
 import hashlib
 import json
 from pathlib import Path
@@ -160,9 +164,167 @@ REQUIRED_GATE_RULE_FIELDS_ORDER: tuple[str, ...] = ("gilt", "meldung", "name", "
 REQUIRED_GATE_RULE_FIELDS = frozenset(REQUIRED_GATE_RULE_FIELDS_ORDER)
 ALLOWED_GATE_FACT_TYPES = frozenset({"bool", "int", "text", "ints", "texts"})
 MAX_CELL_KEY_LIST_COUNT = 64
+MODULE_FILENAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*\.wasm$")
+MAX_MODULE_BASENAME_LEN = 128
+# 700 KiB raw binary payload -> <= ~934 KiB base64 in ConfigMap.binaryData (safely under etcd 1 MiB
+# cap when applied with `kubectl apply --server-side`, which omits last-applied-configuration).
+MODULE_CONFIGMAP_MAX_RAW_BYTES = 700 * 1024
+WASM_MAGIC = b"\x00asm"
 RFC3339_UTC_RE = re.compile(
     r"^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})$"
 )
+
+
+def build_module_configmaps(
+    modules_dir: Path,
+    *,
+    core_release: str = "nexus-core",
+    namespace: str = "ws-core",
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """Packages validated `*.wasm` files in `modules_dir` into deterministic <= 700 KiB ConfigMaps."""
+    if not DNS_LABEL_RE.fullmatch(core_release):
+        raise ValueError(f"core_release must be a valid DNS label, got {core_release!r}")
+    if not DNS_LABEL_RE.fullmatch(namespace):
+        raise ValueError(f"namespace must be a valid DNS label, got {namespace!r}")
+    if modules_dir.is_symlink() or not modules_dir.is_dir():
+        raise ValueError(f"modules_dir must be a real non-symlink directory: {modules_dir}")
+
+    entries = sorted(modules_dir.iterdir(), key=lambda p: p.name)
+    if not entries:
+        raise ValueError(f"modules_dir {modules_dir} contains no .wasm module files")
+
+    files: list[tuple[str, bytes]] = []
+    digest_hasher = hashlib.sha256()
+    for p in entries:
+        name = p.name
+        if p.is_symlink():
+            raise ValueError(f"modules_dir contains symlink {name!r}; symlinks are refused")
+        if not p.is_file():
+            raise ValueError(f"modules_dir contains non-regular entry {name!r}; subdirectories are refused")
+        if ".." in name or len(name) > MAX_MODULE_BASENAME_LEN or not MODULE_FILENAME_RE.fullmatch(name):
+            raise ValueError(
+                f"invalid wasm module filename {name!r}: must match ^[a-z0-9][a-z0-9._-]*\\.wasm$ (<= {MAX_MODULE_BASENAME_LEN} chars, no '..')"
+            )
+        data = p.read_bytes()
+        if len(data) < len(WASM_MAGIC) or data[:4] != WASM_MAGIC:
+            raise ValueError(f"module file {name!r} is not a valid WebAssembly binary (missing \\0asm magic)")
+        if len(data) > MODULE_CONFIGMAP_MAX_RAW_BYTES:
+            raise ValueError(
+                f"module file {name!r} ({len(data)} bytes) exceeds single ConfigMap raw budget ({MODULE_CONFIGMAP_MAX_RAW_BYTES} bytes)"
+            )
+        files.append((name, data))
+        digest_hasher.update(name.encode("utf-8"))
+        digest_hasher.update(b"\x00")
+        digest_hasher.update(hashlib.sha256(data).digest())
+
+    short_hash = digest_hasher.hexdigest()[:12]
+    buckets: list[list[tuple[str, bytes]]] = []
+    cur_bucket: list[tuple[str, bytes]] = []
+    cur_bytes = 0
+    for name, data in files:
+        if cur_bucket and (cur_bytes + len(data) > MODULE_CONFIGMAP_MAX_RAW_BYTES):
+            buckets.append(cur_bucket)
+            cur_bucket = []
+            cur_bytes = 0
+        cur_bucket.append((name, data))
+        cur_bytes += len(data)
+    if cur_bucket:
+        buckets.append(cur_bucket)
+
+    cm_names: list[str] = []
+    manifests: list[dict[str, Any]] = []
+    for idx, bucket in enumerate(buckets):
+        cm_name = f"{core_release}-modules-{short_hash}-{idx:02d}"
+        if len(cm_name) > 63 or not DNS_LABEL_RE.fullmatch(cm_name):
+            raise ValueError(f"computed module ConfigMap name {cm_name!r} is not a valid <= 63-char DNS label")
+        cm_names.append(cm_name)
+        manifests.append(
+            {
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {
+                    "name": cm_name,
+                    "namespace": namespace,
+                    "labels": {
+                        "app.kubernetes.io/part-of": "throwaway-core",
+                        "app.kubernetes.io/component": "wasm-modules",
+                        "app.kubernetes.io/managed-by": "throwaway-core",
+                    },
+                },
+                "binaryData": {
+                    name: base64.b64encode(data).decode("ascii") for name, data in bucket
+                },
+            }
+        )
+    return cm_names, manifests
+
+
+def _json_loads_unique(raw: str) -> Any:
+    """Strict JSON loader rejecting duplicate object keys (parity with `_UniqueKeySafeLoader`)."""
+
+    def _no_dups(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key {k!r}")
+            out[k] = v
+        return out
+
+    return json.loads(raw, object_pairs_hook=_no_dups)
+
+
+def _parse_rfc3339_timestamp(raw: Any, label: str) -> datetime:
+    """Validates and parses a strict RFC 3339 timestamp with explicit timezone offset."""
+    if not isinstance(raw, str) or not RFC3339_UTC_RE.fullmatch(raw):
+        raise ValueError(f"{label} must be a valid RFC 3339 timestamp, got {raw!r}")
+    norm = raw[:-1] + "+00:00" if raw[-1] in ("Z", "z") else raw
+    try:
+        dt = datetime.fromisoformat(norm)
+    except ValueError as exc:
+        raise ValueError(f"{label} is not a valid calendar RFC 3339 timestamp: {raw!r}") from exc
+    if dt.tzinfo is None:
+        raise ValueError(f"{label} must carry an explicit timezone offset: {raw!r}")
+    return dt
+
+
+def _normalize_rule_release_key(item: Any, *, source_label: str) -> dict[str, Any]:
+    """Validates and normalizes one `rule-release` key entry fail-closed."""
+    if not isinstance(item, Mapping):
+        raise ValueError(f"{source_label} must be a mapping")
+    key_id = item.get("id")
+    if not isinstance(key_id, str) or not key_id.strip() or key_id != key_id.strip():
+        raise ValueError(f"{source_label}.id must be a trimmed non-empty string")
+    if key_id.startswith("example-"):
+        raise ValueError(f"{source_label}.id must not start with 'example-': {key_id!r}")
+    scheme = item.get("scheme")
+    if scheme != "ed25519":
+        raise ValueError(f"extra key {key_id!r} scheme must be 'ed25519', got {scheme!r}")
+    pub = item.get("public")
+    if not isinstance(pub, str) or not HEX64_RE.fullmatch(pub):
+        raise ValueError(f"extra key {key_id!r} public must be 64 lowercase hex chars")
+    kinds = item.get("kinds")
+    if not isinstance(kinds, list) or kinds != ["rule-release"]:
+        raise ValueError(
+            f"extra key {key_id!r} kinds must equal ['rule-release'] (least-privilege rule-release keys only), got {kinds!r}"
+        )
+    from_dt = _parse_rfc3339_timestamp(item.get("from"), f"extra key {key_id!r} from")
+    entry: dict[str, Any] = {
+        "from": str(item["from"]),
+        "id": key_id,
+        "kinds": ["rule-release"],
+        "public": pub,
+        "scheme": "ed25519",
+    }
+    if "until" in item:
+        if item["until"] is None:
+            raise ValueError(f"extra key {key_id!r} until must not be null (omit `until` instead)")
+        until_dt = _parse_rfc3339_timestamp(item["until"], f"extra key {key_id!r} until")
+        if until_dt <= from_dt:
+            raise ValueError(
+                f"extra key {key_id!r} until ({item['until']!r}) must be strictly later than from ({item['from']!r})"
+            )
+        entry["until"] = str(item["until"])
+    return entry
 
 
 def load_extra_keys(paths: Sequence[Path]) -> list[dict[str, Any]]:
@@ -173,7 +335,7 @@ def load_extra_keys(paths: Sequence[Path]) -> list[dict[str, Any]]:
     for path in paths:
         raw = path.read_text(encoding="utf-8")
         if path.suffix.lower() == ".json":
-            doc = json.loads(raw)
+            doc = _json_loads_unique(raw)
         else:
             doc = yaml.load(raw, Loader=_UniqueKeySafeLoader)
         if not isinstance(doc, Mapping):
@@ -185,44 +347,10 @@ def load_extra_keys(paths: Sequence[Path]) -> list[dict[str, Any]]:
         else:
             raw_keys = [doc]
         for idx, item in enumerate(raw_keys):
-            if not isinstance(item, Mapping):
-                raise ValueError(f"extra keys file {path} entry [{idx}] must be a mapping")
-            key_id = item.get("id")
-            if not isinstance(key_id, str) or not key_id.strip() or key_id != key_id.strip():
-                raise ValueError(f"extra keys file {path} entry [{idx}].id must be a trimmed non-empty string")
-            if key_id.startswith("example-"):
-                raise ValueError(f"extra keys file {path} entry [{idx}].id must not start with 'example-': {key_id!r}")
-            if key_id in seen_ids:
-                raise ValueError(f"duplicate extra key id {key_id!r} in {path}")
-            scheme = item.get("scheme")
-            if scheme != "ed25519":
-                raise ValueError(f"extra key {key_id!r} scheme must be 'ed25519', got {scheme!r}")
-            pub = item.get("public")
-            if not isinstance(pub, str) or not HEX64_RE.fullmatch(pub):
-                raise ValueError(f"extra key {key_id!r} public must be 64 lowercase hex chars")
-            kinds = item.get("kinds")
-            if not isinstance(kinds, list) or kinds != ["rule-release"]:
-                raise ValueError(
-                    f"extra key {key_id!r} kinds must equal ['rule-release'] (least-privilege rule-release keys only), got {kinds!r}"
-                )
-            valid_from = item.get("from")
-            if not isinstance(valid_from, str) or not RFC3339_UTC_RE.fullmatch(valid_from):
-                raise ValueError(f"extra key {key_id!r} from must be a valid RFC 3339 timestamp, got {valid_from!r}")
-            entry: dict[str, Any] = {
-                "from": valid_from,
-                "id": key_id,
-                "kinds": ["rule-release"],
-                "public": pub,
-                "scheme": "ed25519",
-            }
-            if "until" in item and item["until"] is not None:
-                valid_until = item["until"]
-                if not isinstance(valid_until, str) or not RFC3339_UTC_RE.fullmatch(valid_until):
-                    raise ValueError(
-                        f"extra key {key_id!r} until must be a valid RFC 3339 timestamp, got {valid_until!r}"
-                    )
-                entry["until"] = valid_until
-            seen_ids.add(key_id)
+            entry = _normalize_rule_release_key(item, source_label=f"extra keys file {path} entry [{idx}]")
+            if entry["id"] in seen_ids:
+                raise ValueError(f"duplicate extra key id {entry['id']!r} in {path}")
+            seen_ids.add(entry["id"])
             normalized.append(entry)
     return normalized
 
@@ -773,6 +901,7 @@ def build_core_artifacts(
     extra_gate_rules: Mapping[str, Any] | None = None,
     extra_gate_classes: Mapping[str, int] | None = None,
     extra_keys: Sequence[Mapping[str, Any]] = (),
+    module_configmaps: Sequence[str] = (),
     boundary_chart_digest: str,
     vcluster_chart_digest: str,
     vcluster_ring1_chart_digest: str,
@@ -885,38 +1014,11 @@ def build_core_artifacts(
         }
     ]
     seen_key_ids: set[str] = {"node-1"}
-    for extra_k in extra_keys:
-        if not isinstance(extra_k, Mapping):
-            raise ValueError("extra_keys entries must be mappings")
-        ek_id = extra_k.get("id")
-        if not isinstance(ek_id, str) or not ek_id.strip() or ek_id != ek_id.strip():
-            raise ValueError(f"extra_keys entry id must be a trimmed non-empty string, got {ek_id!r}")
-        if ek_id.startswith("example-"):
-            raise ValueError(f"extra_keys entry id must not start with 'example-': {ek_id!r}")
+    for idx, extra_k in enumerate(extra_keys):
+        norm_entry = _normalize_rule_release_key(extra_k, source_label=f"extra_keys[{idx}]")
+        ek_id = norm_entry["id"]
         if ek_id in seen_key_ids:
             raise ValueError(f"extra_keys collides with existing key id {ek_id!r}")
-        if extra_k.get("scheme") != "ed25519":
-            raise ValueError(f"extra_keys {ek_id!r} scheme must be 'ed25519'")
-        ek_pub = extra_k.get("public")
-        if not isinstance(ek_pub, str) or not HEX64_RE.fullmatch(ek_pub):
-            raise ValueError(f"extra_keys {ek_id!r} public must be 64 lowercase hex chars")
-        if extra_k.get("kinds") != ["rule-release"]:
-            raise ValueError(f"extra_keys {ek_id!r} kinds must equal ['rule-release']")
-        ek_from = extra_k.get("from")
-        if not isinstance(ek_from, str) or not RFC3339_UTC_RE.fullmatch(ek_from):
-            raise ValueError(f"extra_keys {ek_id!r} from must be a valid RFC 3339 timestamp")
-        norm_entry: dict[str, Any] = {
-            "from": ek_from,
-            "id": ek_id,
-            "kinds": ["rule-release"],
-            "public": ek_pub,
-            "scheme": "ed25519",
-        }
-        if "until" in extra_k and extra_k["until"] is not None:
-            ek_until = extra_k["until"]
-            if not isinstance(ek_until, str) or not RFC3339_UTC_RE.fullmatch(ek_until):
-                raise ValueError(f"extra_keys {ek_id!r} until must be a valid RFC 3339 timestamp")
-            norm_entry["until"] = ek_until
         seen_key_ids.add(ek_id)
         merged_keys.append(norm_entry)
     if len(merged_keys) > MAX_CELL_KEY_LIST_COUNT:
@@ -972,6 +1074,19 @@ def build_core_artifacts(
         label_prefix=eff_label_prefix,
         installation_name=installation_name,
     )
+
+    validated_module_cms: list[str] = []
+    seen_module_cms: set[str] = set()
+    for cm in module_configmaps:
+        if not isinstance(cm, str) or not cm or len(cm) > 253 or not DNS_SUBDOMAIN_RE.fullmatch(cm):
+            raise ValueError(f"invalid module ConfigMap name {cm!r}: must be a valid RFC 1123 DNS subdomain")
+        if cm in seen_module_cms:
+            raise ValueError(f"duplicate module ConfigMap name {cm!r}")
+        seen_module_cms.add(cm)
+        validated_module_cms.append(cm)
+    # Layer-2 defence-in-depth pin (`nexus_v2@e91d8e06` chart `0.2.3`, #258): always written by
+    # Layer 2 so Layer 1 can never supply or alter `modules.configMaps`.
+    kv["modules"] = {"configMaps": validated_module_cms}
 
     # Multi-source Argo CD Application/kernel matching `SPEC.md` §8.4 and `nexus_iac` W2 contract.
     app_doc: dict[str, Any] = {
@@ -1207,6 +1322,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--extra-gate-rules-file", default="")
     parser.add_argument("--extra-gate-classes-json", default="")
     parser.add_argument("--extra-keys-file", action="append", default=[])
+    parser.add_argument("--modules-dir", default="")
+    parser.add_argument("--out-module-configmaps", type=Path, default=None)
     parser.add_argument("--boundary-chart-digest", required=True)
     parser.add_argument("--vcluster-chart-digest", required=True)
     parser.add_argument("--vcluster-ring1-chart-digest", required=True)
@@ -1231,6 +1348,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         for part in _parse_csv(raw_spec):
             extra_key_paths.append(Path(part))
     extra_keys = load_extra_keys(extra_key_paths) if extra_key_paths else []
+
+    module_cm_names: list[str] = []
+    module_cm_docs: list[dict[str, Any]] = []
+    if args.modules_dir.strip():
+        module_cm_names, module_cm_docs = build_module_configmaps(
+            Path(args.modules_dir.strip()),
+            core_release=args.core_release,
+            namespace=args.ns_core,
+        )
 
     app_doc, values_obj, inst_overlay, key_list_bytes = build_core_artifacts(
         base_kernel_values=base_kv,
@@ -1271,6 +1397,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         extra_gate_rules=extra_gate_rules,
         extra_gate_classes=extra_gate,
         extra_keys=extra_keys,
+        module_configmaps=module_cm_names,
         boundary_chart_digest=args.boundary_chart_digest,
         vcluster_chart_digest=args.vcluster_chart_digest,
         vcluster_ring1_chart_digest=args.vcluster_ring1_chart_digest,
@@ -1280,6 +1407,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     args.out_values_object.write_text(dump_strict_yaml(values_obj), encoding="utf-8")
     args.out_installation_overlay.write_text(dump_strict_yaml(inst_overlay), encoding="utf-8")
     args.out_key_list.write_bytes(key_list_bytes)
+    if args.out_module_configmaps is not None:
+        if module_cm_docs:
+            args.out_module_configmaps.write_text(
+                "---\n".join(dump_strict_yaml(doc) for doc in module_cm_docs),
+                encoding="utf-8",
+            )
+        else:
+            args.out_module_configmaps.write_text("", encoding="utf-8")
     return 0
 
 
