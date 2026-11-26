@@ -1289,6 +1289,7 @@ where
 
     let mut is_leader = false;
     let mut may_still_hold_lease = false;
+    let mut had_unclean_drain = false;
     let mut last_renewed_at: Option<Instant> = None;
     let mut active_leader_task: Option<(watch::Sender<bool>, JoinHandle<()>)> = None;
 
@@ -1365,7 +1366,9 @@ where
                     is_leader = false;
                     may_still_hold_lease = false;
                     last_renewed_at = None;
-                    stop_leader_task(&mut active_leader_task, WORKER_STEPDOWN_TIMEOUT).await;
+                    if !stop_leader_task(&mut active_leader_task, WORKER_STEPDOWN_TIMEOUT).await {
+                        had_unclean_drain = true;
+                    }
                     // Clear leader-scoped metering auth readiness degradation when stepping down
                     // to standby so RollingUpdate Deployments never deadlock on a standby replica.
                     probe_state.clear_metering_auth_config_error();
@@ -1392,7 +1395,9 @@ where
                 if is_leader {
                     is_leader = false;
                     last_renewed_at = None;
-                    stop_leader_task(&mut active_leader_task, WORKER_STEPDOWN_TIMEOUT).await;
+                    if !stop_leader_task(&mut active_leader_task, WORKER_STEPDOWN_TIMEOUT).await {
+                        had_unclean_drain = true;
+                    }
                     probe_state.clear_metering_auth_config_error();
                 }
                 probe_state.set_ready(true, false);
@@ -1409,7 +1414,9 @@ where
                 if is_leader && (deadline_exceeded || err.class() == ErrorClass::Invalid) {
                     is_leader = false;
                     last_renewed_at = None;
-                    stop_leader_task(&mut active_leader_task, WORKER_STEPDOWN_TIMEOUT).await;
+                    if !stop_leader_task(&mut active_leader_task, WORKER_STEPDOWN_TIMEOUT).await {
+                        had_unclean_drain = true;
+                    }
                     probe_state.clear_metering_auth_config_error();
                     tracing::warn!(
                         event = "leader_stepped_down",
@@ -1465,9 +1472,11 @@ where
 
     let drain_result = tokio::time::timeout(grace_budget, async {
         // Drain leader-scoped reconcilers BEFORE releasing the Lease so the next leader cannot
-        // overlap with an in-flight write. If forced drain times out (`!leader_drained_cleanly`),
-        // skip voluntary Lease release and let Lease TTL fence split-brain (`#131`).
-        let leader_drained_cleanly = stop_leader_task(&mut active_leader_task, task_budget).await;
+        // overlap with an in-flight write. If this or any prior stepdown drain failed uncleanly
+        // (`!leader_drained_cleanly || had_unclean_drain`), skip voluntary Lease release and let
+        // Lease TTL fence split-brain (`#131`).
+        let leader_drained_cleanly =
+            stop_leader_task(&mut active_leader_task, task_budget).await && !had_unclean_drain;
 
         if may_still_hold_lease && !leader_drained_cleanly {
             tracing::warn!(
@@ -1564,18 +1573,19 @@ async fn stop_leader_task(
         return true;
     };
     let _ = stop_tx.send(true);
-    if tokio::time::timeout(budget, &mut handle).await.is_ok() {
-        return true;
+    match tokio::time::timeout(budget, &mut handle).await {
+        Ok(Ok(())) => return true,
+        Ok(Err(_)) => return false,
+        Err(_) => {}
     }
     // Drop `stop_tx` so `compose_leader_spawners` aborts all remaining inner children and
     // awaits their termination before leadership Lease release (`#131`).
     drop(stop_tx);
     let force_drain_budget = Duration::from_millis(200);
-    if tokio::time::timeout(force_drain_budget, &mut handle)
-        .await
-        .is_ok()
-    {
-        return true;
+    match tokio::time::timeout(force_drain_budget, &mut handle).await {
+        Ok(Ok(())) => return true,
+        Ok(Err(_)) => return false,
+        Err(_) => {}
     }
     handle.abort();
     let _ = handle.await;

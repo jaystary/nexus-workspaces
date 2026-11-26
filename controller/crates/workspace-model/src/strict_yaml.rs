@@ -432,11 +432,14 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
 
     let mut at_line_start = true;
     let mut current_line_indent: usize = 0;
+    let mut active_block_indent: usize = 0;
+    let mut pending_key_indent: Option<usize> = None;
     let mut seen_non_ws_on_line = false;
     let mut line_ended_with_block_indicator = false;
     let mut at_node_start = true;
     let mut prev_was_ws_or_bof = true;
     let mut just_closed_quote = false;
+    let mut after_closed_quote = false;
 
     let bump_flow_token = |tokens: &mut usize, line: usize, col: usize| -> Result<(), ModelError> {
         *tokens = tokens.saturating_add(1);
@@ -467,6 +470,8 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
                 indent += 1;
             }
             current_line_indent = indent;
+            active_block_indent = indent;
+            pending_key_indent = None;
 
             let mut scan = i;
             while scan < len && matches!(bytes[scan], b' ' | b'\t') {
@@ -547,6 +552,7 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
             line_ended_with_block_indicator = false;
             prev_was_ws_or_bof = true;
             just_closed_quote = false;
+            after_closed_quote = false;
 
             let continuing_plain = !is_doc_marker
                 && plain_scalar_parent_indent.is_some_and(|parent| (indent as isize) > parent);
@@ -583,6 +589,7 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
                         col += 1;
                         quote = QuoteState::None;
                         just_closed_quote = true;
+                        after_closed_quote = true;
                         prev_was_ws_or_bof = false;
                         if flow_depth == 0 {
                             // At block context, no plain scalar can follow a closing quote on the
@@ -618,6 +625,7 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
                     col += 1;
                     quote = QuoteState::None;
                     just_closed_quote = true;
+                    after_closed_quote = true;
                     prev_was_ws_or_bof = false;
                     if flow_depth == 0 {
                         at_node_start = true;
@@ -640,10 +648,8 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
             at_line_start = true;
             prev_was_ws_or_bof = true;
             just_closed_quote = false;
-            if flow_depth > 0 {
-                at_node_start = true;
-            } else if line_ended_with_block_indicator {
-                last_block_header_indent = Some(current_line_indent as isize);
+            if flow_depth == 0 && line_ended_with_block_indicator {
+                last_block_header_indent = Some(active_block_indent as isize);
                 plain_scalar_parent_indent = None;
             }
             continue;
@@ -667,10 +673,11 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
             continue;
         }
 
-        // Quoted scalar start at a valid node boundary (or adjacent/space-separated inside flow
-        // context, where `saphyr-parser`'s scanner buffers each quoted token before parser checks).
+        // Quoted scalar start at a valid node boundary (or immediately / whitespace-separated
+        // after a closed quote/collection inside flow context, where `saphyr-parser` buffers each
+        // quoted token before parser checks — never after whitespace mid-plain-scalar!).
         if (b == b'\'' || b == b'"')
-            && (at_node_start || (flow_depth > 0 && (prev_was_ws_or_bof || just_closed_quote)))
+            && (at_node_start || (flow_depth > 0 && (just_closed_quote || after_closed_quote)))
         {
             if flow_depth > 0 {
                 flow_quoted_scalars = flow_quoted_scalars.saturating_add(1);
@@ -684,6 +691,9 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
                 }
                 bump_flow_token(&mut flow_tokens, line, col)?;
             } else {
+                if at_node_start {
+                    pending_key_indent = Some(col.saturating_sub(1));
+                }
                 plain_scalar_parent_indent = None;
                 line_ended_with_block_indicator = false;
             }
@@ -698,6 +708,7 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
             at_node_start = false;
             prev_was_ws_or_bof = false;
             just_closed_quote = false;
+            after_closed_quote = false;
             continue;
         }
 
@@ -710,7 +721,7 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
             let base_indent = if !seen_non_ws_on_line {
                 last_block_header_indent.unwrap_or(-1)
             } else {
-                current_line_indent as isize
+                active_block_indent as isize
             };
             block_scalar = BlockScalarState::Pending {
                 base_indent,
@@ -722,11 +733,15 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
             at_line_start = true;
             prev_was_ws_or_bof = true;
             just_closed_quote = false;
+            after_closed_quote = false;
             continue;
         }
 
         // Flow collection opening (`[` or `{`).
         if matches!(b, b'[' | b'{') && (flow_depth > 0 || at_node_start) {
+            if flow_depth == 0 && at_node_start {
+                pending_key_indent = Some(col.saturating_sub(1));
+            }
             flow_depth = flow_depth.saturating_add(1);
             if flow_depth > MAX_YAML_NESTING_DEPTH {
                 return Err(yaml_err(
@@ -754,6 +769,7 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
             at_node_start = true;
             prev_was_ws_or_bof = false;
             just_closed_quote = false;
+            after_closed_quote = false;
             continue;
         }
 
@@ -769,6 +785,7 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
                     at_node_start = flow_depth == 0;
                     prev_was_ws_or_bof = false;
                     just_closed_quote = true;
+                    after_closed_quote = true;
                     continue;
                 }
                 b',' => {
@@ -787,6 +804,7 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
                     at_node_start = true;
                     prev_was_ws_or_bof = false;
                     just_closed_quote = false;
+                    after_closed_quote = false;
                     continue;
                 }
                 b':' => {
@@ -806,6 +824,7 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
                     col += 1;
                     prev_was_ws_or_bof = false;
                     just_closed_quote = false;
+                    after_closed_quote = false;
                     continue;
                 }
                 b'?' => {
@@ -825,6 +844,7 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
                     col += 1;
                     prev_was_ws_or_bof = false;
                     just_closed_quote = false;
+                    after_closed_quote = false;
                     continue;
                 }
                 b'&' | b'*' | b'!' if at_node_start => {
@@ -844,6 +864,7 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
                     at_node_start = true;
                     prev_was_ws_or_bof = false;
                     just_closed_quote = false;
+                    after_closed_quote = false;
                     continue;
                 }
                 _ => {
@@ -853,6 +874,7 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
                     at_node_start = false;
                     prev_was_ws_or_bof = false;
                     just_closed_quote = false;
+                    after_closed_quote = false;
                     continue;
                 }
             }
@@ -878,6 +900,7 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
             at_node_start = true;
             prev_was_ws_or_bof = false;
             just_closed_quote = false;
+            after_closed_quote = false;
             continue;
         }
 
@@ -888,6 +911,9 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
                     .get(i + 1)
                     .is_none_or(|nb| matches!(nb, b' ' | b'\t' | b'\r' | b'\n')))
         {
+            if let Some(key_col) = pending_key_indent.take() {
+                active_block_indent = key_col;
+            }
             i += 1;
             col += 1;
             seen_non_ws_on_line = true;
@@ -896,6 +922,7 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
             at_node_start = true;
             prev_was_ws_or_bof = false;
             just_closed_quote = false;
+            after_closed_quote = false;
             continue;
         }
         if at_node_start
@@ -904,6 +931,8 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
                 .get(i + 1)
                 .is_none_or(|nb| matches!(nb, b' ' | b'\t' | b'\r' | b'\n'))
         {
+            active_block_indent = col.saturating_sub(1);
+            pending_key_indent = None;
             i += 1;
             col += 1;
             seen_non_ws_on_line = true;
@@ -912,6 +941,7 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
             at_node_start = true;
             prev_was_ws_or_bof = false;
             just_closed_quote = false;
+            after_closed_quote = false;
             continue;
         }
         if !seen_non_ws_on_line
@@ -925,18 +955,21 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
             col += 3;
             last_block_header_indent = None;
             plain_scalar_parent_indent = None;
+            pending_key_indent = None;
             at_node_start = true;
             prev_was_ws_or_bof = false;
             just_closed_quote = false;
+            after_closed_quote = false;
             continue;
         }
 
         // Plain scalar character in block context.
         if at_node_start {
+            pending_key_indent = Some(col.saturating_sub(1));
             let parent = if !seen_non_ws_on_line {
-                last_block_header_indent.unwrap_or(current_line_indent as isize)
+                last_block_header_indent.unwrap_or(-1)
             } else {
-                current_line_indent as isize
+                active_block_indent as isize
             };
             plain_scalar_parent_indent = Some(parent);
         }
@@ -948,6 +981,7 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
         at_node_start = false;
         prev_was_ws_or_bof = false;
         just_closed_quote = false;
+        after_closed_quote = false;
     }
 
     Ok(())
@@ -1021,27 +1055,44 @@ fn parse_block_scalar_header(rest: &[u8]) -> Option<Option<usize>> {
 }
 
 /// Rejects leading `%YAML` or `%TAG` directives so documents cannot request YAML 1.1 semantics
-/// or declare custom tag handles.
+/// or declare custom tag handles (handling leading UTF-8 BOM and `\r` / `\r\n` / `\n` uniformly).
 fn reject_yaml_directives(input: &str) -> Result<(), ModelError> {
-    for (idx, raw_line) in input.lines().enumerate() {
-        let trimmed = raw_line.trim_start();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
+    let mut rest = input.strip_prefix('\u{FEFF}').unwrap_or(input);
+    let mut line_num = 1usize;
+    while !rest.is_empty() {
+        let (raw_line, next_rest) = match rest.find(['\n', '\r']) {
+            Some(pos) => {
+                let line = &rest[..pos];
+                let after = if rest.as_bytes()[pos] == b'\r'
+                    && rest.as_bytes().get(pos + 1) == Some(&b'\n')
+                {
+                    &rest[pos + 2..]
+                } else {
+                    &rest[pos + 1..]
+                };
+                (line, after)
+            }
+            None => (rest, ""),
+        };
+        let trimmed = raw_line.trim_start_matches('\u{FEFF}').trim_start();
+        if !trimmed.is_empty() && !trimmed.starts_with('#') {
+            if trimmed.starts_with("%YAML") || trimmed.starts_with("%TAG") {
+                let kind = if trimmed.starts_with("%TAG") {
+                    StrictYamlErrorKind::TagForbidden
+                } else {
+                    StrictYamlErrorKind::Syntax
+                };
+                return Err(yaml_err(
+                    kind,
+                    line_num,
+                    1,
+                    "YAML directives (%YAML / %TAG) are forbidden in strict YAML",
+                ));
+            }
+            break;
         }
-        if trimmed.starts_with("%YAML") || trimmed.starts_with("%TAG") {
-            let kind = if trimmed.starts_with("%TAG") {
-                StrictYamlErrorKind::TagForbidden
-            } else {
-                StrictYamlErrorKind::Syntax
-            };
-            return Err(yaml_err(
-                kind,
-                idx.saturating_add(1),
-                1,
-                "YAML directives (%YAML / %TAG) are forbidden in strict YAML",
-            ));
-        }
-        break;
+        line_num = line_num.saturating_add(1);
+        rest = next_rest;
     }
     Ok(())
 }
@@ -1933,10 +1984,14 @@ stream:
             "yaml-node-limit-exceeded"
         );
 
-        // Regression matrix for `#152` M1 prescan bypass vectors: bare `\r` line breaks, BOM,
+        // Regression matrix for `#152` prescan bypass vectors: bare `\r` line breaks, BOM,
         // block-context anchors/tags/aliases, post-`]`/`}`/quote flow openings, root block-scalar
-        // auto-indent dedent, and post-comment plain-scalar termination.
+        // auto-indent dedent, flow plain-scalar apostrophes/quotes, compact sequence-mapping block
+        // scalar indents, and post-comment plain-scalar termination. Call `prescan_flow_limits`
+        // directly to prove O(n) pre-scan rejection BEFORE Saphyr sees the payload.
         let over_flow = format!("[{}]", "0,".repeat(MAX_YAML_NODES + 8));
+        let over_flow_mid_plain_quote = format!("[a ' ,{}]", "0,".repeat(MAX_YAML_NODES + 8));
+        let over_flow_mid_plain_nl_quote = format!("[a\n' ,{}]", "0,".repeat(MAX_YAML_NODES + 8));
         for (label, payload) in [
             ("bare-cr-comment", format!("#x\r{over_flow}")),
             ("bare-cr-block-header", format!("a: |\r{over_flow}")),
@@ -1952,13 +2007,49 @@ stream:
                 "comment-ends-plain-scalar",
                 format!("note: hello # comment\n  {over_flow}"),
             ),
+            ("flow-plain-scalar-apostrophe", over_flow_mid_plain_quote),
+            (
+                "flow-plain-scalar-nl-apostrophe",
+                over_flow_mid_plain_nl_quote,
+            ),
+            (
+                "compact-seq-map-explicit-block-indent",
+                format!("- k: |2\n  sib: {over_flow}"),
+            ),
+            (
+                "compact-seq-quoted-map-explicit-block-indent",
+                format!("- \"k\": |2\n  sib: {over_flow}"),
+            ),
+            (
+                "compact-seq-map-plain-scalar-sibling",
+                format!("- k: hello\n  sib: {over_flow}"),
+            ),
         ] {
+            assert_eq!(
+                prescan_flow_limits(&payload).unwrap_err().code(),
+                "yaml-node-limit-exceeded",
+                "prescan_flow_limits MUST reject `{label}` directly before Saphyr runs"
+            );
             assert_eq!(
                 parse_strict_yaml(&payload).unwrap_err().code(),
                 "yaml-node-limit-exceeded",
-                "prescan bypass `{label}` must fail closed with yaml-node-limit-exceeded"
+                "parse_strict_yaml MUST fail closed on `{label}` with yaml-node-limit-exceeded"
             );
         }
+
+        // Directives after BOM or bare `\r` line breaks must still be caught cleanly.
+        assert_eq!(
+            parse_strict_yaml("\u{FEFF}%YAML 1.1\n---\na: 1\n")
+                .unwrap_err()
+                .code(),
+            "yaml-syntax-error"
+        );
+        assert_eq!(
+            parse_strict_yaml("#x\r%TAG ! tag:example.org,2026:\r---\na: 1\n")
+                .unwrap_err()
+                .code(),
+            "yaml-tag-forbidden"
+        );
     }
 
     #[test]
@@ -2021,6 +2112,12 @@ stream:
             json!(format!("world {deep_brackets}"))
         );
         assert_eq!(parsed_plain["tail"], json!("ok"));
+
+        // Root multi-line plain scalar with column-0 continuation (`hello\n[[[[...`) is valid
+        // YAML 1.2 plain text and must NOT falsely trigger `yaml-nesting-limit-exceeded`.
+        let root_plain = format!("hello\n{deep_brackets}\n");
+        let parsed_root = parse_strict_yaml(&root_plain).unwrap();
+        assert_eq!(parsed_root, json!(format!("hello {deep_brackets}")));
     }
 
     #[test]

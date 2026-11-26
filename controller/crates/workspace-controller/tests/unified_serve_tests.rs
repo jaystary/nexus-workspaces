@@ -2207,3 +2207,184 @@ async fn unclean_forced_drain_skips_voluntary_lease_release_to_fence_split_brain
         "voluntary Lease release MUST be skipped after unclean forced drain timeout"
     );
 }
+
+/// Regression proof for `#131` M3: a leader supervisor task that panics during drain (`JoinError`)
+/// MUST be treated as an unclean drain so `serve.rs` skips voluntary Lease release rather than
+/// releasing the Lease while unjoined inner children may still be mutating cluster state.
+#[tokio::test]
+async fn panicking_leader_supervisor_skips_voluntary_lease_release_to_fence_split_brain() {
+    let store = MemoryLeaseStore::default();
+    let started = Arc::new(AtomicUsize::new(0));
+    let started_for_task = Arc::clone(&started);
+
+    let panicking_spawner: LeaderTaskSpawner = Box::new(move |mut stop_rx| {
+        let started = Arc::clone(&started_for_task);
+        tokio::spawn(async move {
+            started.fetch_add(1, Ordering::SeqCst);
+            note_change();
+            let _ = stop_rx.changed().await;
+            panic!("simulated supervisor panic during drain");
+        })
+    });
+
+    let config = ControllerConfig::from_yaml_and_env(
+        Some(
+            "namespace: meridian-ctrl\n\
+             holderIdentity: ctrl-m3-panic-0\n\
+             probeListenAddr: 127.0.0.1:0\n\
+             leaseDurationSecs: 6\n\
+             leaseRenewIntervalSecs: 1\n\
+             shutdownGraceSecs: 1\n",
+        ),
+        |_| None,
+    )
+    .unwrap();
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let store_clone = store.clone();
+    let serve_task = tokio::spawn(async move {
+        run_serve_with_store_and_leader_task(
+            config,
+            store_clone,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+            None,
+            Some(panicking_spawner),
+        )
+        .await
+    });
+
+    wait_for(
+        "panicking leader task must start",
+        || started.load(Ordering::SeqCst) == 1,
+        || format!("started={}", started.load(Ordering::SeqCst)),
+    )
+    .await;
+
+    let _ = shutdown_tx.send(());
+    serve_task.await.unwrap().unwrap();
+    assert_eq!(
+        store.current_holder().as_deref(),
+        Some("ctrl-m3-panic-0"),
+        "voluntary Lease release MUST be skipped when leader supervisor panics on drain"
+    );
+}
+
+/// Regression proof for `#131` M3: an unclean stepdown (`Contended` / renewal error leaving
+/// `may_still_hold_lease = true` and clearing `active_leader_task`) followed by shutdown MUST
+/// still skip voluntary Lease release via sticky `had_unclean_drain`.
+#[tokio::test]
+async fn unclean_stepdown_then_shutdown_skips_voluntary_lease_release() {
+    #[derive(Clone)]
+    struct ContendOnRenewStore {
+        inner: MemoryLeaseStore,
+        contended_once: Arc<AtomicUsize>,
+        release_attempts: Arc<AtomicUsize>,
+    }
+
+    impl LeaseStore for ContendOnRenewStore {
+        async fn get_lease(&self, name: &str) -> Result<Option<Lease>, LeaseStoreError> {
+            self.inner.get_lease(name).await
+        }
+
+        async fn create_lease(&self, lease: &Lease) -> Result<Lease, LeaseStoreError> {
+            self.inner.create_lease(lease).await
+        }
+
+        async fn replace_lease(&self, name: &str, lease: &Lease) -> Result<Lease, LeaseStoreError> {
+            let is_release = lease
+                .spec
+                .as_ref()
+                .is_none_or(|spec| spec.holder_identity.is_none());
+            if is_release {
+                self.release_attempts.fetch_add(1, Ordering::SeqCst);
+                return self.inner.replace_lease(name, lease).await;
+            }
+            if self.contended_once.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(LeaseStoreError::Conflict);
+            }
+            self.inner.replace_lease(name, lease).await
+        }
+    }
+
+    let store = ContendOnRenewStore {
+        inner: MemoryLeaseStore::default(),
+        contended_once: Arc::new(AtomicUsize::new(0)),
+        release_attempts: Arc::new(AtomicUsize::new(0)),
+    };
+    let started = Arc::new(AtomicUsize::new(0));
+    let started_for_task = Arc::clone(&started);
+    let panicking_spawner: LeaderTaskSpawner = Box::new(move |mut stop_rx| {
+        let started = Arc::clone(&started_for_task);
+        tokio::spawn(async move {
+            started.fetch_add(1, Ordering::SeqCst);
+            note_change();
+            let _ = stop_rx.changed().await;
+            panic!("simulated unclean stepdown drain");
+        })
+    });
+
+    let config = ControllerConfig::from_yaml_and_env(
+        Some(
+            "namespace: meridian-ctrl\n\
+             holderIdentity: ctrl-m3-stepdown-0\n\
+             probeListenAddr: 127.0.0.1:0\n\
+             leaseDurationSecs: 6\n\
+             leaseRenewIntervalSecs: 1\n\
+             shutdownGraceSecs: 1\n",
+        ),
+        |_| None,
+    )
+    .unwrap();
+
+    let probe_state = ProbeState::new();
+    let probe_for_serve = probe_state.clone();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let store_clone = store.clone();
+    let serve_task = tokio::spawn(async move {
+        run_serve_with_store_leader_and_probes(
+            config,
+            store_clone,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+            None,
+            Some(panicking_spawner),
+            probe_for_serve,
+        )
+        .await
+    });
+
+    wait_for(
+        "leader task must start before contended renew",
+        || started.load(Ordering::SeqCst) == 1,
+        || format!("started={}", started.load(Ordering::SeqCst)),
+    )
+    .await;
+
+    // Wait for the first renew to hit `Conflict` -> `Contended` stepdown (`is_leader == false`).
+    let stepdown_deadline = Instant::now() + Duration::from_secs(10);
+    while probe_state.is_leader() || store.contended_once.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < stepdown_deadline,
+            "timed out waiting for contended stepdown (is_leader={}, contended={})",
+            probe_state.is_leader(),
+            store.contended_once.load(Ordering::SeqCst)
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let _ = shutdown_tx.send(());
+    serve_task.await.unwrap().unwrap();
+    assert_eq!(
+        store.release_attempts.load(Ordering::SeqCst),
+        0,
+        "voluntary Lease release MUST be skipped after prior unclean stepdown"
+    );
+    assert_eq!(
+        store.inner.current_holder().as_deref(),
+        Some("ctrl-m3-stepdown-0"),
+        "Lease must remain held for TTL fencing after unclean stepdown + shutdown"
+    );
+}

@@ -3520,12 +3520,36 @@ async fn budgets_absent_cleanup_propagates_quota_delete_failure_and_recovers_on_
         "status_cache must preserve failed Stream instead of wiping it"
     );
 
+    // 2b. Standby `refresh_status_cache_readonly` while `budgets.yaml` is absent and the
+    //     suspend quota still exists MUST preserve `alpha`'s cached Suspended card (SF2).
+    let standby_preserved = rec.refresh_status_cache_readonly(now_nov26).await.unwrap();
+    assert_eq!(standby_preserved, 1);
+    assert_eq!(
+        cache.get(&alpha).unwrap().state,
+        BudgetState::Suspended,
+        "standby read-only refresh must keep card while suspend quota remains persisted"
+    );
+
+    // 2c. Detached stream whose absence cleanup fails MUST also preserve its cached card (SF2).
+    cluster.lock().unwrap().streams[0].lifecycle = Lifecycle::Detached;
+    let err_det = rec.reconcile_once(now_nov26).await.unwrap_err();
+    assert_eq!(err_det.code(), "budget-cluster-failed");
+    assert_eq!(
+        cache.get(&alpha).unwrap().state,
+        BudgetState::Suspended,
+        "failed detached stream absence cleanup must preserve cached card"
+    );
+    cluster.lock().unwrap().streams[0].lifecycle = Lifecycle::Active;
+
     // 3. Retry once quota deletion recovers -> succeeds cleanly, removes quota + gateway policy + cache.
     fail_delete_quota.store(false, std::sync::atomic::Ordering::SeqCst);
     let s2 = rec.reconcile_once(now_nov26).await.unwrap();
     assert_eq!(s2.streams_lifted, 1);
     assert_eq!(s2.stream_errors, 0);
     assert!(cluster.lock().unwrap().suspend_quotas.is_empty());
+    assert!(cache.get(&alpha).is_none());
+    let standby_cleared = rec.refresh_status_cache_readonly(now_nov26).await.unwrap();
+    assert_eq!(standby_cleared, 0);
     assert!(cluster.lock().unwrap().gateway_policies.is_empty());
     assert!(cache.get(&alpha).is_none());
 }

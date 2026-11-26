@@ -2924,6 +2924,24 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
                 ["cm-a"],
             ),
             (
+                "configmap-optional-int-zero",
+                _mk_deploy(
+                    2,
+                    2,
+                    [
+                        {
+                            "name": "modules",
+                            "projected": {
+                                "sources": [
+                                    {"configMap": {"name": "cm-a", "optional": 0}},
+                                ]
+                            },
+                        }
+                    ],
+                ),
+                ["cm-a"],
+            ),
+            (
                 "configmap-items-remap",
                 _mk_deploy(
                     2,

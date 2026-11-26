@@ -345,7 +345,8 @@ def deployment_modules_converged(dep: Mapping[str, Any], expected_cms: Sequence[
             return False
         if not set(cm.keys()) <= {"name", "optional"}:
             return False
-        if cm.get("optional") not in (None, False):
+        opt = cm.get("optional")
+        if opt is not None and opt is not False:
             return False
         cm_name = cm.get("name")
         if not isinstance(cm_name, str) or not cm_name:

@@ -1354,8 +1354,36 @@ where
                         .to_owned(),
                 });
             }
-            self.status_cache.replace_all(BTreeMap::new());
-            return Ok(0);
+            let streams = self.cluster.list_streams().await?;
+            let mut preserved_cache = BTreeMap::new();
+            for stream in &streams {
+                if stream.lifecycle == Lifecycle::Sleeping {
+                    continue;
+                }
+                match self.cluster.get_suspend_quota(&stream.name).await {
+                    Ok(Some(_)) => {
+                        if let Some(card) = self.status_cache.get(&stream.name) {
+                            preserved_cache.insert(stream.name.clone(), card);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        if let Some(card) = self.status_cache.get(&stream.name) {
+                            preserved_cache.insert(stream.name.clone(), card);
+                        }
+                        tracing::warn!(
+                            event = "budget_readonly_absence_check_failed",
+                            task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                            stream = stream.name.as_str(),
+                            error_code = err.code(),
+                            detail = %err,
+                        );
+                    }
+                }
+            }
+            let preserved_count = preserved_cache.len();
+            self.status_cache.replace_all(preserved_cache);
+            return Ok(preserved_count);
         };
 
         let (parsed_val, spans) = parse_strict_yaml_with_spans(&raw_budgets).map_err(|err| {
@@ -1885,7 +1913,11 @@ where
                             }
                         }
                     }
-                    if cleaned && !stream_failed {
+                    if stream_failed {
+                        if let Some(card) = self.status_cache.get(&stream.name) {
+                            preserved_cache.insert(stream.name.clone(), card);
+                        }
+                    } else if cleaned {
                         summary.detached_cleaned = summary.detached_cleaned.saturating_add(1);
                     }
                     continue;
