@@ -1929,3 +1929,185 @@ json.dump({"namespace": ns, "env": env}, sys.stdout)
     }
     let _ = fs::remove_dir_all(&pc_gt_tmp_dir);
 }
+
+/// Regression proof for `#131` M4: `compose_leader_spawners` constructs `AbortHandleOnDrop`
+/// outside `children.spawn(async move ...)` and guards `child_abort_handles` with
+/// `AbortAllOnDrop`, so aborting an unpolled supervisor or hitting a panic in a later spawner
+/// closure never detaches an already-spawned inner child task.
+#[tokio::test]
+async fn compose_leader_spawners_aborts_inner_children_on_cancel_and_spawner_panic() {
+    // 1. Mid-loop spawner panic must immediately abort every previously spawned inner child.
+    let child_active = Arc::new(AtomicUsize::new(0));
+    let child_started = Arc::new(tokio::sync::Notify::new());
+    let active_for_child = Arc::clone(&child_active);
+    let started_for_child = Arc::clone(&child_started);
+    let first_spawner: LeaderTaskSpawner = Box::new(move |_stop_rx| {
+        let active = Arc::clone(&active_for_child);
+        let started = Arc::clone(&started_for_child);
+        tokio::spawn(async move {
+            struct ActiveDropGuard(Arc<AtomicUsize>);
+            impl Drop for ActiveDropGuard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                    note_change();
+                }
+            }
+            active.fetch_add(1, Ordering::SeqCst);
+            let _guard = ActiveDropGuard(active);
+            started.notify_one();
+            std::future::pending::<()>().await;
+        })
+    });
+    let panicking_spawner: LeaderTaskSpawner = Box::new(move |_stop_rx| {
+        panic!("simulated spawner panic after earlier child spawned");
+    });
+
+    let composed = compose_leader_spawners(vec![first_spawner, panicking_spawner]).unwrap();
+    let (_stop_tx, stop_rx) = watch::channel(false);
+    let sup_handle = composed(stop_rx);
+    let join_err = sup_handle
+        .await
+        .expect_err("panicking spawner must fail supervisor");
+    assert!(join_err.is_panic());
+    wait_for(
+        "first inner child must be aborted after second spawner panicked",
+        || child_active.load(Ordering::SeqCst) == 0,
+        || format!("child_active={}", child_active.load(Ordering::SeqCst)),
+    )
+    .await;
+
+    // 2. Immediate supervisor abort (even before wrapper tasks are polled) must abort inner child.
+    let stubborn_active = Arc::new(AtomicUsize::new(0));
+    let active_for_stubborn = Arc::clone(&stubborn_active);
+    let stubborn_spawner: LeaderTaskSpawner = Box::new(move |_stop_rx| {
+        let active = Arc::clone(&active_for_stubborn);
+        tokio::spawn(async move {
+            struct ActiveDropGuard(Arc<AtomicUsize>);
+            impl Drop for ActiveDropGuard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                    note_change();
+                }
+            }
+            active.fetch_add(1, Ordering::SeqCst);
+            let _guard = ActiveDropGuard(active);
+            std::future::pending::<()>().await;
+        })
+    });
+    let composed_abort = compose_leader_spawners(vec![stubborn_spawner]).unwrap();
+    let (_stop_tx2, stop_rx2) = watch::channel(false);
+    let sup_handle2 = composed_abort(stop_rx2);
+    sup_handle2.abort();
+    let _ = sup_handle2.await;
+    wait_for(
+        "inner child must be aborted when supervisor is immediately aborted",
+        || stubborn_active.load(Ordering::SeqCst) == 0,
+        || format!("stubborn_active={}", stubborn_active.load(Ordering::SeqCst)),
+    )
+    .await;
+}
+
+/// Regression proof for `#131` SF3: when a stubborn leader child ignores `stop_rx` past the
+/// graceful drain budget, `stop_leader_task` drops `stop_tx` so `compose_leader_spawners` aborts
+/// AND awaits inner child termination BEFORE `elector.release(...)` releases the Lease.
+#[tokio::test]
+async fn forced_shutdown_drains_stubborn_child_before_releasing_lease() {
+    #[derive(Clone)]
+    struct ObservingLeaseStore {
+        inner: MemoryLeaseStore,
+        stubborn_active: Arc<AtomicUsize>,
+        active_at_release: Arc<Mutex<Option<usize>>>,
+    }
+
+    impl LeaseStore for ObservingLeaseStore {
+        async fn get_lease(&self, name: &str) -> Result<Option<Lease>, LeaseStoreError> {
+            self.inner.get_lease(name).await
+        }
+        async fn create_lease(&self, lease: &Lease) -> Result<Lease, LeaseStoreError> {
+            self.inner.create_lease(lease).await
+        }
+        async fn replace_lease(&self, name: &str, lease: &Lease) -> Result<Lease, LeaseStoreError> {
+            let is_release = lease
+                .spec
+                .as_ref()
+                .is_none_or(|spec| spec.holder_identity.is_none());
+            if is_release {
+                *self.active_at_release.lock().unwrap() =
+                    Some(self.stubborn_active.load(Ordering::SeqCst));
+            }
+            self.inner.replace_lease(name, lease).await
+        }
+    }
+
+    let stubborn_active = Arc::new(AtomicUsize::new(0));
+    let active_at_release = Arc::new(Mutex::new(None));
+    let store = ObservingLeaseStore {
+        inner: MemoryLeaseStore::default(),
+        stubborn_active: Arc::clone(&stubborn_active),
+        active_at_release: Arc::clone(&active_at_release),
+    };
+
+    let active_for_child = Arc::clone(&stubborn_active);
+    let stubborn_spawner: LeaderTaskSpawner = Box::new(move |_stop_rx| {
+        let active = Arc::clone(&active_for_child);
+        tokio::spawn(async move {
+            struct ActiveDropGuard(Arc<AtomicUsize>);
+            impl Drop for ActiveDropGuard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                    note_change();
+                }
+            }
+            active.fetch_add(1, Ordering::SeqCst);
+            note_change();
+            let _guard = ActiveDropGuard(active);
+            // Deliberately ignore `stop_rx` to force timeout escalation in `stop_leader_task`.
+            std::future::pending::<()>().await;
+        })
+    });
+
+    let config = ControllerConfig::from_yaml_and_env(
+        Some(
+            "namespace: meridian-ctrl\n\
+             holderIdentity: ctrl-sf3-0\n\
+             probeListenAddr: 127.0.0.1:0\n\
+             leaseDurationSecs: 6\n\
+             leaseRenewIntervalSecs: 1\n\
+             shutdownGraceSecs: 1\n",
+        ),
+        |_| None,
+    )
+    .unwrap();
+
+    let leader_spawner = compose_leader_spawners(vec![stubborn_spawner]);
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let store_clone = store.clone();
+    let serve_task = tokio::spawn(async move {
+        run_serve_with_store_and_leader_task(
+            config,
+            store_clone,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+            None,
+            leader_spawner,
+        )
+        .await
+    });
+
+    wait_for(
+        "stubborn leader child must start",
+        || stubborn_active.load(Ordering::SeqCst) == 1,
+        || format!("stubborn_active={}", stubborn_active.load(Ordering::SeqCst)),
+    )
+    .await;
+
+    let _ = shutdown_tx.send(());
+    serve_task.await.unwrap().unwrap();
+    assert_eq!(
+        *active_at_release.lock().unwrap(),
+        Some(0),
+        "stubborn inner child must be aborted and drained BEFORE Lease release"
+    );
+    assert_eq!(store.inner.current_holder(), None);
+}

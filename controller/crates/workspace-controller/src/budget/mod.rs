@@ -1137,6 +1137,7 @@ pub struct BudgetReconciler<C, G, Q> {
     git: G,
     quiesce: Q,
     status_cache: BudgetStatusCache,
+    stream_locks: Option<crate::quiesce::StreamQuiesceLocks>,
 }
 
 impl<C, G, Q> BudgetReconciler<C, G, Q>
@@ -1159,7 +1160,17 @@ where
             git,
             quiesce,
             status_cache,
+            stream_locks: None,
         }
+    }
+
+    /// Attaches a shared [`crate::quiesce::StreamQuiesceLocks`] registry to serialize per-Stream
+    /// budget suspend/lift transitions against concurrent
+    /// [`crate::quiesce::QuiesceReconciler::reconcile_active`] ticks (`#148`, `SPEC.md` §9.8).
+    #[must_use]
+    pub fn with_stream_locks(mut self, stream_locks: crate::quiesce::StreamQuiesceLocks) -> Self {
+        self.stream_locks = Some(stream_locks);
+        self
     }
 
     /// Borrows the shared connect-page budget status cache.
@@ -1261,14 +1272,26 @@ where
         // lift must never resume it).
         persisted_record.budget_quiesced =
             record.budget_quiesced || (stream.uses_kernel && stream.lifecycle == Lifecycle::Active);
-        self.cluster
-            .apply_suspend_quota(&stream.name, &persisted_record)
-            .await?;
+
+        // Serialize durable `ResourceQuota/workspace-budget-suspend` creation + `stream_quiesce`
+        // against concurrent `QuiesceReconciler::reconcile_active` ticks (`#148`, `SPEC.md` §9.8).
+        {
+            let _stream_guard = match &self.stream_locks {
+                Some(locks) => Some(locks.lock_stream(&stream.name).await),
+                None => None,
+            };
+            self.cluster
+                .apply_suspend_quota(&stream.name, &persisted_record)
+                .await?;
+
+            if stream.uses_kernel {
+                self.quiesce
+                    .stream_quiesce(&self.config.factory_name, stream.name.as_str())
+                    .await?;
+            }
+        }
 
         let ready_to_delete_pods = if stream.uses_kernel {
-            self.quiesce
-                .stream_quiesce(&self.config.factory_name, stream.name.as_str())
-                .await?;
             self.quiesce
                 .stream_open_drained(&self.config.factory_name, stream.name.as_str())
                 .await?
@@ -1295,8 +1318,13 @@ where
         quota: &SuspendQuotaRecord,
         summary: &mut BudgetReconcileSummary,
     ) -> Result<(), BudgetError> {
-        // Lift prior suspension atomically: resume K5 ONLY when budget-enforcement owned the
-        // quiesce (`quota.budget_quiesced`) and the Stream is `active` (`SPEC.md` §9.8).
+        // Lift prior suspension atomically under the shared per-Stream lock: resume K5 ONLY when
+        // budget-enforcement owned the quiesce (`quota.budget_quiesced`) and the Stream is
+        // `active`, then delete the durable suspend quota (`#148`, `SPEC.md` §9.8).
+        let _stream_guard = match &self.stream_locks {
+            Some(locks) => Some(locks.lock_stream(&stream.name).await),
+            None => None,
+        };
         if quota.budget_quiesced && stream.uses_kernel && stream.lifecycle == Lifecycle::Active {
             self.quiesce
                 .stream_resume(&self.config.factory_name, stream.name.as_str())
@@ -2377,6 +2405,29 @@ pub fn spawn_kube_budget_reconciler(
     git_gate_cfg: &crate::gate::GitGateRuntimeConfig,
     quiesce_cfg: Option<&QuiesceConfig>,
     status_cache: BudgetStatusCache,
+    stop_rx: watch::Receiver<bool>,
+) -> Result<JoinHandle<()>, BudgetError> {
+    spawn_kube_budget_reconciler_with_locks(
+        client,
+        budget_cfg,
+        git_gate_cfg,
+        quiesce_cfg,
+        status_cache,
+        None,
+        stop_rx,
+    )
+}
+
+/// Spawns the leader-gated in-cluster monthly epic budget reconciler loop with optional shared
+/// per-Stream [`crate::quiesce::StreamQuiesceLocks`] serialization against
+/// [`crate::quiesce::QuiesceReconciler`] (`#148`, `SPEC.md` §9.8).
+pub fn spawn_kube_budget_reconciler_with_locks(
+    client: kube::Client,
+    budget_cfg: BudgetConfig,
+    git_gate_cfg: &crate::gate::GitGateRuntimeConfig,
+    quiesce_cfg: Option<&QuiesceConfig>,
+    status_cache: BudgetStatusCache,
+    stream_locks: Option<crate::quiesce::StreamQuiesceLocks>,
     mut stop_rx: watch::Receiver<bool>,
 ) -> Result<JoinHandle<()>, BudgetError> {
     let forgejo_cfg = git_gate_cfg.forgejo.clone();
@@ -2404,25 +2455,31 @@ pub fn spawn_kube_budget_reconciler(
             let git_ops = GitAdapterBudgetOps::new(git);
             match maybe_quiesce_client {
                 Some(qclient) => {
-                    let rec = BudgetReconciler::new(
+                    let mut rec = BudgetReconciler::new(
                         budget_cfg,
                         cluster,
                         git_ops,
                         KernelClientBudgetQuiesceOps::new(qclient),
                         status_cache,
                     );
+                    if let Some(locks) = stream_locks {
+                        rec = rec.with_stream_locks(locks);
+                    }
                     Ok(tokio::spawn(async move {
                         run_budget_loop(rec, interval, &mut stop_rx).await;
                     }))
                 }
                 None => {
-                    let rec = BudgetReconciler::new(
+                    let mut rec = BudgetReconciler::new(
                         budget_cfg,
                         cluster,
                         git_ops,
                         StandaloneBudgetQuiesceOps,
                         status_cache,
                     );
+                    if let Some(locks) = stream_locks {
+                        rec = rec.with_stream_locks(locks);
+                    }
                     Ok(tokio::spawn(async move {
                         run_budget_loop(rec, interval, &mut stop_rx).await;
                     }))
@@ -2452,25 +2509,31 @@ pub fn spawn_kube_budget_reconciler(
             let git_ops = GitAdapterBudgetOps::new(git);
             match maybe_quiesce_client {
                 Some(qclient) => {
-                    let rec = BudgetReconciler::new(
+                    let mut rec = BudgetReconciler::new(
                         budget_cfg,
                         cluster,
                         git_ops,
                         KernelClientBudgetQuiesceOps::new(qclient),
                         status_cache,
                     );
+                    if let Some(locks) = stream_locks {
+                        rec = rec.with_stream_locks(locks);
+                    }
                     Ok(tokio::spawn(async move {
                         run_budget_loop(rec, interval, &mut stop_rx).await;
                     }))
                 }
                 None => {
-                    let rec = BudgetReconciler::new(
+                    let mut rec = BudgetReconciler::new(
                         budget_cfg,
                         cluster,
                         git_ops,
                         StandaloneBudgetQuiesceOps,
                         status_cache,
                     );
+                    if let Some(locks) = stream_locks {
+                        rec = rec.with_stream_locks(locks);
+                    }
                     Ok(tokio::spawn(async move {
                         run_budget_loop(rec, interval, &mut stop_rx).await;
                     }))

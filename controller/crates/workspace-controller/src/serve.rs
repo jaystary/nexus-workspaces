@@ -23,7 +23,9 @@ use workspace_model::config::ControllerConfig;
 use workspace_model::domain::DnsLabel;
 use workspace_model::error::{ErrorClass, ModelError};
 
-use crate::budget::{BudgetConfig, BudgetError, BudgetStatusCache, spawn_kube_budget_reconciler};
+use crate::budget::{
+    BudgetConfig, BudgetError, BudgetStatusCache, spawn_kube_budget_reconciler_with_locks,
+};
 use crate::connect::{
     ConnectConfig, ConnectError, start_kube_connect_server_with_budget_cache, stop_connect_server,
 };
@@ -48,7 +50,9 @@ use crate::lifecycle::{
 use crate::logging::{active_span_id, active_trace_id};
 use crate::metering::{MeteringConfig, MeteringError, spawn_kube_metering_reconciler_with_probes};
 use crate::probes::{ProbeServer, ProbeState};
-use crate::quiesce::{QuiesceConfig, QuiesceError, spawn_kube_quiesce_reconciler_with_budget_gate};
+use crate::quiesce::{
+    QuiesceConfig, QuiesceError, StreamQuiesceLocks, spawn_kube_quiesce_reconciler_with_budget_gate,
+};
 use crate::rbac::{RbacError, VirtualRbacConfig, spawn_kube_virtual_rbac_reconciler};
 use crate::telemetry::TelemetryGuard;
 
@@ -90,30 +94,72 @@ pub fn compose_leader_spawners(spawners: Vec<LeaderTaskSpawner>) -> Option<Leade
         return None;
     }
     let spawners = std::sync::Arc::new(spawners);
-    Some(Box::new(move |stop_rx| {
+    Some(Box::new(move |mut stop_rx| {
         let spawners = std::sync::Arc::clone(&spawners);
         tokio::spawn(async move {
             struct AbortHandleOnDrop(JoinHandle<()>);
+            impl std::future::Future for AbortHandleOnDrop {
+                type Output = Result<(), tokio::task::JoinError>;
+                fn poll(
+                    mut self: std::pin::Pin<&mut Self>,
+                    cx: &mut std::task::Context<'_>,
+                ) -> std::task::Poll<Self::Output> {
+                    std::pin::Pin::new(&mut self.0).poll(cx)
+                }
+            }
             impl Drop for AbortHandleOnDrop {
                 fn drop(&mut self) {
                     self.0.abort();
                 }
             }
 
-            // JoinSet + AbortHandleOnDrop guarantees every spawned reconciler task is
-            // aborted if this supervisor is cancelled on shutdown/step-down or exits early.
-            let mut children = tokio::task::JoinSet::new();
-            let mut child_abort_handles = Vec::with_capacity(spawners.len());
-            for spawner in spawners.iter() {
-                let handle = spawner(stop_rx.clone());
-                child_abort_handles.push(handle.abort_handle());
-                children.spawn(async move {
-                    let mut guard = AbortHandleOnDrop(handle);
-                    (&mut guard.0).await
-                });
+            struct AbortAllOnDrop(Vec<tokio::task::AbortHandle>);
+            impl AbortAllOnDrop {
+                fn abort_all(&self) {
+                    for handle in &self.0 {
+                        handle.abort();
+                    }
+                }
+            }
+            impl Drop for AbortAllOnDrop {
+                fn drop(&mut self) {
+                    self.abort_all();
+                }
             }
 
-            while let Some(res) = children.join_next().await {
+            // JoinSet + AbortAllOnDrop + AbortHandleOnDrop-as-Future guarantees every spawned
+            // reconciler task is aborted even if a wrapper task is dropped before its first poll,
+            // a later spawner closure panics, or the supervisor is cancelled/exits early (`#131`).
+            let mut children = tokio::task::JoinSet::new();
+            let mut child_abort_handles = AbortAllOnDrop(Vec::with_capacity(spawners.len()));
+            for spawner in spawners.iter() {
+                let handle = spawner(stop_rx.clone());
+                child_abort_handles.0.push(handle.abort_handle());
+                children.spawn(AbortHandleOnDrop(handle));
+            }
+
+            loop {
+                let next_res = tokio::select! {
+                    biased;
+                    res = children.join_next() => res,
+                    changed = stop_rx.changed() => {
+                        match changed {
+                            Ok(()) => continue,
+                            Err(_) => {
+                                // `stop_tx` was dropped (forced timeout escalation in
+                                // `stop_leader_task`): abort every remaining inner child and await
+                                // all wrappers to completion before returning so zero child tasks
+                                // remain running across Lease release.
+                                child_abort_handles.abort_all();
+                                while children.join_next().await.is_some() {}
+                                break;
+                            }
+                        }
+                    }
+                };
+                let Some(res) = next_res else {
+                    break;
+                };
                 match res {
                     Ok(Ok(())) => {}
                     Ok(Err(err)) | Err(err) => {
@@ -134,9 +180,7 @@ pub fn compose_leader_spawners(spawners: Vec<LeaderTaskSpawner>) -> Option<Leade
                         event = "leader_child_exited_while_leader",
                         task_id = LOCAL_OPERATIONAL_TASK_LABEL,
                     );
-                    for abort_handle in &child_abort_handles {
-                        abort_handle.abort();
-                    }
+                    child_abort_handles.abort_all();
                     while children.join_next().await.is_some() {}
                     break;
                 }
@@ -781,11 +825,15 @@ fn build_in_cluster_leader_spawner_inner(
         }));
     }
 
+    let shared_stream_quiesce_locks =
+        (subsystems.quiesce.is_some() && subsystems.budget.is_some()).then(StreamQuiesceLocks::new);
+
     if let Some(quiesce_cfg) = subsystems.quiesce.clone() {
         wired_loops.push("quiesce");
         let client_for_quiesce = client.clone();
         let budget_enabled = subsystems.budget.is_some();
         let budget_cache_for_quiesce = budget_enabled.then(|| budget_status_cache.clone());
+        let locks_for_quiesce = shared_stream_quiesce_locks.clone();
         spawners.push(Box::new(move |stop_rx| {
             let client_cloned = client_for_quiesce.clone();
             let cfg = quiesce_cfg.clone();
@@ -794,6 +842,7 @@ fn build_in_cluster_leader_spawner_inner(
                 cfg,
                 budget_cache_for_quiesce.clone(),
                 budget_enabled,
+                locks_for_quiesce.clone(),
                 stop_rx,
             ) {
                 Ok(handle) => handle,
@@ -846,26 +895,30 @@ fn build_in_cluster_leader_spawner_inner(
         let client_for_budget = client;
         let quiesce_for_budget = subsystems.quiesce.clone();
         let cache_for_budget = budget_status_cache;
-        spawners.push(Box::new(move |stop_rx| match spawn_kube_budget_reconciler(
-            client_for_budget.clone(),
-            budget_cfg.clone(),
-            &git_gate_cfg,
-            quiesce_for_budget.as_ref(),
-            cache_for_budget.clone(),
-            stop_rx,
-        ) {
-            Ok(handle) => handle,
-            Err(err) => {
-                tracing::error!(
-                    event = "budget_reconciler_spawn_failed",
-                    task_id = LOCAL_OPERATIONAL_TASK_LABEL,
-                    error_code = err.code(),
-                    error_class = err.class().as_str(),
-                    detail = %err,
-                );
-                tokio::spawn(async {})
-            }
-        }));
+        let locks_for_budget = shared_stream_quiesce_locks;
+        spawners.push(Box::new(
+            move |stop_rx| match spawn_kube_budget_reconciler_with_locks(
+                client_for_budget.clone(),
+                budget_cfg.clone(),
+                &git_gate_cfg,
+                quiesce_for_budget.as_ref(),
+                cache_for_budget.clone(),
+                locks_for_budget.clone(),
+                stop_rx,
+            ) {
+                Ok(handle) => handle,
+                Err(err) => {
+                    tracing::error!(
+                        event = "budget_reconciler_spawn_failed",
+                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                        error_code = err.code(),
+                        error_class = err.class().as_str(),
+                        detail = %err,
+                    );
+                    tokio::spawn(async {})
+                }
+            },
+        ));
     }
 
     (compose_leader_spawners(spawners), wired_loops)
@@ -1500,7 +1553,16 @@ async fn stop_leader_task(
     };
     let _ = stop_tx.send(true);
     if tokio::time::timeout(budget, &mut handle).await.is_err() {
-        handle.abort();
-        let _ = handle.await;
+        // Drop `stop_tx` so `compose_leader_spawners` aborts all remaining inner children and
+        // awaits their termination before leadership Lease release (`#131`).
+        drop(stop_tx);
+        let force_drain_budget = Duration::from_millis(200);
+        if tokio::time::timeout(force_drain_budget, &mut handle)
+            .await
+            .is_err()
+        {
+            handle.abort();
+            let _ = handle.await;
+        }
     }
 }

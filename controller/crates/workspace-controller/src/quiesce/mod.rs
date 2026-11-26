@@ -43,7 +43,8 @@ pub use reconciler::{
     KubeQuiesceStreamSource, MAX_QUIESCE_BACKOFF_SECS, MAX_QUIESCE_RESYNC_SECS,
     MIN_QUIESCE_BACKOFF_MS, MIN_QUIESCE_ENV_RESYNC_SECS, MIN_QUIESCE_RESYNC_MS, QuiesceConfig,
     QuiescePassReport, QuiesceReconciler, QuiesceStreamOutcome, QuiesceStreamSnapshot,
-    QuiesceStreamSource, compute_exponential_backoff, parse_quiesce_stream_namespace,
+    QuiesceStreamSource, StreamQuiesceLocks, compute_exponential_backoff,
+    parse_quiesce_stream_namespace,
 };
 
 use crate::budget::BudgetStatusCache;
@@ -57,18 +58,19 @@ pub fn spawn_kube_quiesce_reconciler(
     config: QuiesceConfig,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<JoinHandle<()>, QuiesceError> {
-    spawn_kube_quiesce_reconciler_with_budget_gate(client, config, None, false, shutdown_rx)
+    spawn_kube_quiesce_reconciler_with_budget_gate(client, config, None, false, None, shutdown_rx)
 }
 
 /// Spawns the leader-scoped Kubernetes `K5` kernel quiesce/resume reconciler task with optional
-/// budget-suspension gating (`#148`, `SPEC.md` §9.8) so `usesKernel: true` Streams whose
-/// declaration remains `lifecycle: active` (`W6`) stay quiesced while suspended by
-/// [`crate::budget::BudgetReconciler`].
+/// budget-suspension gating and shared per-Stream serialization locks (`#148`, `SPEC.md` §9.8) so
+/// `usesKernel: true` Streams whose declaration remains `lifecycle: active` (`W6`) stay quiesced
+/// while suspended by [`crate::budget::BudgetReconciler`].
 pub fn spawn_kube_quiesce_reconciler_with_budget_gate(
     client: kube::Client,
     config: QuiesceConfig,
     budget_status_cache: Option<BudgetStatusCache>,
     check_budget_suspend_quota: bool,
+    stream_locks: Option<StreamQuiesceLocks>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<JoinHandle<()>, QuiesceError> {
     let kernel_client = HttpKernelQuiesceClient::from_transport_config(config.kernel_transport())?;
@@ -90,7 +92,10 @@ pub fn spawn_kube_quiesce_reconciler_with_budget_gate(
         budget_suspension_gate = check_budget_suspend_quota,
     );
 
-    let reconciler = QuiesceReconciler::new(config, source, kernel_client);
+    let mut reconciler = QuiesceReconciler::new(config, source, kernel_client);
+    if let Some(locks) = stream_locks {
+        reconciler = reconciler.with_stream_locks(locks);
+    }
     Ok(tokio::spawn(async move {
         reconciler.run(shutdown_rx).await;
     }))

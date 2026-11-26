@@ -31,6 +31,15 @@ pub const MAX_YAML_KEY_BYTES: usize = 1024;
 /// single strict-YAML document (`#152`).
 pub const MAX_YAML_NODES: usize = 100_000;
 
+/// Maximum unquoted flow-collection tokens permitted during the `O(n)` pre-scan before invoking
+/// `saphyr-parser` (`#152`).
+///
+/// Any valid strict-YAML document with at most `MAX_YAML_NODES` nodes emits at most 3 flow tokens
+/// per node plus the outer collection delimiters (`[[], [], ...]` is the tightest valid ratio), so
+/// `MAX_YAML_NODES * 3 + 2` never rejects a valid document while bounding `saphyr-parser`'s
+/// `flow_level > 0` token queue before heap allocation.
+const MAX_YAML_FLOW_TOKENS: usize = MAX_YAML_NODES * 3 + 2;
+
 /// Maximum cumulative UTF-8 byte budget for RFC 6901 JSON pointer strings stored in [`SpanMap`]
 /// across a single strict-YAML document (`#152`).
 ///
@@ -126,6 +135,7 @@ pub fn parse_strict_yaml(input: &str) -> Result<Value, ModelError> {
 /// recording 1-based `(line, column)` coordinates for every key and value path.
 pub fn parse_strict_yaml_with_spans(input: &str) -> Result<(Value, SpanMap), ModelError> {
     reject_yaml_directives(input)?;
+    prescan_flow_limits(input)?;
 
     let mut parser = Parser::new_from_str(input);
     let mut stack: Vec<Frame> = Vec::new();
@@ -358,6 +368,489 @@ fn next_value_path(stack: &[Frame]) -> String {
     }
 }
 
+/// `O(n)` zero-allocation pre-scan bounding unquoted flow-collection depth and token counts
+/// BEFORE invoking `saphyr-parser` (`#152`).
+///
+/// Pinned `saphyr-parser 0.3.4` disables simple-key expiry while `flow_level != 0`, which lets a
+/// large flow collection (e.g. a 4 MiB `[0,0,0,...]` or `["a" "a" ...]`) buffer millions of
+/// `Token` structs inside `VecDeque<Token>` before emitting the first `Event` to the parser loop.
+/// This scan tracks YAML 1.2 block scalars (`|`/`>`), comments (`#`), single/double-quoted
+/// strings, and flow depth so valid documents up to `MAX_YAML_NODES` always pass while oversized
+/// flow collections fail closed in `O(1)` heap memory.
+fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum QuoteState {
+        None,
+        Single,
+        Double,
+    }
+
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut i: usize = 0;
+    let mut line: usize = 1;
+    let mut col: usize = 1;
+
+    let mut quote = QuoteState::None;
+    let mut flow_depth: usize = 0;
+    let mut flow_containers: usize = 0;
+    let mut flow_commas: usize = 0;
+    let mut flow_quoted_scalars: usize = 0;
+    let mut flow_tokens: usize = 0;
+
+    // `None` outside a block scalar; `Some(parent_indent)` inside a block scalar body
+    // (`usize::MAX` marks a document-root block scalar whose body may begin at column 0).
+    let mut block_scalar_parent_indent: Option<usize> = None;
+
+    let mut at_line_start = true;
+    let mut current_line_indent: usize = 0;
+    let mut seen_non_ws_on_line = false;
+    let mut at_node_start = true;
+    let mut prev_was_ws_or_bof = true;
+    let mut just_closed_quote = false;
+
+    let bump_flow_token = |tokens: &mut usize, line: usize, col: usize| -> Result<(), ModelError> {
+        *tokens = tokens.saturating_add(1);
+        if *tokens > MAX_YAML_FLOW_TOKENS {
+            return Err(yaml_err(
+                StrictYamlErrorKind::NodeLimitExceeded,
+                line,
+                col,
+                format!("YAML document exceeds maximum node count of {MAX_YAML_NODES}"),
+            ));
+        }
+        Ok(())
+    };
+
+    while i < len {
+        // Handle start-of-line indentation and block-scalar body skipping when outside quotes and
+        // outside flow collections.
+        if at_line_start && quote == QuoteState::None && flow_depth == 0 {
+            let line_start = i;
+            let mut indent = 0usize;
+            while i < len && bytes[i] == b' ' {
+                i += 1;
+                col += 1;
+                indent += 1;
+            }
+            current_line_indent = indent;
+            if let Some(parent_indent) = block_scalar_parent_indent {
+                // Empty / whitespace-only line stays inside the block scalar.
+                let mut scan = i;
+                while scan < len && matches!(bytes[scan], b' ' | b'\t' | b'\r') {
+                    scan += 1;
+                }
+                let line_is_blank = scan == len || bytes[scan] == b'\n';
+                let is_doc_marker = indent == 0
+                    && (bytes[line_start..].starts_with(b"---")
+                        || bytes[line_start..].starts_with(b"..."))
+                    && bytes
+                        .get(line_start + 3)
+                        .is_none_or(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
+                let still_in_block = line_is_blank
+                    || (parent_indent == usize::MAX && !is_doc_marker)
+                    || (parent_indent != usize::MAX && indent > parent_indent);
+                if still_in_block {
+                    while i < len && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                    if i < len && bytes[i] == b'\n' {
+                        i += 1;
+                        line += 1;
+                        col = 1;
+                    }
+                    continue;
+                }
+                block_scalar_parent_indent = None;
+            }
+            at_line_start = false;
+            seen_non_ws_on_line = false;
+            at_node_start = true;
+            prev_was_ws_or_bof = true;
+            just_closed_quote = false;
+            if i >= len {
+                break;
+            }
+        }
+
+        let b = bytes[i];
+
+        // Inside a single- or double-quoted scalar: only handle quotes, escapes, and newlines.
+        match quote {
+            QuoteState::Single => {
+                if b == b'\'' {
+                    if i + 1 < len && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        col += 2;
+                    } else {
+                        i += 1;
+                        col += 1;
+                        quote = QuoteState::None;
+                        just_closed_quote = true;
+                        prev_was_ws_or_bof = false;
+                    }
+                } else if b == b'\n' {
+                    i += 1;
+                    line += 1;
+                    col = 1;
+                } else {
+                    let ch_len = utf8_char_len(b);
+                    i = (i + ch_len).min(len);
+                    col += 1;
+                }
+                continue;
+            }
+            QuoteState::Double => {
+                if b == b'\\' {
+                    i += 1;
+                    col += 1;
+                    if i < len {
+                        if bytes[i] == b'\n' {
+                            i += 1;
+                            line += 1;
+                            col = 1;
+                        } else if bytes[i] == b'\r' && i + 1 < len && bytes[i + 1] == b'\n' {
+                            i += 2;
+                            line += 1;
+                            col = 1;
+                        } else {
+                            let ch_len = utf8_char_len(bytes[i]);
+                            i = (i + ch_len).min(len);
+                            col += 1;
+                        }
+                    }
+                } else if b == b'"' {
+                    i += 1;
+                    col += 1;
+                    quote = QuoteState::None;
+                    just_closed_quote = true;
+                    prev_was_ws_or_bof = false;
+                } else if b == b'\n' {
+                    i += 1;
+                    line += 1;
+                    col = 1;
+                } else {
+                    let ch_len = utf8_char_len(b);
+                    i = (i + ch_len).min(len);
+                    col += 1;
+                }
+                continue;
+            }
+            QuoteState::None => {}
+        }
+
+        // Unquoted scanning.
+        if b == b'\n' {
+            i += 1;
+            line += 1;
+            col = 1;
+            at_line_start = true;
+            prev_was_ws_or_bof = true;
+            just_closed_quote = false;
+            if flow_depth > 0 {
+                at_node_start = true;
+            }
+            continue;
+        }
+        if matches!(b, b' ' | b'\t' | b'\r') {
+            i += 1;
+            col += 1;
+            prev_was_ws_or_bof = true;
+            just_closed_quote = false;
+            continue;
+        }
+
+        // Comment `#` starts only after whitespace or BOF (YAML 1.2).
+        if b == b'#' && prev_was_ws_or_bof {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Quoted scalar start at a valid node boundary (or adjacent/space-separated inside flow
+        // context, where `saphyr-parser`'s scanner buffers each quoted token before parser checks).
+        if (b == b'\'' || b == b'"')
+            && (at_node_start || (flow_depth > 0 && (prev_was_ws_or_bof || just_closed_quote)))
+        {
+            if flow_depth > 0 {
+                flow_quoted_scalars = flow_quoted_scalars.saturating_add(1);
+                if flow_quoted_scalars > MAX_YAML_NODES {
+                    return Err(yaml_err(
+                        StrictYamlErrorKind::NodeLimitExceeded,
+                        line,
+                        col,
+                        format!("YAML document exceeds maximum node count of {MAX_YAML_NODES}"),
+                    ));
+                }
+                bump_flow_token(&mut flow_tokens, line, col)?;
+            }
+            quote = if b == b'\'' {
+                QuoteState::Single
+            } else {
+                QuoteState::Double
+            };
+            i += 1;
+            col += 1;
+            seen_non_ws_on_line = true;
+            at_node_start = false;
+            prev_was_ws_or_bof = false;
+            just_closed_quote = false;
+            continue;
+        }
+
+        // Block scalar header (`|` or `>`) at block context node start.
+        if flow_depth == 0
+            && at_node_start
+            && matches!(b, b'|' | b'>')
+            && is_valid_block_scalar_header(&bytes[i + 1..])
+        {
+            block_scalar_parent_indent =
+                Some(if !seen_non_ws_on_line && current_line_indent == 0 {
+                    usize::MAX
+                } else {
+                    current_line_indent
+                });
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if i < len && bytes[i] == b'\n' {
+                i += 1;
+                line += 1;
+                col = 1;
+            }
+            at_line_start = true;
+            prev_was_ws_or_bof = true;
+            just_closed_quote = false;
+            continue;
+        }
+
+        // Flow collection opening (`[` or `{`).
+        if matches!(b, b'[' | b'{') && (flow_depth > 0 || at_node_start) {
+            flow_depth = flow_depth.saturating_add(1);
+            if flow_depth > MAX_YAML_NESTING_DEPTH {
+                return Err(yaml_err(
+                    StrictYamlErrorKind::NestingLimitExceeded,
+                    line,
+                    col,
+                    format!("YAML nesting exceeds maximum depth of {MAX_YAML_NESTING_DEPTH}"),
+                ));
+            }
+            flow_containers = flow_containers.saturating_add(1);
+            if flow_containers > MAX_YAML_NODES {
+                return Err(yaml_err(
+                    StrictYamlErrorKind::NodeLimitExceeded,
+                    line,
+                    col,
+                    format!("YAML document exceeds maximum node count of {MAX_YAML_NODES}"),
+                ));
+            }
+            bump_flow_token(&mut flow_tokens, line, col)?;
+            i += 1;
+            col += 1;
+            seen_non_ws_on_line = true;
+            at_node_start = true;
+            prev_was_ws_or_bof = false;
+            just_closed_quote = false;
+            continue;
+        }
+
+        if flow_depth > 0 {
+            match b {
+                b']' | b'}' => {
+                    bump_flow_token(&mut flow_tokens, line, col)?;
+                    flow_depth = flow_depth.saturating_sub(1);
+                    i += 1;
+                    col += 1;
+                    at_node_start = false;
+                    prev_was_ws_or_bof = false;
+                    just_closed_quote = true;
+                    continue;
+                }
+                b',' => {
+                    flow_commas = flow_commas.saturating_add(1);
+                    if flow_commas >= MAX_YAML_NODES {
+                        return Err(yaml_err(
+                            StrictYamlErrorKind::NodeLimitExceeded,
+                            line,
+                            col,
+                            format!("YAML document exceeds maximum node count of {MAX_YAML_NODES}"),
+                        ));
+                    }
+                    bump_flow_token(&mut flow_tokens, line, col)?;
+                    i += 1;
+                    col += 1;
+                    at_node_start = true;
+                    prev_was_ws_or_bof = false;
+                    just_closed_quote = false;
+                    continue;
+                }
+                b':' => {
+                    let next_is_flow_sep = bytes.get(i + 1).is_none_or(|nb| {
+                        matches!(
+                            nb,
+                            b' ' | b'\t' | b'\r' | b'\n' | b',' | b'[' | b']' | b'{' | b'}'
+                        )
+                    });
+                    if just_closed_quote || next_is_flow_sep {
+                        bump_flow_token(&mut flow_tokens, line, col)?;
+                        at_node_start = true;
+                    } else {
+                        at_node_start = false;
+                    }
+                    i += 1;
+                    col += 1;
+                    prev_was_ws_or_bof = false;
+                    just_closed_quote = false;
+                    continue;
+                }
+                b'?' => {
+                    let next_is_flow_sep = bytes.get(i + 1).is_none_or(|nb| {
+                        matches!(
+                            nb,
+                            b' ' | b'\t' | b'\r' | b'\n' | b',' | b'[' | b']' | b'{' | b'}'
+                        )
+                    });
+                    if at_node_start && next_is_flow_sep {
+                        bump_flow_token(&mut flow_tokens, line, col)?;
+                        at_node_start = true;
+                    } else {
+                        at_node_start = false;
+                    }
+                    i += 1;
+                    col += 1;
+                    prev_was_ws_or_bof = false;
+                    just_closed_quote = false;
+                    continue;
+                }
+                b'&' | b'*' | b'!' if at_node_start => {
+                    bump_flow_token(&mut flow_tokens, line, col)?;
+                    i += 1;
+                    col += 1;
+                    // Consume the tag/anchor/alias identifier so a following `[` or `{` sees
+                    // whitespace/boundary cleanly.
+                    while i < len
+                        && !matches!(
+                            bytes[i],
+                            b' ' | b'\t' | b'\r' | b'\n' | b',' | b'[' | b']' | b'{' | b'}'
+                        )
+                    {
+                        let ch_len = utf8_char_len(bytes[i]);
+                        i = (i + ch_len).min(len);
+                        col += 1;
+                    }
+                    at_node_start = true;
+                    prev_was_ws_or_bof = false;
+                    just_closed_quote = false;
+                    continue;
+                }
+                _ => {
+                    let ch_len = utf8_char_len(b);
+                    i = (i + ch_len).min(len);
+                    col += 1;
+                    at_node_start = false;
+                    prev_was_ws_or_bof = false;
+                    just_closed_quote = false;
+                    continue;
+                }
+            }
+        }
+
+        // Block-context indicators (`-`, `?`, `:`, `---`) that open a new node position.
+        if b == b':'
+            && (just_closed_quote
+                || bytes
+                    .get(i + 1)
+                    .is_none_or(|nb| matches!(nb, b' ' | b'\t' | b'\r' | b'\n')))
+        {
+            i += 1;
+            col += 1;
+            seen_non_ws_on_line = true;
+            at_node_start = true;
+            prev_was_ws_or_bof = false;
+            just_closed_quote = false;
+            continue;
+        }
+        if at_node_start
+            && matches!(b, b'-' | b'?')
+            && bytes
+                .get(i + 1)
+                .is_none_or(|nb| matches!(nb, b' ' | b'\t' | b'\r' | b'\n'))
+        {
+            i += 1;
+            col += 1;
+            seen_non_ws_on_line = true;
+            at_node_start = true;
+            prev_was_ws_or_bof = false;
+            just_closed_quote = false;
+            continue;
+        }
+        if !seen_non_ws_on_line
+            && current_line_indent == 0
+            && bytes[i..].starts_with(b"---")
+            && bytes
+                .get(i + 3)
+                .is_none_or(|nb| matches!(nb, b' ' | b'\t' | b'\r' | b'\n'))
+        {
+            i += 3;
+            col += 3;
+            at_node_start = true;
+            prev_was_ws_or_bof = false;
+            just_closed_quote = false;
+            continue;
+        }
+
+        let ch_len = utf8_char_len(b);
+        i = (i + ch_len).min(len);
+        col += 1;
+        seen_non_ws_on_line = true;
+        at_node_start = false;
+        prev_was_ws_or_bof = false;
+        just_closed_quote = false;
+    }
+
+    Ok(())
+}
+
+fn utf8_char_len(first_byte: u8) -> usize {
+    if first_byte < 0x80 {
+        1
+    } else if (first_byte & 0xE0) == 0xC0 {
+        2
+    } else if (first_byte & 0xF0) == 0xE0 {
+        3
+    } else {
+        4
+    }
+}
+
+fn is_valid_block_scalar_header(rest: &[u8]) -> bool {
+    let mut i = 0;
+    let mut saw_chomp = false;
+    let mut saw_indent = false;
+    while i < rest.len() {
+        let b = rest[i];
+        if matches!(b, b'+' | b'-') && !saw_chomp {
+            saw_chomp = true;
+            i += 1;
+        } else if (b'1'..=b'9').contains(&b) && !saw_indent {
+            saw_indent = true;
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    let mut saw_ws = false;
+    while i < rest.len() && matches!(rest[i], b' ' | b'\t' | b'\r') {
+        saw_ws = true;
+        i += 1;
+    }
+    if i == rest.len() || rest[i] == b'\n' {
+        return true;
+    }
+    rest[i] == b'#' && saw_ws
+}
+
 /// Rejects leading `%YAML` or `%TAG` directives so documents cannot request YAML 1.1 semantics
 /// or declare custom tag handles.
 fn reject_yaml_directives(input: &str) -> Result<(), ModelError> {
@@ -518,12 +1011,11 @@ fn set_pending_key(
             pending_key,
         }) => {
             if entries.contains_key(&key) {
-                let safe_key: String = key.escape_debug().collect();
                 return Err(yaml_err(
                     StrictYamlErrorKind::DuplicateKey,
                     line,
                     column,
-                    format!("duplicate mapping key `{safe_key}`"),
+                    "duplicate mapping key",
                 ));
             }
             let key_path = join_pointer(path, &key);
@@ -1052,9 +1544,13 @@ stream:
             "yaml-merge-key-forbidden"
         );
 
-        let dup = "name: alpha\nname: beta\n";
+        let dup = "secretKeyMarker: alpha\nsecretKeyMarker: beta\n";
         let dup_err = parse_strict_yaml(dup).unwrap_err();
         assert_eq!(dup_err.code(), "yaml-duplicate-key");
+        assert!(
+            !dup_err.to_string().contains("secretKeyMarker"),
+            "duplicate-key diagnostic must not echo raw key text: {dup_err}"
+        );
         assert!(matches!(
             dup_err,
             ModelError::StrictYaml {
@@ -1220,6 +1716,80 @@ stream:
                 ..
             }
         ));
+
+        // 4 MiB flow-collection payloads (~2M elements / uncomma'd quoted strings / colons) must
+        // fail closed in the `O(n)` pre-scan before `saphyr-parser` buffers tokens in `VecDeque`.
+        let mut huge_commas = String::with_capacity(4 * 1024 * 1024 + 4);
+        huge_commas.push('[');
+        for idx in 0..(2 * 1024 * 1024) {
+            if idx > 0 {
+                huge_commas.push(',');
+            }
+            huge_commas.push('0');
+        }
+        huge_commas.push(']');
+        assert_eq!(
+            parse_strict_yaml(&huge_commas).unwrap_err().code(),
+            "yaml-node-limit-exceeded"
+        );
+
+        let huge_quoted = format!("[{}]", "\"a\" ".repeat(MAX_YAML_NODES + 16));
+        assert_eq!(
+            parse_strict_yaml(&huge_quoted).unwrap_err().code(),
+            "yaml-node-limit-exceeded"
+        );
+
+        let huge_adjacent_quoted = format!("[{}]", "\"a\"".repeat(MAX_YAML_NODES + 16));
+        assert_eq!(
+            parse_strict_yaml(&huge_adjacent_quoted).unwrap_err().code(),
+            "yaml-node-limit-exceeded"
+        );
+
+        let huge_colons = format!("[{}]", ": ".repeat(MAX_YAML_FLOW_TOKENS + 16));
+        assert_eq!(
+            parse_strict_yaml(&huge_colons).unwrap_err().code(),
+            "yaml-node-limit-exceeded"
+        );
+
+        let huge_anchors = format!("[{}]", "&a ".repeat(MAX_YAML_FLOW_TOKENS + 16));
+        assert_eq!(
+            parse_strict_yaml(&huge_anchors).unwrap_err().code(),
+            "yaml-node-limit-exceeded"
+        );
+
+        // JSON-style quoted key without space after colon (`"k":[...]`) must also enter flow mode.
+        let json_style = format!("\"k\":[{}]", "0,".repeat(MAX_YAML_NODES + 8));
+        assert_eq!(
+            parse_strict_yaml(&json_style).unwrap_err().code(),
+            "yaml-node-limit-exceeded"
+        );
+    }
+
+    #[test]
+    fn flow_prescan_has_zero_false_positives_on_block_scalars_and_plain_text() {
+        // A literal block scalar holding > MAX_YAML_NODES commas is ONE string scalar, not a flow
+        // collection, and plain scalars with apostrophes/brackets/colons must parse cleanly.
+        let mut payload = String::from(
+            "reason: don't [panic] on https://example.org/a:b,c#frag\n\
+             pattern: ^[a-z0-9]+$\n\
+             cert: |\n  [",
+        );
+        for idx in 0..(MAX_YAML_NODES + 1024) {
+            if idx > 0 {
+                payload.push(',');
+            }
+            payload.push('0');
+        }
+        payload.push_str("]\nafter: ok\n");
+
+        let parsed = parse_strict_yaml(&payload).unwrap();
+        assert_eq!(
+            parsed["reason"],
+            json!("don't [panic] on https://example.org/a:b,c#frag")
+        );
+        assert_eq!(parsed["pattern"], json!("^[a-z0-9]+$"));
+        assert_eq!(parsed["after"], json!("ok"));
+        assert!(parsed["cert"].as_str().unwrap().starts_with("[0,0,0,"));
     }
 
     #[test]

@@ -838,25 +838,7 @@ for _ in $(seq 1 "$(( (SYNC_DEADLINE_SECS + 2) / 3 ))"); do
   APP_HEALTH="$(kubectl -n "$NS_DELIVERY" get application kernel -o jsonpath='{.status.health.status}' 2>/dev/null || true)"
   if [ "$APP_SYNC" = "Synced" ] && [ "$APP_HEALTH" = "Healthy" ]; then
     DEPLOY_JSON="$(kubectl -n "$NS_CORE" get deploy "${CORE_RELEASE}-node" -o json 2>/dev/null || true)"
-    if [ -n "$DEPLOY_JSON" ] && python3 -c '
-import json, sys
-expected = [line for line in sys.argv[1].splitlines() if line]
-dep = json.loads(sys.stdin.read())
-meta_gen = dep.get("metadata", {}).get("generation")
-obs_gen = dep.get("status", {}).get("observedGeneration")
-if not isinstance(meta_gen, int) or meta_gen < 1 or obs_gen != meta_gen:
-    sys.exit(1)
-vols = (dep.get("spec", {}).get("template", {}).get("spec", {}).get("volumes") or [])
-actual = []
-for vol in vols:
-    if vol.get("name") == "modules":
-        for src in (vol.get("projected") or {}).get("sources") or []:
-            cm_name = (src.get("configMap") or {}).get("name")
-            if cm_name:
-                actual.append(cm_name)
-if actual != expected:
-    sys.exit(1)
-' "$ACTIVE_MODULE_CMS" <<< "$DEPLOY_JSON"; then
+    if [ -n "$DEPLOY_JSON" ] && python3 "${SCRIPT_DIR}/render-core.py" --check-deploy-modules "$ACTIVE_MODULE_CMS" <<< "$DEPLOY_JSON"; then
       SYNC_OK=1
       DEPLOY_SPEC_OK=1
       break

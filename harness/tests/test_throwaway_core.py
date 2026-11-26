@@ -2565,31 +2565,50 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
                     {"id": "key:regelautor/invn", "scheme": "ed25519", "public": pub_a, "kinds": ["rule-release"], "from": "2026-06-01T00:00:00.000000002Z", "until": "2026-06-01T00:00:00.000000001Z"},
                     "strictly later than from",
                 ),
+                (
+                    "same-ms-nanos.json",
+                    {"id": "key:regelautor/samems", "scheme": "ed25519", "public": pub_a, "kinds": ["rule-release"], "from": "2026-06-01T00:00:00.000000001Z", "until": "2026-06-01T00:00:00.000000002Z"},
+                    "strictly later than from",
+                ),
+                (
+                    "same-ms-upper-bound.json",
+                    {"id": "key:regelautor/samems2", "scheme": "ed25519", "public": pub_a, "kinds": ["rule-release"], "from": "2026-06-01T00:00:00.001000000Z", "until": "2026-06-01T00:00:00.001999999Z"},
+                    "strictly later than from",
+                ),
             ):
                 p = td_path / fname
                 p.write_text(json.dumps(body), encoding="utf-8")
                 with self.assertRaisesRegex(ValueError, pat):
                     render_mod.load_extra_keys([p])
 
-            # Valid 9-digit nanosecond UTC timestamps with strictly increasing `until` pass cleanly.
-            valid_nanos = td_path / "valid-nanos.json"
-            valid_nanos.write_text(
-                json.dumps(
-                    {
-                        "id": "key:regelautor/nanos-ok",
-                        "scheme": "ed25519",
-                        "public": pub_a,
-                        "kinds": ["rule-release"],
-                        "from": "2026-06-01T00:00:00.000000001Z",
-                        "until": "2026-06-01T00:00:00.000000002Z",
-                    }
+            # Valid UTC timestamps strictly separated by at least 1 ms after truncation pass cleanly.
+            for fname, key_id, ts_from, ts_until in (
+                ("valid-1ms.json", "key:regelautor/ms-ok", "2026-06-01T00:00:00.001Z", "2026-06-01T00:00:00.002Z"),
+                (
+                    "valid-nanos-1ms.json",
+                    "key:regelautor/nanos-ms-ok",
+                    "2026-06-01T00:00:00.001999999Z",
+                    "2026-06-01T00:00:00.002000000Z",
                 ),
-                encoding="utf-8",
-            )
-            loaded_nanos = render_mod.load_extra_keys([valid_nanos])
-            self.assertEqual(len(loaded_nanos), 1)
-            self.assertEqual(loaded_nanos[0]["from"], "2026-06-01T00:00:00.000000001Z")
-            self.assertEqual(loaded_nanos[0]["until"], "2026-06-01T00:00:00.000000002Z")
+            ):
+                valid_ts = td_path / fname
+                valid_ts.write_text(
+                    json.dumps(
+                        {
+                            "id": key_id,
+                            "scheme": "ed25519",
+                            "public": pub_a,
+                            "kinds": ["rule-release"],
+                            "from": ts_from,
+                            "until": ts_until,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                loaded_ts = render_mod.load_extra_keys([valid_ts])
+                self.assertEqual(len(loaded_ts), 1)
+                self.assertEqual(loaded_ts[0]["from"], ts_from)
+                self.assertEqual(loaded_ts[0]["until"], ts_until)
 
         # Fail-closed rejections: colliding with node-1, non-rule-release kind, example-*, bad hex, >64 keys.
         for bad_keys, err_pat in (
@@ -2784,12 +2803,117 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
                     module_configmaps=bad_cms,
                 )
 
+        # Direct unit tests for `deployment_modules_converged` and `--check-deploy-modules` CLI.
+        def _mk_deploy(gen: Any, obs_gen: Any, volumes: Any) -> dict[str, Any]:
+            return {
+                "metadata": {"generation": gen},
+                "status": {"observedGeneration": obs_gen},
+                "spec": {"template": {"spec": {"volumes": volumes}}},
+            }
+
+        projected_ab = {
+            "name": "modules",
+            "projected": {
+                "sources": [
+                    {"configMap": {"name": "cm-a"}},
+                    {"configMap": {"name": "cm-b"}},
+                ]
+            },
+        }
+        self.assertTrue(
+            render_mod.deployment_modules_converged(_mk_deploy(3, 3, [projected_ab]), ["cm-a", "cm-b"])
+        )
+        self.assertTrue(
+            render_mod.deployment_modules_converged(_mk_deploy(2, 2, [{"name": "tmp", "emptyDir": {}}]), [])
+        )
+        self.assertTrue(
+            render_mod.deployment_modules_converged(_mk_deploy(1, 1, None), [])
+        )
+        for label, dep_fixture, expected_cms in (
+            ("stale-observed-generation", _mk_deploy(3, 2, [projected_ab]), ["cm-a", "cm-b"]),
+            ("bool-generation", _mk_deploy(True, True, []), []),
+            ("zero-generation", _mk_deploy(0, 0, []), []),
+            ("empty-expected-forbids-modules-volume", _mk_deploy(2, 2, [{"name": "modules", "projected": {"sources": []}}]), []),
+            ("empty-expected-forbids-emptydir-modules", _mk_deploy(2, 2, [{"name": "modules", "emptyDir": {}}]), []),
+            ("non-empty-missing-modules-volume", _mk_deploy(2, 2, []), ["cm-a"]),
+            ("duplicate-modules-volumes", _mk_deploy(2, 2, [projected_ab, projected_ab]), ["cm-a", "cm-b"]),
+            ("wrong-order", _mk_deploy(2, 2, [projected_ab]), ["cm-b", "cm-a"]),
+            (
+                "non-projected-modules-volume",
+                _mk_deploy(2, 2, [{"name": "modules", "configMap": {"name": "cm-a"}}]),
+                ["cm-a"],
+            ),
+            (
+                "extra-volume-field-alongside-projected",
+                _mk_deploy(2, 2, [{**projected_ab, "emptyDir": {}}]),
+                ["cm-a", "cm-b"],
+            ),
+            (
+                "mixed-secret-source-in-projected",
+                _mk_deploy(
+                    2,
+                    2,
+                    [
+                        {
+                            "name": "modules",
+                            "projected": {
+                                "sources": [
+                                    {"configMap": {"name": "cm-a"}},
+                                    {"secret": {"name": "rogue-secret"}},
+                                    {"configMap": {"name": "cm-b"}},
+                                ]
+                            },
+                        }
+                    ],
+                ),
+                ["cm-a", "cm-b"],
+            ),
+            (
+                "configmap-and-secret-same-source-entry",
+                _mk_deploy(
+                    2,
+                    2,
+                    [
+                        {
+                            "name": "modules",
+                            "projected": {
+                                "sources": [
+                                    {"configMap": {"name": "cm-a"}, "secret": {"name": "rogue"}},
+                                ]
+                            },
+                        }
+                    ],
+                ),
+                ["cm-a"],
+            ),
+        ):
+            with self.subTest(deploy_modules_case=label):
+                self.assertFalse(render_mod.deployment_modules_converged(dep_fixture, expected_cms))
+
+        # Exercise CLI `--check-deploy-modules` end-to-end via stdin.
+        cli_ok = subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / "render-core.py"), "--check-deploy-modules", "cm-a\ncm-b"],
+            input=json.dumps(_mk_deploy(4, 4, [projected_ab])),
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(cli_ok.returncode, 0, msg=cli_ok.stderr)
+        cli_bad = subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / "render-core.py"), "--check-deploy-modules", ""],
+            input=json.dumps(_mk_deploy(4, 4, [projected_ab])),
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertNotEqual(cli_bad.returncode, 0)
+
         # core-up.sh uses server-side apply for module ConfigMaps (avoids etcd 1 MiB annotation bloat),
-        # waits for Deployment observedGeneration == generation and projected modules sources before
-        # pruning, scopes prune selector with app.kubernetes.io/instance, and uses pipe-free grep.
+        # delegates Deployment convergence verification to `render-core.py --check-deploy-modules`,
+        # scopes prune selector with app.kubernetes.io/instance, and uses pipe-free grep.
         core_up_src = (SCRIPTS_DIR / "core-up.sh").read_text(encoding="utf-8")
         self.assertIn("kubectl apply --server-side --field-manager=throwaway-core-modules", core_up_src)
-        self.assertIn("obs_gen != meta_gen", core_up_src)
+        self.assertIn('render-core.py" --check-deploy-modules "$ACTIVE_MODULE_CMS" <<< "$DEPLOY_JSON"', core_up_src)
         self.assertIn("app.kubernetes.io/instance=${CORE_RELEASE}", core_up_src)
         self.assertIn('if ! grep -Fxq -- "$existing_cm" <<< "$ACTIVE_MODULE_CMS"; then', core_up_src)
 
