@@ -1986,33 +1986,53 @@ async fn compose_leader_spawners_aborts_inner_children_on_cancel_and_spawner_pan
     )
     .await;
 
-    // 2. Immediate supervisor abort (even before wrapper tasks are polled) must abort inner child.
-    let stubborn_active = Arc::new(AtomicUsize::new(0));
-    let active_for_stubborn = Arc::clone(&stubborn_active);
+    // 2. Non-vacuous unpolled-wrapper-drop proof: ensure inner child is actually spawned by
+    //    `compose_leader_spawners`, then abort the supervisor immediately before wrapper polling
+    //    completes; the inner child's captured drop guard MUST run (`dropped == true`).
+    let child_spawned = Arc::new(AtomicUsize::new(0));
+    let child_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let spawner_loop_ran = Arc::new(tokio::sync::Notify::new());
+
+    let spawned_for_1 = Arc::clone(&child_spawned);
+    let dropped_for_1 = Arc::clone(&child_dropped);
     let stubborn_spawner: LeaderTaskSpawner = Box::new(move |_stop_rx| {
-        let active = Arc::clone(&active_for_stubborn);
-        tokio::spawn(async move {
-            struct ActiveDropGuard(Arc<AtomicUsize>);
-            impl Drop for ActiveDropGuard {
-                fn drop(&mut self) {
-                    self.0.fetch_sub(1, Ordering::SeqCst);
-                    note_change();
-                }
+        struct DropSignal(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+                note_change();
             }
-            active.fetch_add(1, Ordering::SeqCst);
-            let _guard = ActiveDropGuard(active);
+        }
+        spawned_for_1.fetch_add(1, Ordering::SeqCst);
+        let signal = DropSignal(Arc::clone(&dropped_for_1));
+        tokio::spawn(async move {
+            let _keep_alive = signal;
             std::future::pending::<()>().await;
         })
     });
-    let composed_abort = compose_leader_spawners(vec![stubborn_spawner]).unwrap();
+    let ran_for_2 = Arc::clone(&spawner_loop_ran);
+    let marker_spawner: LeaderTaskSpawner = Box::new(move |_stop_rx| {
+        ran_for_2.notify_one();
+        tokio::spawn(std::future::pending::<()>())
+    });
+
+    let composed_abort = compose_leader_spawners(vec![stubborn_spawner, marker_spawner]).unwrap();
     let (_stop_tx2, stop_rx2) = watch::channel(false);
     let sup_handle2 = composed_abort(stop_rx2);
+    // Wait until `stubborn_spawner` has definitely spawned its inner child and wrapped it in
+    // `AbortHandleOnDrop` (marker_spawner runs synchronously right after in the same loop).
+    spawner_loop_ran.notified().await;
+    assert_eq!(
+        child_spawned.load(Ordering::SeqCst),
+        1,
+        "stubborn_spawner must have actually spawned its inner child before abort"
+    );
     sup_handle2.abort();
     let _ = sup_handle2.await;
     wait_for(
-        "inner child must be aborted when supervisor is immediately aborted",
-        || stubborn_active.load(Ordering::SeqCst) == 0,
-        || format!("stubborn_active={}", stubborn_active.load(Ordering::SeqCst)),
+        "inner child future must be aborted and dropped when supervisor is aborted",
+        || child_dropped.load(Ordering::SeqCst),
+        || format!("child_dropped={}", child_dropped.load(Ordering::SeqCst)),
     )
     .await;
 }
@@ -2120,4 +2140,70 @@ async fn forced_shutdown_drains_stubborn_child_before_releasing_lease() {
         "stubborn inner child must be aborted and drained BEFORE Lease release"
     );
     assert_eq!(store.inner.current_holder(), None);
+}
+
+/// Regression proof for `#131` M2: if a leader task ignores both `stop_rx = true` and `stop_tx`
+/// drop past `force_drain_budget`, `stop_leader_task` returns `false` and `serve.rs` MUST skip
+/// voluntary `elector.release(...)` (leaving the Lease held to expire by TTL) rather than risking
+/// split-brain with a still-running child task.
+#[tokio::test]
+async fn unclean_forced_drain_skips_voluntary_lease_release_to_fence_split_brain() {
+    let store = MemoryLeaseStore::default();
+    let started = Arc::new(AtomicUsize::new(0));
+    let started_for_task = Arc::clone(&started);
+
+    // Raw (uncomposed) spawner that ignores both `stop_rx = true` and `stop_tx` drop so
+    // `stop_leader_task` exhausts both `task_budget` and `force_drain_budget` and falls back to
+    // `handle.abort()` (`drained_cleanly == false`).
+    let uncooperative_spawner: LeaderTaskSpawner = Box::new(move |_stop_rx| {
+        let started = Arc::clone(&started_for_task);
+        tokio::spawn(async move {
+            started.fetch_add(1, Ordering::SeqCst);
+            note_change();
+            std::future::pending::<()>().await;
+        })
+    });
+
+    let config = ControllerConfig::from_yaml_and_env(
+        Some(
+            "namespace: meridian-ctrl\n\
+             holderIdentity: ctrl-m2-fence-0\n\
+             probeListenAddr: 127.0.0.1:0\n\
+             leaseDurationSecs: 6\n\
+             leaseRenewIntervalSecs: 1\n\
+             shutdownGraceSecs: 1\n",
+        ),
+        |_| None,
+    )
+    .unwrap();
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let store_clone = store.clone();
+    let serve_task = tokio::spawn(async move {
+        run_serve_with_store_and_leader_task(
+            config,
+            store_clone,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+            None,
+            Some(uncooperative_spawner),
+        )
+        .await
+    });
+
+    wait_for(
+        "uncooperative leader task must start",
+        || started.load(Ordering::SeqCst) == 1,
+        || format!("started={}", started.load(Ordering::SeqCst)),
+    )
+    .await;
+
+    let _ = shutdown_tx.send(());
+    serve_task.await.unwrap().unwrap();
+    assert_eq!(
+        store.current_holder().as_deref(),
+        Some("ctrl-m2-fence-0"),
+        "voluntary Lease release MUST be skipped after unclean forced drain timeout"
+    );
 }

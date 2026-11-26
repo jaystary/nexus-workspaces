@@ -374,9 +374,11 @@ fn next_value_path(stack: &[Frame]) -> String {
 /// Pinned `saphyr-parser 0.3.4` disables simple-key expiry while `flow_level != 0`, which lets a
 /// large flow collection (e.g. a 4 MiB `[0,0,0,...]` or `["a" "a" ...]`) buffer millions of
 /// `Token` structs inside `VecDeque<Token>` before emitting the first `Event` to the parser loop.
-/// This scan tracks YAML 1.2 block scalars (`|`/`>`), comments (`#`), single/double-quoted
-/// strings, and flow depth so valid documents up to `MAX_YAML_NODES` always pass while oversized
-/// flow collections fail closed in `O(1)` heap memory.
+/// This scan tracks YAML 1.2 line breaks (`\n`, `\r`, `\r\n`), leading UTF-8 BOM (`\u{FEFF}`),
+/// block scalars (`|`/`>` with explicit or auto-detected content indentation), `#` comments,
+/// multi-line plain-scalar continuations, single/double-quoted strings, anchors/tags/aliases, and
+/// flow depth so valid documents up to `MAX_YAML_NODES` always pass while oversized flow
+/// collections fail closed in `O(1)` heap memory.
 fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum QuoteState {
@@ -385,11 +387,32 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
         Double,
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BlockScalarState {
+        None,
+        /// Header parsed; waiting for the first non-blank content line (or applying explicit
+        /// `1..=9` indentation relative to `base_indent`).
+        Pending {
+            base_indent: isize,
+            explicit_indent: Option<usize>,
+        },
+        /// Content indentation locked; lines with `indent >= content_indent` (or blank lines)
+        /// stay inside the block scalar until dedent or a column-0 document marker (`---`/`...`).
+        Locked {
+            content_indent: usize,
+        },
+    }
+
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut i: usize = 0;
     let mut line: usize = 1;
     let mut col: usize = 1;
+
+    // Strip leading UTF-8 BOM (`\u{FEFF}`) so `\u{FEFF}[0,0,...]` starts at node boundary.
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        i = 3;
+    }
 
     let mut quote = QuoteState::None;
     let mut flow_depth: usize = 0;
@@ -398,13 +421,19 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
     let mut flow_quoted_scalars: usize = 0;
     let mut flow_tokens: usize = 0;
 
-    // `None` outside a block scalar; `Some(parent_indent)` inside a block scalar body
-    // (`usize::MAX` marks a document-root block scalar whose body may begin at column 0).
-    let mut block_scalar_parent_indent: Option<usize> = None;
+    let mut block_scalar = BlockScalarState::None;
+    // Parent block indentation of a preceding line ending in `:`, `-`, or `?` (without a value on
+    // the same line), used for standalone block scalars (`key:\n  |\n  [...]`) and multi-line plain
+    // scalars (`note:\n  hello\n  [...]`).
+    let mut last_block_header_indent: Option<isize> = None;
+    // When `Some(min_parent_indent)`, an active block-context plain scalar may continue onto
+    // subsequent non-comment lines indented strictly greater than `min_parent_indent`.
+    let mut plain_scalar_parent_indent: Option<isize> = None;
 
     let mut at_line_start = true;
     let mut current_line_indent: usize = 0;
     let mut seen_non_ws_on_line = false;
+    let mut line_ended_with_block_indicator = false;
     let mut at_node_start = true;
     let mut prev_was_ws_or_bof = true;
     let mut just_closed_quote = false;
@@ -423,9 +452,13 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
     };
 
     while i < len {
-        // Handle start-of-line indentation and block-scalar body skipping when outside quotes and
-        // outside flow collections.
+        // Handle start-of-line indentation, block-scalar body skipping, and plain-scalar
+        // continuation detection when outside quotes and outside flow collections.
         if at_line_start && quote == QuoteState::None && flow_depth == 0 {
+            // Skip any UTF-8 BOM at start of line (YAML 1.2 allows BOM between documents).
+            if bytes[i..].starts_with(&[0xEF, 0xBB, 0xBF]) {
+                i += 3;
+            }
             let line_start = i;
             let mut indent = 0usize;
             while i < len && bytes[i] == b' ' {
@@ -434,40 +467,103 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
                 indent += 1;
             }
             current_line_indent = indent;
-            if let Some(parent_indent) = block_scalar_parent_indent {
-                // Empty / whitespace-only line stays inside the block scalar.
-                let mut scan = i;
-                while scan < len && matches!(bytes[scan], b' ' | b'\t' | b'\r') {
-                    scan += 1;
-                }
-                let line_is_blank = scan == len || bytes[scan] == b'\n';
-                let is_doc_marker = indent == 0
-                    && (bytes[line_start..].starts_with(b"---")
-                        || bytes[line_start..].starts_with(b"..."))
-                    && bytes
-                        .get(line_start + 3)
-                        .is_none_or(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
-                let still_in_block = line_is_blank
-                    || (parent_indent == usize::MAX && !is_doc_marker)
-                    || (parent_indent != usize::MAX && indent > parent_indent);
+
+            let mut scan = i;
+            while scan < len && matches!(bytes[scan], b' ' | b'\t') {
+                scan += 1;
+            }
+            let line_is_blank = scan == len || is_yaml_line_break(bytes[scan]);
+            let line_is_comment = !line_is_blank && bytes[scan] == b'#';
+            let is_doc_marker = indent == 0
+                && (bytes[line_start..].starts_with(b"---")
+                    || bytes[line_start..].starts_with(b"..."))
+                && bytes
+                    .get(line_start + 3)
+                    .is_none_or(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
+
+            if block_scalar != BlockScalarState::None {
+                let still_in_block = if line_is_blank {
+                    true
+                } else if is_doc_marker {
+                    false
+                } else {
+                    match block_scalar {
+                        BlockScalarState::Pending {
+                            base_indent,
+                            explicit_indent,
+                        } => {
+                            if let Some(d) = explicit_indent {
+                                let required = usize::try_from(base_indent.max(0)).unwrap_or(0) + d;
+                                if indent >= required {
+                                    block_scalar = BlockScalarState::Locked {
+                                        content_indent: required,
+                                    };
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                let min_required =
+                                    usize::try_from((base_indent + 1).max(0)).unwrap_or(0);
+                                if indent >= min_required {
+                                    block_scalar = BlockScalarState::Locked {
+                                        content_indent: indent,
+                                    };
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                        }
+                        BlockScalarState::Locked { content_indent } => indent >= content_indent,
+                        BlockScalarState::None => false,
+                    }
+                };
                 if still_in_block {
-                    while i < len && bytes[i] != b'\n' {
-                        i += 1;
-                    }
-                    if i < len && bytes[i] == b'\n' {
-                        i += 1;
-                        line += 1;
-                        col = 1;
-                    }
+                    skip_to_after_line_break(bytes, &mut i, &mut line, &mut col);
                     continue;
                 }
-                block_scalar_parent_indent = None;
+                block_scalar = BlockScalarState::None;
+                last_block_header_indent = None;
+                plain_scalar_parent_indent = None;
             }
+
+            if line_is_blank {
+                // Blank lines preserve both `last_block_header_indent` and
+                // `plain_scalar_parent_indent` (YAML 1.2 folds blank lines inside plain scalars).
+                skip_to_after_line_break(bytes, &mut i, &mut line, &mut col);
+                continue;
+            }
+            if line_is_comment {
+                // A `#` comment terminates any multi-line plain scalar (YAML 1.2) while preserving
+                // a preceding `key:` header indent for a block scalar on a later line.
+                plain_scalar_parent_indent = None;
+                skip_to_after_line_break(bytes, &mut i, &mut line, &mut col);
+                continue;
+            }
+
             at_line_start = false;
             seen_non_ws_on_line = false;
-            at_node_start = true;
+            line_ended_with_block_indicator = false;
             prev_was_ws_or_bof = true;
             just_closed_quote = false;
+
+            let continuing_plain = !is_doc_marker
+                && plain_scalar_parent_indent.is_some_and(|parent| (indent as isize) > parent);
+            if continuing_plain {
+                // Continuation of an active multi-line plain scalar: `[` / `{` at the start of
+                // this line are plain scalar text, not flow collections (unless a later `: ` opens
+                // a nested mapping value).
+                at_node_start = false;
+            } else {
+                plain_scalar_parent_indent = None;
+                if is_doc_marker
+                    || last_block_header_indent.is_some_and(|hdr| (indent as isize) <= hdr)
+                {
+                    last_block_header_indent = None;
+                }
+                at_node_start = true;
+            }
             if i >= len {
                 break;
             }
@@ -475,7 +571,7 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
 
         let b = bytes[i];
 
-        // Inside a single- or double-quoted scalar: only handle quotes, escapes, and newlines.
+        // Inside a single- or double-quoted scalar: only handle quotes, escapes, and line breaks.
         match quote {
             QuoteState::Single => {
                 if b == b'\'' {
@@ -488,11 +584,15 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
                         quote = QuoteState::None;
                         just_closed_quote = true;
                         prev_was_ws_or_bof = false;
+                        if flow_depth == 0 {
+                            // At block context, no plain scalar can follow a closing quote on the
+                            // same line, while Saphyr's scanner still enters `flow_level = 1` on a
+                            // malformed `"a" [0,0,...]`.
+                            at_node_start = true;
+                        }
                     }
-                } else if b == b'\n' {
-                    i += 1;
-                    line += 1;
-                    col = 1;
+                } else if is_yaml_line_break(b) {
+                    consume_yaml_line_break(bytes, &mut i, &mut line, &mut col);
                 } else {
                     let ch_len = utf8_char_len(b);
                     i = (i + ch_len).min(len);
@@ -505,14 +605,8 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
                     i += 1;
                     col += 1;
                     if i < len {
-                        if bytes[i] == b'\n' {
-                            i += 1;
-                            line += 1;
-                            col = 1;
-                        } else if bytes[i] == b'\r' && i + 1 < len && bytes[i + 1] == b'\n' {
-                            i += 2;
-                            line += 1;
-                            col = 1;
+                        if is_yaml_line_break(bytes[i]) {
+                            consume_yaml_line_break(bytes, &mut i, &mut line, &mut col);
                         } else {
                             let ch_len = utf8_char_len(bytes[i]);
                             i = (i + ch_len).min(len);
@@ -525,10 +619,11 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
                     quote = QuoteState::None;
                     just_closed_quote = true;
                     prev_was_ws_or_bof = false;
-                } else if b == b'\n' {
-                    i += 1;
-                    line += 1;
-                    col = 1;
+                    if flow_depth == 0 {
+                        at_node_start = true;
+                    }
+                } else if is_yaml_line_break(b) {
+                    consume_yaml_line_break(bytes, &mut i, &mut line, &mut col);
                 } else {
                     let ch_len = utf8_char_len(b);
                     i = (i + ch_len).min(len);
@@ -539,20 +634,21 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
             QuoteState::None => {}
         }
 
-        // Unquoted scanning.
-        if b == b'\n' {
-            i += 1;
-            line += 1;
-            col = 1;
+        // Unquoted scanning: handle `\n`, `\r`, and `\r\n` uniformly.
+        if is_yaml_line_break(b) {
+            consume_yaml_line_break(bytes, &mut i, &mut line, &mut col);
             at_line_start = true;
             prev_was_ws_or_bof = true;
             just_closed_quote = false;
             if flow_depth > 0 {
                 at_node_start = true;
+            } else if line_ended_with_block_indicator {
+                last_block_header_indent = Some(current_line_indent as isize);
+                plain_scalar_parent_indent = None;
             }
             continue;
         }
-        if matches!(b, b' ' | b'\t' | b'\r') {
+        if matches!(b, b' ' | b'\t') {
             i += 1;
             col += 1;
             prev_was_ws_or_bof = true;
@@ -560,9 +656,12 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
             continue;
         }
 
-        // Comment `#` starts only after whitespace or BOF (YAML 1.2).
+        // Comment `#` starts only after whitespace or BOF (YAML 1.2) and ends at `\n` or `\r`.
         if b == b'#' && prev_was_ws_or_bof {
-            while i < len && bytes[i] != b'\n' {
+            if flow_depth == 0 {
+                plain_scalar_parent_indent = None;
+            }
+            while i < len && !is_yaml_line_break(bytes[i]) {
                 i += 1;
             }
             continue;
@@ -584,6 +683,9 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
                     ));
                 }
                 bump_flow_token(&mut flow_tokens, line, col)?;
+            } else {
+                plain_scalar_parent_indent = None;
+                line_ended_with_block_indicator = false;
             }
             quote = if b == b'\'' {
                 QuoteState::Single
@@ -599,26 +701,24 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
             continue;
         }
 
-        // Block scalar header (`|` or `>`) at block context node start.
+        // Block scalar header (`|` or `>`) at block-context node start.
         if flow_depth == 0
             && at_node_start
             && matches!(b, b'|' | b'>')
-            && is_valid_block_scalar_header(&bytes[i + 1..])
+            && let Some(explicit_indent) = parse_block_scalar_header(&bytes[i + 1..])
         {
-            block_scalar_parent_indent =
-                Some(if !seen_non_ws_on_line && current_line_indent == 0 {
-                    usize::MAX
-                } else {
-                    current_line_indent
-                });
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-            if i < len && bytes[i] == b'\n' {
-                i += 1;
-                line += 1;
-                col = 1;
-            }
+            let base_indent = if !seen_non_ws_on_line {
+                last_block_header_indent.unwrap_or(-1)
+            } else {
+                current_line_indent as isize
+            };
+            block_scalar = BlockScalarState::Pending {
+                base_indent,
+                explicit_indent,
+            };
+            plain_scalar_parent_indent = None;
+            line_ended_with_block_indicator = false;
+            skip_to_after_line_break(bytes, &mut i, &mut line, &mut col);
             at_line_start = true;
             prev_was_ws_or_bof = true;
             just_closed_quote = false;
@@ -649,6 +749,8 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
             i += 1;
             col += 1;
             seen_non_ws_on_line = true;
+            line_ended_with_block_indicator = false;
+            plain_scalar_parent_indent = None;
             at_node_start = true;
             prev_was_ws_or_bof = false;
             just_closed_quote = false;
@@ -662,7 +764,9 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
                     flow_depth = flow_depth.saturating_sub(1);
                     i += 1;
                     col += 1;
-                    at_node_start = false;
+                    // When returning to `flow_depth == 0`, keep `at_node_start = true` so a
+                    // subsequent malformed flow collection (`[] [0,0,...]`) is still scanned.
+                    at_node_start = flow_depth == 0;
                     prev_was_ws_or_bof = false;
                     just_closed_quote = true;
                     continue;
@@ -727,8 +831,6 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
                     bump_flow_token(&mut flow_tokens, line, col)?;
                     i += 1;
                     col += 1;
-                    // Consume the tag/anchor/alias identifier so a following `[` or `{` sees
-                    // whitespace/boundary cleanly.
                     while i < len
                         && !matches!(
                             bytes[i],
@@ -756,7 +858,30 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
             }
         }
 
-        // Block-context indicators (`-`, `?`, `:`, `---`) that open a new node position.
+        // Block-context anchor/alias/tag (`&a`, `*a`, `!t`): keep `at_node_start = true` so
+        // `&a [0,0,...]`, `!t [0,0,...]`, `*a [0,0,...]` enter flow scanning cleanly.
+        if at_node_start && matches!(b, b'&' | b'*' | b'!') {
+            i += 1;
+            col += 1;
+            while i < len
+                && !matches!(
+                    bytes[i],
+                    b' ' | b'\t' | b'\r' | b'\n' | b',' | b'[' | b']' | b'{' | b'}'
+                )
+            {
+                let ch_len = utf8_char_len(bytes[i]);
+                i = (i + ch_len).min(len);
+                col += 1;
+            }
+            seen_non_ws_on_line = true;
+            plain_scalar_parent_indent = None;
+            at_node_start = true;
+            prev_was_ws_or_bof = false;
+            just_closed_quote = false;
+            continue;
+        }
+
+        // Block-context indicators (`:`, `-`, `?`, `---`) that open a new node position.
         if b == b':'
             && (just_closed_quote
                 || bytes
@@ -766,6 +891,8 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
             i += 1;
             col += 1;
             seen_non_ws_on_line = true;
+            line_ended_with_block_indicator = true;
+            plain_scalar_parent_indent = None;
             at_node_start = true;
             prev_was_ws_or_bof = false;
             just_closed_quote = false;
@@ -780,6 +907,8 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
             i += 1;
             col += 1;
             seen_non_ws_on_line = true;
+            line_ended_with_block_indicator = true;
+            plain_scalar_parent_indent = None;
             at_node_start = true;
             prev_was_ws_or_bof = false;
             just_closed_quote = false;
@@ -794,22 +923,59 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
         {
             i += 3;
             col += 3;
+            last_block_header_indent = None;
+            plain_scalar_parent_indent = None;
             at_node_start = true;
             prev_was_ws_or_bof = false;
             just_closed_quote = false;
             continue;
         }
 
+        // Plain scalar character in block context.
+        if at_node_start {
+            let parent = if !seen_non_ws_on_line {
+                last_block_header_indent.unwrap_or(current_line_indent as isize)
+            } else {
+                current_line_indent as isize
+            };
+            plain_scalar_parent_indent = Some(parent);
+        }
         let ch_len = utf8_char_len(b);
         i = (i + ch_len).min(len);
         col += 1;
         seen_non_ws_on_line = true;
+        line_ended_with_block_indicator = false;
         at_node_start = false;
         prev_was_ws_or_bof = false;
         just_closed_quote = false;
     }
 
     Ok(())
+}
+
+fn is_yaml_line_break(b: u8) -> bool {
+    matches!(b, b'\n' | b'\r')
+}
+
+fn consume_yaml_line_break(bytes: &[u8], i: &mut usize, line: &mut usize, col: &mut usize) {
+    if *i < bytes.len() {
+        if bytes[*i] == b'\r' && *i + 1 < bytes.len() && bytes[*i + 1] == b'\n' {
+            *i += 2;
+        } else {
+            *i += 1;
+        }
+        *line += 1;
+        *col = 1;
+    }
+}
+
+fn skip_to_after_line_break(bytes: &[u8], i: &mut usize, line: &mut usize, col: &mut usize) {
+    while *i < bytes.len() && !is_yaml_line_break(bytes[*i]) {
+        *i += 1;
+    }
+    if *i < bytes.len() {
+        consume_yaml_line_break(bytes, i, line, col);
+    }
 }
 
 fn utf8_char_len(first_byte: u8) -> usize {
@@ -824,31 +990,34 @@ fn utf8_char_len(first_byte: u8) -> usize {
     }
 }
 
-fn is_valid_block_scalar_header(rest: &[u8]) -> bool {
+/// Parses a YAML 1.2 block scalar header after `|` or `>` up to `\n`, `\r`, or EOF.
+/// Returns `Some(explicit_indent_1_to_9)` if valid, or `None` if not a block scalar header.
+fn parse_block_scalar_header(rest: &[u8]) -> Option<Option<usize>> {
     let mut i = 0;
     let mut saw_chomp = false;
-    let mut saw_indent = false;
+    let mut explicit_indent: Option<usize> = None;
     while i < rest.len() {
         let b = rest[i];
         if matches!(b, b'+' | b'-') && !saw_chomp {
             saw_chomp = true;
             i += 1;
-        } else if (b'1'..=b'9').contains(&b) && !saw_indent {
-            saw_indent = true;
+        } else if (b'1'..=b'9').contains(&b) && explicit_indent.is_none() {
+            explicit_indent = Some((b - b'0') as usize);
             i += 1;
         } else {
             break;
         }
     }
     let mut saw_ws = false;
-    while i < rest.len() && matches!(rest[i], b' ' | b'\t' | b'\r') {
+    while i < rest.len() && matches!(rest[i], b' ' | b'\t') {
         saw_ws = true;
         i += 1;
     }
-    if i == rest.len() || rest[i] == b'\n' {
-        return true;
+    if i == rest.len() || is_yaml_line_break(rest[i]) || (rest[i] == b'#' && saw_ws) {
+        Some(explicit_indent)
+    } else {
+        None
     }
-    rest[i] == b'#' && saw_ws
 }
 
 /// Rejects leading `%YAML` or `%TAG` directives so documents cannot request YAML 1.1 semantics
@@ -1763,24 +1932,57 @@ stream:
             parse_strict_yaml(&json_style).unwrap_err().code(),
             "yaml-node-limit-exceeded"
         );
+
+        // Regression matrix for `#152` M1 prescan bypass vectors: bare `\r` line breaks, BOM,
+        // block-context anchors/tags/aliases, post-`]`/`}`/quote flow openings, root block-scalar
+        // auto-indent dedent, and post-comment plain-scalar termination.
+        let over_flow = format!("[{}]", "0,".repeat(MAX_YAML_NODES + 8));
+        for (label, payload) in [
+            ("bare-cr-comment", format!("#x\r{over_flow}")),
+            ("bare-cr-block-header", format!("a: |\r{over_flow}")),
+            ("bom-prefix", format!("\u{FEFF}{over_flow}")),
+            ("block-anchor-space", format!("&a {over_flow}")),
+            ("block-tag-space", format!("!t {over_flow}")),
+            ("block-alias-space", format!("*a {over_flow}")),
+            ("post-empty-seq", format!("[] {over_flow}")),
+            ("post-empty-map", format!("{{}} {over_flow}")),
+            ("post-quoted-scalar", format!("\"a\" {over_flow}")),
+            ("root-block-scalar-dedent", format!("|\n  x\n{over_flow}")),
+            (
+                "comment-ends-plain-scalar",
+                format!("note: hello # comment\n  {over_flow}"),
+            ),
+        ] {
+            assert_eq!(
+                parse_strict_yaml(&payload).unwrap_err().code(),
+                "yaml-node-limit-exceeded",
+                "prescan bypass `{label}` must fail closed with yaml-node-limit-exceeded"
+            );
+        }
     }
 
     #[test]
     fn flow_prescan_has_zero_false_positives_on_block_scalars_and_plain_text() {
         // A literal block scalar holding > MAX_YAML_NODES commas is ONE string scalar, not a flow
         // collection, and plain scalars with apostrophes/brackets/colons must parse cleanly.
-        let mut payload = String::from(
-            "reason: don't [panic] on https://example.org/a:b,c#frag\n\
-             pattern: ^[a-z0-9]+$\n\
-             cert: |\n  [",
-        );
+        let mut big_flow_text = String::with_capacity(MAX_YAML_NODES * 2 + 2048);
+        big_flow_text.push('[');
         for idx in 0..(MAX_YAML_NODES + 1024) {
             if idx > 0 {
-                payload.push(',');
+                big_flow_text.push(',');
             }
-            payload.push('0');
+            big_flow_text.push('0');
         }
-        payload.push_str("]\nafter: ok\n");
+        big_flow_text.push(']');
+
+        let payload = format!(
+            "reason: don't [panic] on https://example.org/a:b,c#frag\n\
+             pattern: ^[a-z0-9]+$\n\
+             cert: |\n  {big_flow_text}\n\
+             standalone_block:\n  |\n  {big_flow_text}\n\
+             explicit_indent: |2\n  {big_flow_text}\n\
+             after: ok\n"
+        );
 
         let parsed = parse_strict_yaml(&payload).unwrap();
         assert_eq!(
@@ -1790,6 +1992,35 @@ stream:
         assert_eq!(parsed["pattern"], json!("^[a-z0-9]+$"));
         assert_eq!(parsed["after"], json!("ok"));
         assert!(parsed["cert"].as_str().unwrap().starts_with("[0,0,0,"));
+        assert!(
+            parsed["standalone_block"]
+                .as_str()
+                .unwrap()
+                .starts_with("[0,0,0,")
+        );
+        assert!(
+            parsed["explicit_indent"]
+                .as_str()
+                .unwrap()
+                .starts_with("[0,0,0,")
+        );
+
+        // Multi-line plain scalar whose indented continuation starts with > MAX_YAML_NESTING_DEPTH
+        // `[` characters is valid YAML 1.2 plain text and must NOT falsely fail nesting checks.
+        let deep_brackets = "[".repeat(MAX_YAML_NESTING_DEPTH + 4);
+        let multiline_plain = format!(
+            "note: hello\n  {deep_brackets}\nnext:\n  world\n  {deep_brackets}\ntail: ok\n"
+        );
+        let parsed_plain = parse_strict_yaml(&multiline_plain).unwrap();
+        assert_eq!(
+            parsed_plain["note"],
+            json!(format!("hello {deep_brackets}"))
+        );
+        assert_eq!(
+            parsed_plain["next"],
+            json!(format!("world {deep_brackets}"))
+        );
+        assert_eq!(parsed_plain["tail"], json!("ok"));
     }
 
     #[test]

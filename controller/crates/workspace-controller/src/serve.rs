@@ -1465,10 +1465,18 @@ where
 
     let drain_result = tokio::time::timeout(grace_budget, async {
         // Drain leader-scoped reconcilers BEFORE releasing the Lease so the next leader cannot
-        // overlap with an in-flight write.
-        stop_leader_task(&mut active_leader_task, task_budget).await;
+        // overlap with an in-flight write. If forced drain times out (`!leader_drained_cleanly`),
+        // skip voluntary Lease release and let Lease TTL fence split-brain (`#131`).
+        let leader_drained_cleanly = stop_leader_task(&mut active_leader_task, task_budget).await;
 
-        if may_still_hold_lease {
+        if may_still_hold_lease && !leader_drained_cleanly {
+            tracing::warn!(
+                event = "leader_release_skipped_unclean_drain",
+                namespace = %config.namespace,
+                lease_name = %config.lease_name,
+                error_code = "leader-drain-timeout",
+            );
+        } else if may_still_hold_lease {
             let release_result =
                 tokio::time::timeout(release_budget, elector.release(&store, Timestamp::now()))
                     .await;
@@ -1510,7 +1518,7 @@ where
     .await;
 
     if drain_result.is_err() {
-        stop_leader_task(&mut active_leader_task, Duration::from_millis(100)).await;
+        let _ = stop_leader_task(&mut active_leader_task, Duration::from_millis(100)).await;
         tracing::warn!(
             event = "shutdown_grace_exceeded",
             error_code = "shutdown-grace-timeout",
@@ -1544,25 +1552,32 @@ fn ensure_leader_task_started(
     }
 }
 
+/// Signals the active leader task to stop and returns `true` iff it drained cleanly (either
+/// cooperatively within `budget` or via `stop_tx`-drop child drain within `force_drain_budget`).
+/// Returns `false` when forced abort fallback had to cancel the wrapper without awaiting inner
+/// child completion, signalling the caller to skip voluntary Lease release (`#131`).
 async fn stop_leader_task(
     active: &mut Option<(watch::Sender<bool>, JoinHandle<()>)>,
     budget: Duration,
-) {
+) -> bool {
     let Some((stop_tx, mut handle)) = active.take() else {
-        return;
+        return true;
     };
     let _ = stop_tx.send(true);
-    if tokio::time::timeout(budget, &mut handle).await.is_err() {
-        // Drop `stop_tx` so `compose_leader_spawners` aborts all remaining inner children and
-        // awaits their termination before leadership Lease release (`#131`).
-        drop(stop_tx);
-        let force_drain_budget = Duration::from_millis(200);
-        if tokio::time::timeout(force_drain_budget, &mut handle)
-            .await
-            .is_err()
-        {
-            handle.abort();
-            let _ = handle.await;
-        }
+    if tokio::time::timeout(budget, &mut handle).await.is_ok() {
+        return true;
     }
+    // Drop `stop_tx` so `compose_leader_spawners` aborts all remaining inner children and
+    // awaits their termination before leadership Lease release (`#131`).
+    drop(stop_tx);
+    let force_drain_budget = Duration::from_millis(200);
+    if tokio::time::timeout(force_drain_budget, &mut handle)
+        .await
+        .is_ok()
+    {
+        return true;
+    }
+    handle.abort();
+    let _ = handle.await;
+    false
 }

@@ -2824,6 +2824,25 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
             render_mod.deployment_modules_converged(_mk_deploy(3, 3, [projected_ab]), ["cm-a", "cm-b"])
         )
         self.assertTrue(
+            render_mod.deployment_modules_converged(
+                _mk_deploy(
+                    3,
+                    3,
+                    [
+                        {
+                            "name": "modules",
+                            "projected": {
+                                "sources": [
+                                    {"configMap": {"name": "cm-a", "optional": False}},
+                                ]
+                            },
+                        }
+                    ],
+                ),
+                ["cm-a"],
+            )
+        )
+        self.assertTrue(
             render_mod.deployment_modules_converged(_mk_deploy(2, 2, [{"name": "tmp", "emptyDir": {}}]), [])
         )
         self.assertTrue(
@@ -2879,6 +2898,47 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
                             "projected": {
                                 "sources": [
                                     {"configMap": {"name": "cm-a"}, "secret": {"name": "rogue"}},
+                                ]
+                            },
+                        }
+                    ],
+                ),
+                ["cm-a"],
+            ),
+            (
+                "configmap-optional-true",
+                _mk_deploy(
+                    2,
+                    2,
+                    [
+                        {
+                            "name": "modules",
+                            "projected": {
+                                "sources": [
+                                    {"configMap": {"name": "cm-a", "optional": True}},
+                                ]
+                            },
+                        }
+                    ],
+                ),
+                ["cm-a"],
+            ),
+            (
+                "configmap-items-remap",
+                _mk_deploy(
+                    2,
+                    2,
+                    [
+                        {
+                            "name": "modules",
+                            "projected": {
+                                "sources": [
+                                    {
+                                        "configMap": {
+                                            "name": "cm-a",
+                                            "items": [{"key": "a.wasm", "path": "remapped.wasm"}],
+                                        }
+                                    },
                                 ]
                             },
                         }

@@ -2969,22 +2969,28 @@ async fn concurrent_budget_suspend_and_quiesce_active_never_leave_suspended_stre
     struct BarrierQuiesceSource {
         cluster: Arc<Mutex<MockClusterState>>,
         events: Arc<Mutex<TracedKernelState>>,
+        list_streams_notify: Option<Arc<Notify>>,
         pause_after_check_false: Option<(Arc<Notify>, Arc<Notify>)>,
     }
 
     impl QuiesceStreamSource for BarrierQuiesceSource {
         async fn list_streams(&self) -> Result<Vec<QuiesceStreamSnapshot>, QuiesceError> {
-            let st = self.cluster.lock().unwrap();
-            Ok(st
-                .streams
-                .iter()
-                .map(|s| QuiesceStreamSnapshot {
-                    name: s.name.clone(),
-                    namespace: s.namespace.clone(),
-                    lifecycle: s.lifecycle,
-                    uses_kernel: s.uses_kernel,
-                })
-                .collect())
+            let snapshots = {
+                let st = self.cluster.lock().unwrap();
+                st.streams
+                    .iter()
+                    .map(|s| QuiesceStreamSnapshot {
+                        name: s.name.clone(),
+                        namespace: s.namespace.clone(),
+                        lifecycle: s.lifecycle,
+                        uses_kernel: s.uses_kernel,
+                    })
+                    .collect()
+            };
+            if let Some(n) = &self.list_streams_notify {
+                n.notify_one();
+            }
+            Ok(snapshots)
         }
 
         async fn get_stream(
@@ -3185,6 +3191,7 @@ async fn concurrent_budget_suspend_and_quiesce_active_never_leave_suspended_stre
                 BarrierQuiesceSource {
                     cluster: Arc::clone(&cluster),
                     events: Arc::clone(&kernel_state),
+                    list_streams_notify: None,
                     pause_after_check_false: Some((
                         Arc::clone(&quiesce_checked),
                         Arc::clone(&allow_quiesce_resume),
@@ -3294,12 +3301,14 @@ async fn concurrent_budget_suspend_and_quiesce_active_never_leave_suspended_stre
             )
             .with_stream_locks(locks.clone()),
         );
+        let quiesce_listed = Arc::new(Notify::new());
         let quiesce_rec = Arc::new(
             QuiesceReconciler::new(
                 make_qcfg(),
                 BarrierQuiesceSource {
                     cluster: Arc::clone(&cluster),
                     events: Arc::clone(&kernel_state),
+                    list_streams_notify: Some(Arc::clone(&quiesce_listed)),
                     pause_after_check_false: None,
                 },
                 kernel,
@@ -3313,9 +3322,16 @@ async fn concurrent_budget_suspend_and_quiesce_active_never_leave_suspended_stre
 
         let q_rec = Arc::clone(&quiesce_rec);
         let q_task = tokio::spawn(async move { q_rec.reconcile_all().await.unwrap() });
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
-        }
+        // Deterministically wait until `QuiesceReconciler` finished `list_streams` and is entering
+        // `reconcile_active` -> `lock_stream("alpha")`, and verify it has NOT reached
+        // `is_budget_suspended` while `BudgetReconciler` holds `StreamQuiesceLocks`.
+        quiesce_listed.notified().await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            kernel_state.lock().unwrap().events,
+            vec!["budget:apply_suspend_quota"],
+            "QuiesceReconciler must stay blocked on StreamQuiesceLocks until stream_quiesce completes"
+        );
         allow_budget_quiesce.notify_one();
 
         let (b_rep, q_rep) = tokio::join!(b_task, q_task);
@@ -3338,4 +3354,178 @@ async fn concurrent_budget_suspend_and_quiesce_active_never_leave_suspended_stre
         );
         assert!(st.quiesced);
     }
+}
+
+/// Regression proof (`#148` M3): when `budgets.yaml` is removed (`required: false`) and
+/// `delete_suspend_quota` fails inside `lift_suspension`, `reconcile_once` MUST propagate the
+/// error, MUST NOT delete the gateway budget policy or wipe the failed Stream's `status_cache`
+/// entry, and MUST converge cleanly on the next tick once quota deletion succeeds.
+#[tokio::test]
+async fn budgets_absent_cleanup_propagates_quota_delete_failure_and_recovers_on_retry() {
+    struct FailDeleteCluster {
+        inner: MockCluster,
+        fail_delete_quota: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl BudgetClusterOps for FailDeleteCluster {
+        async fn list_streams(&self) -> Result<Vec<BudgetStreamInfo>, BudgetError> {
+            self.inner.list_streams().await
+        }
+        async fn read_spend_config_map(
+            &self,
+            namespace: &str,
+            name: &str,
+        ) -> Result<Option<String>, BudgetError> {
+            self.inner.read_spend_config_map(namespace, name).await
+        }
+        async fn get_suspend_quota(
+            &self,
+            stream: &StreamName,
+        ) -> Result<Option<SuspendQuotaRecord>, BudgetError> {
+            self.inner.get_suspend_quota(stream).await
+        }
+        async fn apply_suspend_quota(
+            &self,
+            stream: &StreamName,
+            record: &SuspendQuotaRecord,
+        ) -> Result<(), BudgetError> {
+            self.inner.apply_suspend_quota(stream, record).await
+        }
+        async fn delete_suspend_quota(&self, stream: &StreamName) -> Result<bool, BudgetError> {
+            if self
+                .fail_delete_quota
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(BudgetError::ClusterFailed {
+                    operation: "delete_suspend_quota",
+                    detail: "simulated transient API failure".to_owned(),
+                });
+            }
+            self.inner.delete_suspend_quota(stream).await
+        }
+        async fn delete_synced_workload_pods(
+            &self,
+            stream: &StreamName,
+            grace_period_secs: i64,
+        ) -> Result<usize, BudgetError> {
+            self.inner
+                .delete_synced_workload_pods(stream, grace_period_secs)
+                .await
+        }
+        async fn apply_gateway_budget_policy(
+            &self,
+            stream: &StreamName,
+            hosted_models_allowed: bool,
+            mode: GatewayBudgetMode,
+        ) -> Result<(), BudgetError> {
+            self.inner
+                .apply_gateway_budget_policy(stream, hosted_models_allowed, mode)
+                .await
+        }
+        async fn delete_gateway_budget_policy(
+            &self,
+            stream: &StreamName,
+        ) -> Result<bool, BudgetError> {
+            self.inner.delete_gateway_budget_policy(stream).await
+        }
+    }
+
+    let cluster = Arc::new(Mutex::new(MockClusterState::default()));
+    {
+        let mut st = cluster.lock().unwrap();
+        st.streams.push(BudgetStreamInfo {
+            name: StreamName::parse("alpha").unwrap(),
+            namespace: "stream-alpha".to_owned(),
+            lifecycle: Lifecycle::Active,
+            uses_kernel: true,
+            board_item: Some(17),
+            model_tokens_per_day: Some(10_000_000),
+            hosted_models_allowed: true,
+        });
+        st.spend_cm_json = Some(spend_json_at(
+            "nordwerk-eu",
+            "2026-11",
+            "2026-11-26T12:00:00Z",
+            100_000,
+            0,
+        ));
+    }
+    let git = Arc::new(Mutex::new(MockGitState {
+        budgets_yaml: Some(sample_budgets_yaml("declarations", 100_000, None, None)),
+        ..Default::default()
+    }));
+    let quiesce_state = Arc::new(Mutex::new(MockQuiesceState {
+        drained: true,
+        ..Default::default()
+    }));
+    let fail_delete_quota = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cache = BudgetStatusCache::new();
+
+    let mut cfg = test_budget_config();
+    cfg.required = false;
+    let rec = BudgetReconciler::new(
+        cfg,
+        FailDeleteCluster {
+            inner: MockCluster {
+                state: Arc::clone(&cluster),
+            },
+            fail_delete_quota: Arc::clone(&fail_delete_quota),
+        },
+        MockGit {
+            state: Arc::clone(&git),
+        },
+        MockQuiesce {
+            state: Arc::clone(&quiesce_state),
+        },
+        cache.clone(),
+    );
+
+    let now_nov26 = parse_rfc3339_utc_epoch_secs("2026-11-26T12:05:00Z").unwrap();
+    let alpha = StreamName::parse("alpha").unwrap();
+
+    // 1. Suspend `alpha` while budgets.yaml is active.
+    let s1 = rec.reconcile_once(now_nov26).await.unwrap();
+    assert_eq!(s1.streams_suspended, 1);
+    assert!(cluster.lock().unwrap().suspend_quotas.contains_key("alpha"));
+    assert!(
+        cluster
+            .lock()
+            .unwrap()
+            .gateway_policies
+            .contains_key("alpha")
+    );
+    assert_eq!(cache.get(&alpha).unwrap().state, BudgetState::Suspended);
+
+    // 2. Remove `budgets.yaml` while `delete_suspend_quota` fails -> MUST return Err, keep
+    //    `gateway_policies`, keep `suspend_quotas`, and preserve `status_cache` for `alpha`.
+    git.lock().unwrap().budgets_yaml = None;
+    fail_delete_quota.store(true, std::sync::atomic::Ordering::SeqCst);
+    let err = rec.reconcile_once(now_nov26).await.unwrap_err();
+    assert_eq!(err.code(), "budget-cluster-failed");
+    assert!(
+        cluster.lock().unwrap().suspend_quotas.contains_key("alpha"),
+        "quota remains persisted when delete fails"
+    );
+    assert!(
+        cluster
+            .lock()
+            .unwrap()
+            .gateway_policies
+            .contains_key("alpha"),
+        "gateway policy must not be deleted when lift_suspension failed"
+    );
+    assert_eq!(
+        cache.get(&alpha).unwrap().state,
+        BudgetState::Suspended,
+        "status_cache must preserve failed Stream instead of wiping it"
+    );
+
+    // 3. Retry once quota deletion recovers -> succeeds cleanly, removes quota + gateway policy + cache.
+    fail_delete_quota.store(false, std::sync::atomic::Ordering::SeqCst);
+    let s2 = rec.reconcile_once(now_nov26).await.unwrap();
+    assert_eq!(s2.streams_lifted, 1);
+    assert_eq!(s2.stream_errors, 0);
+    assert!(cluster.lock().unwrap().suspend_quotas.is_empty());
+    assert!(cluster.lock().unwrap().gateway_policies.is_empty());
+    assert!(cache.get(&alpha).is_none());
 }

@@ -343,6 +343,10 @@ def deployment_modules_converged(dep: Mapping[str, Any], expected_cms: Sequence[
         cm = src.get("configMap")
         if not isinstance(cm, Mapping):
             return False
+        if not set(cm.keys()) <= {"name", "optional"}:
+            return False
+        if cm.get("optional") not in (None, False):
+            return False
         cm_name = cm.get("name")
         if not isinstance(cm_name, str) or not cm_name:
             return False

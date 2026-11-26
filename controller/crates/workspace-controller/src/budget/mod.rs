@@ -1832,44 +1832,132 @@ where
             }
             let streams = self.cluster.list_streams().await?;
             let mut summary = BudgetReconcileSummary::default();
+            let mut preserved_cache = BTreeMap::new();
+            let mut first_err: Option<BudgetError> = None;
             for stream in &streams {
                 if stream.lifecycle == Lifecycle::Sleeping {
                     continue;
                 }
                 if stream.lifecycle == Lifecycle::Detached {
                     let mut cleaned = false;
-                    if self.config.gateway.is_some()
-                        && matches!(
-                            self.cluster
-                                .delete_gateway_budget_policy(&stream.name)
-                                .await,
-                            Ok(true)
-                        )
-                    {
-                        cleaned = true;
+                    let mut stream_failed = false;
+                    if self.config.gateway.is_some() {
+                        match self
+                            .cluster
+                            .delete_gateway_budget_policy(&stream.name)
+                            .await
+                        {
+                            Ok(true) => cleaned = true,
+                            Ok(false) => {}
+                            Err(err) => {
+                                stream_failed = true;
+                                summary.stream_errors = summary.stream_errors.saturating_add(1);
+                                tracing::warn!(
+                                    event = "budget_absence_cleanup_failed",
+                                    task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                                    stream = stream.name.as_str(),
+                                    stage = "delete_gateway_budget_policy",
+                                    error_code = err.code(),
+                                    detail = %err,
+                                );
+                                if first_err.is_none() {
+                                    first_err = Some(err);
+                                }
+                            }
+                        }
                     }
-                    if matches!(
-                        self.cluster.delete_suspend_quota(&stream.name).await,
-                        Ok(true)
-                    ) {
-                        cleaned = true;
+                    match self.cluster.delete_suspend_quota(&stream.name).await {
+                        Ok(true) => cleaned = true,
+                        Ok(false) => {}
+                        Err(err) => {
+                            stream_failed = true;
+                            summary.stream_errors = summary.stream_errors.saturating_add(1);
+                            tracing::warn!(
+                                event = "budget_absence_cleanup_failed",
+                                task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                                stream = stream.name.as_str(),
+                                stage = "delete_suspend_quota",
+                                error_code = err.code(),
+                                detail = %err,
+                            );
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                        }
                     }
-                    if cleaned {
+                    if cleaned && !stream_failed {
                         summary.detached_cleaned = summary.detached_cleaned.saturating_add(1);
                     }
                     continue;
                 }
-                if let Ok(Some(quota)) = self.cluster.get_suspend_quota(&stream.name).await {
-                    let _ = self.lift_suspension(stream, &quota, &mut summary).await;
+                let quota = match self.cluster.get_suspend_quota(&stream.name).await {
+                    Ok(q) => q,
+                    Err(err) => {
+                        summary.stream_errors = summary.stream_errors.saturating_add(1);
+                        if let Some(card) = self.status_cache.get(&stream.name) {
+                            preserved_cache.insert(stream.name.clone(), card);
+                        }
+                        tracing::warn!(
+                            event = "budget_absence_cleanup_failed",
+                            task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                            stream = stream.name.as_str(),
+                            stage = "get_suspend_quota",
+                            error_code = err.code(),
+                            detail = %err,
+                        );
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                        continue;
+                    }
+                };
+                if let Some(ref quota) = quota
+                    && let Err(err) = self.lift_suspension(stream, quota, &mut summary).await
+                {
+                    summary.stream_errors = summary.stream_errors.saturating_add(1);
+                    if let Some(card) = self.status_cache.get(&stream.name) {
+                        preserved_cache.insert(stream.name.clone(), card);
+                    }
+                    tracing::warn!(
+                        event = "budget_absence_cleanup_failed",
+                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                        stream = stream.name.as_str(),
+                        stage = "lift_suspension",
+                        error_code = err.code(),
+                        detail = %err,
+                    );
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    continue;
                 }
-                if self.config.gateway.is_some() {
-                    let _ = self
+                if self.config.gateway.is_some()
+                    && let Err(err) = self
                         .cluster
                         .delete_gateway_budget_policy(&stream.name)
-                        .await;
+                        .await
+                {
+                    summary.stream_errors = summary.stream_errors.saturating_add(1);
+                    if let Some(card) = self.status_cache.get(&stream.name) {
+                        preserved_cache.insert(stream.name.clone(), card);
+                    }
+                    tracing::warn!(
+                        event = "budget_absence_cleanup_failed",
+                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                        stream = stream.name.as_str(),
+                        stage = "delete_gateway_budget_policy",
+                        error_code = err.code(),
+                        detail = %err,
+                    );
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
                 }
             }
-            self.status_cache.replace_all(BTreeMap::new());
+            self.status_cache.replace_all(preserved_cache);
+            if let Some(err) = first_err {
+                return Err(err);
+            }
             return Ok(summary);
         };
 
