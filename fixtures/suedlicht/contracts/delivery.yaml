@@ -27,7 +27,6 @@ hostProject:
   allowedNamespacePatterns:
     - stream-*
     - deploy-ctrl
-    - egress-hub
 streamProject:
   onePerStream: true
   admitsOnlyStreamAndCatalogSources: true

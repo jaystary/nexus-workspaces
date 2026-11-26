@@ -1,4 +1,4 @@
-//! Feature: WS8a, WS-ENT-2, WS-ENT-1
+//! Feature: WS8a, WS-ENT-2, WS-ENT-1, WS-COST-6
 //!
 //! Deterministic pull-request Gate pipeline (`SPEC.md` §§4.6, 5.6, 7.2, 8.1–8.5, 11, `W35`,
 //! Invariant 4).
@@ -55,6 +55,7 @@ use workspace_model::adapter::{
     MAX_ADAPTER_KEYS_FILE_BYTES, validate_adapter_binding_json, validate_adapter_keys_json,
     validate_adapter_yaml_value,
 };
+use workspace_model::budgets::{BUDGETS_REPO_PATH, validate_budgets_value};
 use workspace_model::canonical::EMPTY_BOOTSTRAP_AUTHORITY_CANONICAL;
 use workspace_model::config::ControllerConfig;
 use workspace_model::declarations::{
@@ -202,6 +203,9 @@ pub struct BoardTarget {
     pub repo: String,
     pub epic_label: String,
     pub task_label: String,
+    /// When `true` (`installation.budgets.required == true`), non-detached Streams must reference
+    /// an epic (`epic_label`), refusing `task_label` issues with `board-item-not-epic` (`W60`).
+    pub budgets_required: bool,
 }
 
 /// One board read: the head Stream file, the position of its `boardItem`, and the number.
@@ -214,6 +218,8 @@ pub struct BoardRead {
     /// The reference is new or changed (`boardItem` or the board): only then is a closed issue
     /// refused; a closed item kept by an otherwise changed Stream file is admitted (Q1).
     pub reference_changed: bool,
+    /// True when the Stream's head lifecycle is `detached` (exempt from `board-item-not-epic`).
+    pub detached: bool,
 }
 
 /// Pluggable read-only live pre-gate hook invoked before kernel `POST /v1/gate` (`SPEC.md` §§4.6, 8.5).
@@ -740,6 +746,15 @@ where
                             format!(
                                 "issue {} of `{}` must carry exactly one of `{}` and `{}`",
                                 read.item, board.repo, board.epic_label, board.task_label
+                            ),
+                        ));
+                    } else if board.budgets_required && !read.detached && !has(&board.epic_label) {
+                        findings.push(finding(
+                            "board-item-not-epic",
+                            "W60",
+                            format!(
+                                "issue {} of `{}` carries `{}` instead of epic label `{}`; `installation.budgets.required` requires every non-detached Stream to bind to an epic (`SPEC.md` §§4.3, 9.8)",
+                                read.item, board.repo, board.task_label, board.epic_label
                             ),
                         ));
                     } else if issue.closed && read.reference_changed {
@@ -2040,12 +2055,13 @@ fn board_target(inst: &InstallationSpec) -> Option<BoardTarget> {
         task_label: board
             .task_label
             .unwrap_or_else(|| DEFAULT_BOARD_TASK_LABEL.to_owned()),
+        budgets_required: inst.budgets.as_ref().is_some_and(|b| b.required),
     })
 }
 
 /// Every changed or new head Stream file is read; a change of the effective board (its `repo` or
-/// labels, defaults applied) changes every Stream's reference, so then all head Stream files are
-/// read (`SPEC.md` §4.3, `W57`).
+/// labels, defaults applied, or `installation.budgets.required`) changes every Stream's reference
+/// requirement, so then all head Stream files are read (`SPEC.md` §4.3, `W57`, `W60`).
 fn compute_board_reads(
     base_tree: &DeclarationTreeSnapshot,
     head_tree: &DeclarationTreeSnapshot,
@@ -2058,7 +2074,15 @@ fn compute_board_reads(
             .and_then(|i| board_target(&i.doc.installation))
     };
     let head_board = target_of(head_set);
-    let board_changed = head_board != target_of(base_set);
+    let base_board = target_of(base_set);
+    let board_coords_changed = match (&base_board, &head_board) {
+        (Some(b), Some(h)) => {
+            b.repo != h.repo || b.epic_label != h.epic_label || b.task_label != h.task_label
+        }
+        _ => base_board != head_board,
+    };
+    let budgets_newly_required = head_board.as_ref().is_some_and(|h| h.budgets_required)
+        && !base_board.as_ref().is_some_and(|b| b.budgets_required);
     let changed: BTreeSet<String> = compute_changed_declaration_paths(base_tree, head_tree)
         .into_iter()
         .collect();
@@ -2070,7 +2094,9 @@ fn compute_board_reads(
     let reads = head_set
         .streams
         .iter()
-        .filter(|e| board_changed || changed.contains(&e.loaded.path))
+        .filter(|e| {
+            board_coords_changed || budgets_newly_required || changed.contains(&e.loaded.path)
+        })
         .filter_map(|e| {
             let item = e.loaded.doc.stream.board_item?;
             let (line, column) = e.loaded.spans.value_span("/stream/boardItem");
@@ -2079,8 +2105,9 @@ fn compute_board_reads(
                 line,
                 column,
                 item,
-                reference_changed: board_changed
+                reference_changed: board_coords_changed
                     || base_items.get(e.loaded.path.as_str()) != Some(&Some(item)),
+                detached: e.loaded.doc.stream.lifecycle == Lifecycle::Detached,
             })
         })
         .collect();
@@ -2294,6 +2321,7 @@ fn load_snapshot_tree(
             match name {
                 "installation.yaml" => set.has_installation_file = true,
                 "tombstones.yaml" => set.has_tombstones_file = true,
+                BUDGETS_REPO_PATH => set.has_budgets_file = true,
                 "enterprise" => set.has_enterprise_entries = true,
                 "kernel" => set.has_kernel_entries = true,
                 "adapters" => {
@@ -2388,7 +2416,40 @@ fn load_snapshot_tree(
                     }
                 }
             }
-            "installation.yml" | "tombstones.yml" => {
+            BUDGETS_REPO_PATH => {
+                set.has_budgets_file = true;
+                if entry.kind != TreeEntryKind::File {
+                    findings.push(ValidationFinding::new(
+                        "unexpected-declaration-file",
+                        side,
+                        BUDGETS_REPO_PATH,
+                        1,
+                        1,
+                        "W59",
+                        "`budgets.yaml` must be a regular file",
+                    ));
+                    continue;
+                }
+                if let Some((value, spans)) = parse_entry_strict(
+                    &entry.content,
+                    BUDGETS_REPO_PATH,
+                    side,
+                    &mut checked,
+                    findings,
+                ) {
+                    let (doc, schema_findings) =
+                        validate_budgets_value(&value, &spans, BUDGETS_REPO_PATH, side);
+                    findings.extend(schema_findings);
+                    if let Some(doc) = doc {
+                        set.budgets = Some(LoadedDoc {
+                            path: BUDGETS_REPO_PATH.to_owned(),
+                            doc,
+                            spans,
+                        });
+                    }
+                }
+            }
+            "installation.yml" | "tombstones.yml" | "budgets.yml" => {
                 set.has_unknown_root_entries = true;
                 findings.push(ValidationFinding::new(
                     "unexpected-declaration-file",
@@ -2477,7 +2538,7 @@ fn load_snapshot_tree(
                     1,
                     "W6",
                     format!(
-                        "unexpected root entry `{name}`; declaration repository admits only `installation.yaml`, `tombstones.yaml`, `streams/`, and (when `installation.core` is present) `enterprise/`, `kernel/`, and (when `installation.core.adapters` is present) `adapters/` (`SPEC.md` §§4.1, 8.4, 8.5)"
+                        "unexpected root entry `{name}`; declaration repository admits only `installation.yaml`, `tombstones.yaml`, optional `budgets.yaml`, `streams/`, and (when `installation.core` is present) `enterprise/`, `kernel/`, and (when `installation.core.adapters` is present) `adapters/` (`SPEC.md` §§4.1, 8.4, 8.5, 9.8)"
                     ),
                 ));
             }

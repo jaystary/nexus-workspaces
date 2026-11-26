@@ -764,3 +764,100 @@ spec:
         - key: {{ $adapterLabelKey | quote }}
           operator: Exists
 {{- end }}
+{{- if and (eq (include "installation.hasCore" .) "true") (eq (include "installation.hasBudgets" .) "true") }}
+{{- $inst := .Values.installation }}
+{{- $gwNs := include "installation.serviceNamespace" (dict "name" "installation.core.gateway.service" "value" $inst.core.gateway.service) }}
+{{- $trustDomain := required "installation.core.trustDomain is required" $inst.core.trustDomain }}
+{{- $rls := required "installation.core.gateway.tokenLimitService is required when installation.budgets is enabled with installation.core" $inst.core.gateway.tokenLimitService }}
+{{- $rlsName := required "installation.core.gateway.tokenLimitService.name is required" $rls.name }}
+{{- $rlsPort := int (include "installation.validatePort" (dict "name" "installation.core.gateway.tokenLimitService.port" "value" $rls.port)) }}
+{{- $rlsDomain := required "installation.core.gateway.tokenLimitService.domain is required" $rls.domain }}
+{{- if not (hasKey $inst "modelTokensPerDay") }}
+  {{- fail "installation.modelTokensPerDay is required when installation.budgets is enabled with installation.core" }}
+{{- end }}
+{{- $instTokensRaw := index $inst "modelTokensPerDay" }}
+{{- if or (kindIs "invalid" $instTokensRaw) (kindIs "bool" $instTokensRaw) (kindIs "string" $instTokensRaw) (kindIs "map" $instTokensRaw) (kindIs "slice" $instTokensRaw) }}
+  {{- fail (printf "installation.modelTokensPerDay must be an integer between 0 and 4294967295, got %v" $instTokensRaw) }}
+{{- end }}
+{{- $instTokens := int64 $instTokensRaw }}
+{{- if or (ne (float64 $instTokens) (float64 $instTokensRaw)) (lt $instTokens 0) (gt $instTokens 4294967295) }}
+  {{- fail (printf "installation.modelTokensPerDay must be an integer between 0 and 4294967295, got %v" $instTokensRaw) }}
+{{- end }}
+{{- $spiffePrefix := printf "has(source.spiffeId) && source.spiffeId == 'spiffe://%s/stream/" $trustDomain }}
+{{- $spiffeMid := "' && (!has(source.unverifiedWorkload) || source.unverifiedWorkload.namespace == 'stream-" }}
+{{- $spiffeSuffix := "')" }}
+{{- $streamLimitRegex := "^\\{\"unit\":\"day\",\"requestsPerUnit\":[1-9][0-9]{0,9}\\}$" }}
+{{- $instLimitJson := printf "{\"unit\":\"day\",\"requestsPerUnit\":%d}" $instTokens }}
+---
+{{/* =========================================================================
+    Gateway Budget Policy Guard VAP (SPEC.md §§5.5, 5.6 item 5, 9.8; WS-COST-6)
+   ========================================================================= */ -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: workspace-admission-gateway-budget-policies
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ $gwNs | quote }}
+    resourceRules:
+      - apiGroups: ["agentgateway.dev"]
+        apiVersions: ["v1alpha1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["agentgatewaypolicies"]
+  matchConditions:
+    - name: is-workspace-controller
+      expression: {{ printf "request.namespace == %s && request.userInfo.username == %s" ($gwNs | toJson) ($controllerUsername | toJson) | quote }}
+  variables:
+    - name: newNameValid
+      expression: "object != null && object.metadata.name.matches(\"^workspace-budget-stream-[a-z]([a-z0-9-]{0,33}[a-z0-9])?$\")"
+    - name: newStream
+      expression: "variables.newNameValid ? object.metadata.name.substring(24) : \"\""
+    - name: newLabelsValid
+      expression: "variables.newNameValid && has(object.metadata.labels) && \"app.kubernetes.io/component\" in object.metadata.labels && object.metadata.labels[\"app.kubernetes.io/component\"] == \"budget-enforcement\" && \"app.kubernetes.io/managed-by\" in object.metadata.labels && object.metadata.labels[\"app.kubernetes.io/managed-by\"] == \"workspace-controller\""
+    - name: newSpecValid
+      expression: "variables.newNameValid && has(object.spec) && !has(object.spec.backend) && !has(object.spec.frontend) && !has(object.spec.strategy) && !has(object.spec.targetSelectors)"
+    - name: newTargetsValid
+      expression: "variables.newSpecValid && has(object.spec.targetRefs) && size(object.spec.targetRefs) >= 1 && size(object.spec.targetRefs) <= 2 && object.spec.targetRefs.all(r, !has(r.port) && has(r.group) && r.group == \"gateway.networking.k8s.io\" && has(r.kind) && r.kind == \"HTTPRoute\" && has(r.name) && r.name == \"workspace-stream-\" + variables.newStream + \"-models\" && has(r.sectionName) && r.sectionName in [\"hosted-models\", \"self-hosted-models\"])"
+    - name: newAuthzValid
+      expression: {{ printf "variables.newSpecValid && has(object.spec.traffic) && has(object.spec.traffic.authorization) && has(object.spec.traffic.authorization.action) && object.spec.traffic.authorization.action == \"Require\" && has(object.spec.traffic.authorization.policy) && has(object.spec.traffic.authorization.policy.matchExpressions) && size(object.spec.traffic.authorization.policy.matchExpressions) == 1 && object.spec.traffic.authorization.policy.matchExpressions[0] == %s + variables.newStream + %s + variables.newStream + %s" ($spiffePrefix | toJson) ($spiffeMid | toJson) ($spiffeSuffix | toJson) | quote }}
+    - name: newDirectResponseValid
+      expression: "variables.newSpecValid && has(object.spec.traffic) && has(object.spec.traffic.directResponse) && !has(object.spec.traffic.rateLimit) && !has(object.spec.traffic.transformation) && has(object.spec.traffic.directResponse.status) && object.spec.traffic.directResponse.status == 429 && !has(object.spec.traffic.directResponse.conditional) && !has(object.spec.traffic.directResponse.bodyExpression) && (!has(object.spec.traffic.directResponse.headers) || object.spec.traffic.directResponse.headers.all(h, has(h.name) && h.name in [\"content-type\", \"x-agw-verified-stream\"] && has(h.value) && (h.name != \"x-agw-verified-stream\" || h.value == \"'\" + variables.newStream + \"'\")))"
+    - name: newTransformValid
+      expression: "variables.newSpecValid && has(object.spec.traffic) && has(object.spec.traffic.transformation) && !has(object.spec.traffic.transformation.request) && !has(object.spec.traffic.transformation.conditional) && has(object.spec.traffic.transformation.response) && !has(object.spec.traffic.transformation.response.add) && !has(object.spec.traffic.transformation.response.remove) && !has(object.spec.traffic.transformation.response.body) && !has(object.spec.traffic.transformation.response.metadata) && has(object.spec.traffic.transformation.response.set) && size(object.spec.traffic.transformation.response.set) == 1 && has(object.spec.traffic.transformation.response.set[0].name) && object.spec.traffic.transformation.response.set[0].name == \"x-agw-verified-stream\" && has(object.spec.traffic.transformation.response.set[0].value) && object.spec.traffic.transformation.response.set[0].value == \"'\" + variables.newStream + \"'\""
+    - name: newRateLimitValid
+      {{- if eq $instTokens 0 }}
+      expression: "false"
+      {{- else }}
+      expression: {{ printf "variables.newSpecValid && has(object.spec.traffic) && has(object.spec.traffic.rateLimit) && !has(object.spec.traffic.directResponse) && !has(object.spec.traffic.rateLimit.local) && !has(object.spec.traffic.rateLimit.conditional) && has(object.spec.traffic.rateLimit.global) && !has(object.spec.traffic.rateLimit.global.url) && has(object.spec.traffic.rateLimit.global.domain) && object.spec.traffic.rateLimit.global.domain == %s && has(object.spec.traffic.rateLimit.global.failureMode) && object.spec.traffic.rateLimit.global.failureMode == \"FailClosed\" && has(object.spec.traffic.rateLimit.global.backendRef) && (!has(object.spec.traffic.rateLimit.global.backendRef.group) || object.spec.traffic.rateLimit.global.backendRef.group == \"\") && !has(object.spec.traffic.rateLimit.global.backendRef.namespace) && has(object.spec.traffic.rateLimit.global.backendRef.kind) && object.spec.traffic.rateLimit.global.backendRef.kind == \"Service\" && has(object.spec.traffic.rateLimit.global.backendRef.name) && object.spec.traffic.rateLimit.global.backendRef.name == %s && has(object.spec.traffic.rateLimit.global.backendRef.port) && object.spec.traffic.rateLimit.global.backendRef.port == %d && has(object.spec.traffic.rateLimit.global.descriptors) && size(object.spec.traffic.rateLimit.global.descriptors) == 2 && object.spec.traffic.rateLimit.global.descriptors.exists(d, !has(d.cost) && has(d.unit) && d.unit == \"Tokens\" && has(d.entries) && size(d.entries) == 1 && has(d.entries[0].name) && d.entries[0].name == \"stream\" && has(d.entries[0].expression) && d.entries[0].expression == \"'\" + variables.newStream + \"'\" && has(d.limitOverride) && d.limitOverride.matches(%s)) && object.spec.traffic.rateLimit.global.descriptors.exists(d, !has(d.cost) && has(d.unit) && d.unit == \"Tokens\" && has(d.entries) && size(d.entries) == 1 && has(d.entries[0].name) && d.entries[0].name == \"installation\" && has(d.entries[0].expression) && d.entries[0].expression == \"'all'\" && has(d.limitOverride) && d.limitOverride == %s) && variables.newTransformValid" ($rlsDomain | toJson) ($rlsName | toJson) $rlsPort ($streamLimitRegex | toJson) ($instLimitJson | toJson) | quote }}
+      {{- end }}
+    - name: newTrafficValid
+      expression: "variables.newAuthzValid && (variables.newDirectResponseValid || variables.newRateLimitValid) && !has(object.spec.traffic.apiKeyAuthentication) && !has(object.spec.traffic.basicAuthentication) && !has(object.spec.traffic.buffer) && !has(object.spec.traffic.cors) && !has(object.spec.traffic.csrf) && !has(object.spec.traffic.delay) && !has(object.spec.traffic.extAuth) && !has(object.spec.traffic.extProc) && !has(object.spec.traffic.headerModifiers) && !has(object.spec.traffic.hostRewrite) && !has(object.spec.traffic.jwtAuthentication) && !has(object.spec.traffic.phase) && !has(object.spec.traffic.retry) && !has(object.spec.traffic.timeouts)"
+    - name: newValid
+      expression: "variables.newLabelsValid && variables.newTargetsValid && variables.newTrafficValid"
+    - name: oldValid
+      expression: "oldObject != null && oldObject.metadata.name.matches(\"^workspace-budget-stream-[a-z]([a-z0-9-]{0,33}[a-z0-9])?$\") && has(oldObject.metadata.labels) && \"app.kubernetes.io/component\" in oldObject.metadata.labels && oldObject.metadata.labels[\"app.kubernetes.io/component\"] == \"budget-enforcement\" && \"app.kubernetes.io/managed-by\" in oldObject.metadata.labels && oldObject.metadata.labels[\"app.kubernetes.io/managed-by\"] == \"workspace-controller\""
+  validations:
+    - expression: "(request.operation == \"CREATE\" && variables.newValid) || (request.operation == \"UPDATE\" && variables.oldValid && variables.newValid) || (request.operation == \"DELETE\" && variables.oldValid)"
+      message: "Gateway budget policy guard: workspace controller may only create, update, or delete budget-enforcement workspace-budget-stream-<stream> AgentgatewayPolicy objects targeting that Stream's HTTPRoute model rules with strict SPIFFE Require authorization and either 429 directResponse or FailClosed global token rateLimit with x-agw-verified-stream response attribution."
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: workspace-admission-gateway-budget-policies
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+spec:
+  policyName: workspace-admission-gateway-budget-policies
+  validationActions:
+    - Deny
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ $gwNs | quote }}
+{{- end }}

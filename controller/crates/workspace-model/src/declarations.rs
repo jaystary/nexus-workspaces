@@ -179,7 +179,43 @@ pub struct InstallationSpec {
     pub connect: Option<ConnectSpec>,
     /// Optional board configuration (`SPEC.md` §4.2, D23); `None` means every default.
     pub board: Option<BoardSpec>,
+    /// Optional monthly epic budget enforcement switch (`SPEC.md` §§4.2, 9.8, `#137`, `WS-COST-6`).
+    pub budgets: Option<InstallationBudgetsSpec>,
     pub label_prefix: String,
+}
+
+/// Optional MTD spend ConfigMap coordinates inside `installation.budgets.spendConfigMap`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SpendConfigMapRef {
+    pub namespace: Option<String>,
+    pub name: Option<String>,
+}
+
+/// Validated `installation.budgets` switch (`SPEC.md` §§4.2, 9.8, `#137`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallationBudgetsSpec {
+    pub required: bool,
+    pub spend_config_map: Option<SpendConfigMapRef>,
+}
+
+impl InstallationBudgetsSpec {
+    /// Returns the effective namespace holding `mtd.json` (default `kosten`).
+    #[must_use]
+    pub fn effective_spend_cm_namespace(&self) -> &str {
+        self.spend_config_map
+            .as_ref()
+            .and_then(|r| r.namespace.as_deref())
+            .unwrap_or(crate::budgets::DEFAULT_SPEND_CONFIGMAP_NAMESPACE)
+    }
+
+    /// Returns the effective ConfigMap name holding `mtd.json` (default `workspace-epic-spend`).
+    #[must_use]
+    pub fn effective_spend_cm_name(&self) -> &str {
+        self.spend_config_map
+            .as_ref()
+            .and_then(|r| r.name.as_deref())
+            .unwrap_or(crate::budgets::DEFAULT_SPEND_CONFIGMAP_NAME)
+    }
 }
 
 /// Default `installation.board.epicLabel` *(Vorschlag)* (`SPEC.md` §4.2).
@@ -1631,7 +1667,7 @@ fn validate_installation_spec(
     ctx: &mut ValidatorCtx<'_>,
     obj: &Map<String, Value>,
 ) -> Option<InstallationSpec> {
-    const INST_KEYS: [&str; 24] = [
+    const INST_KEYS: [&str; 25] = [
         "name",
         "factory",
         "modelTokensPerDay",
@@ -1655,6 +1691,7 @@ fn validate_installation_spec(
         "snapshots",
         "connect",
         "board",
+        "budgets",
         "labelPrefix",
     ];
     let p = "/installation";
@@ -1754,6 +1791,10 @@ fn validate_installation_spec(
         Some(v) => validate_board(ctx, v).map(Some),
         None => Some(None),
     };
+    let budgets = match obj.get("budgets") {
+        Some(v) => validate_installation_budgets(ctx, v).map(Some),
+        None => Some(None),
+    };
     let label_prefix = ctx.require_formatted_string(
         obj,
         p,
@@ -1815,7 +1856,60 @@ fn validate_installation_spec(
         snapshots: snapshots?,
         connect: connect?,
         board: board?,
+        budgets: budgets?,
         label_prefix: label_prefix?,
+    })
+}
+
+fn validate_installation_budgets(
+    ctx: &mut ValidatorCtx<'_>,
+    val: &Value,
+) -> Option<InstallationBudgetsSpec> {
+    let p = "/installation/budgets";
+    let obj = ctx.require_object(val, p)?;
+    ctx.check_closed_keys(obj, p, &["required", "spendConfigMap"]);
+    let required = ctx.require_bool(obj, p, "required");
+    let spend_config_map = match obj.get("spendConfigMap") {
+        Some(v) => {
+            let sp = "/installation/budgets/spendConfigMap";
+            let s_obj = ctx.require_object(v, sp)?;
+            ctx.check_closed_keys(s_obj, sp, &["namespace", "name"]);
+            let namespace = match s_obj.get("namespace") {
+                Some(_) => ctx
+                    .require_formatted_string(
+                        s_obj,
+                        sp,
+                        "namespace",
+                        is_dns_label,
+                        "schema",
+                        "must be a valid DNS label (1..=63)",
+                    )
+                    .map(Some),
+                None => Some(None),
+            };
+            let name = match s_obj.get("name") {
+                Some(_) => ctx
+                    .require_formatted_string(
+                        s_obj,
+                        sp,
+                        "name",
+                        is_dns_subdomain,
+                        "schema",
+                        "must be a valid DNS subdomain (1..=253)",
+                    )
+                    .map(Some),
+                None => Some(None),
+            };
+            Some(Some(SpendConfigMapRef {
+                namespace: namespace?,
+                name: name?,
+            }))
+        }
+        None => Some(None),
+    };
+    Some(InstallationBudgetsSpec {
+        required: required?,
+        spend_config_map: spend_config_map?,
     })
 }
 

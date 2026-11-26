@@ -137,6 +137,10 @@ pub const ATTR_PKCE_CODE_CHALLENGE_METHOD: &str = "pkce.code.challenge.method";
 /// Required PKCE code challenge method (`S256`, RFC 7636).
 pub const LOGIN_PKCE_METHOD: &str = "S256";
 
+/// Keycloak 26 client attribute declaring allowed OIDC RP-Initiated Logout
+/// `post_logout_redirect_uri` values on `stream-<name>-apps` (`SPEC.md` §§5.8, 5.9, `WS-UX-3`).
+pub const ATTR_POST_LOGOUT_REDIRECT_URIS: &str = "post.logout.redirect.uris";
+
 /// Keycloak client attribute bounding access and ID token lifetime in seconds (`SPEC.md` §7.1).
 pub const ATTR_ACCESS_TOKEN_LIFESPAN: &str = "access.token.lifespan";
 
@@ -279,8 +283,11 @@ pub struct KeycloakAdapterConfig {
     /// `stream-<name>-kernel` token-exchange client.
     pub kernel_audience: Option<String>,
     /// Optional application domain (`installation.entry.appDomain`, `SPEC.md` §5.9): the only
-    /// redirect URI of `stream-<name>-apps` is `https://<stream>.<app_domain>/oauth2/callback`.
+    /// redirect URI of `stream-<name>-apps` is `https://<stream>.<app_domain>[:<app_entry_port>]/oauth2/callback`.
     pub app_domain: Option<String>,
+    /// External HTTPS port for `stream-<name>-apps` redirect URI (`installation.connect.entryPort`,
+    /// defaulting to `443`, omitted in the URL when `443`; `SPEC.md` §§5.8, 5.9).
+    pub app_entry_port: u16,
     /// Optional custom PEM CA bundle for verifying TLS certificates on `admin_url` and
     /// `token_endpoint` (`None` uses the OS platform trust store; TLS verification is never
     /// disabled).
@@ -315,6 +322,7 @@ impl KeycloakAdapterConfig {
                 .collect(),
             kernel_audience: None,
             app_domain: None,
+            app_entry_port: 443,
             ca_cert_pem: None,
             request_timeout: DEFAULT_KEYCLOAK_REQUEST_TIMEOUT,
             token_refresh_margin: DEFAULT_TOKEN_REFRESH_MARGIN,
@@ -361,6 +369,9 @@ impl KeycloakAdapterConfig {
         }
         cfg.kernel_audience = spec.core.as_ref().map(|core| core.kernel_audience.clone());
         cfg.app_domain.clone_from(&spec.entry.app_domain);
+        if let Some(port) = spec.connect.as_ref().and_then(|c| c.entry_port) {
+            cfg.app_entry_port = port;
+        }
         cfg
     }
 
@@ -375,6 +386,12 @@ impl KeycloakAdapterConfig {
         validate_login_redirect_uris(&self.login_redirect_uris)?;
         validate_optional_kernel_audience(self.kernel_audience.as_deref())?;
         validate_optional_app_domain(self.app_domain.as_deref())?;
+        if self.app_entry_port == 0 {
+            return Err(IdentityError::InvalidConfig {
+                field: "appEntryPort",
+                reason: "must be between 1 and 65535",
+            });
+        }
         if self.kernel_audience.is_some() && self.kernel_exchange_subject == self.workload_subject {
             return Err(IdentityError::InvalidConfig {
                 field: "kernelExchangeSubject",
@@ -476,6 +493,7 @@ pub struct KeycloakIdentityAdapter {
     login_redirect_uris: Vec<String>,
     kernel_audience: Option<String>,
     app_domain: Option<String>,
+    app_entry_port: u16,
     request_timeout: Duration,
     token_refresh_margin: Duration,
     token_cache: Mutex<Option<CachedAdminToken>>,
@@ -506,6 +524,12 @@ impl KeycloakIdentityAdapter {
         validate_login_redirect_uris(&config.login_redirect_uris)?;
         validate_optional_kernel_audience(config.kernel_audience.as_deref())?;
         validate_optional_app_domain(config.app_domain.as_deref())?;
+        if config.app_entry_port == 0 {
+            return Err(IdentityError::InvalidConfig {
+                field: "appEntryPort",
+                reason: "must be between 1 and 65535",
+            });
+        }
         if config.kernel_audience.is_some()
             && config.kernel_exchange_subject == config.workload_subject
         {
@@ -574,6 +598,7 @@ impl KeycloakIdentityAdapter {
             login_redirect_uris: config.login_redirect_uris,
             kernel_audience: config.kernel_audience,
             app_domain: config.app_domain,
+            app_entry_port: config.app_entry_port,
             request_timeout: config.request_timeout,
             token_refresh_margin: config.token_refresh_margin,
             token_cache: Mutex::new(None),
@@ -1064,6 +1089,7 @@ impl KeycloakIdentityAdapter {
         existing: Option<Map<String, Value>>,
         client_id: &str,
         redirect_uris: &[String],
+        post_logout_redirect_uri: Option<&str>,
         role: &'static str,
         desired_mappers: &[DesiredProtocolMapper],
         stream: &StreamName,
@@ -1076,6 +1102,7 @@ impl KeycloakIdentityAdapter {
                     &mut obj,
                     client_id,
                     redirect_uris,
+                    post_logout_redirect_uri,
                     role,
                     stream,
                     issuer,
@@ -1104,6 +1131,7 @@ impl KeycloakIdentityAdapter {
                     &obj,
                     client_id,
                     redirect_uris,
+                    post_logout_redirect_uri,
                     role,
                     stream,
                     issuer,
@@ -1131,6 +1159,7 @@ impl KeycloakIdentityAdapter {
                             &mut obj,
                             client_id,
                             redirect_uris,
+                            post_logout_redirect_uri,
                             role,
                             stream,
                             issuer,
@@ -1559,15 +1588,25 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
         let desired_kernel_audience = uses_kernel
             .then_some(())
             .and(self.kernel_audience.as_deref());
-        let desired_apps_redirect = if applications {
+        let desired_apps_uris = if applications {
             let app_domain = self.app_domain.as_deref().ok_or(IdentityError::InvalidConfig {
                 field: "appDomain",
                 reason: "a Stream declares applications but WORKSPACE_CONTROLLER_APP_DOMAIN (installation.entry.appDomain) is not configured",
             })?;
-            Some(vec![format!(
-                "https://{}.{app_domain}/oauth2/callback",
-                stream.as_str()
-            )])
+            let app_origin = if self.app_entry_port == 443 {
+                format!("https://{}.{app_domain}", stream.as_str())
+            } else {
+                format!(
+                    "https://{}.{app_domain}:{}",
+                    stream.as_str(),
+                    self.app_entry_port
+                )
+            };
+            let redirect = format!("{app_origin}/oauth2/callback");
+            // Target `/oauth2/sign_in` (always routed by HTTPRoute/apps-login even for sub-path
+            // apps without a root `/` route; SPEC.md §5.9).
+            let post_logout_uri = format!("{app_origin}/oauth2/sign_in");
+            Some((vec![redirect], post_logout_uri))
         } else {
             None
         };
@@ -1582,7 +1621,7 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
                 stream,
                 issuer,
                 desired_kernel_audience.is_some(),
-                desired_apps_redirect.is_some(),
+                desired_apps_uris.is_some(),
             )
             .await?;
 
@@ -1669,6 +1708,7 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
                 reg.login_client,
                 &login_name,
                 &self.login_redirect_uris,
+                None,
                 CLIENT_ROLE_HUMAN_LOGIN,
                 &desired_mappers,
                 stream,
@@ -1676,8 +1716,8 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
             )
             .await?;
 
-        let apps_outcome = match (desired_apps_redirect, reg.apps_client) {
-            (Some(redirect_uris), existing) => {
+        let apps_outcome = match (desired_apps_uris, reg.apps_client) {
+            (Some((redirect_uris, post_logout_uri)), existing) => {
                 let desired_app_mappers = desired_app_protocol_mappers(
                     &self.group_claim,
                     desired_kernel_audience.map(|_| kernel_exchange_name.as_str()),
@@ -1686,6 +1726,7 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
                     existing,
                     &apps_name,
                     &redirect_uris,
+                    Some(&post_logout_uri),
                     CLIENT_ROLE_APP_LOGIN,
                     &desired_app_mappers,
                     stream,
@@ -2344,10 +2385,15 @@ fn apply_managed_kernel_exchange_client_fields(
     obj.insert("attributes".to_owned(), Value::Object(attrs));
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "applies full managed public client representation for -login and -apps"
+)]
 fn apply_managed_login_client_fields(
     obj: &mut Map<String, Value>,
     login_client_id: &str,
     redirect_uris: &[String],
+    post_logout_redirect_uri: Option<&str>,
     role: &'static str,
     stream: &StreamName,
     issuer: &StreamSaIssuer,
@@ -2377,6 +2423,14 @@ fn apply_managed_login_client_fields(
     };
     for (key, value) in attributes {
         attrs.insert(key.to_owned(), Value::String(value));
+    }
+    if let Some(uri) = post_logout_redirect_uri {
+        attrs.insert(
+            ATTR_POST_LOGOUT_REDIRECT_URIS.to_owned(),
+            Value::String(uri.to_owned()),
+        );
+    } else {
+        attrs.remove(ATTR_POST_LOGOUT_REDIRECT_URIS);
     }
     for grant_attr in FORBIDDEN_GRANT_ATTRS {
         attrs.insert(grant_attr.to_owned(), Value::String("false".to_owned()));
@@ -2663,10 +2717,15 @@ fn login_client_scopes_match_desired(obj: &Map<String, Value>) -> Option<bool> {
     Some(default_ok && optional_ok)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "compares full managed public client representation for -login and -apps"
+)]
 fn login_client_matches_desired(
     obj: &Map<String, Value>,
     login_client_id: &str,
     desired_redirect_uris: &[String],
+    post_logout_redirect_uri: Option<&str>,
     role: &'static str,
     stream: &StreamName,
     issuer: &StreamSaIssuer,
@@ -2682,6 +2741,19 @@ fn login_client_matches_desired(
     if !attributes.iter().all(|(key, value)| {
         attrs.and_then(|a| a.get(*key)).and_then(Value::as_str) == Some(value.as_str())
     }) {
+        return false;
+    }
+    let post_logout_ok = match (
+        post_logout_redirect_uri,
+        attrs.and_then(|a| a.get(ATTR_POST_LOGOUT_REDIRECT_URIS)),
+    ) {
+        (Some(expected), Some(Value::String(actual))) => actual == expected,
+        (Some(_), _) => false,
+        (None, None | Some(Value::Null)) => true,
+        (None, Some(Value::String(actual))) => actual.is_empty(),
+        (None, Some(_)) => false,
+    };
+    if !post_logout_ok {
         return false;
     }
     if !forbidden_grants_disabled(attrs) || !client_urls_empty(obj) {

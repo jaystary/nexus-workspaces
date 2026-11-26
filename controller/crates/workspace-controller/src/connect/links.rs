@@ -34,6 +34,125 @@ pub struct RightsFileLink {
     pub url: String,
 }
 
+/// Validated read-only portal launch link to one browser application declared on a Stream
+/// (`SPEC.md` §§5.8, 5.9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppLaunchLink {
+    /// Declared Kubernetes Service name (RFC 1035 label, 1..=59 chars).
+    pub service: String,
+    /// Declared URL path prefix (starts and ends with `/`, never under `/oauth2/`).
+    pub path: String,
+    /// Verified `https://<stream>.<entry.appDomain>[:<entryPort>]<path>` launch URL.
+    pub url: String,
+}
+
+/// Validates `stream.applications[].path` against `SPEC.md` §5.9 rules:
+/// `/` or `/`-delimited URL-safe segments (`[A-Za-z0-9._~-]`), <= 256 bytes, no empty segments,
+/// no segment starting with `.`, and never under `/oauth2/`.
+#[must_use]
+pub fn is_safe_application_path(path: &str) -> bool {
+    if path == "/" {
+        return true;
+    }
+    path.len() <= 256
+        && path.starts_with('/')
+        && path.ends_with('/')
+        && !path.starts_with("/oauth2/")
+        && path[1..path.len() - 1].split('/').all(|seg| {
+            !seg.is_empty()
+                && !seg.starts_with('.')
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-'))
+        })
+}
+
+/// Builds a strictly validated `https://<stream>.<app_domain>[:<entry_port>]<path>` launch URL
+/// (omitting `:443`) for a declared Stream browser application (`SPEC.md` §§5.8, 5.9).
+#[must_use]
+pub fn build_app_launch_url(
+    stream: &StreamName,
+    app_domain: &str,
+    entry_port: u16,
+    path: &str,
+) -> Option<String> {
+    if entry_port == 0 || !is_safe_application_path(path) {
+        return None;
+    }
+    let domain = app_domain.trim().to_ascii_lowercase();
+    if !workspace_model::quantities::is_entry_domain(&domain) {
+        return None;
+    }
+    let host = format!("{}.{domain}", stream.as_str());
+    if host.len() > 253 {
+        return None;
+    }
+    let raw = if entry_port == 443 {
+        format!("https://{host}{path}")
+    } else {
+        format!("https://{host}:{entry_port}{path}")
+    };
+    validate_safe_https_link(&raw)
+}
+
+/// Builds the identity-provider self-service Account Console URL (`<issuer>/account`) for the
+/// top-bar Profile & Groups menu (`SPEC.md` §5.8, `WS-UX-3`).
+#[must_use]
+pub fn build_account_console_url(identity_issuer: &str) -> Option<String> {
+    let trimmed = identity_issuer.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.contains('?') || trimmed.contains('#') {
+        return None;
+    }
+    validate_safe_https_link(&format!("{trimmed}/account"))
+}
+
+/// Builds the browser RP-Initiated Logout link (`/oauth2/sign_out?rd=...`) for the Connect Page
+/// Sign out button (`SPEC.md` §5.8, `WS-UX-3`).
+///
+/// Directs `oauth2-proxy` (with `--whitelist-domain=<issuer-host[:port]>`) to clear
+/// `__Host-ws_connect` and `302`-redirect the browser (carrying its identity-provider SSO cookie)
+/// to `<issuer>/protocol/openid-connect/logout?client_id=<id>&post_logout_redirect_uri=<origin/>`.
+/// Falls back to `/oauth2/sign_out` if `client_id` is omitted or the issuer URL fails validation.
+#[must_use]
+pub fn build_sign_out_url(
+    identity_issuer: &str,
+    client_id: Option<&str>,
+    connect_hostname: &str,
+    entry_port: u16,
+) -> String {
+    let Some(cid) = client_id.map(str::trim).filter(|c| !c.is_empty()) else {
+        return "/oauth2/sign_out".to_owned();
+    };
+    let trimmed_issuer = identity_issuer.trim().trim_end_matches('/');
+    if trimmed_issuer.is_empty()
+        || trimmed_issuer.contains('?')
+        || trimmed_issuer.contains('#')
+        || entry_port == 0
+    {
+        return "/oauth2/sign_out".to_owned();
+    }
+    let post_logout = if entry_port == 443 {
+        format!("https://{connect_hostname}/")
+    } else {
+        format!("https://{connect_hostname}:{entry_port}/")
+    };
+    if validate_safe_https_link(&post_logout).is_none() {
+        return "/oauth2/sign_out".to_owned();
+    }
+    let idp_logout = format!(
+        "{trimmed_issuer}/protocol/openid-connect/logout?client_id={}&post_logout_redirect_uri={}",
+        percent_encode_component(cid),
+        percent_encode_component(&post_logout),
+    );
+    let Some(safe_idp_logout) = validate_safe_https_link(&idp_logout) else {
+        return "/oauth2/sign_out".to_owned();
+    };
+    format!(
+        "/oauth2/sign_out?rd={}",
+        percent_encode_component(&safe_idp_logout)
+    )
+}
+
 /// Derives the identity-service Groups console URL for a Stream (`SPEC.md` §5.8).
 ///
 /// - When `template` (`installation.connect.identityGroupUrlTemplate`) is configured, substitutes
@@ -306,6 +425,41 @@ mod tests {
         assert_eq!(
             github.url,
             "https://github.example.org/kestrel/declarations/blob/main/streams/orchard.yaml"
+        );
+    }
+
+    #[test]
+    fn builds_and_validates_identity_account_console_url() {
+        assert_eq!(
+            build_account_console_url("https://id.kestrel.example.org/realms/kestrel/").as_deref(),
+            Some("https://id.kestrel.example.org/realms/kestrel/account")
+        );
+        assert!(
+            build_account_console_url("http://id.kestrel.example.org/realms/kestrel").is_none()
+        );
+        assert!(
+            build_account_console_url("https://id.kestrel.example.org/realms/kestrel?x=1")
+                .is_none()
+        );
+        assert!(build_account_console_url("javascript:alert(1)").is_none());
+
+        let sign_out = build_sign_out_url(
+            "https://id.kestrel.example.org/realms/kestrel/",
+            Some("workspace-connect"),
+            "connect.streams.kestrel.example.org",
+            443,
+        );
+        assert!(sign_out.starts_with("/oauth2/sign_out?rd=https%3A%2F%2Fid.kestrel.example.org"));
+        assert!(sign_out.contains("client_id%3Dworkspace-connect"));
+        assert!(sign_out.contains("post_logout_redirect_uri%3Dhttps%253A%252F%252Fconnect.streams.kestrel.example.org%252F"));
+        assert_eq!(
+            build_sign_out_url(
+                "https://id.kestrel.example.org/realms/kestrel",
+                None,
+                "connect.streams.kestrel.example.org",
+                443,
+            ),
+            "/oauth2/sign_out"
         );
     }
 }

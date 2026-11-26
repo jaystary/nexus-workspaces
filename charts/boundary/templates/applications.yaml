@@ -1,6 +1,7 @@
 {{- /* Feature: WS-UX-2 */ -}}
 {{- /* SPEC.md sections 4.4 (item 8), 5.2 and 5.9: the login proxy, route and network rules of a Stream's applications. */ -}}
 {{- include "boundary.requireInputs" . -}}
+{{- if eq (include "boundary.includeStream" .) "true" }}
 {{- $inst := .Values.installation -}}
 {{- $stream := .Values.stream -}}
 {{- $apps := index $stream "applications" | default list -}}
@@ -12,6 +13,23 @@
 {{- $replicas := include "boundary.replicas" . -}}
 {{- $appDomain := required "installation.entry.appDomain is required when stream.applications is declared" (index $inst.entry "appDomain") -}}
 {{- $host := printf "%s.%s" $stream.name $appDomain -}}
+{{- $appEntryPort := 443 -}}
+{{- if and (hasKey $inst "connect") (kindIs "map" $inst.connect) (hasKey $inst.connect "entryPort") (not (kindIs "invalid" (index $inst.connect "entryPort"))) -}}
+{{- $appEntryPort = int (index $inst.connect "entryPort") -}}
+{{- if or (lt $appEntryPort 1) (gt $appEntryPort 65535) -}}
+{{- fail (printf "installation.connect.entryPort must be in 1..=65535, got %d" $appEntryPort) -}}
+{{- end -}}
+{{- end -}}
+{{- $appOrigin := printf "https://%s" $host -}}
+{{- if ne $appEntryPort 443 -}}
+{{- $appOrigin = printf "https://%s:%d" $host $appEntryPort -}}
+{{- end -}}
+{{- $appRedirectUrl := printf "%s/oauth2/callback" $appOrigin -}}
+{{- $parsedIssuer := urlParse (required "installation.identity.issuer is required" $inst.identity.issuer) -}}
+{{- $issuerHostPort := get $parsedIssuer "host" | default "" -}}
+{{- if empty $issuerHostPort -}}
+{{- fail (printf "cannot extract host[:port] from installation.identity.issuer (%q)" $inst.identity.issuer) -}}
+{{- end -}}
 {{- $roles := index $stream "applicationRoles" | default list -}}
 {{- /* `required` lets `[]` through; without a role the proxy would admit every person of the realm. */ -}}
 {{- if empty $roles -}}
@@ -166,7 +184,8 @@ spec:
             # stream-<name>-apps is public: oauth2-proxy refuses an empty secret, Keycloak ignores this one.
             - --client-secret=public-client
             - --cookie-secret-file=/var/run/apps-login/cookie-secret
-            - {{ printf "--redirect-url=https://%s/oauth2/callback" $host | quote }}
+            - {{ printf "--redirect-url=%s" $appRedirectUrl | quote }}
+            - {{ printf "--whitelist-domain=%s" $issuerHostPort | quote }}
             - --oidc-email-claim=sub
             - {{ printf "--oidc-groups-claim=%s" $groupClaim | quote }}
             {{- range $role := $roles }}
@@ -466,3 +485,4 @@ spec:
           port: {{ $app.port }}
 {{- end }}
 {{- end -}}
+{{- end }}

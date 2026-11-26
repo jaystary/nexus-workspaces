@@ -2,6 +2,7 @@
 {{- /* SPEC.md sections 4.4 (item 4), 4.6, 5.7, 7.1, and D19/W15: structured OIDC AuthenticationConfiguration ConfigMap. */ -}}
 {{- /* Retained in stream-<name> while scaled down in sleeping/detached (matching ConfigMap/coredns so the replicas=0 StatefulSet keeps no dangling volume ref); deleted with the namespace per SPEC.md section 4.6. */ -}}
 {{- include "boundary.requireInputs" . -}}
+{{- if eq (include "boundary.includeStream" .) "true" }}
 {{- $inst := .Values.installation -}}
 {{- $stream := .Values.stream -}}
 {{- $ns := include "boundary.namespace" . -}}
@@ -90,3 +91,4 @@ data:
             message: "OIDC username must not use the reserved system: prefix"
           - expression: "!user.groups.exists(g, g.startsWith('system:'))"
             message: "OIDC groups must not use the reserved system: prefix"
+{{- end }}

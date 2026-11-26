@@ -20,7 +20,6 @@ from __future__ import annotations
 import argparse
 import copy
 import hashlib
-import ipaddress
 import json
 from pathlib import Path
 import re
@@ -44,6 +43,7 @@ SPIFFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 SHA256_REF_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 ZERO_SHA256_REF = "sha256:" + ("0" * 64)
+PLACEHOLDER_SHA256_REFS = frozenset({ZERO_SHA256_REF, "sha256:" + ("0" * 63) + "1"})
 K8S_NAME_RE = re.compile(r"^[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?$")
 CAPABILITY_RE = re.compile(r"^[a-z0-9](?:[-a-z0-9_.]*[a-z0-9])?$")
 DATA_CLASS_RE = re.compile(r"^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?$")
@@ -111,10 +111,11 @@ STREAM_ADMITTED_CALLS = frozenset(
     }
 )
 
-# D21 + W2 + W1 minimum Risk Class floors (`SPEC.md` §§8.4, 8.5).
+# D21 + W2 + W1 + D27 minimum Risk Class floors (`SPEC.md` §§4.3, 8.4, 8.5, 9.8).
 REQUIRED_GATE_CLASS_FLOORS: dict[str, int] = {
     "installation.yaml": 3,
     "tombstones.yaml": 3,
+    "budgets.yaml": 3,
     "enterprise/*": 3,
     "kernel/enterprise.generated.yaml": 2,
     "adapters/*/adapter.yaml": 3,
@@ -701,10 +702,9 @@ def build_core_artifacts(
     controller_git_token_secret: str = "",
     extra_gate_rules: Mapping[str, Any] | None = None,
     extra_gate_classes: Mapping[str, int] | None = None,
-    has_cilium_crd: bool = True,
-    api_ep_ip: str = "",
-    api_svc_ip: str = "",
-    api_ep_port: int = 0,
+    boundary_chart_digest: str,
+    vcluster_chart_digest: str,
+    vcluster_ring1_chart_digest: str,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], bytes]:
     """Builds `(application_doc, values_object, installation_overlay, canonical_key_list_bytes)`."""
     if not FACTORY_RE.fullmatch(factory):
@@ -740,10 +740,17 @@ def build_core_artifacts(
         raise ValueError(f"git_status_context contains invalid characters: {git_status_context!r}")
     if not HEX64_RE.fullmatch(pub_hex):
         raise ValueError(f"key-stand-in public key must be 64 lowercase hex chars, got {pub_hex!r}")
-    if not SHA256_REF_RE.fullmatch(chart_digest) or chart_digest == ZERO_SHA256_REF:
-        raise ValueError(f"chart_digest must match non-zero sha256:<64-hex>, got {chart_digest!r}")
-    if not SHA256_REF_RE.fullmatch(controller_digest) or controller_digest == ZERO_SHA256_REF:
-        raise ValueError(f"controller_digest must match non-zero sha256:<64-hex>, got {controller_digest!r}")
+    for dig_label, dig_val in (
+        ("chart_digest", chart_digest),
+        ("controller_digest", controller_digest),
+        ("boundary_chart_digest", boundary_chart_digest),
+        ("vcluster_chart_digest", vcluster_chart_digest),
+        ("vcluster_ring1_chart_digest", vcluster_ring1_chart_digest),
+    ):
+        if not SHA256_REF_RE.fullmatch(dig_val) or dig_val in PLACEHOLDER_SHA256_REFS:
+            raise ValueError(
+                f"{dig_label} must match a real non-placeholder sha256:<64-hex>, got {dig_val!r}"
+            )
     if not (30000 <= pull_proxy_nodeport <= 32767):
         raise ValueError(f"pull_proxy_nodeport must be in 30000..=32767, got {pull_proxy_nodeport}")
 
@@ -1001,23 +1008,36 @@ def build_core_artifacts(
             raise ValueError(f"invalid volumeSnapshotClassName: {snapshot_class!r}")
         rendered_inst.setdefault("storage", {})["volumeSnapshotClass"] = snapshot_class
 
-    if not has_cilium_crd:
-        if not (1 <= api_ep_port <= 65535):
-            raise ValueError(f"kubernetes API endpoint port out of range: {api_ep_port}")
-        cidrs: list[str] = []
-        for raw_ip in (api_ep_ip, api_svc_ip):
-            if not raw_ip:
-                continue
-            addr = ipaddress.ip_address(raw_ip)
-            cidr = f"{addr}/32" if addr.version == 4 else f"{addr}/128"
-            if cidr not in cidrs:
-                cidrs.append(cidr)
-        if not cidrs:
-            raise ValueError("could not determine kubernetes API server IP for Flannel overlay")
-        rendered_inst.setdefault("host", {})
-        rendered_inst["host"]["apiServerEgress"] = "cidrs"
-        rendered_inst["host"]["apiServerCidrs"] = cidrs
-        rendered_inst["host"]["apiServerPort"] = api_ep_port
+    host_cfg = rendered_inst.get("host") or {}
+    if host_cfg.get("cniPolicyKind") != "CiliumNetworkPolicy" or host_cfg.get("apiServerEgress") != "cniEntity":
+        raise ValueError(
+            "throwaway installation must require Cilium CNI "
+            "(host.cniPolicyKind=CiliumNetworkPolicy, host.apiServerEgress=cniEntity; #123)"
+        )
+
+    # Pin Stream charts in rings 0 and 1 to the real OCI manifest digests pushed into oci-registry (#123).
+    rings_cfg = rendered_inst.get("rings")
+    if not isinstance(rings_cfg, Mapping) or "0" not in rings_cfg or "1" not in rings_cfg:
+        raise ValueError("base installation document must define rings '0' and '1'")
+
+    def _rewrite_chart_digest(ref: str, new_digest: str, field_name: str) -> str:
+        if "@sha256:" not in ref:
+            raise ValueError(f"{field_name} must be an @sha256: pinned OCI chart ref, got {ref!r}")
+        prefix = ref.split("@", 1)[0]
+        return f"{prefix}@{new_digest}"
+
+    rings_cfg["0"]["boundaryChart"] = _rewrite_chart_digest(
+        str(rings_cfg["0"].get("boundaryChart") or ""), boundary_chart_digest, "rings.0.boundaryChart"
+    )
+    rings_cfg["0"]["vclusterChart"] = _rewrite_chart_digest(
+        str(rings_cfg["0"].get("vclusterChart") or ""), vcluster_chart_digest, "rings.0.vclusterChart"
+    )
+    rings_cfg["1"]["boundaryChart"] = _rewrite_chart_digest(
+        str(rings_cfg["1"].get("boundaryChart") or ""), boundary_chart_digest, "rings.1.boundaryChart"
+    )
+    rings_cfg["1"]["vclusterChart"] = _rewrite_chart_digest(
+        str(rings_cfg["1"].get("vclusterChart") or ""), vcluster_ring1_chart_digest, "rings.1.vclusterChart"
+    )
 
     ctrl_overlay: dict[str, Any] = {
         "image": {
@@ -1077,10 +1097,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--controller-git-token-secret", default="")
     parser.add_argument("--extra-gate-rules-file", default="")
     parser.add_argument("--extra-gate-classes-json", default="")
-    parser.add_argument("--has-cilium-crd", action="store_true")
-    parser.add_argument("--api-ep-ip", default="")
-    parser.add_argument("--api-svc-ip", default="")
-    parser.add_argument("--api-ep-port", type=int, default=0)
+    parser.add_argument("--boundary-chart-digest", required=True)
+    parser.add_argument("--vcluster-chart-digest", required=True)
+    parser.add_argument("--vcluster-ring1-chart-digest", required=True)
     parser.add_argument("--out-application", required=True, type=Path)
     parser.add_argument("--out-values-object", required=True, type=Path)
     parser.add_argument("--out-installation-overlay", required=True, type=Path)
@@ -1136,10 +1155,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         controller_git_token_secret=args.controller_git_token_secret,
         extra_gate_rules=extra_gate_rules,
         extra_gate_classes=extra_gate,
-        has_cilium_crd=args.has_cilium_crd,
-        api_ep_ip=args.api_ep_ip,
-        api_svc_ip=args.api_svc_ip,
-        api_ep_port=args.api_ep_port,
+        boundary_chart_digest=args.boundary_chart_digest,
+        vcluster_chart_digest=args.vcluster_chart_digest,
+        vcluster_ring1_chart_digest=args.vcluster_ring1_chart_digest,
     )
 
     args.out_application.write_text(dump_strict_yaml(app_doc), encoding="utf-8")

@@ -1,6 +1,6 @@
 //! In-cluster controller runtime (`workspace-controller serve`).
 //!
-//! Feature: WS4a, WS5, WS6, WS7, WS8a, WS8b, WS8c, WS-UX-1
+//! Feature: WS4a, WS5, WS6, WS7, WS8a, WS8b, WS8c, WS-UX-1, WS-COST-6
 //!
 //! Coordinates structured JSON stderr logging, direct OpenTelemetry spans (with Mode C graceful
 //! degradation), `/healthz` and `/readyz` HTTP probes, optional HMAC-authenticated Git webhook /
@@ -23,7 +23,10 @@ use workspace_model::config::ControllerConfig;
 use workspace_model::domain::DnsLabel;
 use workspace_model::error::{ErrorClass, ModelError};
 
-use crate::connect::{ConnectConfig, ConnectError, start_kube_connect_server, stop_connect_server};
+use crate::budget::{BudgetConfig, BudgetError, BudgetStatusCache, spawn_kube_budget_reconciler};
+use crate::connect::{
+    ConnectConfig, ConnectError, start_kube_connect_server_with_budget_cache, stop_connect_server,
+};
 use crate::delivery::{DeliveryConfig, DeliveryError, spawn_kube_delivery_reconciler};
 use crate::error::ControllerError;
 use crate::gate::{
@@ -152,6 +155,7 @@ pub struct ServeSubsystemsConfig {
     pub quiesce: Option<QuiesceConfig>,
     pub metering: Option<MeteringConfig>,
     pub connect: Option<ConnectConfig>,
+    pub budget: Option<BudgetConfig>,
 }
 
 impl ServeSubsystemsConfig {
@@ -351,6 +355,25 @@ impl ServeSubsystemsConfig {
                 }
             })?;
 
+        let budget =
+            BudgetConfig::from_controller_config_and_env(config, &env_lookup).map_err(|err| {
+                tracing::error!(
+                    event = "budget_config_invalid",
+                    error_code = err.code(),
+                    error_class = err.class().as_str(),
+                    detail = %err,
+                );
+                match err {
+                    BudgetError::InvalidConfig { field, reason } => {
+                        ControllerError::Model(ModelError::ConfigInvalid { field, reason })
+                    }
+                    _ => ControllerError::Model(ModelError::ConfigInvalid {
+                        field: "budget",
+                        reason: "invalid budget reconciler configuration",
+                    }),
+                }
+            })?;
+
         // Fail closed at startup when Git/Gate kernel mode contradicts WS8b quiesce or WS8c
         // metering kernel settings so mismatched standalone/kernel deployments never silently drop
         // K4 verification or strand PRs in error state.
@@ -452,6 +475,13 @@ impl ServeSubsystemsConfig {
             }
         }
 
+        if budget.is_some() && git_gate.is_none() {
+            return Err(ControllerError::Model(ModelError::ConfigInvalid {
+                field: "budget",
+                reason: "budget enforcement requires Git declaration-repo configuration (git_gate)",
+            }));
+        }
+
         // In standalone mode (zero kernel/SPIRE configuration), fail closed if a stray
         // WORKSPACE_CONTROLLER_GATEWAY_NAMESPACE is set and align detached prune inspection
         // with standalone RBAC (which omits `spire.spiffe.io/clusterspiffeids`, `httproutes`,
@@ -481,6 +511,7 @@ impl ServeSubsystemsConfig {
             quiesce,
             metering,
             connect,
+            budget,
         })
     }
 
@@ -505,6 +536,7 @@ impl ServeSubsystemsConfig {
             || self.lifecycle.is_some()
             || self.quiesce.is_some()
             || self.metering.is_some()
+            || self.budget.is_some()
     }
 
     /// Stable names of enabled runtime subsystems for diagnostics and verification.
@@ -538,6 +570,9 @@ impl ServeSubsystemsConfig {
         }
         if self.connect.is_some() {
             names.push("connect");
+        }
+        if self.budget.is_some() {
+            names.push("budget");
         }
         names
     }
@@ -634,7 +669,13 @@ pub fn build_in_cluster_leader_spawner_with_probes(
     subsystems: &ServeSubsystemsConfig,
     probe_state: Option<ProbeState>,
 ) -> (Option<LeaderTaskSpawner>, Vec<&'static str>) {
-    build_in_cluster_leader_spawner_inner(client, subsystems, probe_state, None)
+    build_in_cluster_leader_spawner_inner(
+        client,
+        subsystems,
+        probe_state,
+        None,
+        BudgetStatusCache::new(),
+    )
 }
 
 fn build_in_cluster_leader_spawner_inner(
@@ -642,6 +683,7 @@ fn build_in_cluster_leader_spawner_inner(
     subsystems: &ServeSubsystemsConfig,
     probe_state: Option<ProbeState>,
     prebuilt_identity_checker: Option<IdentityPruneCheckFn>,
+    budget_status_cache: BudgetStatusCache,
 ) -> (Option<LeaderTaskSpawner>, Vec<&'static str>) {
     let mut spawners: Vec<LeaderTaskSpawner> = Vec::new();
     let mut wired_loops: Vec<&'static str> = Vec::new();
@@ -756,7 +798,7 @@ fn build_in_cluster_leader_spawner_inner(
 
     if let Some(metering_cfg) = subsystems.metering.clone() {
         wired_loops.push("metering");
-        let client_for_metering = client;
+        let client_for_metering = client.clone();
         let probes_for_metering = probe_state;
         spawners.push(Box::new(move |stop_rx| {
             let client_cloned = client_for_metering.clone();
@@ -778,6 +820,35 @@ fn build_in_cluster_leader_spawner_inner(
                     );
                     tokio::spawn(async {})
                 }
+            }
+        }));
+    }
+
+    if let (Some(budget_cfg), Some(git_gate_cfg)) =
+        (subsystems.budget.clone(), subsystems.git_gate.clone())
+    {
+        wired_loops.push("budget");
+        let client_for_budget = client;
+        let quiesce_for_budget = subsystems.quiesce.clone();
+        let cache_for_budget = budget_status_cache;
+        spawners.push(Box::new(move |stop_rx| match spawn_kube_budget_reconciler(
+            client_for_budget.clone(),
+            budget_cfg.clone(),
+            &git_gate_cfg,
+            quiesce_for_budget.as_ref(),
+            cache_for_budget.clone(),
+            stop_rx,
+        ) {
+            Ok(handle) => handle,
+            Err(err) => {
+                tracing::error!(
+                    event = "budget_reconciler_spawn_failed",
+                    task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                    error_code = err.code(),
+                    error_class = err.class().as_str(),
+                    detail = %err,
+                );
+                tokio::spawn(async {})
             }
         }));
     }
@@ -811,6 +882,7 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
             .is_some_and(|g| g.kernel_gate.is_some()),
         quiesce = subsystems.quiesce.is_some(),
         metering = subsystems.metering.is_some(),
+        budget = subsystems.budget.is_some(),
         connect = subsystems.connect.is_some(),
     );
 
@@ -883,13 +955,52 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
             "kernel Gate is enabled but delivery.namespace is unavailable; automatic Application/kernel gate-authority-behind recovery watcher is disabled",
         );
     }
+    let budget_status_cache = BudgetStatusCache::new();
+    let budget_observer_inputs = if subsystems.connect.is_some() {
+        subsystems
+            .budget
+            .as_ref()
+            .zip(subsystems.git_gate.as_ref())
+            .map(|(b, g)| (b.clone(), g.clone()))
+    } else {
+        None
+    };
     let quiesce_context_for_gate = subsystems.quiesce.clone();
     let (leader_spawner, _) = build_in_cluster_leader_spawner_inner(
         client.clone(),
         &subsystems,
         Some(probe_state.clone()),
         identity_prune_checker.clone(),
+        budget_status_cache.clone(),
     );
+    let budget_observer_handle = match budget_observer_inputs {
+        Some((budget_cfg, git_gate_cfg)) => {
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let probe_for_observer = probe_state.clone();
+            let leader_check = Arc::new(move || probe_for_observer.is_leader());
+            match crate::budget::spawn_kube_budget_cache_observer(
+                client.clone(),
+                budget_cfg,
+                &git_gate_cfg,
+                budget_status_cache.clone(),
+                leader_check,
+                stop_rx,
+            ) {
+                Ok(handle) => Some((stop_tx, handle)),
+                Err(err) => {
+                    tracing::error!(
+                        event = "budget_cache_observer_init_failed",
+                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                        error_code = err.code(),
+                        error_class = err.class().as_str(),
+                        detail = %err,
+                    );
+                    return Err(ControllerError::RuntimeInitFailed);
+                }
+            }
+        }
+        None => None,
+    };
     let webhook_handle = match subsystems.git_gate {
         Some(cfg) => {
             let (stop_tx, stop_rx) = watch::channel(false);
@@ -922,17 +1033,22 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
     let connect_handle = match subsystems.connect {
         Some(cfg) => {
             let (stop_tx, stop_rx) = watch::channel(false);
-            let server = start_kube_connect_server(client.clone(), cfg, stop_rx)
-                .await
-                .map_err(|err| {
-                    tracing::error!(
-                        event = "connect_server_init_failed",
-                        error_code = err.code(),
-                        error_class = err.class().as_str(),
-                        detail = %err,
-                    );
-                    ControllerError::RuntimeInitFailed
-                })?;
+            let server = start_kube_connect_server_with_budget_cache(
+                client.clone(),
+                cfg,
+                budget_status_cache,
+                stop_rx,
+            )
+            .await
+            .map_err(|err| {
+                tracing::error!(
+                    event = "connect_server_init_failed",
+                    error_code = err.code(),
+                    error_class = err.class().as_str(),
+                    detail = %err,
+                );
+                ControllerError::RuntimeInitFailed
+            })?;
             Some((stop_tx, server))
         }
         None => None,
@@ -940,8 +1056,12 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
 
     let webhook_stop_on_signal = webhook_handle.as_ref().map(|(tx, _)| tx.clone());
     let connect_stop_on_signal = connect_handle.as_ref().map(|(tx, _)| tx.clone());
+    let budget_observer_stop_on_signal = budget_observer_handle.as_ref().map(|(tx, _)| tx.clone());
     let combined_shutdown = async move {
         shutdown_fut.await;
+        if let Some(tx) = budget_observer_stop_on_signal {
+            let _ = tx.send(true);
+        }
         if let Some(tx) = webhook_stop_on_signal {
             let _ = tx.send(true);
         }
@@ -960,6 +1080,18 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
         probe_state,
     )
     .await;
+    if let Some((stop_tx, handle)) = budget_observer_handle {
+        let _ = stop_tx.send(true);
+        if tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                event = "budget_cache_observer_shutdown_timeout",
+                task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+            );
+        }
+    }
     stop_connect_server(connect_handle, Duration::from_secs(2)).await;
     stop_webhook_server(webhook_handle, Duration::from_secs(2)).await;
     serve_result

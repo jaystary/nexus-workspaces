@@ -1,6 +1,7 @@
 {{- /* Feature: WS1c */ -}}
 {{- /* SPEC.md section 5.2 and W7/W20/W32/U8/U9/U19: default deny-all and explicit allow-list NetworkPolicies + CiliumNetworkPolicy. */ -}}
 {{- include "boundary.requireInputs" . -}}
+{{- if eq (include "boundary.includeStream" .) "true" }}
 {{- $inst := .Values.installation -}}
 {{- $stream := .Values.stream -}}
 {{- $ns := include "boundary.namespace" . -}}
@@ -601,3 +602,4 @@ spec:
       ports:
         - protocol: TCP
           port: 8443
+{{- end }}

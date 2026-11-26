@@ -2,6 +2,7 @@
 {{- /* SPEC.md sections 4.4 (item 6), 4.6, 5.2, 6, W3, W9, W10, W11, D5, and U21 (strict SPIFFE-only 2A + envoyproxy/ratelimit 1B). */ -}}
 {{- /* Per-Stream agentgateway v1.7.0 HTTPRoute and AgentgatewayPolicy objects rendered into installation.core.gateway.service's namespace (outside stream-<name> and syncer Role reach). */ -}}
 {{- include "boundary.requireInputs" . -}}
+{{- if eq (include "boundary.includeGateway" .) "true" }}
 {{- $inst := .Values.installation -}}
 {{- $stream := .Values.stream -}}
 {{- $name := required "stream.name is required" $stream.name -}}
@@ -248,9 +249,6 @@ spec:
     - group: gateway.networking.k8s.io
       kind: HTTPRoute
       name: {{ $routeName | quote }}
-      {{- if not $hostedModelsAllowed }}
-      sectionName: self-hosted-models
-      {{- end }}
   traffic:
     authorization:
       action: Require
@@ -312,5 +310,6 @@ spec:
       failureMode: FailClosed
     {{- end }}
     {{- end }}
+{{- end }}
 {{- end }}
 {{- end }}

@@ -69,6 +69,11 @@ VALUES_OBJECT_OUT="${THROWAWAY_VALUES_OBJECT_OUT:-}"
 
 KERNEL_CHART_DIR="${KERNEL_CHART_DIR:-}"
 KERNEL_CHART_DIGEST="${KERNEL_CHART_DIGEST:-}"
+BOUNDARY_CHART_DIGEST="${BOUNDARY_CHART_DIGEST:-}"
+VCLUSTER_CHART_DIGEST="${VCLUSTER_CHART_DIGEST:-}"
+VCLUSTER_CHART_TGZ="${VCLUSTER_CHART_TGZ:-}"
+VCLUSTER_RING1_CHART_DIGEST="${VCLUSTER_RING1_CHART_DIGEST:-}"
+VCLUSTER_RING1_CHART_TGZ="${VCLUSTER_RING1_CHART_TGZ:-}"
 CTRL_DIGEST="${CONTROLLER_IMAGE_DIGEST:-}"
 SIGNER_DIGEST="${KEY_STAND_IN_DIGEST:-}"
 PULL_PROXY_NODEPORT="${THROWAWAY_PULL_PROXY_NODEPORT:-30500}"
@@ -104,6 +109,23 @@ if [ -n "$KERNEL_CHART_DIGEST" ]; then
 fi
 if [ -n "$ADAPTER_CHART_DIGEST" ]; then
   validate_digest "ADAPTER_CHART_DIGEST" "$ADAPTER_CHART_DIGEST"
+fi
+if [ -n "$BOUNDARY_CHART_DIGEST" ]; then
+  validate_digest "BOUNDARY_CHART_DIGEST" "$BOUNDARY_CHART_DIGEST"
+fi
+if [ -n "$VCLUSTER_CHART_DIGEST" ]; then
+  validate_digest "VCLUSTER_CHART_DIGEST" "$VCLUSTER_CHART_DIGEST"
+fi
+if [ -n "$VCLUSTER_RING1_CHART_DIGEST" ]; then
+  validate_digest "VCLUSTER_RING1_CHART_DIGEST" "$VCLUSTER_RING1_CHART_DIGEST"
+fi
+if [ -n "$VCLUSTER_CHART_TGZ" ] && [ ! -f "$VCLUSTER_CHART_TGZ" ]; then
+  printf 'error: VCLUSTER_CHART_TGZ=%q does not exist\n' "$VCLUSTER_CHART_TGZ" >&2
+  exit 1
+fi
+if [ -n "$VCLUSTER_RING1_CHART_TGZ" ] && [ ! -f "$VCLUSTER_RING1_CHART_TGZ" ]; then
+  printf 'error: VCLUSTER_RING1_CHART_TGZ=%q does not exist\n' "$VCLUSTER_RING1_CHART_TGZ" >&2
+  exit 1
 fi
 if [ -z "$KERNEL_CHART_DIR" ] && [ -z "$KERNEL_CHART_DIGEST" ]; then
   printf 'error: set KERNEL_CHART_DIR (checkout of nexus_v2 kernel/deploy/) or pre-pushed KERNEL_CHART_DIGEST\n' >&2
@@ -155,7 +177,12 @@ cleanup() {
 trap cleanup EXIT
 chmod 0700 "$TMPDIR_CORE"
 
-printf '==> [1/8] Verifying base composition prerequisites, optional CSI snapshots, and node pool labels\n'
+printf '==> [1/8] Verifying Cilium CNI, base composition prerequisites, optional CSI snapshots, and node pool labels\n'
+if ! kubectl get crd ciliumnetworkpolicies.cilium.io >/dev/null 2>&1; then
+  printf 'error: ciliumnetworkpolicies.cilium.io CRD is absent; run make throwaway-base-up to install pinned Cilium CNI first (#123, D8/W32)\n' >&2
+  exit 1
+fi
+kubectl -n kube-system rollout status daemonset/cilium --timeout="$WAIT_TIMEOUT"
 for ns in "$NS_REG" "$NS_DB" "$NS_SPIRE" "$NS_GIT" "$NS_ID" "$NS_DELIVERY" "$NS_OBS"; do
   kubectl get namespace "$ns" >/dev/null
 done
@@ -390,10 +417,10 @@ spec:
 EOF
 kubectl -n "$NS_CORE" rollout status deploy/oci-pull-proxy --timeout="$WAIT_TIMEOUT"
 
-printf '==> [3/8] Packaging and pushing OCI charts (nexus-kernel%s) into in-cluster registry\n' \
-  "$([ -n "$ADAPTERS_SPEC" ] && printf ' + adapter' || true)"
+printf '==> [3/8] Packaging and pushing OCI charts (nexus-kernel, boundary, vcluster%s) into in-cluster registry\n' \
+  "$([ -n "$ADAPTERS_SPEC" ] && printf ', adapter' || true)"
 NEED_REGISTRY_PF=0
-if [ -n "$KERNEL_CHART_DIR" ]; then
+if [ -n "$KERNEL_CHART_DIR" ] || [ -z "$BOUNDARY_CHART_DIGEST" ] || [ -z "$VCLUSTER_CHART_DIGEST" ] || [ -z "$VCLUSTER_RING1_CHART_DIGEST" ]; then
   NEED_REGISTRY_PF=1
 fi
 if [ -n "$ADAPTERS_SPEC" ] && [ -z "$ADAPTER_CHART_DIGEST" ]; then
@@ -437,6 +464,62 @@ PY
     KERNEL_CHART_DIGEST="$PUSHED_CHART_DIGEST"
   fi
 
+  if [ -z "$BOUNDARY_CHART_DIGEST" ]; then
+    mkdir -p "${TMPDIR_CORE}/charts/boundary"
+    TZ=UTC helm package "${REPO_ROOT}/charts/boundary" --destination "${TMPDIR_CORE}/charts/boundary" >/dev/null
+    BOUNDARY_TGZ="$(find "${TMPDIR_CORE}/charts/boundary" -maxdepth 1 -type f -name '*.tgz' | head -n 1)"
+    if [ -z "$BOUNDARY_TGZ" ] || [ ! -f "$BOUNDARY_TGZ" ]; then
+      printf 'error: helm package did not produce a .tgz chart archive from charts/boundary\n' >&2
+      exit 1
+    fi
+    BOUNDARY_CHART_DIGEST="$(python3 "${SCRIPT_DIR}/oci-push.py" \
+      --connect-port "$PF_PORT" \
+      --sni-host "oci-registry.${NS_REG}.svc.cluster.local" \
+      --host-header "oci-registry.${NS_REG}.svc.cluster.local:5000" \
+      --ca-file "${TMPDIR_CORE}/reg-ca.pem" \
+      push-chart \
+      --archive "$BOUNDARY_TGZ" \
+      --repo "charts/boundary")"
+  fi
+
+  push_vcluster_ring_chart() {
+    local vc_ver="$1"
+    local supplied_tgz="$2"
+    local expected_tgz_sha=""
+    expected_tgz_sha="$(awk -v v="$vc_ver" '$1 == "#" && $2 == "archive-sha256:" && $3 == "vcluster" && $4 == v { print $5 }' "${REPO_ROOT}/deps.txt")"
+    if [ -z "$expected_tgz_sha" ]; then
+      printf 'error: deps.txt has no archive-sha256 pin for vcluster %s\n' "$vc_ver" >&2
+      exit 1
+    fi
+    local tgz_path="$supplied_tgz"
+    if [ -z "$tgz_path" ]; then
+      mkdir -p "${TMPDIR_CORE}/charts/vcluster-${vc_ver}"
+      helm pull --repo https://charts.loft.sh vcluster --version "$vc_ver" --destination "${TMPDIR_CORE}/charts/vcluster-${vc_ver}" >/dev/null
+      tgz_path="${TMPDIR_CORE}/charts/vcluster-${vc_ver}/vcluster-${vc_ver}.tgz"
+    fi
+    local actual_tgz_sha=""
+    actual_tgz_sha="sha256:$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$tgz_path")"
+    if [ "$actual_tgz_sha" != "$expected_tgz_sha" ]; then
+      printf 'error: vcluster %s archive SHA-256 mismatch: %s != %s (deps.txt)\n' "$vc_ver" "$actual_tgz_sha" "$expected_tgz_sha" >&2
+      exit 1
+    fi
+    python3 "${SCRIPT_DIR}/oci-push.py" \
+      --connect-port "$PF_PORT" \
+      --sni-host "oci-registry.${NS_REG}.svc.cluster.local" \
+      --host-header "oci-registry.${NS_REG}.svc.cluster.local:5000" \
+      --ca-file "${TMPDIR_CORE}/reg-ca.pem" \
+      push-chart \
+      --archive "$tgz_path" \
+      --repo "charts/vcluster"
+  }
+
+  if [ -z "$VCLUSTER_CHART_DIGEST" ]; then
+    VCLUSTER_CHART_DIGEST="$(push_vcluster_ring_chart "0.38.0" "$VCLUSTER_CHART_TGZ")"
+  fi
+  if [ -z "$VCLUSTER_RING1_CHART_DIGEST" ]; then
+    VCLUSTER_RING1_CHART_DIGEST="$(push_vcluster_ring_chart "0.37.7" "$VCLUSTER_RING1_CHART_TGZ")"
+  fi
+
   if [ -n "$ADAPTERS_SPEC" ] && [ -z "$ADAPTER_CHART_DIGEST" ]; then
     mkdir -p "${TMPDIR_CORE}/charts/adapter"
     TZ=UTC helm package "${REPO_ROOT}/charts/adapter" --destination "${TMPDIR_CORE}/charts/adapter" >/dev/null
@@ -459,7 +542,12 @@ PY
   PF_PID=""
 fi
 validate_digest "KERNEL_CHART_DIGEST" "$KERNEL_CHART_DIGEST"
+validate_digest "BOUNDARY_CHART_DIGEST" "$BOUNDARY_CHART_DIGEST"
+validate_digest "VCLUSTER_CHART_DIGEST" "$VCLUSTER_CHART_DIGEST"
+validate_digest "VCLUSTER_RING1_CHART_DIGEST" "$VCLUSTER_RING1_CHART_DIGEST"
 printf '    nexus-kernel chart pinned at oci://oci-registry.%s.svc.cluster.local:5000/charts/nexus-kernel@%s\n' "$NS_REG" "$KERNEL_CHART_DIGEST"
+printf '    boundary chart pinned at oci://oci-registry.%s.svc.cluster.local:5000/charts/boundary@%s\n' "$NS_REG" "$BOUNDARY_CHART_DIGEST"
+printf '    vcluster ring-0/ring-1 charts pinned at %s / %s\n' "$VCLUSTER_CHART_DIGEST" "$VCLUSTER_RING1_CHART_DIGEST"
 if [ -n "$ADAPTERS_SPEC" ]; then
   validate_digest "ADAPTER_CHART_DIGEST" "$ADAPTER_CHART_DIGEST"
   printf '    adapter chart pinned at oci://oci-registry.%s.svc.cluster.local:5000/charts/adapter@%s\n' "$NS_REG" "$ADAPTER_CHART_DIGEST"
@@ -595,14 +683,6 @@ if [ -z "$SIGNER_JSON" ]; then
   exit 1
 fi
 
-API_SVC_IP="$(kubectl get svc kubernetes -n default -o jsonpath='{.spec.clusterIP}')"
-API_EP_IP="$(kubectl get endpoints kubernetes -n default -o jsonpath='{.subsets[0].addresses[0].ip}')"
-API_EP_PORT="$(kubectl get endpoints kubernetes -n default -o jsonpath='{.subsets[0].ports[0].port}')"
-
-HAS_CILIUM_CRD=0
-if kubectl get crd ciliumnetworkpolicies.cilium.io >/dev/null 2>&1; then
-  HAS_CILIUM_CRD=1
-fi
 HAS_GATEWAY_CRD=0
 if kubectl get crd agentgatewaypolicies.agentgateway.dev >/dev/null 2>&1 \
   && kubectl get crd httproutes.gateway.networking.k8s.io >/dev/null 2>&1; then
@@ -691,17 +771,14 @@ RENDER_ARGS=(
   --controller-git-token-secret "$CTRL_GIT_TOKEN_SECRET"
   --extra-gate-rules-file "$EXTRA_GATE_RULES_FILE"
   --extra-gate-classes-json "$EXTRA_GATE_CLASSES_JSON"
-  --api-ep-ip "$API_EP_IP"
-  --api-svc-ip "$API_SVC_IP"
-  --api-ep-port "${API_EP_PORT:-6443}"
+  --boundary-chart-digest "$BOUNDARY_CHART_DIGEST"
+  --vcluster-chart-digest "$VCLUSTER_CHART_DIGEST"
+  --vcluster-ring1-chart-digest "$VCLUSTER_RING1_CHART_DIGEST"
   --out-application "${TMPDIR_CORE}/kernel-application.yaml"
   --out-values-object "${TMPDIR_CORE}/kernel-values-object.yaml"
   --out-installation-overlay "${TMPDIR_CORE}/live-host-overlay.yaml"
   --out-key-list "${TMPDIR_CORE}/key-list.json"
 )
-if [ "$HAS_CILIUM_CRD" -eq 1 ]; then
-  RENDER_ARGS+=(--has-cilium-crd)
-fi
 python3 "${SCRIPT_DIR}/render-core.py" "${RENDER_ARGS[@]}"
 
 if [ -n "$VALUES_OBJECT_OUT" ]; then
@@ -763,40 +840,6 @@ kubectl -n "$NS_CTRL" create configmap identity-ca \
   --from-file=ca.pem="${TMPDIR_CORE}/id-ca.pem" \
   --dry-run=client -o yaml | kubectl apply -f -
 
-if [ "$HAS_CILIUM_CRD" -eq 1 ]; then
-  # Cilium CRD present: preserve full CiliumNetworkPolicy L7 DNS enforcement (U8) and remove any
-  # Flannel-only fallback NetworkPolicy.
-  kubectl -n "$NS_CTRL" delete networkpolicy throwaway-controller-dns --ignore-not-found >/dev/null 2>&1 || true
-else
-  # Flannel-only throwaway DNS egress fallback (CiliumNetworkPolicy handles L7 DNS on Cilium).
-  cat <<EOF | kubectl -n "$NS_CTRL" apply -f -
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: throwaway-controller-dns
-  labels:
-    app.kubernetes.io/part-of: throwaway-core
-spec:
-  podSelector:
-    matchLabels:
-      app.kubernetes.io/name: workspace-controller
-  policyTypes: [Egress]
-  egress:
-    - to:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: kube-system
-          podSelector:
-            matchLabels:
-              k8s-app: kube-dns
-      ports:
-        - protocol: UDP
-          port: 53
-        - protocol: TCP
-          port: 53
-EOF
-fi
-
 if [ "$HAS_GATEWAY_CRD" -eq 0 ]; then
   printf '    notice: agentgateway/HTTPRoute CRDs absent; skipping gateway policy manifests (run make throwaway-gateway-up for Core Gateway)\n'
 fi
@@ -807,12 +850,10 @@ helm template throwaway-inst "${REPO_ROOT}/charts/installation" \
 import sys, yaml
 skip = set()
 if sys.argv[1] == "0":
-    skip.add("CiliumNetworkPolicy")
-if sys.argv[2] == "0":
     skip.update({"AgentgatewayPolicy", "HTTPRoute"})
 docs = [d for d in yaml.safe_load_all(sys.stdin) if isinstance(d, dict) and d.get("kind") not in skip]
 yaml.safe_dump_all(docs, sys.stdout, sort_keys=False)
-' "$HAS_CILIUM_CRD" "$HAS_GATEWAY_CRD" \
+' "$HAS_GATEWAY_CRD" \
   | kubectl apply -f -
 
 printf '==> [7/8] Waiting for 2x workspace-controller rollout in %s\n' "$NS_CTRL"

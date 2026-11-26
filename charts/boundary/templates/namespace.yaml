@@ -1,6 +1,7 @@
-{{- /* Feature: WS1c */ -}}
-{{- /* SPEC.md sections 4.4 (item 1), 5.3, and W1/W3/W37: single host Namespace per Stream. */ -}}
+{{- /* Feature: WS1c, WS-COST-6 */ -}}
+{{- /* SPEC.md sections 4.4 (item 1), 5.3, 9.8, and W1/W3/W37: single host Namespace per Stream. */ -}}
 {{- include "boundary.requireInputs" . -}}
+{{- if eq (include "boundary.includeStream" .) "true" }}
 {{- $ns := include "boundary.namespace" . -}}
 {{- $prefix := include "boundary.labelPrefix" . -}}
 {{- $access := required "stream.access is required" .Values.stream.access -}}
@@ -13,6 +14,32 @@ metadata:
   name: {{ $ns | quote }}
   annotations:
     argocd.argoproj.io/sync-options: Prune=false,Delete=false
+    {{- if and (hasKey .Values.stream "modelTokensPerDay") (not (kindIs "invalid" (index .Values.stream "modelTokensPerDay"))) }}
+    {{ $prefix }}/model-tokens-per-day: {{ printf "%d" (int64 (index .Values.stream "modelTokensPerDay")) | quote }}
+    {{- end }}
+    {{- if eq (include "boundary.hasCore" .) "true" }}
+    {{- $dataClasses := .Values.installation.dataClasses | default list }}
+    {{- $clearance := index .Values.installation "hostedModelClearance" | default "" }}
+    {{- $streamDataClass := index .Values.stream "dataClass" | default "" }}
+    {{- $sIdx := -1 }}
+    {{- $cIdx := -1 }}
+    {{- range $idx, $cls := $dataClasses }}
+      {{- if eq (toString $cls) (toString $streamDataClass) }}{{- $sIdx = $idx }}{{- end }}
+      {{- if eq (toString $cls) (toString $clearance) }}{{- $cIdx = $idx }}{{- end }}
+    {{- end }}
+    {{- if and (ge $sIdx 0) (ge $cIdx 0) }}
+    {{ $prefix }}/hosted-models-allowed: {{ (le $sIdx $cIdx) | toString | quote }}
+    {{- end }}
+    {{- end }}
+    {{- $appsList := index .Values.stream "applications" | default list }}
+    {{- if and (gt (len $appsList) 0) (ne .Values.stream.lifecycle "detached") }}
+    {{- $portalApps := list }}
+    {{- range $app := $appsList }}
+    {{- $portalApps = append $portalApps (dict "path" $app.path "service" $app.service) }}
+    {{- end }}
+    {{ $prefix }}/applications-json: {{ $portalApps | toJson | quote }}
+    {{ $prefix }}/application-roles-json: {{ (index .Values.stream "applicationRoles" | default list) | toJson | quote }}
+    {{- end }}
   labels:
     {{- include "boundary.commonLabels" . | nindent 4 }}
     {{ $prefix }}/installation: {{ required "installation.name is required" .Values.installation.name | quote }}
@@ -21,9 +48,13 @@ metadata:
     {{ $prefix }}/runtime: {{ .Values.stream.runtime | quote }}
     {{ $prefix }}/access: {{ $access | quote }}
     {{ $prefix }}/uses-kernel: {{ .Values.stream.usesKernel | toString | quote }}
+    {{- if and (hasKey .Values.stream "boardItem") (not (kindIs "invalid" (index .Values.stream "boardItem"))) }}
+    {{ $prefix }}/board-item: {{ printf "%d" (int64 (index .Values.stream "boardItem")) | quote }}
+    {{- end }}
     {{- if gt (len (index .Values.stream "applications" | default list)) 0 }}
     {{ $prefix }}/applications: "true"
     {{- end }}
     pod-security.kubernetes.io/enforce: restricted
     pod-security.kubernetes.io/audit: restricted
     pod-security.kubernetes.io/warn: restricted
+{{- end }}

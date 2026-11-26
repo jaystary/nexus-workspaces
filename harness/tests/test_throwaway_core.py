@@ -47,9 +47,13 @@ KERNEL_SCHEMA_ENDPOINT_RE = re.compile(r"^[a-z0-9]([-a-z0-9.]*[a-z0-9])?:[0-9]{1
 KERNEL_SCHEMA_NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$")
 HOME_PATH_RE = re.compile(r"(?:/Users/|/home/)[A-Za-z0-9._-]+")
 ZERO_DIGEST = "sha256:" + ("0" * 64)
+PLACEHOLDER_BOUNDARY_DIGEST = "sha256:" + ("0" * 63) + "1"
 TEST_CTRL_DIGEST = "sha256:" + ("1" * 64)
 TEST_CHART_DIGEST = "sha256:" + ("2" * 64)
 TEST_ADAPTER_CHART_DIGEST = "sha256:" + ("3" * 64)
+TEST_BOUNDARY_CHART_DIGEST = "sha256:" + ("4" * 64)
+TEST_VCLUSTER_CHART_DIGEST = "sha256:" + ("5" * 64)
+TEST_VCLUSTER_RING1_CHART_DIGEST = "sha256:" + ("6" * 64)
 TEST_PUB_HEX = "ab" * 32
 
 # Minimal Layer-0 defaults supplied by `nexus_v2@60f28c5c` `kernel/deploy/values.yaml` for keys
@@ -521,6 +525,7 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
         gate_classes = kv["declarations"]["gate"]["rules"]["classes"]
         self.assertEqual(gate_classes.get("installation.yaml"), 3)
         self.assertEqual(gate_classes.get("tombstones.yaml"), 3)
+        self.assertEqual(gate_classes.get("budgets.yaml"), 3)
         self.assertEqual(gate_classes.get("enterprise/*"), 3)
         self.assertEqual(gate_classes.get("kernel/enterprise.generated.yaml"), 2)
         self.assertEqual(gate_classes.get("adapters/*/adapter.yaml"), 3)
@@ -773,7 +778,9 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
             pub_hex=TEST_PUB_HEX,
             chart_digest=TEST_CHART_DIGEST,
             controller_digest=TEST_CTRL_DIGEST,
-            has_cilium_crd=True,
+            boundary_chart_digest=TEST_BOUNDARY_CHART_DIGEST,
+            vcluster_chart_digest=TEST_VCLUSTER_CHART_DIGEST,
+            vcluster_ring1_chart_digest=TEST_VCLUSTER_RING1_CHART_DIGEST,
         )
         self.assertEqual(list(self.argocd_app_validator.iter_errors(app_def)), [])
         self.assertEqual(app_def["metadata"]["name"], "kernel")
@@ -812,13 +819,16 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
         self.assertEqual(overlay_def["installation"]["factory"], "throwaway")
 
         # 2. Full `harbor` E2E Stages 1-4 coordinates (snapshots Property 14, operator rights,
-        # W1 binding adapter, optional viewsKey/forgeToken/controllerGitToken, Flannel CIDRs).
+        # W1 binding adapter, optional viewsKey/forgeToken/controllerGitToken, Cilium + real Stream charts).
         app_harbor, vals_harbor, overlay_harbor, _ = render_mod.build_core_artifacts(
             base_kernel_values=self.kernel_vals,
             base_installation_doc=self.inst_doc,
             pub_hex=TEST_PUB_HEX,
             chart_digest=TEST_CHART_DIGEST,
             controller_digest=TEST_CTRL_DIGEST,
+            boundary_chart_digest=TEST_BOUNDARY_CHART_DIGEST,
+            vcluster_chart_digest=TEST_VCLUSTER_CHART_DIGEST,
+            vcluster_ring1_chart_digest=TEST_VCLUSTER_RING1_CHART_DIGEST,
             factory="harbor",
             installation_name="harbor-host",
             trust_domain="harbor.example",
@@ -839,10 +849,28 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
             forge_token_secret="forge-token",
             controller_git_token_secret="git-api-token",
             extra_gate_classes={"capabilities/vertragsfrist": 2},
-            has_cilium_crd=False,
-            api_ep_ip="127.0.0.1",
-            api_svc_ip="127.0.0.1",
-            api_ep_port=6443,
+        )
+        self.assertEqual(overlay_harbor["installation"]["host"]["cniPolicyKind"], "CiliumNetworkPolicy")
+        self.assertEqual(overlay_harbor["installation"]["host"]["apiServerEgress"], "cniEntity")
+        self.assertTrue(
+            overlay_harbor["installation"]["rings"]["0"]["boundaryChart"].endswith(
+                f"@{TEST_BOUNDARY_CHART_DIGEST}"
+            )
+        )
+        self.assertTrue(
+            overlay_harbor["installation"]["rings"]["0"]["vclusterChart"].endswith(
+                f"@{TEST_VCLUSTER_CHART_DIGEST}"
+            )
+        )
+        self.assertTrue(
+            overlay_harbor["installation"]["rings"]["1"]["boundaryChart"].endswith(
+                f"@{TEST_BOUNDARY_CHART_DIGEST}"
+            )
+        )
+        self.assertTrue(
+            overlay_harbor["installation"]["rings"]["1"]["vclusterChart"].endswith(
+                f"@{TEST_VCLUSTER_RING1_CHART_DIGEST}"
+            )
         )
         self.assertEqual(list(self.argocd_app_validator.iter_errors(app_harbor)), [])
         self.assertEqual(
@@ -1120,6 +1148,9 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
                 pub_hex=TEST_PUB_HEX,
                 chart_digest=TEST_CHART_DIGEST,
                 controller_digest=TEST_CTRL_DIGEST,
+                boundary_chart_digest=TEST_BOUNDARY_CHART_DIGEST,
+                vcluster_chart_digest=TEST_VCLUSTER_CHART_DIGEST,
+                vcluster_ring1_chart_digest=TEST_VCLUSTER_RING1_CHART_DIGEST,
                 trust_domain="harbor.example",
                 kernel_path="core/custom-kernel",
             )
@@ -1144,6 +1175,12 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
                     TEST_CHART_DIGEST,
                     "--controller-digest",
                     TEST_CTRL_DIGEST,
+                    "--boundary-chart-digest",
+                    TEST_BOUNDARY_CHART_DIGEST,
+                    "--vcluster-chart-digest",
+                    TEST_VCLUSTER_CHART_DIGEST,
+                    "--vcluster-ring1-chart-digest",
+                    TEST_VCLUSTER_RING1_CHART_DIGEST,
                     "--factory",
                     "harbor",
                     "--installation-name",
@@ -1154,7 +1191,6 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
                     "bestand-adapter:8443",
                     "--adapter-chart-digest",
                     TEST_ADAPTER_CHART_DIGEST,
-                    "--has-cilium-crd",
                     "--out-application",
                     str(cli_dir / "app.yaml"),
                     "--out-values-object",
@@ -1260,6 +1296,9 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
                 pub_hex=TEST_PUB_HEX,
                 chart_digest=TEST_CHART_DIGEST,
                 controller_digest=TEST_CTRL_DIGEST,
+                boundary_chart_digest=TEST_BOUNDARY_CHART_DIGEST,
+                vcluster_chart_digest=TEST_VCLUSTER_CHART_DIGEST,
+                vcluster_ring1_chart_digest=TEST_VCLUSTER_RING1_CHART_DIGEST,
                 extra_gate_classes={"installation.yaml": 1},
             )
         with self.assertRaisesRegex(ValueError, "single DNS label"):
@@ -1269,6 +1308,9 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
                 pub_hex=TEST_PUB_HEX,
                 chart_digest=TEST_CHART_DIGEST,
                 controller_digest=TEST_CTRL_DIGEST,
+                boundary_chart_digest=TEST_BOUNDARY_CHART_DIGEST,
+                vcluster_chart_digest=TEST_VCLUSTER_CHART_DIGEST,
+                vcluster_ring1_chart_digest=TEST_VCLUSTER_RING1_CHART_DIGEST,
                 factory="harbor.bad",
             )
         bad_base = copy.deepcopy(self.kernel_vals)
@@ -1280,6 +1322,46 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
                 pub_hex=TEST_PUB_HEX,
                 chart_digest=TEST_CHART_DIGEST,
                 controller_digest=TEST_CTRL_DIGEST,
+                boundary_chart_digest=TEST_BOUNDARY_CHART_DIGEST,
+                vcluster_chart_digest=TEST_VCLUSTER_CHART_DIGEST,
+                vcluster_ring1_chart_digest=TEST_VCLUSTER_RING1_CHART_DIGEST,
+            )
+        # Missing/zero/placeholder Stream chart digests and non-Cilium host must fail closed (#123).
+        for bad_dig in ("", ZERO_DIGEST, PLACEHOLDER_BOUNDARY_DIGEST):
+            with self.assertRaisesRegex(ValueError, "boundary_chart_digest"):
+                render_mod.build_core_artifacts(
+                    base_kernel_values=self.kernel_vals,
+                    base_installation_doc=self.inst_doc,
+                    pub_hex=TEST_PUB_HEX,
+                    chart_digest=TEST_CHART_DIGEST,
+                    controller_digest=TEST_CTRL_DIGEST,
+                    boundary_chart_digest=bad_dig,
+                    vcluster_chart_digest=TEST_VCLUSTER_CHART_DIGEST,
+                    vcluster_ring1_chart_digest=TEST_VCLUSTER_RING1_CHART_DIGEST,
+                )
+        with self.assertRaisesRegex(ValueError, "vcluster_chart_digest"):
+            render_mod.build_core_artifacts(
+                base_kernel_values=self.kernel_vals,
+                base_installation_doc=self.inst_doc,
+                pub_hex=TEST_PUB_HEX,
+                chart_digest=TEST_CHART_DIGEST,
+                controller_digest=TEST_CTRL_DIGEST,
+                boundary_chart_digest=TEST_BOUNDARY_CHART_DIGEST,
+                vcluster_chart_digest=ZERO_DIGEST,
+                vcluster_ring1_chart_digest=TEST_VCLUSTER_RING1_CHART_DIGEST,
+            )
+        bad_host_inst = copy.deepcopy(self.inst_doc)
+        bad_host_inst["installation"]["host"]["apiServerEgress"] = "cidrs"
+        with self.assertRaisesRegex(ValueError, "Cilium CNI"):
+            render_mod.build_core_artifacts(
+                base_kernel_values=self.kernel_vals,
+                base_installation_doc=bad_host_inst,
+                pub_hex=TEST_PUB_HEX,
+                chart_digest=TEST_CHART_DIGEST,
+                controller_digest=TEST_CTRL_DIGEST,
+                boundary_chart_digest=TEST_BOUNDARY_CHART_DIGEST,
+                vcluster_chart_digest=TEST_VCLUSTER_CHART_DIGEST,
+                vcluster_ring1_chart_digest=TEST_VCLUSTER_RING1_CHART_DIGEST,
             )
         # Missing/zero adapter_chart_digest must fail closed whenever adapters are declared.
         with self.assertRaisesRegex(ValueError, "adapter_chart_digest"):
@@ -1289,6 +1371,9 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
                 pub_hex=TEST_PUB_HEX,
                 chart_digest=TEST_CHART_DIGEST,
                 controller_digest=TEST_CTRL_DIGEST,
+                boundary_chart_digest=TEST_BOUNDARY_CHART_DIGEST,
+                vcluster_chart_digest=TEST_VCLUSTER_CHART_DIGEST,
+                vcluster_ring1_chart_digest=TEST_VCLUSTER_RING1_CHART_DIGEST,
                 adapters=(("bestand-adapter", 8443),),
                 adapter_chart_digest="",
             )
@@ -1299,6 +1384,9 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
                 pub_hex=TEST_PUB_HEX,
                 chart_digest=TEST_CHART_DIGEST,
                 controller_digest=TEST_CTRL_DIGEST,
+                boundary_chart_digest=TEST_BOUNDARY_CHART_DIGEST,
+                vcluster_chart_digest=TEST_VCLUSTER_CHART_DIGEST,
+                vcluster_ring1_chart_digest=TEST_VCLUSTER_RING1_CHART_DIGEST,
                 adapters=(("bestand-adapter", 8443),),
                 adapter_chart_digest=ZERO_DIGEST,
             )
@@ -1310,6 +1398,9 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
                 pub_hex=TEST_PUB_HEX,
                 chart_digest=TEST_CHART_DIGEST,
                 controller_digest=TEST_CTRL_DIGEST,
+                boundary_chart_digest=TEST_BOUNDARY_CHART_DIGEST,
+                vcluster_chart_digest=TEST_VCLUSTER_CHART_DIGEST,
+                vcluster_ring1_chart_digest=TEST_VCLUSTER_RING1_CHART_DIGEST,
                 factory="a" * 31,
             )
         with self.assertRaisesRegex(ValueError, "invalid adapter name"):
@@ -1321,6 +1412,9 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
                 pub_hex=TEST_PUB_HEX,
                 chart_digest=TEST_CHART_DIGEST,
                 controller_digest=TEST_CTRL_DIGEST,
+                boundary_chart_digest=TEST_BOUNDARY_CHART_DIGEST,
+                vcluster_chart_digest=TEST_VCLUSTER_CHART_DIGEST,
+                vcluster_ring1_chart_digest=TEST_VCLUSTER_RING1_CHART_DIGEST,
                 data_classes=("normal", "bad_underscore"),
             )
         with self.assertRaisesRegex(ValueError, "label_prefix"):
@@ -1330,6 +1424,9 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
                 pub_hex=TEST_PUB_HEX,
                 chart_digest=TEST_CHART_DIGEST,
                 controller_digest=TEST_CTRL_DIGEST,
+                boundary_chart_digest=TEST_BOUNDARY_CHART_DIGEST,
+                vcluster_chart_digest=TEST_VCLUSTER_CHART_DIGEST,
+                vcluster_ring1_chart_digest=TEST_VCLUSTER_RING1_CHART_DIGEST,
                 label_prefix="nodot",
             )
         with self.assertRaisesRegex(ValueError, "declaration_repo"):
@@ -1339,6 +1436,9 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
                 pub_hex=TEST_PUB_HEX,
                 chart_digest=TEST_CHART_DIGEST,
                 controller_digest=TEST_CTRL_DIGEST,
+                boundary_chart_digest=TEST_BOUNDARY_CHART_DIGEST,
+                vcluster_chart_digest=TEST_VCLUSTER_CHART_DIGEST,
+                vcluster_ring1_chart_digest=TEST_VCLUSTER_RING1_CHART_DIGEST,
                 declaration_repo="harbor/declarations.git",
             )
         with self.assertRaisesRegex(ValueError, "invalid operator budget task"):
@@ -1348,6 +1448,9 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
                 pub_hex=TEST_PUB_HEX,
                 chart_digest=TEST_CHART_DIGEST,
                 controller_digest=TEST_CTRL_DIGEST,
+                boundary_chart_digest=TEST_BOUNDARY_CHART_DIGEST,
+                vcluster_chart_digest=TEST_VCLUSTER_CHART_DIGEST,
+                vcluster_ring1_chart_digest=TEST_VCLUSTER_RING1_CHART_DIGEST,
                 operator_tasks=("bad task with space",),
             )
 
@@ -1501,10 +1604,20 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
                     doraise=True,
                 )
 
-        # Verify core-up.sh registry proxy image matches deps.txt pin, checks /var/lib/gitea (not
-        # /data), uses Forgejo port 3000, wires gate rules + Forgejo webhook/branch protection, and
-        # uses declarative Argo CD Application/kernel (zero imperative `helm upgrade --install`).
+        # Verify base up.sh installs pinned Cilium 1.20.5 matching deps.txt (#123).
+        base_up_text = (SCRIPTS_DIR / "up.sh").read_text(encoding="utf-8")
+        self.assertIn(self.deps_pins["quay.io/cilium/cilium"].split("@", 1)[1], base_up_text)
+        self.assertIn(self.deps_pins["quay.io/cilium/operator-generic"].split("@", 1)[1], base_up_text)
+        self.assertIn(self.deps_pins["quay.io/cilium/cilium-envoy"].split("@", 1)[1], base_up_text)
+        self.assertIn("crd/ciliumnetworkpolicies.cilium.io", base_up_text)
+        self.assertIn("daemonset/cilium", base_up_text)
+
+        # Verify core-up.sh registry proxy image matches deps.txt pin, enforces Cilium fail-closed
+        # with zero no-Cilium fallback branches, pushes boundary + vcluster ring charts (#123),
+        # checks /var/lib/gitea (not /data), uses Forgejo port 3000, wires gate rules + Forgejo
+        # webhook/branch protection, and uses declarative Argo CD Application/kernel.
         up_text = (SCRIPTS_DIR / "core-up.sh").read_text(encoding="utf-8")
+        render_text = (SCRIPTS_DIR / "render-core.py").read_text(encoding="utf-8")
         expected_reg_img = "docker.io/library/registry:" + self.deps_pins["docker.io/library/registry"]
         self.assertIn(expected_reg_img, up_text)
         self.assertIn("render-core.py", up_text)
@@ -1514,8 +1627,16 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
         self.assertNotIn("/data/git/repositories/", up_text)
         self.assertIn("forgejo.${NS_GIT}.svc.cluster.local:3000/", up_text)
         self.assertIn("push-chart", up_text)
+        self.assertIn("charts/boundary", up_text)
+        self.assertIn("charts/vcluster", up_text)
+        self.assertIn("archive-sha256:", up_text)
+        self.assertIn("ciliumnetworkpolicies.cilium.io", up_text)
+        self.assertIn("daemonset/cilium", up_text)
         self.assertIn("kernel-application.yaml", up_text)
         self.assertNotIn("helm upgrade --install", up_text)
+        for forbidden_fallback in ("HAS_CILIUM_CRD", "has_cilium_crd", "throwaway-controller-dns", "Flannel"):
+            self.assertNotIn(forbidden_fallback, up_text)
+            self.assertNotIn(forbidden_fallback, render_text)
 
         # Verify acceptance-up.sh wires base + throwaway-snapshots (Property 14) + gateway + core.
         acc_up_text = (SCRIPTS_DIR / "acceptance-up.sh").read_text(encoding="utf-8")
@@ -1870,13 +1991,18 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
                     TEST_CHART_DIGEST,
                     "--controller-digest",
                     TEST_CTRL_DIGEST,
+                    "--boundary-chart-digest",
+                    TEST_BOUNDARY_CHART_DIGEST,
+                    "--vcluster-chart-digest",
+                    TEST_VCLUSTER_CHART_DIGEST,
+                    "--vcluster-ring1-chart-digest",
+                    TEST_VCLUSTER_RING1_CHART_DIGEST,
                     "--factory",
                     "harbor",
                     "--installation-name",
                     "harbor-host",
                     "--trust-domain",
                     "harbor.example",
-                    "--has-cilium-crd",
                     "--out-application",
                     str(out_dir / "app.yaml"),
                     "--out-values-object",
@@ -1974,6 +2100,9 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
                 pub_hex=TEST_PUB_HEX,
                 chart_digest=TEST_CHART_DIGEST,
                 controller_digest=TEST_CTRL_DIGEST,
+                boundary_chart_digest=TEST_BOUNDARY_CHART_DIGEST,
+                vcluster_chart_digest=TEST_VCLUSTER_CHART_DIGEST,
+                vcluster_ring1_chart_digest=TEST_VCLUSTER_RING1_CHART_DIGEST,
                 factory="harbor",
                 git_status_context="custom-ws",
                 extra_gate_rules=loaded_bundle,
@@ -2060,6 +2189,9 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
                     pub_hex=TEST_PUB_HEX,
                     chart_digest=TEST_CHART_DIGEST,
                     controller_digest=TEST_CTRL_DIGEST,
+                    boundary_chart_digest=TEST_BOUNDARY_CHART_DIGEST,
+                    vcluster_chart_digest=TEST_VCLUSTER_CHART_DIGEST,
+                    vcluster_ring1_chart_digest=TEST_VCLUSTER_RING1_CHART_DIGEST,
                     extra_gate_rules=bad_extra,
                 )
 

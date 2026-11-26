@@ -2094,6 +2094,101 @@ async fn kube_detached_prune_inspector_excludes_parent_app_only_and_catches_root
             }
         })),
     );
+    // Restore valid stream parent app and verify M7/M8 gateway parent `Application/gateway-stream-<name>`:
+    // - In standalone mode (`wired_reporter`, no gateway namespace), it is refused fail-closed.
+    // - In kernel-integrated mode (`gw_reporter`, `gateway_namespace = gw-local`), a valid
+    //   `Application/gateway-stream-<name>` (`project: workspace-gateway`, dest `gw-local`, zero
+    //   cascading finalizer) is accepted while detached, whereas carrying a cascading finalizer
+    //   fails closed!
+    let gw_ns = "gw-local";
+    let gw_cfg = cfg
+        .clone()
+        .with_gateway_namespace(Some(DnsLabel::parse(gw_ns, "gatewayNamespace").unwrap()));
+    let gw_clean_id: workspace_controller::lifecycle::IdentityPruneCheckFn =
+        Arc::new(|_s| Box::pin(async { Ok(None) }));
+    let gw_reporter = DetachedPruneReporter::new(
+        KubeLifecycleStreamDiscovery::new(client.clone(), gw_cfg.clone()),
+        KubeDetachedPruneInspector::new(client.clone(), gw_cfg).with_identity_checker(gw_clean_id),
+    );
+    let gw_app_name = format!("gateway-stream-{}", stream.as_str());
+    let gw_parent_labels = BTreeMap::from([
+        (cfg.stream_label_key(), stream.as_str().to_owned()),
+        (
+            cfg.installation_label_key(),
+            cfg.installation_name().as_str().to_owned(),
+        ),
+    ]);
+    k8s.upsert_applicationset_parent_app(&cfg, stream.as_str());
+    k8s.upsert_delivery_application_full(
+        delivery_ns,
+        &gw_app_name,
+        gw_parent_labels.clone(),
+        Vec::new(),
+        Some(json!({
+            "project": "workspace-gateway",
+            "destination": {
+                "server": "https://kubernetes.default.svc",
+                "namespace": gw_ns
+            }
+        })),
+    );
+    let standalone_rejects_gw = wired_reporter
+        .report_stream(&stream)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !standalone_rejects_gw.ready_for_deletion,
+        "standalone mode without gateway_resources must not skip gateway-stream-<name>"
+    );
+    let with_gw_parent = gw_reporter.report_stream(&stream).await.unwrap().unwrap();
+    assert!(
+        with_gw_parent.ready_for_deletion,
+        "valid gateway parent Application/gateway-stream-<name> must NOT block detached deletion (M7): {:?}",
+        with_gw_parent.remaining_objects
+    );
+
+    k8s.upsert_delivery_application_full(
+        delivery_ns,
+        &gw_app_name,
+        gw_parent_labels.clone(),
+        vec!["resources-finalizer.argocd.argoproj.io".to_owned()],
+        Some(json!({
+            "project": "workspace-gateway",
+            "destination": {
+                "server": "https://kubernetes.default.svc",
+                "namespace": gw_ns
+            }
+        })),
+    );
+    let gw_parent_finalizer = gw_reporter.report_stream(&stream).await.unwrap().unwrap();
+    assert!(
+        !gw_parent_finalizer.ready_for_deletion,
+        "gateway parent Application carrying cascading finalizer must block deletion"
+    );
+    k8s.remove(
+        "/apis/argoproj.io/v1alpha1",
+        "applications",
+        Some(delivery_ns),
+        &gw_app_name,
+    );
+    // Re-insert foreign-install stream parent app expected by the assertion immediately below.
+    k8s.upsert_delivery_application_full(
+        delivery_ns,
+        &stream_ns,
+        BTreeMap::from([
+            (cfg.stream_label_key(), stream.as_str().to_owned()),
+            (cfg.installation_label_key(), "foreign-install".to_owned()),
+        ]),
+        Vec::new(),
+        Some(json!({
+            "project": "workspace-host",
+            "destination": {
+                "server": "https://kubernetes.default.svc",
+                "namespace": stream_ns
+            }
+        })),
+    );
     let foreign_inst = wired_reporter
         .report_stream(&stream)
         .await
@@ -3252,6 +3347,7 @@ async fn lifecycle_reconciler_wired_with_identity_checker_and_unwired_fail_close
         quiesce: None,
         metering: None,
         connect: None,
+        budget: None,
     };
     let (wired_spawner, wired_loops) =
         build_in_cluster_leader_spawner_with_probes(k8s.kube_client(), &wired_subsystems, None);
@@ -3283,6 +3379,7 @@ async fn lifecycle_reconciler_wired_with_identity_checker_and_unwired_fail_close
         quiesce: None,
         metering: None,
         connect: None,
+        budget: None,
     };
     let (unwired_spawner, unwired_loops) =
         build_in_cluster_leader_spawner_with_probes(k8s.kube_client(), &unwired_subsystems, None);

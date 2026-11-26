@@ -270,9 +270,27 @@ def render_chart(
     return [d for d in yaml.safe_load_all(proc.stdout) if d is not None]
 
 
-def extract_manifest_by_kind(docs: list[dict[str, Any]], kind: str) -> dict[str, Any]:
+def extract_manifest_by_kind(
+    docs: list[dict[str, Any]], kind: str, *, name: str | None = None
+) -> dict[str, Any]:
+    if name is not None:
+        matches = [
+            d for d in docs if d.get("kind") == kind and (d.get("metadata") or {}).get("name") == name
+        ]
+        if len(matches) != 1:
+            raise AssertionError(f"expected exactly 1 {kind}/{name}, found {len(matches)}")
+        return matches[0]
     matches = [d for d in docs if d.get("kind") == kind]
     if len(matches) != 1:
+        default_names = {"AppProject": "workspace-host", "ApplicationSet": "workspace-streams"}
+        if kind in default_names:
+            named = [
+                d
+                for d in matches
+                if (d.get("metadata") or {}).get("name") == default_names[kind]
+            ]
+            if len(named) == 1:
+                return named[0]
         raise AssertionError(f"expected exactly 1 {kind}, found {len(matches)}")
     return matches[0]
 
@@ -304,6 +322,65 @@ def expected_host_source_repos(installation: dict[str, Any]) -> list[str]:
         if repo not in repos:
             repos.append(repo)
     return repos
+
+
+def expected_gateway_source_repos(installation: dict[str, Any]) -> list[str]:
+    reg_base = registry_oci_base(installation["registry"]["url"])
+    chart_repos: set[str] = set()
+    for ring in installation["rings"].values():
+        m = OCI_CHART_REF_RE.match(ring["boundaryChart"])
+        if m is None:
+            raise AssertionError(f"invalid ociChartRef: {ring['boundaryChart']}")
+        repo_url = m.group(1)
+        if not repo_url.startswith(f"{reg_base}/"):
+            raise AssertionError(f"{repo_url} does not start with {reg_base}/")
+        chart_repos.add(repo_url)
+    return sorted(chart_repos)
+
+
+def audit_gateway_appproject(
+    doc: dict[str, Any],
+    installation: dict[str, Any],
+    *,
+    expected_name: str = "workspace-gateway",
+) -> list[str]:
+    """Audits AppProject/workspace-gateway: admits ONLY HTTPRoute + AgentgatewayPolicy into gateway ns."""
+    violations: list[str] = []
+    if doc.get("apiVersion") != "argoproj.io/v1alpha1" or doc.get("kind") != "AppProject":
+        violations.append("GW_PROJECT_GVK: must be argoproj.io/v1alpha1 AppProject")
+    meta = doc.get("metadata", {})
+    expected_ns = installation["delivery"]["namespace"]
+    if meta.get("name") != expected_name:
+        violations.append(f"GW_PROJECT_NAME: expected {expected_name!r}, found {meta.get('name')!r}")
+    if meta.get("namespace") != expected_ns:
+        violations.append(f"GW_PROJECT_NAMESPACE: expected {expected_ns!r}, found {meta.get('namespace')!r}")
+    spec = doc.get("spec", {})
+    if spec.get("sourceNamespaces") != [expected_ns]:
+        violations.append(f"GW_PROJECT_SOURCE_NS: expected {[expected_ns]!r}, found {spec.get('sourceNamespaces')!r}")
+    expected_repos = expected_gateway_source_repos(installation)
+    if spec.get("sourceRepos") != expected_repos:
+        violations.append(f"GW_PROJECT_SOURCE_REPOS: expected {expected_repos!r}, found {spec.get('sourceRepos')!r}")
+    gw_ns = installation["core"]["gateway"]["service"].split("/", 1)[0]
+    expected_dests = [{"server": IN_CLUSTER_SERVER, "namespace": gw_ns}]
+    if spec.get("destinations") != expected_dests:
+        violations.append(f"GW_PROJECT_DESTINATIONS: expected {expected_dests!r}, found {spec.get('destinations')!r}")
+    if spec.get("clusterResourceWhitelist") != []:
+        violations.append(
+            f"GW_PROJECT_CLUSTER_WL: must be empty [], found {spec.get('clusterResourceWhitelist')!r}"
+        )
+    ns_wl = spec.get("namespaceResourceWhitelist", [])
+    seen_ns = {
+        (e.get("group"), e.get("kind")) for e in ns_wl if isinstance(e, dict)
+    }
+    expected_wl = {
+        ("gateway.networking.k8s.io", "HTTPRoute"),
+        ("agentgateway.dev", "AgentgatewayPolicy"),
+    }
+    if seen_ns != expected_wl or len(ns_wl) != 2:
+        violations.append(
+            f"GW_PROJECT_NS_WL: expected strictly HTTPRoute + AgentgatewayPolicy, found {ns_wl!r}"
+        )
+    return sorted(violations)
 
 
 def split_tagged_image(ref: str) -> tuple[str, str, str]:
@@ -489,13 +566,8 @@ def audit_host_appproject(
         {"server": IN_CLUSTER_SERVER, "namespace": "stream-*"},
         {"server": IN_CLUSTER_SERVER, "namespace": expected_ns},
     ]
-    core_cfg = installation.get("core")
-    if isinstance(core_cfg, dict):
-        gw_cfg = core_cfg.get("gateway")
-        if isinstance(gw_cfg, dict) and isinstance(gw_cfg.get("service"), str) and "/" in gw_cfg["service"]:
-            gw_ns = gw_cfg["service"].split("/", 1)[0]
-            if gw_ns != expected_ns:
-                expected_dests.append({"server": IN_CLUSTER_SERVER, "namespace": gw_ns})
+    # M2 gateway AppProject isolation: workspace-host NEVER admits core.gateway.service's namespace
+    # (HTTPRoute + AgentgatewayPolicy in gateway ns are isolated in AppProject/workspace-gateway).
     if not isinstance(destinations, list) or not destinations:
         violations.append("W19_DESTINATIONS_EMPTY: spec.destinations must be non-empty")
     else:
@@ -537,12 +609,14 @@ def audit_host_appproject(
     cni_group = CNI_KIND_TO_GROUP.get(cni_kind)
     if cni_group is None:
         violations.append(f"W19_UNKNOWN_CNI_KIND: {cni_kind!r}")
-    has_core = isinstance(installation.get("core"), dict)
-    core_gateway_wl: set[tuple[str, str]] = {("agentgateway.dev", "AgentgatewayPolicy")} if has_core else set()
-    # HTTPRoute: the kernel gateway's route, or a Stream applications' route (SPEC.md section 5.9).
-    if has_core or (installation.get("entry") or {}).get("appDomain"):
-        core_gateway_wl.add(("gateway.networking.k8s.io", "HTTPRoute"))
-    expected_ns_wl = BASE_NAMESPACE_WHITELIST | ({(cni_group, cni_kind)} if cni_group else set()) | core_gateway_wl
+    # HTTPRoute in workspace-host is admitted strictly for Stream browser applications (`entry.appDomain`,
+    # SPEC.md section 5.9); core-gateway HTTPRoute + AgentgatewayPolicy live solely in workspace-gateway.
+    app_route_wl: set[tuple[str, str]] = (
+        {("gateway.networking.k8s.io", "HTTPRoute")}
+        if (installation.get("entry") or {}).get("appDomain")
+        else set()
+    )
+    expected_ns_wl = BASE_NAMESPACE_WHITELIST | ({(cni_group, cni_kind)} if cni_group else set()) | app_route_wl
     if not isinstance(ns_wl, list) or not ns_wl:
         violations.append("W19_NAMESPACE_WHITELIST_EMPTY: namespaceResourceWhitelist must be non-empty")
     else:
@@ -986,8 +1060,8 @@ class InstallationArgoCDChartTests(unittest.TestCase):
             with self.subTest(fixture=label):
                 self.assertEqual(
                     len(docs),
-                    42,
-                    f"{label}: expected ApplicationSet, AppProject, 2 PriorityClasses, 1 PLC, 9 VAPs, 9 VAPBindings, 1 PrometheusRule, 15 kernel-integrated controller manifests, and 3 installation gateway manifests",
+                    44,
+                    f"{label}: expected 2 ApplicationSets (streams + stream-gateway), 2 AppProjects (host + gateway), 2 PriorityClasses, 1 PLC, 9 VAPs, 9 VAPBindings, 1 PrometheusRule, 15 kernel-integrated controller manifests, and 3 installation gateway manifests",
                 )
                 self.assertEqual(
                     {d["kind"] for d in docs},
@@ -1867,14 +1941,17 @@ class InstallationArgoCDChartTests(unittest.TestCase):
                 )
 
     def test_host_appproject_gateway_destination_kernel_standalone_and_dedup(self) -> None:
-        # Kernel-integrated fixtures admit core.gateway.service namespace cleanly.
+        # Kernel-integrated fixtures isolate core.gateway.service namespace strictly inside
+        # AppProject/workspace-gateway (HTTPRoute + AgentgatewayPolicy only) + ApplicationSet/workspace-stream-gateway,
+        # while AppProject/workspace-host NEVER admits the gateway namespace or AgentgatewayPolicy!
         for label, manifests, inst_doc, expected_gw_ns in (
             ("nordwerk", self.nordwerk_manifests, self.nordwerk_doc, "edge-gw"),
             ("suedlicht", self.suedlicht_manifests, self.suedlicht_doc, "egress-hub"),
             ("zentrale-swap", self.swap_manifests, self.swap_doc, "edge-gw"),
         ):
             with self.subTest(fixture=label):
-                appproj = extract_manifest_by_kind(manifests, "AppProject")
+                appproj = extract_manifest_by_kind(manifests, "AppProject", name="workspace-host")
+                self.assertEqual(appproj["metadata"]["annotations"]["argocd.argoproj.io/sync-wave"], "-1")
                 self.assertEqual(list(self.appproject_validator.iter_errors(appproj)), [])
                 self.assertEqual(audit_host_appproject(appproj, inst_doc["installation"]), [])
                 self.assertEqual(
@@ -1882,15 +1959,41 @@ class InstallationArgoCDChartTests(unittest.TestCase):
                     [
                         {"server": IN_CLUSTER_SERVER, "namespace": "stream-*"},
                         {"server": IN_CLUSTER_SERVER, "namespace": inst_doc["installation"]["delivery"]["namespace"]},
-                        {"server": IN_CLUSTER_SERVER, "namespace": expected_gw_ns},
                     ],
                 )
+                gw_proj = extract_manifest_by_kind(manifests, "AppProject", name="workspace-gateway")
+                self.assertEqual(gw_proj["metadata"]["annotations"]["argocd.argoproj.io/sync-wave"], "-1")
+                self.assertEqual(list(self.appproject_validator.iter_errors(gw_proj)), [])
+                self.assertEqual(audit_gateway_appproject(gw_proj, inst_doc["installation"]), [])
+                self.assertEqual(
+                    gw_proj["spec"]["destinations"],
+                    [{"server": IN_CLUSTER_SERVER, "namespace": expected_gw_ns}],
+                )
+                gw_appset = extract_manifest_by_kind(
+                    manifests, "ApplicationSet", name="workspace-stream-gateway"
+                )
+                self.assertEqual(list(self.appset_validator.iter_errors(gw_appset)), [])
+                self.assertEqual(
+                    gw_appset["spec"]["template"]["metadata"]["name"],
+                    "gateway-stream-{{ .stream.name }}",
+                )
+                self.assertEqual(gw_appset["spec"]["template"]["spec"]["project"], "workspace-gateway")
+                self.assertEqual(
+                    gw_appset["spec"]["template"]["spec"]["destination"]["namespace"],
+                    expected_gw_ns,
+                )
+                self.assertTrue(gw_appset["spec"]["template"]["spec"]["syncPolicy"]["automated"]["allowEmpty"])
+                self.assertIn("renderScope: gateway", gw_appset["spec"]["templatePatch"])
+                idents = extract_template_identifiers(gw_appset["spec"]["templatePatch"])
+                self.assertEqual(idents - ARGOCD_ALLOWED_TEMPLATE_IDENTIFIERS, set())
 
-        # Standalone mode (installation.core omitted) stays completely free of any core/gateway namespace.
+        # Standalone mode (installation.core omitted) stays completely free of workspace-gateway / workspace-stream-gateway.
         sa_inst_path = FIXTURES_DIR / "standalone" / "installation.yaml"
         sa_inst_doc = yaml.safe_load(sa_inst_path.read_text(encoding="utf-8"))
         sa_manifests = render_chart(sa_inst_path, release_name="sa-dest-check")
-        sa_appproj = extract_manifest_by_kind(sa_manifests, "AppProject")
+        self.assertEqual(len([d for d in sa_manifests if d.get("kind") == "AppProject"]), 1)
+        self.assertEqual(len([d for d in sa_manifests if d.get("kind") == "ApplicationSet"]), 1)
+        sa_appproj = extract_manifest_by_kind(sa_manifests, "AppProject", name="workspace-host")
         self.assertEqual(list(self.appproject_validator.iter_errors(sa_appproj)), [])
         self.assertEqual(audit_host_appproject(sa_appproj, sa_inst_doc["installation"]), [])
         self.assertEqual(
@@ -1901,7 +2004,8 @@ class InstallationArgoCDChartTests(unittest.TestCase):
             ],
         )
 
-        # Deduplication: when core.gateway.service shares delivery.namespace, emit no duplicate destination.
+        # Gateway namespace colliding with delivery.namespace must fail closed (prevents workspace-host
+        # Secret/Role/Deployment permissions from ever reaching the gateway namespace).
         same_ns_doc = copy.deepcopy(self.nordwerk_doc)
         del_ns = same_ns_doc["installation"]["delivery"]["namespace"]
         same_ns_doc["installation"]["core"]["gateway"]["service"] = f"{del_ns}/model-gateway"
@@ -1909,19 +2013,11 @@ class InstallationArgoCDChartTests(unittest.TestCase):
             yaml.safe_dump(same_ns_doc, handle, sort_keys=False)
             tmp_path = Path(handle.name)
         try:
-            dedup_docs = render_chart(tmp_path, release_name="gw-dedup")
+            with self.assertRaises(RuntimeError) as ctx:
+                render_chart(tmp_path, release_name="gw-collides-delivery")
+            self.assertIn("distinct from installation.delivery.namespace", str(ctx.exception))
         finally:
             tmp_path.unlink(missing_ok=True)
-        dedup_appproj = extract_manifest_by_kind(dedup_docs, "AppProject")
-        self.assertEqual(list(self.appproject_validator.iter_errors(dedup_appproj)), [])
-        self.assertEqual(audit_host_appproject(dedup_appproj, same_ns_doc["installation"]), [])
-        self.assertEqual(
-            dedup_appproj["spec"]["destinations"],
-            [
-                {"server": IN_CLUSTER_SERVER, "namespace": "stream-*"},
-                {"server": IN_CLUSTER_SERVER, "namespace": del_ns},
-            ],
-        )
 
     def test_host_appproject_admits_httproute_for_applications_in_standalone_mode(self) -> None:
         # SPEC.md section 5.9: a Stream's applications route is an HTTPRoute, so `entry.appDomain`
@@ -1948,14 +2044,23 @@ class InstallationArgoCDChartTests(unittest.TestCase):
                 self.assertNotIn(policy, wl)
 
     def test_host_appproject_gateway_destination_negative_and_planted_faults(self) -> None:
-        # 1. Dropping core.gateway namespace from kernel-integrated AppProject fails W19 audit.
-        with self.subTest(fault="missing gateway destination in kernel-integrated AppProject"):
-            mutated = copy.deepcopy(extract_manifest_by_kind(self.nordwerk_manifests, "AppProject"))
-            mutated["spec"]["destinations"] = [
-                d for d in mutated["spec"]["destinations"] if d["namespace"] != "edge-gw"
-            ]
+        # 1. Injecting core.gateway namespace into workspace-host AppProject fails W19 isolation audit.
+        with self.subTest(fault="gateway destination leaked into workspace-host AppProject"):
+            mutated = copy.deepcopy(
+                extract_manifest_by_kind(self.nordwerk_manifests, "AppProject", name="workspace-host")
+            )
+            mutated["spec"]["destinations"].append({"server": IN_CLUSTER_SERVER, "namespace": "edge-gw"})
             violations = audit_host_appproject(mutated, self.nordwerk_doc["installation"])
             self.assertTrue(any(v.startswith("W19_DESTINATIONS_MISMATCH:") for v in violations))
+
+        # 1b. Injecting Secret or Deployment into workspace-gateway AppProject fails gateway audit.
+        with self.subTest(fault="Secret or Deployment injected into workspace-gateway AppProject"):
+            gw_mut = copy.deepcopy(
+                extract_manifest_by_kind(self.nordwerk_manifests, "AppProject", name="workspace-gateway")
+            )
+            gw_mut["spec"]["namespaceResourceWhitelist"].append({"group": "", "kind": "Secret"})
+            gw_violations = audit_gateway_appproject(gw_mut, self.nordwerk_doc["installation"])
+            self.assertTrue(any(v.startswith("GW_PROJECT_NS_WL:") for v in gw_violations))
 
         # 2. Injecting spurious core/gateway namespace into standalone AppProject fails W19 audit.
         with self.subTest(fault="spurious gateway destination in standalone AppProject"):

@@ -156,6 +156,9 @@ controller:
       ephemeral-storage: 128Mi
   nodeSelector: {}
   tolerations: []
+  # Optional Pod TopologySpreadConstraints rendered into Deployment/workspace-controller
+  # (SPEC.md WS-INST-1, #139). Default empty list renders identically to preferred podAntiAffinity only.
+  topologySpreadConstraints: []
   # Optional custom CA bundle ConfigMaps (key `ca.crt`) in `installation.controller.namespace`.
   caBundles:
     gitConfigMap: ""

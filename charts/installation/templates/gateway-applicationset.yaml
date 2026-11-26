@@ -1,0 +1,90 @@
+{{- /*
+Feature: WS1d, WS2c
+Gateway-scoped Argo CD ApplicationSet reconciling per-Stream HTTPRoute and AgentgatewayPolicy
+objects into `installation.core.gateway.service`'s namespace strictly under
+`AppProject/workspace-gateway` (admitting ONLY `HTTPRoute` + `AgentgatewayPolicy`, zero Secrets,
+RBAC, or workloads; SPEC.md §§4.4, 7.3). Rendered only when `installation.core` is present;
+completely omitted in standalone mode.
+*/ -}}
+{{- if eq (include "installation.hasCore" .) "true" }}
+{{- $deliveryNs := required "installation.delivery.namespace is required" .Values.installation.delivery.namespace -}}
+{{- $ctrlNs := required "installation.controller.namespace is required" .Values.installation.controller.namespace -}}
+{{- $declRepo := required "installation.git.declarationRepo is required" .Values.installation.git.declarationRepo -}}
+{{- $revision := include "installation.declarationRevision" . -}}
+{{- $gatewayNs := include "installation.serviceNamespace" (dict "name" "installation.core.gateway.service" "value" .Values.installation.core.gateway.service) -}}
+{{- if or (hasPrefix "stream-" $gatewayNs) (hasPrefix "adapter-" $gatewayNs) (has $gatewayNs (list "kube-system" "kube-public" "kube-node-lease" "default")) (eq $gatewayNs $ctrlNs) (eq $gatewayNs $deliveryNs) -}}
+  {{- fail (printf "installation.core.gateway.service namespace %q must be a dedicated non-reserved namespace distinct from controller and delivery namespaces" $gatewayNs) -}}
+{{- end -}}
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: {{ include "installation.gatewayApplicationSetName" . | quote }}
+  namespace: {{ $deliveryNs | quote }}
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+spec:
+  goTemplate: true
+  goTemplateOptions:
+    - missingkey=error
+  syncPolicy:
+    preserveResourcesOnDeletion: true
+  generators:
+    - matrix:
+        generators:
+          - git:
+              repoURL: {{ $declRepo | quote }}
+              revision: {{ $revision | quote }}
+              pathParamPrefix: installationFile
+              files:
+                - path: installation.yaml
+          - git:
+              repoURL: {{ $declRepo | quote }}
+              revision: {{ $revision | quote }}
+              pathParamPrefix: streamFile
+              files:
+                - path: "streams/*.yaml"
+  template:
+    metadata:
+      name: {{`'gateway-stream-{{ .stream.name }}'`}}
+      namespace: {{ $deliveryNs | quote }}
+      labels:
+        {{`'{{ .installation.labelPrefix }}/installation': '{{ .installation.name }}'`}}
+        {{`'{{ .installation.labelPrefix }}/stream': '{{ .stream.name }}'`}}
+        app.kubernetes.io/part-of: workspace-layer
+        app.kubernetes.io/component: gateway-settings
+    spec:
+      project: {{ include "installation.gatewayProjectName" . | quote }}
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: {{ $gatewayNs | quote }}
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+          allowEmpty: true
+  templatePatch: |
+{{`    {{- if ne .streamFile.path.filename (printf "%s.yaml" .stream.name) -}}
+      {{- fail (printf "stream file %q does not match stream.name %q (W2)" .streamFile.path.filename .stream.name) -}}
+    {{- end -}}
+    {{- if and (ne .stream.lifecycle "active") (ne .stream.lifecycle "draining") (ne .stream.lifecycle "sleeping") (ne .stream.lifecycle "detached") -}}
+      {{- fail (printf "invalid stream.lifecycle %q (expected active, draining, sleeping, or detached)" .stream.lifecycle) -}}
+    {{- end -}}
+    {{- $ringKey := printf "%d" (int .stream.ring) -}}
+    {{- $ring := index .installation.rings $ringKey -}}
+    {{- if not (regexMatch "^oci://.+:[^:/]+@sha256:[0-9a-f]{64}$" $ring.boundaryChart) -}}
+      {{- fail (printf "ring %s boundaryChart must be oci://<repo>:<tag>@sha256:<64-hex>, got %q" $ringKey $ring.boundaryChart) -}}
+    {{- end -}}
+    {{- $boundaryRepoURL := regexReplaceAll ":[^:/]+@sha256:[0-9a-f]{64}$" $ring.boundaryChart "" -}}
+    {{- $boundaryDigest := regexReplaceAll "^.*@(sha256:[0-9a-f]{64})$" $ring.boundaryChart "$1" -}}
+    spec:
+      sources:
+        - repoURL: {{ $boundaryRepoURL | quote }}
+          path: .
+          targetRevision: {{ $boundaryDigest | quote }}
+          helm:
+            releaseName: {{ printf "boundary-%s-gateway" .stream.name | quote }}
+            valuesObject:
+              renderScope: gateway
+              installation: {{- .installation | toYaml | nindent 12 }}
+              stream: {{- .stream | toYaml | nindent 12 }}`}}
+{{- end }}

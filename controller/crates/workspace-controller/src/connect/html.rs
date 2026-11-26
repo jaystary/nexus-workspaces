@@ -1,7 +1,7 @@
 //! Strictly escaped, zero-JavaScript, zero-external-CDN HTML5 renderer for the read-only Stream
 //! connect page (`SPEC.md` §5.8, `WS-UX-1`).
 //!
-//! Feature: WS-UX-1
+//! Feature: WS-UX-1, WS-COST-6
 //!
 //! Renders ONLY the Streams authorized by the caller's verified groups, with:
 //! - Stream name, lifecycle state, access tier, entry host, and access group path,
@@ -11,12 +11,14 @@
 //!   (a) Identity group link (Keycloak realm groups console), and
 //!   (b) Rights file link (`main` branch of `git.declarationRepo`).
 //!
-//! Lists zero members and joins nothing (`nexus-enterprise#14`). Styled strictly with the dark v3
-//! design tokens, chip forms, and button forms copied from Werkbank (`nexus-enterprise`).
+//! Lists zero members and joins nothing. Styled strictly with dark v3 design tokens, chip forms,
+//! and button forms.
 
+use workspace_model::budgets::BudgetState;
 use workspace_model::domain::{AccessMode, Lifecycle};
 
-use crate::connect::links::{RightsFileLink, validate_safe_https_link};
+use crate::budget::StreamBudgetCard;
+use crate::connect::links::{AppLaunchLink, RightsFileLink, validate_safe_https_link};
 
 /// View model for one authorized Stream row rendered on the connect page.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,8 +26,10 @@ pub struct StreamConnectCard {
     pub name: String,
     pub lifecycle: Lifecycle,
     pub access: AccessMode,
+    pub has_kubectl_access: bool,
     pub uses_kernel: bool,
     pub entry_host: String,
+    pub app_host: Option<String>,
     pub server_url: String,
     pub login_client_id: String,
     pub access_group: String,
@@ -34,6 +38,8 @@ pub struct StreamConnectCard {
     pub kubeconfig_path: String,
     pub identity_group_url: Option<String>,
     pub rights_file_link: Option<RightsFileLink>,
+    pub applications: Vec<AppLaunchLink>,
+    pub budget: Option<StreamBudgetCard>,
 }
 
 /// Top-level page view model rendered into self-contained HTML5.
@@ -44,6 +50,10 @@ pub struct ConnectPageView {
     pub connect_hostname: String,
     pub identity_issuer: String,
     pub caller_display_name: String,
+    pub caller_user: String,
+    pub caller_groups: Vec<String>,
+    pub account_console_url: Option<String>,
+    pub sign_out_url: String,
     pub has_custom_identity_ca: bool,
     pub streams: Vec<StreamConnectCard>,
 }
@@ -77,6 +87,11 @@ pub fn render_connect_page_html(view: &ConnectPageView) -> String {
     let host = escape_html(&view.connect_hostname);
     let issuer = escape_html(&view.identity_issuer);
     let caller = escape_html(&view.caller_display_name);
+    let caller_user = escape_html(&view.caller_user);
+    let safe_account_url = view
+        .account_console_url
+        .as_deref()
+        .and_then(validate_safe_https_link);
     let count = view.streams.len();
 
     let mut html = String::with_capacity(6144 + count * 1536);
@@ -96,12 +111,64 @@ pub fn render_connect_page_html(view: &ConnectPageView) -> String {
     html.push_str(" <span class=\"muted-sep\">&middot;</span> Connect</h1>\n");
     html.push_str("<p class=\"subtitle\">Factory <code>");
     html.push_str(&factory);
-    html.push_str("</code> &middot; Short-lived per-Stream OIDC tokens (&le; 900 s, PKCE S256) via <code>kubectl oidc-login</code>. Zero static tokens or private keys.</p>\n");
-    html.push_str("</div>\n<div class=\"user-pill\">\n");
+    html.push_str("</code> &middot; Unified workspace portal &middot; Short-lived per-Stream OIDC tokens (&le; 900 s, PKCE S256) via <code>kubectl oidc-login</code>. Zero static tokens or private keys.</p>\n");
+    html.push_str("</div>\n<div class=\"topbar-actions\">\n");
+    html.push_str("<details class=\"profile-menu\">\n");
+    html.push_str("<summary class=\"user-pill\" aria-label=\"Profile and verified groups\">\n");
     html.push_str("<span class=\"user-label\">Signed in</span>\n");
     html.push_str("<span class=\"user-name\">");
     html.push_str(&caller);
-    html.push_str("</span>\n");
+    html.push_str(" <span class=\"caret\" aria-hidden=\"true\">&#9662;</span></span>\n");
+    html.push_str("</summary>\n");
+    html.push_str("<div class=\"profile-popover\" role=\"region\" aria-label=\"Account and verified groups\">\n");
+    html.push_str(
+        "<div class=\"profile-section\">\n<div class=\"profile-kicker\">Verified identity</div>\n",
+    );
+    html.push_str("<div class=\"profile-display\">");
+    html.push_str(&caller);
+    html.push_str("</div>\n<div class=\"profile-sub\"><code class=\"fx-code\">");
+    html.push_str(&caller_user);
+    html.push_str("</code></div>\n</div>\n");
+    html.push_str(
+        "<div class=\"profile-section\">\n<div class=\"profile-kicker\">Verified groups (",
+    );
+    html.push_str(&view.caller_groups.len().to_string());
+    html.push_str(")</div>\n");
+    if view.caller_groups.is_empty() {
+        html.push_str(
+            "<div class=\"profile-empty\">No matching Stream groups for this factory.</div>\n",
+        );
+    } else {
+        html.push_str("<ul class=\"profile-groups\">\n");
+        for group in &view.caller_groups {
+            html.push_str("<li><code class=\"fx-code\">");
+            html.push_str(&escape_html(group));
+            html.push_str("</code></li>\n");
+        }
+        html.push_str("</ul>\n");
+    }
+    html.push_str("</div>\n");
+    if let Some(ref account_url) = safe_account_url {
+        html.push_str(
+            "<div class=\"profile-footer\">\n<a class=\"ar-beleg profile-account-link\" href=\"",
+        );
+        html.push_str(&escape_html(account_url));
+        html.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\">Account &amp; Profile &nearr;</a>\n</div>\n");
+    }
+    html.push_str("</div>\n</details>\n");
+    let safe_sign_out = if view.sign_out_url.starts_with("/oauth2/sign_out")
+        && !view
+            .sign_out_url
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'"' | b'\'' | b'<' | b'>'))
+    {
+        view.sign_out_url.as_str()
+    } else {
+        "/oauth2/sign_out"
+    };
+    html.push_str("<a class=\"fx-btn signout-btn\" href=\"");
+    html.push_str(&escape_html(safe_sign_out));
+    html.push_str("\">Sign out</a>\n");
     html.push_str("</div>\n</div>\n</header>\n");
 
     html.push_str("<main class=\"wrap\">\n");
@@ -191,19 +258,51 @@ fn render_stream_card(html: &mut String, card: &StreamConnectCard) {
         html.push_str("<span class=\"fx-chip\">");
     }
     html.push_str(state_text);
-    html.push_str("</span>\n<span class=\"fx-chip\" title=\"");
-    html.push_str(access_desc);
-    html.push_str("\">");
-    html.push_str(access_text);
     html.push_str("</span>\n");
+    if card.has_kubectl_access {
+        html.push_str("<span class=\"fx-chip\" title=\"");
+        html.push_str(access_desc);
+        html.push_str("\">");
+        html.push_str(access_text);
+        html.push_str("</span>\n");
+    } else {
+        html.push_str("<span class=\"fx-chip\">apps</span>\n");
+    }
     if card.uses_kernel {
         html.push_str("<span class=\"fx-chip\">kernel</span>\n");
     } else {
         html.push_str("<span class=\"fx-chip\">standalone</span>\n");
     }
+    if let Some(ref b) = card.budget {
+        match b.state {
+            BudgetState::Ok => {
+                html.push_str("<span class=\"fx-chip\" data-tone=\"accent\">budget: ok</span>\n");
+            }
+            BudgetState::Stale => {
+                html.push_str(
+                    "<span class=\"fx-chip\" data-tone=\"attention\">budget: stale</span>\n",
+                );
+            }
+            BudgetState::Warning => {
+                html.push_str(
+                    "<span class=\"fx-chip\" data-tone=\"attention\">budget: warning</span>\n",
+                );
+            }
+            BudgetState::ModelBlocked => {
+                html.push_str(
+                    "<span class=\"fx-chip\" data-tone=\"attention\">budget: models paused</span>\n",
+                );
+            }
+            BudgetState::Suspended => {
+                html.push_str(
+                    "<span class=\"fx-chip\" data-tone=\"critical\">budget: suspended</span>\n",
+                );
+            }
+        }
+    }
     html.push_str("</div>\n");
 
-    if is_safe_relative_kubeconfig_path(&card.kubeconfig_path) {
+    if card.has_kubectl_access && is_safe_relative_kubeconfig_path(&card.kubeconfig_path) {
         html.push_str("<a class=\"fx-btn\" data-variant=\"primary\" href=\"");
         html.push_str(&escape_html(&card.kubeconfig_path));
         html.push_str("\" download=\"");
@@ -217,51 +316,159 @@ fn render_stream_card(html: &mut String, card: &StreamConnectCard) {
     } else if card.lifecycle == Lifecycle::Draining {
         html.push_str("<div class=\"notice notice-drain\">This Stream is currently <strong>draining</strong>; existing work is finishing before sleep or detach.</div>\n");
     }
+    if let Some(ref b) = card.budget {
+        let spent_str = escape_html(&b.currency.format_cents(b.spent_cents));
+        let budget_str = escape_html(&b.currency.format_cents(b.monthly_budget_cents));
+        let month_str = escape_html(&b.month);
+        if b.state == BudgetState::Suspended {
+            html.push_str("<div class=\"notice notice-budget-suspend\">This Stream is currently <strong>budget-suspended</strong> for <code class=\"fx-code\">");
+            html.push_str(&month_str);
+            html.push_str("</code> (spent ");
+            html.push_str(&spent_str);
+            html.push_str(" of ");
+            html.push_str(&budget_str);
+            html.push_str("). Workload pods and model calls are paused until the monthly budget is raised via a four-eyes-approved pull request or the UTC calendar month resets.</div>\n");
+        } else if b.state == BudgetState::ModelBlocked {
+            html.push_str("<div class=\"notice notice-budget-warn\"><strong>Model calls paused</strong> for <code class=\"fx-code\">");
+            html.push_str(&month_str);
+            html.push_str(
+                "</code>: unpriced or refused model calls were reported for this epic (spent ",
+            );
+            html.push_str(&spent_str);
+            html.push_str(" of ");
+            html.push_str(&budget_str);
+            html.push_str("). Non-model workload pods remain running while gateway model routes fail closed.</div>\n");
+        } else if b.state == BudgetState::Stale {
+            html.push_str("<div class=\"notice notice-budget-warn\"><strong>Budget data stale</strong> for <code class=\"fx-code\">");
+            html.push_str(&month_str);
+            html.push_str("</code>: the spend snapshot is missing or older than the freshness window. Existing limits are held fail-closed until a fresh statement arrives.</div>\n");
+        } else if b.state == BudgetState::Warning {
+            html.push_str("<div class=\"notice notice-budget-warn\"><strong>Budget warning</strong> for <code class=\"fx-code\">");
+            html.push_str(&month_str);
+            html.push_str("</code>: month-to-date spend ");
+            html.push_str(&spent_str);
+            html.push_str(" of ");
+            html.push_str(&budget_str);
+            html.push_str(" has reached the warning threshold.</div>\n");
+        }
+    }
+
+    if !card.applications.is_empty() {
+        let budget_suspended = card
+            .budget
+            .as_ref()
+            .is_some_and(|b| b.state == BudgetState::Suspended);
+        let sleeping = card.lifecycle == Lifecycle::Sleeping;
+        html.push_str("<div class=\"apps-block\" aria-label=\"Stream browser applications\">\n");
+        html.push_str("<div class=\"apps-label\">Applications</div>\n<div class=\"apps-list\">\n");
+        for app in &card.applications {
+            let svc = escape_html(&app.service);
+            let path = escape_html(&app.path);
+            if sleeping {
+                html.push_str("<span class=\"app-pill-paused\"><span>");
+                html.push_str(&svc);
+                html.push_str("</span> <code class=\"fx-code\">");
+                html.push_str(&path);
+                html.push_str("</code> <span class=\"fx-chip\">paused (sleeping)</span></span>\n");
+            } else if budget_suspended {
+                html.push_str("<span class=\"app-pill-paused\"><span>");
+                html.push_str(&svc);
+                html.push_str("</span> <code class=\"fx-code\">");
+                html.push_str(&path);
+                html.push_str(
+                    "</code> <span class=\"fx-chip\" data-tone=\"critical\">suspended (budget)</span></span>\n",
+                );
+            } else if let Some(safe_url) = validate_safe_https_link(&app.url) {
+                html.push_str("<a class=\"fx-btn app-launch\" href=\"");
+                html.push_str(&escape_html(&safe_url));
+                html.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\">Open ");
+                html.push_str(&svc);
+                html.push_str(" <code class=\"fx-code\">");
+                html.push_str(&path);
+                html.push_str("</code> &nearr;</a>\n");
+            }
+        }
+        html.push_str("</div>\n</div>\n");
+    }
 
     html.push_str("<dl class=\"meta-grid\">\n");
-    html.push_str("<div><dt>Entry host</dt><dd><code class=\"fx-code\">");
-    html.push_str(&entry_host);
-    html.push_str("</code></dd></div>\n");
-    html.push_str("<div><dt>API endpoint</dt><dd><code class=\"fx-code\">");
-    html.push_str(&server_url);
-    html.push_str("</code></dd></div>\n");
-    html.push_str("<div><dt>OIDC client</dt><dd><code class=\"fx-code\">");
-    html.push_str(&client_id);
-    html.push_str("</code></dd></div>\n");
-    html.push_str("<div><dt>Access group</dt><dd><code class=\"fx-code\">");
-    html.push_str(&group);
-    html.push_str("</code></dd></div>\n");
+    if card.has_kubectl_access {
+        html.push_str("<div><dt>Entry host</dt><dd><code class=\"fx-code\">");
+        html.push_str(&entry_host);
+        html.push_str("</code></dd></div>\n");
+        html.push_str("<div><dt>API endpoint</dt><dd><code class=\"fx-code\">");
+        html.push_str(&server_url);
+        html.push_str("</code></dd></div>\n");
+        html.push_str("<div><dt>OIDC client</dt><dd><code class=\"fx-code\">");
+        html.push_str(&client_id);
+        html.push_str("</code></dd></div>\n");
+        html.push_str("<div><dt>Access group</dt><dd><code class=\"fx-code\">");
+        html.push_str(&group);
+        html.push_str("</code></dd></div>\n");
+    }
+    if let Some(ref app_host) = card.app_host {
+        html.push_str("<div><dt>App host</dt><dd><code class=\"fx-code\">");
+        html.push_str(&escape_html(app_host));
+        html.push_str("</code></dd></div>\n");
+    }
+    if let Some(ref b) = card.budget {
+        let alloc = escape_html(&b.allocation_key);
+        let spent_str = escape_html(&b.currency.format_cents(b.spent_cents));
+        let budget_str = escape_html(&b.currency.format_cents(b.monthly_budget_cents));
+        let month_str = escape_html(&b.month);
+        let prov = if b.provisional { " (provisional)" } else { "" };
+        html.push_str("<div><dt>Epic</dt><dd><code class=\"fx-code\">#");
+        html.push_str(&b.board_item.to_string());
+        html.push_str("</code></dd></div>\n");
+        html.push_str("<div><dt>Allocation key</dt><dd><code class=\"fx-code\">");
+        html.push_str(&alloc);
+        html.push_str("</code></dd></div>\n");
+        html.push_str("<div><dt>Monthly budget (");
+        html.push_str(&month_str);
+        html.push_str(")</dt><dd class=\"fx-num\"><code class=\"fx-code\">");
+        html.push_str(&spent_str);
+        html.push_str(" / ");
+        html.push_str(&budget_str);
+        html.push_str("</code>");
+        html.push_str(prov);
+        html.push_str(" &middot; ");
+        html.push_str(b.state.as_str());
+        html.push_str("</dd></div>\n");
+    }
     html.push_str("</dl>\n");
 
-    html.push_str("<div class=\"cmd-block\">\n<div class=\"cmd-label\">Copy-ready connect command <span class=\"cmd-hint\">(click command to select)</span></div>\n");
-    html.push_str("<pre class=\"cmd\"><code class=\"fx-code\">");
-    html.push_str(&cmd);
-    html.push_str("</code></pre>\n</div>\n");
+    if card.has_kubectl_access {
+        html.push_str("<div class=\"cmd-block\">\n<div class=\"cmd-label\">Copy-ready connect command <span class=\"cmd-hint\">(click command to select)</span></div>\n");
+        html.push_str("<pre class=\"cmd\"><code class=\"fx-code\">");
+        html.push_str(&cmd);
+        html.push_str("</code></pre>\n</div>\n");
 
-    html.push_str("<div class=\"links-row\" aria-label=\"Permissions and rights links\">\n");
-    if let Some(ref id_url) = card.identity_group_url
-        && let Some(safe_url) = validate_safe_https_link(id_url)
-    {
-        html.push_str("<a class=\"ar-beleg\" href=\"");
-        html.push_str(&escape_html(&safe_url));
-        html.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\">");
-        html.push_str("<span class=\"link-tag\">Identity group</span>");
-        html.push_str("<span>Open group in identity service (<code class=\"fx-code\">");
-        html.push_str(&group);
-        html.push_str("</code>) &nearr;</span></a>\n");
+        html.push_str("<div class=\"links-row\" aria-label=\"Permissions and rights links\">\n");
+        if let Some(ref id_url) = card.identity_group_url
+            && let Some(safe_url) = validate_safe_https_link(id_url)
+        {
+            html.push_str("<a class=\"ar-beleg\" href=\"");
+            html.push_str(&escape_html(&safe_url));
+            html.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\">");
+            html.push_str("<span class=\"link-tag\">Identity group</span>");
+            html.push_str("<span>Open group in identity service (<code class=\"fx-code\">");
+            html.push_str(&group);
+            html.push_str("</code>) &nearr;</span></a>\n");
+        }
+        if let Some(ref rf) = card.rights_file_link
+            && let Some(safe_url) = validate_safe_https_link(&rf.url)
+        {
+            html.push_str("<a class=\"ar-beleg\" href=\"");
+            html.push_str(&escape_html(&safe_url));
+            html.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\">");
+            html.push_str("<span class=\"link-tag\">Rights file</span>");
+            html.push_str("<span>View <code class=\"fx-code\">");
+            html.push_str(&escape_html(&rf.repo_path));
+            html.push_str("</code> at <code class=\"fx-code\">main</code> &nearr;</span></a>\n");
+        }
+        html.push_str("</div>\n");
     }
-    if let Some(ref rf) = card.rights_file_link
-        && let Some(safe_url) = validate_safe_https_link(&rf.url)
-    {
-        html.push_str("<a class=\"ar-beleg\" href=\"");
-        html.push_str(&escape_html(&safe_url));
-        html.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\">");
-        html.push_str("<span class=\"link-tag\">Rights file</span>");
-        html.push_str("<span>View <code class=\"fx-code\">");
-        html.push_str(&escape_html(&rf.repo_path));
-        html.push_str("</code> at <code class=\"fx-code\">main</code> &nearr;</span></a>\n");
-    }
-    html.push_str("</div>\n</article>\n");
+    html.push_str("</article>\n");
 }
 
 fn is_safe_relative_kubeconfig_path(path: &str) -> bool {
@@ -274,7 +481,7 @@ fn is_safe_relative_kubeconfig_path(path: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-const CONNECT_PAGE_CSS: &str = r#"/* Dark v3 tokens, chips, and buttons from jaystary/nexus-enterprise@9cbaae07f54916ce223f2faef158813235ab5bfc: apps/werkbank/src/theme/{tokens.css,base.css,werkbank.css}. */
+const CONNECT_PAGE_CSS: &str = r#"/* Dark v3 workspace portal design tokens, chips, and buttons (zero motion, zero external assets). */
 :root {
   --db-adaptive-bg-basic-level-1-default: #121212;
   --db-adaptive-bg-basic-level-2-default: #181818;
@@ -357,13 +564,32 @@ code, pre, .fx-code { font-family: var(--fx-mono); font-size: 13.5px; }
   border-radius: 5px;
   color: var(--db-adaptive-on-bg-basic-emphasis-90-default);
 }
+.topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.profile-menu {
+  position: relative;
+}
+.profile-menu > summary {
+  list-style: none;
+  cursor: pointer;
+}
+.profile-menu > summary::-webkit-details-marker { display: none; }
 .user-pill {
+  display: block;
   background: var(--db-adaptive-bg-basic-level-1-default);
   border: 1px solid var(--db-adaptive-on-bg-basic-emphasis-50-default);
   border-radius: var(--fx-radius-sm);
-  padding: 8px 14px;
+  padding: 6px 14px;
   text-align: right;
   min-width: 168px;
+}
+.user-pill:hover,
+.profile-menu[open] > .user-pill {
+  border-color: var(--fx-accent);
 }
 .user-label {
   display: block;
@@ -374,6 +600,85 @@ code, pre, .fx-code { font-family: var(--fx-mono); font-size: 13.5px; }
   font-size: 15px;
   font-weight: 500;
   color: var(--db-adaptive-on-bg-basic-emphasis-100-default);
+}
+.caret {
+  font-size: 12px;
+  color: var(--db-adaptive-on-bg-basic-emphasis-70-default);
+  margin-left: 2px;
+}
+.profile-popover {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 8px);
+  z-index: 20;
+  width: 340px;
+  max-width: calc(100vw - 32px);
+  background: var(--db-adaptive-bg-basic-level-2-default);
+  border: 1px solid var(--db-adaptive-on-bg-basic-emphasis-60-default);
+  border-radius: var(--fx-radius);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, .55);
+}
+.profile-section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.profile-kicker {
+  font-size: 11.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: .04em;
+  color: var(--db-adaptive-on-bg-basic-emphasis-70-default);
+}
+.profile-display {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--db-adaptive-on-bg-basic-emphasis-100-default);
+  overflow-wrap: anywhere;
+}
+.profile-sub {
+  font-size: 12.5px;
+  color: var(--db-adaptive-on-bg-basic-emphasis-80-default);
+  overflow-wrap: anywhere;
+}
+.profile-groups {
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+.profile-groups li {
+  background: var(--db-adaptive-bg-basic-level-1-default);
+  border: 1px solid var(--db-adaptive-on-bg-basic-emphasis-40-default);
+  border-radius: 6px;
+  padding: 4px 8px;
+  overflow-wrap: anywhere;
+}
+.profile-groups code { font-size: 12.5px; color: var(--db-adaptive-on-bg-basic-emphasis-90-default); }
+.profile-empty {
+  font-size: 13px;
+  color: var(--db-adaptive-on-bg-basic-emphasis-70-default);
+}
+.profile-footer {
+  padding-top: 10px;
+  border-top: 1px solid var(--db-adaptive-on-bg-basic-emphasis-40-default);
+}
+.profile-account-link {
+  width: 100%;
+  justify-content: center;
+}
+.signout-btn {
+  height: 44px;
+  padding: 0 14px;
+  font-size: 14.5px;
 }
 main.wrap { padding-top: 22px; padding-bottom: 32px; }
 .mb-karte {
@@ -476,6 +781,11 @@ main.wrap { padding-top: 22px; padding-bottom: 32px; }
   background: var(--fx-accent-soft);
   border-color: transparent;
 }
+.fx-chip[data-tone="critical"] {
+  color: var(--db-adaptive-on-bg-basic-emphasis-100-default);
+  background: var(--fx-critical-soft);
+  border-color: transparent;
+}
 .fx-btn {
   display: inline-flex;
   align-items: center;
@@ -517,6 +827,16 @@ main.wrap { padding-top: 22px; padding-bottom: 32px; }
   border: 1px solid var(--db-adaptive-on-bg-basic-emphasis-50-default);
   border-left: 3px solid var(--fx-attention);
   background: var(--db-adaptive-bg-basic-level-3-default);
+}
+.notice-budget-warn {
+  border: 1px solid var(--db-adaptive-on-bg-basic-emphasis-50-default);
+  border-left: 3px solid var(--fx-attention);
+  background: var(--fx-attention-soft);
+}
+.notice-budget-suspend {
+  border: 1px solid var(--db-adaptive-on-bg-basic-emphasis-50-default);
+  border-left: 3px solid var(--fx-critical);
+  background: var(--fx-critical-soft);
 }
 .meta-grid {
   display: grid;
@@ -607,6 +927,37 @@ pre.cmd {
   font-size: 15px;
   color: var(--db-adaptive-on-bg-basic-emphasis-80-default);
 }
+.apps-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.apps-label {
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: .04em;
+  color: var(--db-adaptive-on-bg-basic-emphasis-70-default);
+}
+.apps-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.app-launch {
+  gap: 6px;
+}
+.app-pill-paused {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: var(--fx-radius-sm);
+  border: 1px solid var(--db-adaptive-on-bg-basic-emphasis-50-default);
+  background: var(--db-adaptive-bg-basic-level-3-default);
+  color: var(--db-adaptive-on-bg-basic-emphasis-70-default);
+  font-size: 13px;
+}
 .footer {
   padding-top: 4px;
   padding-bottom: 28px;
@@ -627,13 +978,19 @@ mod tests {
             connect_hostname: "connect.streams.kestrel.example.org".to_owned(),
             identity_issuer: "https://id.kestrel.example.org/realms/kestrel".to_owned(),
             caller_display_name: "<script>alert('xss')</script>\"&".to_owned(),
+            caller_user: "uid-<xss>".to_owned(),
+            caller_groups: vec!["/kestrel/orchard/gitops".to_owned()],
+            account_console_url: Some("https://id.kestrel.example.org/realms/kestrel/account".to_owned()),
+            sign_out_url: "/oauth2/sign_out?rd=https%3A%2F%2Fid.kestrel.example.org%2Frealms%2Fkestrel%2Fprotocol%2Fopenid-connect%2Flogout".to_owned(),
             has_custom_identity_ca: false,
             streams: vec![StreamConnectCard {
                 name: "orchard".to_owned(),
                 lifecycle: Lifecycle::Active,
                 access: AccessMode::Gitops,
+                has_kubectl_access: true,
                 uses_kernel: false,
                 entry_host: "orchard.streams.kestrel.example.org".to_owned(),
+                app_host: None,
                 server_url: "https://orchard.streams.kestrel.example.org".to_owned(),
                 login_client_id: "stream-orchard-login".to_owned(),
                 access_group: "/kestrel/orchard/gitops".to_owned(),
@@ -646,6 +1003,8 @@ mod tests {
                     repo_path: "streams/orchard.yaml".to_owned(),
                     url: "https://git.kestrel.example.org/kestrel/declarations/src/branch/main/streams/orchard.yaml".to_owned(),
                 }),
+                applications: Vec::new(),
+                budget: None,
             }],
         };
 
@@ -658,16 +1017,106 @@ mod tests {
         assert!(html.contains("href=\"/kubeconfig/orchard\""));
         assert!(html.contains("streams/orchard.yaml"));
         assert!(html.contains("<dt>OIDC client</dt>"));
+        // Professional App Shell top-bar Profile & Groups + Account Console + Sign out (zero JS).
+        assert!(html.contains("<details class=\"profile-menu\">"));
+        assert!(html.contains("uid-&lt;xss&gt;"));
+        assert!(html.contains("/kestrel/orchard/gitops"));
+        assert!(html.contains("href=\"https://id.kestrel.example.org/realms/kestrel/account\""));
+        assert!(html.contains("href=\"/oauth2/sign_out?rd=https%3A%2F%2Fid.kestrel.example.org"));
         // Internal labels removed per owner/coordinator design review.
         assert!(!html.contains("(D19)"));
         assert!(!html.contains("Workspace Layer"));
         assert!(!html.contains("Kubeconfig CA pending"));
-        // Dark v3 Werkbank tokens present, zero animations or external font requests.
+        // Dark v3 design tokens present, zero animations or external font requests.
         assert!(html.contains("--db-adaptive-bg-basic-level-1-default: #121212;"));
         assert!(html.contains("--fx-accent: #3FA9A1;"));
         assert!(!html.contains("@font-face"));
         assert!(!html.contains("@keyframes"));
         assert!(!html.contains("transition:"));
         assert!(!html.contains("animation:"));
+    }
+
+    #[test]
+    fn renders_budget_chips_notices_and_escapes_allocation_key_without_person_names() {
+        use workspace_model::budgets::{BudgetCurrency, BudgetState};
+
+        let make_card = |name: &str, budget: StreamBudgetCard| StreamConnectCard {
+            name: name.to_owned(),
+            lifecycle: Lifecycle::Active,
+            access: AccessMode::Gitops,
+            has_kubectl_access: true,
+            uses_kernel: true,
+            entry_host: format!("{name}.streams.kestrel.example.org"),
+            app_host: None,
+            server_url: format!("https://{name}.streams.kestrel.example.org"),
+            login_client_id: format!("stream-{name}-login"),
+            access_group: format!("/kestrel/{name}/gitops"),
+            connect_command: format!("kubectl --kubeconfig ./nexus-{name}.kubeconfig get pods"),
+            kubeconfig_filename: format!("nexus-{name}.kubeconfig"),
+            kubeconfig_path: format!("/kubeconfig/{name}"),
+            identity_group_url: None,
+            rights_file_link: None,
+            applications: Vec::new(),
+            budget: Some(budget),
+        };
+
+        let view = ConnectPageView {
+            installation_name: "kestrel-eu".to_owned(),
+            factory_name: "kestrel".to_owned(),
+            connect_hostname: "connect.streams.kestrel.example.org".to_owned(),
+            identity_issuer: "https://id.kestrel.example.org/realms/kestrel".to_owned(),
+            caller_display_name: "Signed-in user".to_owned(),
+            caller_user: "uid-user".to_owned(),
+            caller_groups: vec!["/kestrel/warn-stream/gitops".to_owned()],
+            account_console_url: Some(
+                "https://id.kestrel.example.org/realms/kestrel/account".to_owned(),
+            ),
+            sign_out_url: "/oauth2/sign_out".to_owned(),
+            has_custom_identity_ca: false,
+            streams: vec![
+                make_card(
+                    "warn-stream",
+                    StreamBudgetCard {
+                        board_item: 17,
+                        allocation_key: "ALLOC-<script>17</script>".to_owned(),
+                        currency: BudgetCurrency::Eur,
+                        month: "2026-11".to_owned(),
+                        monthly_budget_cents: 100_000,
+                        spent_cents: 82_550,
+                        provisional: true,
+                        state: BudgetState::Warning,
+                    },
+                ),
+                make_card(
+                    "susp-stream",
+                    StreamBudgetCard {
+                        board_item: 19,
+                        allocation_key: "ALLOC-19".to_owned(),
+                        currency: BudgetCurrency::Usd,
+                        month: "2026-11".to_owned(),
+                        monthly_budget_cents: 50_000,
+                        spent_cents: 50_000,
+                        provisional: false,
+                        state: BudgetState::Suspended,
+                    },
+                ),
+            ],
+        };
+
+        let html = render_connect_page_html(&view);
+        assert!(!html.contains("<script>"));
+        assert!(html.contains("ALLOC-&lt;script&gt;17&lt;/script&gt;"));
+        assert!(html.contains("budget: warning"));
+        assert!(html.contains("budget: suspended"));
+        assert!(html.contains("#17"));
+        assert!(html.contains("EUR 825.50 / EUR 1000.00"));
+        assert!(html.contains("(provisional)"));
+        assert!(html.contains("USD 500.00 / USD 500.00"));
+        assert!(html.contains(
+            "<strong>budget-suspended</strong> for <code class=\"fx-code\">2026-11</code>"
+        ));
+        assert!(html.contains("four-eyes-approved pull request"));
+        assert!(!html.contains("PspElement"));
+        assert!(!html.contains("Kostenstelle"));
     }
 }

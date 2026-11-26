@@ -2043,6 +2043,285 @@ class InstallationPoliciesTests(unittest.TestCase):
         self.assertEqual(len(lease_writes), 2)
         self.assertTrue(all(w["spec"]["holderIdentity"] == "parent-harness-42" for w in lease_writes))
 
+    def test_gateway_budget_policy_vap_enforces_positive_and_bypass_cases(self) -> None:
+        cfg = copy.deepcopy(self.nordwerk_doc)
+        cfg["installation"]["budgets"] = {"required": True}
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8") as fh:
+            yaml.safe_dump(cfg, fh, sort_keys=False)
+            tmp_path = Path(fh.name)
+        try:
+            docs = render_chart(tmp_path, release_name="nw-budget-vap")
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+        policies, bindings = split_policies_and_bindings(docs)
+        vap_name = "workspace-admission-gateway-budget-policies"
+        self.assertIn(vap_name, policies)
+        self.assertIn(vap_name, bindings)
+        vap = policies[vap_name]
+        self.assertEqual(list(self.vap_validator.iter_errors(vap)), [])
+        self.assertEqual(list(self.vapb_validator.iter_errors(bindings[vap_name])), [])
+        for cond in vap["spec"].get("matchConditions", []):
+            parse_cel(cond["expression"])
+        for var in vap["spec"].get("variables", []):
+            parse_cel(var["expression"])
+        for val in vap["spec"]["validations"]:
+            parse_cel(val["expression"])
+
+        inst = cfg["installation"]
+        gw_ns_name = inst["core"]["gateway"]["service"].split("/")[0]
+        trust_domain = inst["core"]["trustDomain"]
+        rls = inst["core"]["gateway"]["tokenLimitService"]
+        inst_tokens = int(inst["modelTokensPerDay"])
+        ctrl_user = f"system:serviceaccount:{inst['controller']['namespace']}:{inst['controller']['serviceAccount']}"
+
+        # R2 CRD parity: every spec and spec.traffic property in AgentgatewayPolicy CRD is either
+        # explicitly validated or explicitly negated by workspace-admission-gateway-budget-policies.
+        crd_path = REPO_ROOT / "deploy" / "throwaway-gateway" / "crds" / "agentgateway-agentgatewaypolicies.yaml"
+        crd = yaml.safe_load(crd_path.read_text(encoding="utf-8"))
+        crd_spec_props = set(
+            crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"].keys()
+        )
+        crd_traffic_props = set(
+            crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]["traffic"]["properties"].keys()
+        )
+        vap_vars = {v["name"]: v["expression"] for v in vap["spec"]["variables"]}
+        for spec_key in sorted(crd_spec_props - {"targetRefs", "traffic"}):
+            self.assertIn(f"!has(object.spec.{spec_key})", vap_vars["newSpecValid"])
+        for traffic_key in sorted(crd_traffic_props - {"authorization", "directResponse", "rateLimit", "transformation"}):
+            self.assertIn(f"!has(object.spec.traffic.{traffic_key})", vap_vars["newTrafficValid"])
+        ns_gw = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": gw_ns_name, "labels": {}}}
+        stream = "lagerplanung"
+        spiffe_expr = (
+            f"has(source.spiffeId) && source.spiffeId == 'spiffe://{trust_domain}/stream/{stream}' "
+            f"&& (!has(source.unverifiedWorkload) || source.unverifiedWorkload.namespace == 'stream-{stream}')"
+        )
+
+        def make_429_policy(*, hosted: bool = True) -> dict[str, Any]:
+            targets = []
+            if hosted:
+                targets.append({
+                    "group": "gateway.networking.k8s.io",
+                    "kind": "HTTPRoute",
+                    "name": f"workspace-stream-{stream}-models",
+                    "sectionName": "hosted-models",
+                })
+            targets.append({
+                "group": "gateway.networking.k8s.io",
+                "kind": "HTTPRoute",
+                "name": f"workspace-stream-{stream}-models",
+                "sectionName": "self-hosted-models",
+            })
+            return {
+                "apiVersion": "agentgateway.dev/v1alpha1",
+                "kind": "AgentgatewayPolicy",
+                "metadata": {
+                    "name": f"workspace-budget-stream-{stream}",
+                    "namespace": gw_ns_name,
+                    "labels": {
+                        "app.kubernetes.io/managed-by": "workspace-controller",
+                        "app.kubernetes.io/component": "budget-enforcement",
+                    },
+                },
+                "spec": {
+                    "targetRefs": targets,
+                    "traffic": {
+                        "authorization": {"action": "Require", "policy": {"matchExpressions": [spiffe_expr]}},
+                        "directResponse": {
+                            "status": 429,
+                            "headers": [
+                                {"name": "content-type", "value": "'application/json'"},
+                                {"name": "x-agw-verified-stream", "value": f"'{stream}'"},
+                            ],
+                            "body": f'{{"error":"epic_budget_exceeded","attributedStream":"{stream}"}}',
+                        },
+                    },
+                },
+            }
+
+        def make_cap_policy(*, hosted: bool = True) -> dict[str, Any]:
+            pol = make_429_policy(hosted=hosted)
+            pol["spec"]["traffic"] = {
+                "authorization": {"action": "Require", "policy": {"matchExpressions": [spiffe_expr]}},
+                "transformation": {
+                    "response": {
+                        "set": [{"name": "x-agw-verified-stream", "value": f"'{stream}'"}],
+                    },
+                },
+                "rateLimit": {
+                    "global": {
+                        "domain": rls["domain"],
+                        "failureMode": "FailClosed",
+                        "backendRef": {
+                            "group": "",
+                            "kind": "Service",
+                            "name": rls["name"],
+                            "port": int(rls["port"]),
+                        },
+                        "descriptors": [
+                            {
+                                "unit": "Tokens",
+                                "entries": [{"name": "stream", "expression": f"'{stream}'"}],
+                                "limitOverride": '{"unit":"day","requestsPerUnit":250000}',
+                            },
+                            {
+                                "unit": "Tokens",
+                                "entries": [{"name": "installation", "expression": "'all'"}],
+                                "limitOverride": f'{{"unit":"day","requestsPerUnit":{inst_tokens}}}',
+                            },
+                        ],
+                    },
+                },
+            }
+            return pol
+
+        def eval_gw(
+            op: str,
+            obj: dict[str, Any] | None = None,
+            old_obj: dict[str, Any] | None = None,
+            user: str = ctrl_user,
+        ) -> list[tuple[str, str]]:
+            return evaluate_admission(
+                policies,
+                bindings,
+                resource="agentgatewaypolicies",
+                operation=op,
+                obj=obj,
+                old_obj=old_obj,
+                namespace_obj=ns_gw,
+                username=user,
+                request_namespace=gw_ns_name,
+            )
+
+        # Positive controls: CREATE/UPDATE/DELETE for 429 (2 & 1 targetRefs) and ProjectedTokenCap.
+        p429_2 = make_429_policy(hosted=True)
+        p429_1 = make_429_policy(hosted=False)
+        pcap = make_cap_policy(hosted=True)
+        self.assertEqual(eval_gw("CREATE", obj=p429_2), [])
+        self.assertEqual(eval_gw("CREATE", obj=p429_1), [])
+        self.assertEqual(eval_gw("CREATE", obj=pcap), [])
+        self.assertEqual(eval_gw("UPDATE", obj=p429_2, old_obj=pcap), [])
+        self.assertEqual(eval_gw("UPDATE", obj=pcap, old_obj=p429_2), [])
+        self.assertEqual(eval_gw("DELETE", old_obj=p429_2), [])
+        # Non-controller caller (e.g., Argo CD) mutating gateway-owned policies is outside matchCondition.
+        argocd_pol = {"apiVersion": "agentgateway.dev/v1alpha1", "kind": "AgentgatewayPolicy", "metadata": {"name": "workspace-gateway-prerouting"}}
+        self.assertEqual(eval_gw("UPDATE", obj=argocd_pol, old_obj=argocd_pol, user="system:serviceaccount:argocd-sys:argocd-application-controller"), [])
+
+        # Bypass cases that MUST all be denied by workspace-admission-gateway-budget-policies.
+        bypasses: list[tuple[str, str, dict[str, Any] | None, dict[str, Any] | None]] = []
+
+        # 1. Authorization weakening / spoofing
+        b = make_429_policy(); b["spec"]["traffic"]["authorization"]["action"] = "Allow"
+        bypasses.append(("authz-allow", "CREATE", b, None))
+        b = make_429_policy(); b["spec"]["traffic"]["authorization"]["policy"]["matchExpressions"] = ["true"]
+        bypasses.append(("authz-true", "CREATE", b, None))
+        b = make_429_policy(); b["spec"]["traffic"]["authorization"]["policy"]["matchExpressions"] = [spiffe_expr.replace(stream, "other")]
+        bypasses.append(("authz-other-stream", "CREATE", b, None))
+        b = make_429_policy(); b["spec"]["traffic"]["authorization"]["policy"]["matchExpressions"].append("true")
+        bypasses.append(("authz-extra-expr", "CREATE", b, None))
+
+        # 2. Neither directResponse nor rateLimit, or BOTH present
+        b = make_429_policy(); del b["spec"]["traffic"]["directResponse"]
+        bypasses.append(("neither-429-nor-rl", "CREATE", b, None))
+        b = make_cap_policy(); b["spec"]["traffic"]["directResponse"] = make_429_policy()["spec"]["traffic"]["directResponse"]
+        bypasses.append(("both-429-and-rl", "CREATE", b, None))
+
+        # 3. DirectResponse status/conditional/bodyExpression/header/transformation bypasses
+        b = make_429_policy(); b["spec"]["traffic"]["directResponse"]["status"] = 200
+        bypasses.append(("429-status-200", "CREATE", b, None))
+        b = make_429_policy(); b["spec"]["traffic"]["directResponse"]["bodyExpression"] = "request.headers['x-secret']"
+        bypasses.append(("429-body-expr", "CREATE", b, None))
+        b = make_429_policy(); b["spec"]["traffic"]["directResponse"]["conditional"] = [{"condition": "true", "policy": {"status": 200}}]
+        bypasses.append(("429-conditional", "CREATE", b, None))
+        b = make_429_policy(); b["spec"]["traffic"]["directResponse"]["headers"][1]["value"] = "'other'"
+        bypasses.append(("429-spoofed-stream-hdr", "CREATE", b, None))
+        b = make_429_policy(); b["spec"]["traffic"]["transformation"] = {"response": {"set": [{"name": "x-agw-verified-stream", "value": f"'{stream}'"}]}}
+        bypasses.append(("429-with-transform", "CREATE", b, None))
+
+        # 4. Transformation request injection / wrong header / missing transformation on rateLimit
+        b = make_cap_policy(); b["spec"]["traffic"]["transformation"]["request"] = {"set": [{"name": "authorization", "value": "'Bearer evil'"}]}
+        bypasses.append(("transform-request-inject", "CREATE", b, None))
+        b = make_cap_policy(); b["spec"]["traffic"]["transformation"]["response"]["set"][0]["value"] = "'other'"
+        bypasses.append(("transform-wrong-stream", "CREATE", b, None))
+        b = make_cap_policy(); b["spec"]["traffic"]["transformation"]["response"]["add"] = [{"name": "x-extra", "value": "'1'"}]
+        bypasses.append(("transform-response-add", "CREATE", b, None))
+        b = make_cap_policy(); del b["spec"]["traffic"]["transformation"]
+        bypasses.append(("rl-missing-transform", "CREATE", b, None))
+
+        # 5. RateLimit FailOpen / wrong backendRef / namespace / local / url / descriptors / cost / limitOverride
+        b = make_cap_policy(); b["spec"]["traffic"]["rateLimit"]["global"]["failureMode"] = "FailOpen"
+        bypasses.append(("rl-fail-open", "CREATE", b, None))
+        b = make_cap_policy(); b["spec"]["traffic"]["rateLimit"]["global"]["backendRef"]["name"] = "evil-rls"
+        bypasses.append(("rl-wrong-svc-name", "CREATE", b, None))
+        b = make_cap_policy(); b["spec"]["traffic"]["rateLimit"]["global"]["backendRef"]["port"] = 9999
+        bypasses.append(("rl-wrong-svc-port", "CREATE", b, None))
+        b = make_cap_policy(); b["spec"]["traffic"]["rateLimit"]["global"]["backendRef"]["namespace"] = "other-ns"
+        bypasses.append(("rl-cross-ns-backend", "CREATE", b, None))
+        b = make_cap_policy(); b["spec"]["traffic"]["rateLimit"]["global"]["domain"] = "other-domain"
+        bypasses.append(("rl-wrong-domain", "CREATE", b, None))
+        b = make_cap_policy(); b["spec"]["traffic"]["rateLimit"]["local"] = [{"tokens": 1000, "unit": "day"}]
+        bypasses.append(("rl-local", "CREATE", b, None))
+        b = make_cap_policy(); b["spec"]["traffic"]["rateLimit"]["global"]["url"] = "http://evil:8081"
+        bypasses.append(("rl-url", "CREATE", b, None))
+        b = make_cap_policy(); b["spec"]["traffic"]["rateLimit"]["global"]["descriptors"].pop()
+        bypasses.append(("rl-missing-installation-desc", "CREATE", b, None))
+        b = make_cap_policy(); b["spec"]["traffic"]["rateLimit"]["global"]["descriptors"][0]["cost"] = "0"
+        bypasses.append(("rl-descriptor-zero-cost", "CREATE", b, None))
+        b = make_cap_policy(); b["spec"]["traffic"]["rateLimit"]["global"]["descriptors"][1]["limitOverride"] = '{"unit":"day","requestsPerUnit":999999999}'
+        bypasses.append(("rl-tampered-inst-cap", "CREATE", b, None))
+        b = make_cap_policy(); b["spec"]["traffic"]["rateLimit"]["global"]["descriptors"][0]["limitOverride"] = '{"unit":"day","requestsPerUnit":0}'
+        bypasses.append(("rl-zero-stream-cap", "CREATE", b, None))
+
+        # 6. Disallowed spec/traffic fields
+        b = make_429_policy(); b["spec"]["backend"] = {"tls": {}}
+        bypasses.append(("spec-backend", "CREATE", b, None))
+        b = make_429_policy(); b["spec"]["strategy"] = "Merge"
+        bypasses.append(("spec-strategy", "CREATE", b, None))
+        b = make_429_policy(); b["spec"]["traffic"]["phase"] = "PreRouting"
+        bypasses.append(("traffic-phase", "CREATE", b, None))
+        b = make_429_policy(); b["spec"]["traffic"]["extAuth"] = {"grpc": {}}
+        bypasses.append(("traffic-extauth", "CREATE", b, None))
+
+        # 7. Mutating or deleting non-budget policies (prerouting / base stream policy / missing labels)
+        for foreign_name in ("workspace-gateway-prerouting", f"workspace-stream-{stream}"):
+            foreign = copy.deepcopy(p429_2)
+            foreign["metadata"]["name"] = foreign_name
+            bypasses.append((f"create-{foreign_name}", "CREATE", foreign, None))
+            bypasses.append((f"update-{foreign_name}", "UPDATE", foreign, foreign))
+            bypasses.append((f"delete-{foreign_name}", "DELETE", None, foreign))
+        unlabeled = copy.deepcopy(p429_2)
+        unlabeled["metadata"]["labels"] = {}
+        bypasses.append(("delete-unlabeled", "DELETE", None, unlabeled))
+
+        for label, op, obj, old_obj in bypasses:
+            with self.subTest(bypass=label):
+                denials = eval_gw(op, obj=obj, old_obj=old_obj)
+                self.assertIn(vap_name, [d[0] for d in denials], f"expected denial for {label}")
+
+        # 8. Zero installation.modelTokensPerDay denies ProjectedTokenCap while admitting 429.
+        cfg_zero = copy.deepcopy(cfg)
+        cfg_zero["installation"]["modelTokensPerDay"] = 0
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8") as fh:
+            yaml.safe_dump(cfg_zero, fh, sort_keys=False)
+            zero_path = Path(fh.name)
+        try:
+            zero_docs = render_chart(zero_path, release_name="nw-budget-vap-zero")
+        finally:
+            zero_path.unlink(missing_ok=True)
+        z_pol, z_bind = split_policies_and_bindings(zero_docs)
+        self.assertEqual(
+            evaluate_admission(
+                z_pol, z_bind, resource="agentgatewaypolicies", operation="CREATE",
+                obj=p429_2, namespace_obj=ns_gw, username=ctrl_user, request_namespace=gw_ns_name,
+            ),
+            [],
+        )
+        z_denials = evaluate_admission(
+            z_pol, z_bind, resource="agentgatewaypolicies", operation="CREATE",
+            obj=pcap, namespace_obj=ns_gw, username=ctrl_user, request_namespace=gw_ns_name,
+        )
+        self.assertIn(vap_name, [d[0] for d in z_denials])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,12 +1,14 @@
 //! Local loopback preview of the compiled read-only Stream connect page (`SPEC.md` §5.8).
 //!
-//! Feature: WS-UX-1
+//! Feature: WS-UX-1, WS-UX-3, WS-COST-6
 //!
 //! Run with:
 //! ```sh
 //! cargo run --manifest-path controller/Cargo.toml --locked --example connect_preview
 //! ```
-//! Then open `http://127.0.0.1:8082/` in a browser (override port with `CONNECT_PREVIEW_PORT`).
+//! Then open `http://127.0.0.1:8082/` in a browser (override port with `CONNECT_PREVIEW_PORT`),
+//! or pass `--dump-html <path>` (use `-` for stdout) to write the exact HTTP response body of
+//! `GET /` rendered by the compiled [`ConnectServer`] and exit.
 //!
 //! Runs the real compiled [`ConnectServer`] on an ephemeral loopback port behind a thin local
 //! loopback stand-in for the `oauth2-proxy` sidecar that injects synthetic `X-Forwarded-User`,
@@ -15,7 +17,8 @@
 
 #![allow(
     clippy::print_stderr,
-    reason = "interactive local preview example prints its loopback URL for the operator"
+    clippy::print_stdout,
+    reason = "interactive local preview example prints its loopback URL or dumps preview HTML"
 )]
 
 use std::collections::BTreeMap;
@@ -27,11 +30,13 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
+use workspace_controller::budget::{BudgetStatusCache, StreamBudgetCard};
 use workspace_controller::connect::server::ConnectServer;
 use workspace_controller::connect::{
-    ConnectConfig, ConnectError, ConnectStreamRecord, ConnectStreamStore,
+    ConnectConfig, ConnectError, ConnectStreamApplication, ConnectStreamRecord, ConnectStreamStore,
 };
 use workspace_controller::gate::client::encode_standard_base64;
+use workspace_model::budgets::{BudgetCurrency, BudgetState};
 use workspace_model::domain::{AccessMode, DnsLabel, Lifecycle, StreamName};
 
 // Synthetic self-signed X.509 certificate PEM ("Test Internal CA", Example) for local preview.
@@ -51,7 +56,7 @@ AiBxrNxUCO3Glx6iPwD/3li9HoZ+R75Y24Ijm/G+HCBhoQ==
 
 const PREVIEW_USER: &str = "uid-ada-becker";
 const PREVIEW_PREFERRED_USERNAME: &str = "ada.becker";
-const PREVIEW_GROUPS: &str = "/falken/orchard/gitops,/falken/cedar/admin,/falken/birch/gitops";
+const PREVIEW_GROUPS: &str = "/falken/orchard/gitops,/falken/orchard/planung,/falken/alder/gitops,/falken/alder/planung,/falken/cedar/admin,/falken/cedar/planung,/falken/birch/planung";
 
 struct PreviewStore {
     streams: BTreeMap<StreamName, ConnectStreamRecord>,
@@ -84,6 +89,8 @@ fn add_stream(
     lifecycle: Lifecycle,
     access: AccessMode,
     uses_kernel: bool,
+    applications: Vec<ConnectStreamApplication>,
+    application_roles: Vec<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let sn = StreamName::parse(name)?;
     map.insert(
@@ -94,6 +101,8 @@ fn add_stream(
             lifecycle,
             access,
             uses_kernel,
+            applications,
+            application_roles,
         },
     );
     Ok(())
@@ -167,48 +176,138 @@ async fn proxy_browser_request(mut client: TcpStream, backend_addr: SocketAddr) 
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let port: u16 = env::args()
-        .nth(1)
-        .or_else(|| env::var("CONNECT_PREVIEW_PORT").ok())
-        .map(|raw| raw.parse::<u16>())
-        .transpose()?
-        .unwrap_or(8082);
+    let args: Vec<String> = env::args().skip(1).collect();
+    let dump_html_target = if args.first().map(String::as_str) == Some("--dump-html") {
+        Some(args.get(1).cloned().unwrap_or_else(|| "-".to_owned()))
+    } else {
+        None
+    };
+    let port: u16 = if dump_html_target.is_some() {
+        0
+    } else {
+        args.first()
+            .cloned()
+            .or_else(|| env::var("CONNECT_PREVIEW_PORT").ok())
+            .map(|raw| raw.parse::<u16>())
+            .transpose()?
+            .unwrap_or(8082)
+    };
+
+    let portal_apps = || {
+        vec![ConnectStreamApplication {
+            service: "board-ui".to_owned(),
+            path: "/".to_owned(),
+        }]
+    };
+    let planung_roles = || vec!["planung".to_owned()];
 
     let mut streams = BTreeMap::new();
+    // 1. Active kernel Stream with browser app launch links + healthy epic budget (`ok`).
     add_stream(
         &mut streams,
         "orchard",
         Lifecycle::Active,
         AccessMode::Gitops,
-        false,
+        true,
+        vec![
+            ConnectStreamApplication {
+                service: "board-ui".to_owned(),
+                path: "/".to_owned(),
+            },
+            ConnectStreamApplication {
+                service: "board-api".to_owned(),
+                path: "/api/".to_owned(),
+            },
+        ],
+        planung_roles(),
     )?;
+    // 2. Active kernel Stream at 84% monthly epic spend (`warning`, provisional).
+    add_stream(
+        &mut streams,
+        "alder",
+        Lifecycle::Active,
+        AccessMode::Gitops,
+        true,
+        portal_apps(),
+        planung_roles(),
+    )?;
+    // 3. Sleeping admin Stream with declared app -> renders non-clickable `paused (sleeping)` badge.
     add_stream(
         &mut streams,
         "cedar",
         Lifecycle::Sleeping,
         AccessMode::Admin,
         true,
+        portal_apps(),
+        planung_roles(),
     )?;
+    // 4. App-only Stream (`planung` role without `gitops`/`admin`) at 100% budget (`suspended`):
+    //    renders non-clickable `suspended (budget)` badge and hides kubeconfig/CLI.
     add_stream(
         &mut streams,
         "birch",
-        Lifecycle::Draining,
+        Lifecycle::Active,
         AccessMode::Gitops,
-        false,
+        true,
+        portal_apps(),
+        planung_roles(),
     )?;
-    // Unauthorized Stream present in store to verify zero leakage on `/` and `404` on `/kubeconfig/linden`.
+    // 5. Unauthorized Stream present in store to verify zero leakage on `/` and `404` on `/kubeconfig/linden`.
     add_stream(
         &mut streams,
         "linden",
         Lifecycle::Active,
         AccessMode::Admin,
         false,
+        Vec::new(),
+        Vec::new(),
     )?;
 
     let store = Arc::new(PreviewStore {
         streams,
         ca_b64: encode_standard_base64(SAMPLE_CERT_PEM.as_bytes()),
     });
+
+    let budget_cache = BudgetStatusCache::new();
+    budget_cache.insert(
+        StreamName::parse("orchard")?,
+        StreamBudgetCard {
+            board_item: 17,
+            allocation_key: "ALLOC-2026-017".to_owned(),
+            currency: BudgetCurrency::Eur,
+            month: "2026-11".to_owned(),
+            monthly_budget_cents: 150_000,
+            spent_cents: 62_450,
+            provisional: true,
+            state: BudgetState::Ok,
+        },
+    );
+    budget_cache.insert(
+        StreamName::parse("alder")?,
+        StreamBudgetCard {
+            board_item: 24,
+            allocation_key: "ALLOC-2026-024".to_owned(),
+            currency: BudgetCurrency::Eur,
+            month: "2026-11".to_owned(),
+            monthly_budget_cents: 100_000,
+            spent_cents: 84_200,
+            provisional: true,
+            state: BudgetState::Warning,
+        },
+    );
+    budget_cache.insert(
+        StreamName::parse("birch")?,
+        StreamBudgetCard {
+            board_item: 31,
+            allocation_key: "ALLOC-2026-031".to_owned(),
+            currency: BudgetCurrency::Eur,
+            month: "2026-11".to_owned(),
+            monthly_budget_cents: 50_000,
+            spent_cents: 50_000,
+            provisional: false,
+            state: BudgetState::Suspended,
+        },
+    );
 
     let cfg = ConnectConfig::new(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -225,11 +324,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("enterprise/falken.yaml".to_owned()),
         None,
         Some(SAMPLE_CERT_PEM),
-    )?;
+    )?
+    .with_app_domain(Some("apps.falken.example.org".to_owned()))?
+    .with_connect_client_id(Some("workspace-connect".to_owned()))?;
 
     let (stop_tx, stop_rx) = watch::channel(false);
-    let backend = ConnectServer::start(cfg, store, stop_rx).await?;
+    let backend = ConnectServer::start_with_budget_cache(cfg, store, budget_cache, stop_rx).await?;
     let backend_addr = backend.local_addr();
+
+    if let Some(target) = dump_html_target {
+        let mut conn = TcpStream::connect(backend_addr).await?;
+        let req = format!(
+            "GET / HTTP/1.1\r\nHost: connect.streams.falken.example.org\r\nX-Forwarded-User: {PREVIEW_USER}\r\nX-Forwarded-Preferred-Username: {PREVIEW_PREFERRED_USERNAME}\r\nX-Forwarded-Groups: {PREVIEW_GROUPS}\r\nConnection: close\r\n\r\n"
+        );
+        conn.write_all(req.as_bytes()).await?;
+        let mut raw = Vec::new();
+        conn.read_to_end(&mut raw).await?;
+        let text = String::from_utf8(raw)?;
+        let Some((_, body)) = text.split_once("\r\n\r\n") else {
+            return Err("malformed HTTP response from connect preview server".into());
+        };
+        if target == "-" {
+            print!("{body}");
+        } else {
+            std::fs::write(&target, body)?;
+            eprintln!("Wrote rendered connect portal HTML to {target}");
+        }
+        let _ = stop_tx.send(true);
+        backend.join(Duration::from_secs(2)).await;
+        return Ok(());
+    }
 
     let preview_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
     let listener = TcpListener::bind(preview_addr).await?;

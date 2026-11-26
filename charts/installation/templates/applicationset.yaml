@@ -508,6 +508,9 @@ spec:
           helm:
             releaseName: {{ printf "boundary-%s" .stream.name | quote }}
             valuesObject:
+              {{- if $hasCore }}
+              renderScope: stream
+              {{- end }}
               installation: {{- .installation | toYaml | nindent 12 }}
               stream: {{- .stream | toYaml | nindent 12 }}`}}
 {{- /* The one oauth2-proxy pin of the installation also serves each Stream's application login proxy (SPEC.md section 5.9). */ -}}

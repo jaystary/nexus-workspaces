@@ -16,6 +16,7 @@ Zero TLS private keys, passwords, Forgejo tokens, host IPv4 addresses, or real i
 `make throwaway-acceptance-up` (`deploy/throwaway-host/scripts/acceptance-up.sh`) executes the four layers in exact dependency order:
 
 1. **Base composition (`deploy/throwaway-host/scripts/up.sh`):**
+   - Pinned Cilium `1.20.5` CNI (`CiliumNetworkPolicy` CRD, agent + operator with `useDigest=true`, `#123`) so L7 DNS filtering and `cniEntity` API-server egress match a real installation without any no-Cilium fallback
    - `StorageClass/local-path-retain` (`rancher.io/local-path`, `Retain`, `WaitForFirstConsumer`)
    - In-cluster TLS OCI Distribution v2 registry (`registry-sys/oci-registry:5000`, `registry-sys/registry-ca`)
    - PostgreSQL TLS `verify-full` (`db-sys/postgres:5432`, isolated `forgejo`, `keycloak`, and `kern` databases with `kern_owner` / `kern_node`)
@@ -27,7 +28,8 @@ Zero TLS private keys, passwords, Forgejo tokens, host IPv4 addresses, or real i
 3. **Core Gateway add-on (`deploy/throwaway-gateway/scripts/up.sh`):**
    - `agentgateway` `v1.7.0`, `envoyproxy/ratelimit` + Valkey, read-only mock LLM echo backend, and SPIFFE-only `model-gateway` / `model-gateway-internal` Gateways in `ws-core` wired to `THROWAWAY_TRUST_DOMAIN` and `THROWAWAY_KERNEL_PATH`.
 4. **Core & Controller (`deploy/throwaway-host/scripts/core-up.sh`):**
-   - Packages and pushes the pinned `nexus_v2` `kernel/deploy` Helm chart (`0.2.0`, commit `60f28c5c`, `fixtures/kernel-contract/kernel-pin.json`) into `registry-sys/oci-registry` as a CNCF OCI Helm chart artifact via `deploy/throwaway-host/scripts/oci-push.py push-chart`.
+   - Verifies Cilium (`ciliumnetworkpolicies.cilium.io` CRD and `daemonset/cilium`) is Ready (failing closed if absent — zero no-Cilium fallback, `#123`).
+   - Packages and pushes the pinned `nexus_v2` `kernel/deploy` Helm chart, `charts/boundary`, and both pinned `vcluster` ring charts (`0.38.0` and `0.37.7`, SHA-256 verified against `deps.txt` `# archive-sha256:`) into `registry-sys/oci-registry` as CNCF OCI Helm chart artifacts via `deploy/throwaway-host/scripts/oci-push.py push-chart`, wiring their real OCI manifest digests into the rendered installation overlay (`#123`).
    - Renders a declarative **W2 multi-source Argo CD `Application/kernel`** (`deploy/throwaway-host/scripts/render-core.py`) matching `SPEC.md` §8.4:
      - **Source 0 (`ref: declaration`):** `https://forgejo.git-sys.svc.cluster.local:3000/<THROWAWAY_DECLARATION_REPO>.git` at `THROWAWAY_DECLARATION_REVISION` (default `main`). Forgejo is addressed on port `3000` (matching Forgejo's pod `containerPort: 3000`) so `charts/installation`'s `NetworkPolicy/workspace-controller-allow` natively opens post-DNAT TCP `3000` egress to `git-sys`.
      - **Source 1 (chart):** `oci://oci-registry.registry-sys.svc.cluster.local:5000/charts/nexus-kernel` pinned to the immutable OCI chart digest (`sha256:...`), layering `$declaration/kernel/enterprise.generated.yaml` (`ignoreMissingValueFiles: true`) **beneath** Layer-2 installation `valuesObject`.
@@ -154,6 +156,9 @@ KEY_STAND_IN_DIGEST="$SIGNER_DIGEST" \
 |---|---|---|
 | `KERNEL_CHART_DIR` | *(required unless `KERNEL_CHART_DIGEST` set)* | Local path to `nexus_v2/kernel/deploy` (`Chart.yaml`); packaged and pushed to in-cluster OCI registry |
 | `KERNEL_CHART_DIGEST` | *(computed from `push-chart`)* | Pre-pushed `sha256:...` digest of `charts/nexus-kernel` in `oci-registry` (verified before upload if `KERNEL_CHART_DIR` is also set) |
+| `BOUNDARY_CHART_DIGEST` | *(packaged & pushed automatically)* | Pre-pushed `sha256:...` OCI manifest digest of `charts/boundary` in `oci-registry` (packaged from `charts/boundary` when omitted, `#123`) |
+| `VCLUSTER_CHART_DIGEST` / `VCLUSTER_RING1_CHART_DIGEST` | *(pulled, SHA-256 verified against `deps.txt`, and pushed automatically)* | Pre-pushed `sha256:...` OCI manifest digests of `charts/vcluster` ring 0 (`0.38.0`) and ring 1 (`0.37.7`) in `oci-registry` (`VCLUSTER_CHART_TGZ` / `VCLUSTER_RING1_CHART_TGZ` accept local `.tgz` paths for offline hosts, `#123`) |
+| `THROWAWAY_CILIUM_CHART_TGZ` | *(pulled from `oci://quay.io/cilium/charts/cilium:1.20.5`)* | Optional local Cilium `1.20.5` chart archive path for air-gapped base bring-up (`#123`) |
 | `ADAPTER_CHART_DIGEST` | *(packaged & pushed when `THROWAWAY_ADAPTERS` set)* | Pre-pushed `sha256:...` digest of `charts/adapter` in `oci-registry` (packaged automatically from `charts/adapter` when `THROWAWAY_ADAPTERS` is non-empty) |
 | `CONTROLLER_IMAGE_DIGEST` | *(required)* | `sha256:...` digest of `nexus/workspace-controller` in `oci-registry` |
 | `KEY_STAND_IN_DIGEST` | *(required)* | `sha256:...` digest of `nexus/key-stand-in` in `oci-registry` |

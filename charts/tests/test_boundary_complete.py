@@ -1038,8 +1038,6 @@ def audit_complete_boundary_objects(
                 "kind": "HTTPRoute",
                 "name": route_name,
             }
-            if not expected_hosted_allowed:
-                base_target_entry["sectionName"] = "self-hosted-models"
             expected_base_target = [base_target_entry]
             if (base_pol.get("spec") or {}).get("targetRefs") != expected_base_target:
                 violations.append(
@@ -1285,6 +1283,13 @@ def audit_complete_boundary_objects(
             if "persistentvolumeclaims" in (rule.get("resources") or []):
                 if any(v in (rule.get("verbs") or []) for v in ("create", "update", "patch", "delete", "*")):
                     violations.append(f"W37_CONTROLLER_ROLE_PVC_WRITE_FORBIDDEN: {rule!r}")
+            if "resourcequotas" in (rule.get("resources") or []):
+                verbs = rule.get("verbs") or []
+                rnames = rule.get("resourceNames") or []
+                if any(v in verbs for v in ("update", "patch", "delete")) and rnames != ["workspace-budget-suspend"]:
+                    violations.append(
+                        f"S56_CONTROLLER_ROLE_QUOTA_RESOURCENAMES: expected ['workspace-budget-suspend'], found {rnames!r}"
+                    )
         expected_rules = [
             {
                 "apiGroups": [""],
@@ -1301,6 +1306,17 @@ def audit_complete_boundary_objects(
                 "apiGroups": [""],
                 "resources": ["persistentvolumeclaims"],
                 "verbs": ["get", "list", "watch"],
+            },
+            {
+                "apiGroups": [""],
+                "resources": ["resourcequotas"],
+                "verbs": ["create"],
+            },
+            {
+                "apiGroups": [""],
+                "resources": ["resourcequotas"],
+                "resourceNames": ["workspace-budget-suspend"],
+                "verbs": ["get", "update", "patch", "delete"],
             },
         ]
         if role_rules != expected_rules:
@@ -1520,7 +1536,12 @@ class BoundaryCompleteTests(unittest.TestCase):
         for label, inst_path, streams_dir, short_repos in self.fixture_sets:
             inst = yaml.safe_load(inst_path.read_text(encoding="utf-8"))["installation"]
             install_docs = INSTALL.render_chart(inst_path, release_name=f"{label}-inst")
-            host_proj = INSTALL.extract_manifest_by_kind(install_docs, "AppProject")
+            host_proj = INSTALL.extract_manifest_by_kind(install_docs, "AppProject", name="workspace-host")
+            gw_proj = (
+                INSTALL.extract_manifest_by_kind(install_docs, "AppProject", name="workspace-gateway")
+                if "core" in inst
+                else None
+            )
 
             for stream_path in sorted(streams_dir.glob("*.yaml")):
                 stream = yaml.safe_load(stream_path.read_text(encoding="utf-8"))["stream"]
@@ -1553,7 +1574,27 @@ class BoundaryCompleteTests(unittest.TestCase):
                         ),
                         [],
                     )
-                    self._assert_admitted_by_host_appproject(b_docs, host_proj)
+                    if gw_proj is not None:
+                        _, b_stream_docs = BOUNDARY.render_boundary(
+                            [inst_path, stream_path],
+                            release_name=rel,
+                            extra_args=["--set", "renderScope=stream"],
+                        )
+                        _, b_gw_docs = BOUNDARY.render_boundary(
+                            [inst_path, stream_path],
+                            release_name=rel,
+                            extra_args=["--set", "renderScope=gateway"],
+                        )
+                        id_of = lambda d: (d["kind"], d["metadata"]["name"], d["metadata"].get("namespace"))
+                        all_ids = {id_of(d) for d in b_docs}
+                        stream_ids = {id_of(d) for d in b_stream_docs}
+                        gw_ids = {id_of(d) for d in b_gw_docs}
+                        self.assertEqual(stream_ids & gw_ids, set())
+                        self.assertEqual(stream_ids | gw_ids, all_ids)
+                        self._assert_admitted_by_host_appproject(b_stream_docs, host_proj)
+                        self._assert_admitted_by_host_appproject(b_gw_docs, gw_proj)
+                    else:
+                        self._assert_admitted_by_host_appproject(b_docs, host_proj)
 
                     oidc_cm = next(d for d in b_docs if d["metadata"]["name"] == f"{rel}-oidc-auth")
                     seen_auth_api_versions.add(yaml.safe_load(oidc_cm["data"][OIDC_CONFIG_FILE])["apiVersion"])
@@ -1838,7 +1879,12 @@ class BoundaryCompleteTests(unittest.TestCase):
         for label, inst_path, streams_dir, _ in self.fixture_sets:
             inst = yaml.safe_load(inst_path.read_text(encoding="utf-8"))["installation"]
             install_docs = INSTALL.render_chart(inst_path, release_name=f"{label}-inst")
-            host_proj = INSTALL.extract_manifest_by_kind(install_docs, "AppProject")
+            host_proj = INSTALL.extract_manifest_by_kind(install_docs, "AppProject", name="workspace-host")
+            gw_proj = (
+                INSTALL.extract_manifest_by_kind(install_docs, "AppProject", name="workspace-gateway")
+                if "core" in inst
+                else None
+            )
 
             for stream_path in sorted(streams_dir.glob("*.yaml")):
                 stream = yaml.safe_load(stream_path.read_text(encoding="utf-8"))["stream"]
@@ -1850,6 +1896,20 @@ class BoundaryCompleteTests(unittest.TestCase):
 
                 with self.subTest(fixture=label, stream=name, lifecycle=stream["lifecycle"]):
                     _, b_docs = BOUNDARY.render_boundary([inst_path, stream_path], rel)
+                    _, b_stream_docs = (
+                        BOUNDARY.render_boundary(
+                            [inst_path, stream_path], rel, extra_args=["--set", "renderScope=stream"]
+                        )
+                        if gw_proj is not None
+                        else ("", b_docs)
+                    )
+                    _, b_gw_docs = (
+                        BOUNDARY.render_boundary(
+                            [inst_path, stream_path], rel, extra_args=["--set", "renderScope=gateway"]
+                        )
+                        if gw_proj is not None
+                        else ("", [])
+                    )
                     v_raw, _ = BOUNDARY.render_vcluster_values([inst_path, stream_path], rel)
                     with tempfile.TemporaryDirectory() as tmp:
                         vp = Path(tmp) / "values.yaml"
@@ -1874,8 +1934,11 @@ class BoundaryCompleteTests(unittest.TestCase):
                         self.assertNotIn(obj_id, combined_ids, f"W6 duplicate writer for {obj_id}")
                         combined_ids.add(obj_id)
 
-                    # L8/W19: EVERY combined boundary + real vCluster object is admitted by host AppProject!
-                    self._assert_admitted_by_host_appproject(combined, host_proj)
+                    # L8/W19: EVERY stream-scoped boundary + real vCluster object is admitted by workspace-host,
+                    # and EVERY gateway-scoped boundary object is admitted by workspace-gateway!
+                    self._assert_admitted_by_host_appproject(b_stream_docs + vc_docs, host_proj)
+                    if gw_proj is not None:
+                        self._assert_admitted_by_host_appproject(b_gw_docs, gw_proj)
 
                     # W28: real vCluster ServiceAccount + StatefulSet serviceAccountName match FlowSchema exactly.
                     sts = next(d for d in vc_docs if d["kind"] == "StatefulSet")

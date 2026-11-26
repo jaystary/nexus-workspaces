@@ -16,20 +16,36 @@
 
 use core::future::Future;
 use core::str::FromStr;
+use std::collections::BTreeSet;
 
 use k8s_openapi::api::core::v1::{Namespace, Secret};
 use kube::Api;
 use serde_json::Value;
 use workspace_model::domain::{AccessMode, Lifecycle, StreamName};
-use workspace_model::quantities::parse_pem_ca_bundle;
+use workspace_model::quantities::{is_dns_label, parse_pem_ca_bundle};
 use workspace_model::strict_yaml::parse_strict_yaml;
 
+use crate::connect::links::is_safe_application_path;
 use crate::connect::{ConnectConfig, ConnectError};
 use crate::gate::client::encode_standard_base64;
 use crate::rbac::KUBECONFIG_SECRET_KEY;
 
 /// Maximum permitted byte length of an exported `vc-<name>-access` kubeconfig YAML (`1 MiB`).
 const MAX_ACCESS_KUBECONFIG_BYTES: usize = 1024 * 1024;
+
+/// Maximum permitted byte length of namespace portal annotations (`16 KiB`).
+const MAX_PORTAL_ANNOTATION_BYTES: usize = 16 * 1024;
+
+/// Maximum number of declared applications or roles parsed from namespace annotations.
+const MAX_PORTAL_ENTRIES: usize = 32;
+
+/// One validated browser application entry read from a Stream's host `Namespace` annotations
+/// (`SPEC.md` §§5.8, 5.9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectStreamApplication {
+    pub service: String,
+    pub path: String,
+}
 
 /// Read-only metadata snapshot of a non-detached Stream belonging to this installation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +55,8 @@ pub struct ConnectStreamRecord {
     pub lifecycle: Lifecycle,
     pub access: AccessMode,
     pub uses_kernel: bool,
+    pub applications: Vec<ConnectStreamApplication>,
+    pub application_roles: Vec<String>,
 }
 
 /// Strictly read-only storage boundary for the Stream connect page (`SPEC.md` §5.8).
@@ -196,13 +214,118 @@ pub fn parse_connect_stream_namespace(
         Some(_) => return None,
     };
 
+    let (applications, application_roles) =
+        parse_namespace_applications(stream_key, labels, ns.metadata.annotations.as_ref());
+
     Some(ConnectStreamRecord {
         name: stream,
         namespace: expected_ns,
         lifecycle,
         access,
         uses_kernel,
+        applications,
+        application_roles,
     })
+}
+
+fn parse_namespace_applications(
+    stream_key: &str,
+    labels: &std::collections::BTreeMap<String, String>,
+    annotations: Option<&std::collections::BTreeMap<String, String>>,
+) -> (Vec<ConnectStreamApplication>, Vec<String>) {
+    let Some(prefix) = stream_key.strip_suffix("/stream") else {
+        return (Vec::new(), Vec::new());
+    };
+    let apps_label_key = format!("{prefix}/applications");
+    if labels.get(&apps_label_key).map(String::as_str) != Some("true") {
+        return (Vec::new(), Vec::new());
+    }
+    let Some(anns) = annotations else {
+        return (Vec::new(), Vec::new());
+    };
+    let apps_ann_key = format!("{prefix}/applications-json");
+    let roles_ann_key = format!("{prefix}/application-roles-json");
+    let (Some(raw_apps), Some(raw_roles)) = (anns.get(&apps_ann_key), anns.get(&roles_ann_key))
+    else {
+        return (Vec::new(), Vec::new());
+    };
+    if raw_apps.len() > MAX_PORTAL_ANNOTATION_BYTES || raw_roles.len() > MAX_PORTAL_ANNOTATION_BYTES
+    {
+        return (Vec::new(), Vec::new());
+    }
+    let (Ok(apps_val), Ok(roles_val)) = (
+        serde_json::from_str::<Value>(raw_apps),
+        serde_json::from_str::<Value>(raw_roles),
+    ) else {
+        return (Vec::new(), Vec::new());
+    };
+    let (Some(apps_arr), Some(roles_arr)) = (apps_val.as_array(), roles_val.as_array()) else {
+        return (Vec::new(), Vec::new());
+    };
+    if apps_arr.is_empty()
+        || roles_arr.is_empty()
+        || apps_arr.len() > MAX_PORTAL_ENTRIES
+        || roles_arr.len() > MAX_PORTAL_ENTRIES
+    {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut seen_services = BTreeSet::new();
+    let mut seen_paths = BTreeSet::new();
+    let mut parsed_apps = Vec::with_capacity(apps_arr.len());
+    for item in apps_arr {
+        let Some(obj) = item.as_object() else {
+            return (Vec::new(), Vec::new());
+        };
+        if obj.len() != 2 {
+            return (Vec::new(), Vec::new());
+        }
+        let (Some(service), Some(path)) = (
+            obj.get("service").and_then(Value::as_str),
+            obj.get("path").and_then(Value::as_str),
+        ) else {
+            return (Vec::new(), Vec::new());
+        };
+        if !is_valid_app_service_name(service)
+            || !is_safe_application_path(path)
+            || !seen_services.insert(service.to_owned())
+            || !seen_paths.insert(path.to_owned())
+        {
+            return (Vec::new(), Vec::new());
+        }
+        parsed_apps.push(ConnectStreamApplication {
+            service: service.to_owned(),
+            path: path.to_owned(),
+        });
+    }
+
+    let mut seen_roles = BTreeSet::new();
+    let mut parsed_roles = Vec::with_capacity(roles_arr.len());
+    for item in roles_arr {
+        let Some(role) = item.as_str() else {
+            return (Vec::new(), Vec::new());
+        };
+        if !is_dns_label(role) || !seen_roles.insert(role.to_owned()) {
+            return (Vec::new(), Vec::new());
+        }
+        parsed_roles.push(role.to_owned());
+    }
+
+    (parsed_apps, parsed_roles)
+}
+
+/// Validates RFC 1035 label of 1..=59 chars matching `stream.applications[].service` (`SPEC.md` §5.9).
+fn is_valid_app_service_name(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > 59 {
+        return false;
+    }
+    bytes[0].is_ascii_lowercase()
+        && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+        && !bytes[bytes.len() - 1].is_ascii_uppercase()
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 /// Extracts and validates **ONLY** the public X.509 virtual cluster CA (`certificate-authority-data`)

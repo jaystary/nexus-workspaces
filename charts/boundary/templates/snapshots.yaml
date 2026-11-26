@@ -3,6 +3,7 @@
 {{- /* Renders snapshot RBAC, periodic CronJob, and self-contained Argo CD PreSync hook (wave -1 RBAC + wave 0 Job) */ -}}
 {{- /* exclusively for non-detached `access: admin` Streams. */ -}}
 {{- include "boundary.requireInputs" . -}}
+{{- if eq (include "boundary.includeStream" .) "true" }}
 {{- $inst := .Values.installation -}}
 {{- $stream := .Values.stream -}}
 {{- $access := required "stream.access is required" $stream.access -}}
@@ -1135,4 +1136,5 @@ spec:
               cpu: 40m
               memory: 56Mi
               ephemeral-storage: 64Mi
+{{- end }}
 {{- end }}

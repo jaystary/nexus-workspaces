@@ -1,17 +1,19 @@
 {{- /*
-Feature: WS-INST-1
+Feature: WS-INST-1, WS-COST-6
 Hardened `restricted`-profile Deployment, conditional spiffe-helper and identity-CA ConfigMaps, and
 PodDisruptionBudget for `workspace-controller` supporting both Standalone (`installation.core`
 absent: zero kernel/SPIFFE/metering/OTLP env vars, zero sidecar, zero SPIRE CSI or installation
 key-list mounts) and Kernel-Integrated (`installation.core` present: SPIRE X.509-SVID delivery via
 `csi.spiffe.io` + `spiffe-helper` sidecar or `spiffe.csi.cert-manager.io`, installation key-list
-ConfigMap mount, full WS8a/WS8b/WS8c SPIFFE mTLS and OTLP configuration) modes (SPEC.md §§4.2, 5.6,
-5.7, 10.2).
+ConfigMap mount, full WS8a/WS8b/WS8c SPIFFE mTLS and OTLP configuration) modes, plus optional
+monthly epic budget enforcement env wiring when `installation.budgets` is present (SPEC.md §§4.2,
+5.6, 5.7, 9.8, 10.2).
 */ -}}
 {{- $inst := .Values.installation -}}
 {{- $ctrlVals := .Values.controller | default dict -}}
 {{- $hasCore := eq (include "installation.hasCore" .) "true" -}}
 {{- $hasConnect := eq (include "installation.hasConnect" .) "true" -}}
+{{- $hasBudgets := eq (include "installation.hasBudgets" .) "true" -}}
 {{- $ctrlNs := required "installation.controller.namespace is required" $inst.controller.namespace -}}
 {{- include "installation.validateDnsLabel" (dict "name" "installation.controller.namespace" "value" $ctrlNs) -}}
 {{- $ctrlSa := required "installation.controller.serviceAccount is required" $inst.controller.serviceAccount -}}
@@ -49,6 +51,7 @@ ConfigMap mount, full WS8a/WS8b/WS8c SPIFFE mTLS and OTLP configuration) modes (
 {{- $cookieSecretKey := "cookie-secret" -}}
 {{- $connectClientId := "" -}}
 {{- $connectRedirectUrl := "" -}}
+{{- $connectLogoutWhitelist := "" -}}
 {{- if $hasConnect -}}
   {{- include "installation.validateConnectChartValues" . -}}
   {{- $connVals := .Values.connect | default dict -}}
@@ -73,11 +76,18 @@ ConfigMap mount, full WS8a/WS8b/WS8c SPIFFE mTLS and OTLP configuration) modes (
   {{- $connectClientId = required "installation.connect.clientId is required" $inst.connect.clientId -}}
   {{- $connectHost := include "installation.connectHostname" . -}}
   {{- $connectEntryPort := int (include "installation.connectEntryPort" .) -}}
-  {{- $connectRedirectUrl = printf "https://%s/oauth2/callback" $connectHost -}}
+  {{- $connectOrigin := printf "https://%s" $connectHost -}}
   {{- if ne $connectEntryPort 443 -}}
-    {{- $connectRedirectUrl = printf "https://%s:%d/oauth2/callback" $connectHost $connectEntryPort -}}
+    {{- $connectOrigin = printf "https://%s:%d" $connectHost $connectEntryPort -}}
+  {{- end -}}
+  {{- $connectRedirectUrl = printf "%s/oauth2/callback" $connectOrigin -}}
+  {{- $parsedConnectIssuer := urlParse (required "installation.identity.issuer is required" $inst.identity.issuer) -}}
+  {{- $connectLogoutWhitelist = get $parsedConnectIssuer "host" | default "" -}}
+  {{- if empty $connectLogoutWhitelist -}}
+    {{- fail (printf "cannot extract host[:port] from installation.identity.issuer (%q)" $inst.identity.issuer) -}}
   {{- end -}}
 {{- end -}}
+{{- include "installation.validateControllerTopologySpreadConstraints" . -}}
 {{- $logLevel := include "installation.controllerLogLevel" . -}}
 {{- $termGraceRaw := 30 -}}
 {{- if hasKey $ctrlVals "terminationGracePeriodSeconds" -}}
@@ -455,6 +465,17 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- with $ctrlVals.topologySpreadConstraints }}
+      {{- $defaultTscSelector := fromYaml (include "installation.effectiveControllerSelectorYaml" $) }}
+      topologySpreadConstraints:
+        {{- range $tsc := . }}
+        {{- $effectiveTsc := deepCopy $tsc }}
+        {{- if not (hasKey $effectiveTsc "labelSelector") }}
+          {{- $_ := set $effectiveTsc "labelSelector" (dict "matchLabels" $defaultTscSelector) }}
+        {{- end }}
+        - {{- toYaml $effectiveTsc | nindent 10 }}
+        {{- end }}
+      {{- end }}
       {{- if ge $replicas 2 }}
       affinity:
         podAntiAffinity:
@@ -560,6 +581,8 @@ spec:
               value: {{ printf "127.0.0.1:%d" $connectPort | quote }}
             - name: WORKSPACE_CONTROLLER_CONNECT_HOSTNAME
               value: {{ include "installation.connectHostname" . | quote }}
+            - name: WORKSPACE_CONTROLLER_CONNECT_CLIENT_ID
+              value: {{ $connectClientId | quote }}
             - name: WORKSPACE_CONTROLLER_CONNECT_ENTRY_PORT
               value: {{ include "installation.connectEntryPort" . | quote }}
             {{- with $inst.connect.rightsFile }}
@@ -620,6 +643,42 @@ spec:
               value: {{ include "installation.validatedUsageKindsJson" . | quote }}
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: {{ $telemetryUrl | quote }}
+            {{- end }}
+            {{- if $hasBudgets }}
+            - name: WORKSPACE_CONTROLLER_BUDGETS_REQUIRED
+              value: {{ index $inst.budgets "required" | toString | quote }}
+            - name: WORKSPACE_CONTROLLER_BUDGET_SPEND_CM_NAMESPACE
+              value: {{ include "installation.budgetSpendConfigMapNamespace" . | quote }}
+            - name: WORKSPACE_CONTROLLER_BUDGET_SPEND_CM_NAME
+              value: {{ include "installation.budgetSpendConfigMapName" . | quote }}
+            {{- if and (hasKey $inst "board") (kindIs "map" $inst.board) (hasKey $inst.board "repo") (not (empty (index $inst.board "repo"))) }}
+            - name: WORKSPACE_CONTROLLER_BOARD_REPO
+              value: {{ index $inst.board "repo" | quote }}
+            {{- end }}
+            {{- if $hasCore }}
+            {{- $rls := required "installation.core.gateway.tokenLimitService is required when installation.budgets is enabled with installation.core" $inst.core.gateway.tokenLimitService }}
+            {{- if not (hasKey $inst "modelTokensPerDay") }}
+              {{- fail "installation.modelTokensPerDay is required when installation.budgets is enabled with installation.core" }}
+            {{- end }}
+            {{- $instTokensRaw := index $inst "modelTokensPerDay" }}
+            {{- if or (kindIs "invalid" $instTokensRaw) (kindIs "bool" $instTokensRaw) (kindIs "string" $instTokensRaw) (kindIs "map" $instTokensRaw) (kindIs "slice" $instTokensRaw) }}
+              {{- fail (printf "installation.modelTokensPerDay must be an integer between 0 and 4294967295, got %v" $instTokensRaw) }}
+            {{- end }}
+            {{- $instTokens := int64 $instTokensRaw }}
+            {{- if or (ne (float64 $instTokens) (float64 $instTokensRaw)) (lt $instTokens 0) (gt $instTokens 4294967295) }}
+              {{- fail (printf "installation.modelTokensPerDay must be an integer between 0 and 4294967295, got %v" $instTokensRaw) }}
+            {{- end }}
+            - name: WORKSPACE_CONTROLLER_BUDGET_TRUST_DOMAIN
+              value: {{ $inst.core.trustDomain | quote }}
+            - name: WORKSPACE_CONTROLLER_BUDGET_RLS_NAME
+              value: {{ required "installation.core.gateway.tokenLimitService.name is required" $rls.name | quote }}
+            - name: WORKSPACE_CONTROLLER_BUDGET_RLS_PORT
+              value: {{ include "installation.validatePort" (dict "name" "installation.core.gateway.tokenLimitService.port" "value" $rls.port) | quote }}
+            - name: WORKSPACE_CONTROLLER_BUDGET_RLS_DOMAIN
+              value: {{ required "installation.core.gateway.tokenLimitService.domain is required" $rls.domain | quote }}
+            - name: WORKSPACE_CONTROLLER_BUDGET_INSTALLATION_TOKENS_PER_DAY
+              value: {{ printf "%d" $instTokens | quote }}
+            {{- end }}
             {{- end }}
           livenessProbe:
             httpGet:
@@ -722,6 +781,7 @@ spec:
             - --client-secret-file=/var/run/oauth2-proxy/secrets/client-secret
             - --cookie-secret-file=/var/run/oauth2-proxy/secrets/cookie-secret
             - {{ printf "--redirect-url=%s" $connectRedirectUrl | quote }}
+            - {{ printf "--whitelist-domain=%s" $connectLogoutWhitelist | quote }}
             - --oidc-email-claim=sub
             - {{ printf "--oidc-groups-claim=%s" $groupClaim | quote }}
             - --scope=openid profile email

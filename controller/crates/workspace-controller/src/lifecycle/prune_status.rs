@@ -363,22 +363,26 @@ impl KubeDetachedPruneInspector {
         Ok(found.into_iter().collect())
     }
 
-    /// Returns `true` iff `obj` in `delivery.namespace` matches the ApplicationSet-managed parent
-    /// Stream `Application` (`charts/installation/templates/applicationset.yaml`):
-    /// - `metadata.name == stream-<name>`,
-    /// - carries this installation's `<labelPrefix>/installation` label,
-    /// - carries ZERO `resources-finalizer.argocd.argoproj.io` cascading finalizer (`W37`),
-    /// - targets the host cluster (`spec.destination.server == "https://kubernetes.default.svc"`,
-    ///   `spec.destination.namespace == stream-<name>`), and
-    /// - belongs to a non-empty host `AppProject` distinct from the Stream's own `stream-<name>`.
+    /// Returns `true` iff `obj` in `delivery.namespace` matches an ApplicationSet-managed parent
+    /// `Application` that legitimately persists while `streams/<name>.yaml` is `detached` until
+    /// deletion (`charts/installation/templates/{applicationset,gateway-applicationset}.yaml`):
+    /// 1. Stream parent (`Application/stream-<name>`): host cluster destination `stream-<name>`,
+    ///    non-empty host `AppProject` distinct from `stream-<name>`.
+    /// 2. Gateway parent (`Application/gateway-stream-<name>`, when gateway resources are
+    ///    configured): host cluster destination `<core.gateway.namespace>`, `project: workspace-gateway`.
+    ///
+    /// Both require this installation's `<labelPrefix>/installation` label and ZERO
+    /// `resources-finalizer.argocd.argoproj.io` cascading finalizer (`W37`).
     ///
     /// Any other `Application` — including `stream-<name>-root`, any `Application` targeting the
     /// virtual cluster, any foreign-installation `Application`, or a parent `Application` carrying
     /// a cascading deletion finalizer — fails closed and blocks deletion.
-    fn is_applicationset_parent_app(&self, obj: &DynamicObject, stream_ns: &str) -> bool {
-        if obj.metadata.name.as_deref() != Some(stream_ns) {
-            return false;
-        }
+    fn is_applicationset_parent_app(
+        &self,
+        obj: &DynamicObject,
+        stream: &StreamName,
+        stream_ns: &str,
+    ) -> bool {
         if obj
             .metadata
             .finalizers
@@ -402,10 +406,7 @@ impl KubeDetachedPruneInspector {
         let Some(spec) = obj.data.get("spec").and_then(serde_json::Value::as_object) else {
             return false;
         };
-        let project_ok = spec
-            .get("project")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|p| !p.is_empty() && p != stream_ns);
+        let project = spec.get("project").and_then(serde_json::Value::as_str);
         let dest = spec
             .get("destination")
             .and_then(serde_json::Value::as_object);
@@ -413,17 +414,37 @@ impl KubeDetachedPruneInspector {
             .and_then(|d| d.get("server"))
             .and_then(serde_json::Value::as_str)
             == Some(IN_CLUSTER_KUBE_SERVER);
-        let namespace_ok = dest
+        if !server_ok {
+            return false;
+        }
+        let dest_ns = dest
             .and_then(|d| d.get("namespace"))
-            .and_then(serde_json::Value::as_str)
-            == Some(stream_ns);
-        project_ok && server_ok && namespace_ok
+            .and_then(serde_json::Value::as_str);
+
+        if obj.metadata.name.as_deref() == Some(stream_ns) {
+            let project_ok = project.is_some_and(|p| !p.is_empty() && p != stream_ns);
+            return project_ok && dest_ns == Some(stream_ns);
+        }
+
+        let gateway_app_name = format!("gateway-stream-{}", stream.as_str());
+        if obj.metadata.name.as_deref() == Some(gateway_app_name.as_str()) {
+            let configured_gw_ns = self
+                .gateway_resources
+                .iter()
+                .find_map(|g| g.namespace.as_deref());
+            return project == Some("workspace-gateway")
+                && configured_gw_ns.is_some()
+                && dest_ns == configured_gw_ns;
+        }
+
+        false
     }
 
     async fn list_remaining_delivery_applications(
         &self,
         delivery_ns: &str,
         stream_selector: &str,
+        stream: &StreamName,
         stream_ns: &str,
         root_app_name: &str,
     ) -> Result<Vec<ObjectRef>, LifecycleError> {
@@ -439,7 +460,7 @@ impl KubeDetachedPruneInspector {
         {
             Ok(list) => {
                 for obj in list.items {
-                    if self.is_applicationset_parent_app(&obj, stream_ns) {
+                    if self.is_applicationset_parent_app(&obj, stream, stream_ns) {
                         continue;
                     }
                     if let Some(name) = obj.metadata.name {
@@ -641,6 +662,7 @@ impl DetachedPruneInspector for KubeDetachedPruneInspector {
             let gw_route_name = format!("workspace-stream-{}-models", stream.as_str());
             let gw_policy_name = format!("workspace-stream-{}", stream.as_str());
             let gw_hosted_deny_name = format!("workspace-{}-hosted-deny", stream.as_str());
+            let gw_budget_policy_name = format!("workspace-budget-stream-{}", stream.as_str());
             for gw in &self.gateway_resources {
                 let gw_gvk = GroupVersionKind::gvk(&gw.group, &gw.version, &gw.kind);
                 let candidate_names: Vec<&str> = match gw.kind.as_str() {
@@ -650,6 +672,7 @@ impl DetachedPruneInspector for KubeDetachedPruneInspector {
                     "AgentgatewayPolicy" => vec![
                         gw_policy_name.as_str(),
                         gw_hosted_deny_name.as_str(),
+                        gw_budget_policy_name.as_str(),
                         stream_ns.as_str(),
                         stream.as_str(),
                     ],
@@ -657,6 +680,7 @@ impl DetachedPruneInspector for KubeDetachedPruneInspector {
                         gw_route_name.as_str(),
                         gw_policy_name.as_str(),
                         gw_hosted_deny_name.as_str(),
+                        gw_budget_policy_name.as_str(),
                         stream_ns.as_str(),
                         stream.as_str(),
                     ],
@@ -706,6 +730,7 @@ impl DetachedPruneInspector for KubeDetachedPruneInspector {
             .list_remaining_delivery_applications(
                 delivery_ns,
                 &stream_selector,
+                stream,
                 &stream_ns,
                 &root_app_name,
             )

@@ -1,6 +1,7 @@
 {{- /* Feature: WS3b */ -}}
 {{- /* SPEC.md sections 4.4 (item 3), 4.6, 5.6, and W28: per-Stream syncer APF FlowSchema targeting workspace-syncers. */ -}}
 {{- include "boundary.requireInputs" . -}}
+{{- if eq (include "boundary.includeStream" .) "true" }}
 {{- $name := required "stream.name is required" .Values.stream.name -}}
 {{- $ns := include "boundary.namespace" . -}}
 {{- $release := include "boundary.releaseName" . -}}
@@ -40,4 +41,5 @@ spec:
             - "*"
           nonResourceURLs:
             - "*"
+{{- end }}
 {{- end }}

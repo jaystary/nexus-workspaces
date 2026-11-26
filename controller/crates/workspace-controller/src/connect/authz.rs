@@ -12,6 +12,7 @@
 use std::collections::BTreeSet;
 
 use workspace_model::domain::{AccessMode, Lifecycle, StreamName};
+use workspace_model::quantities::is_dns_label;
 
 /// Verified subject header injected by `oauth2-proxy` (`--pass-user-headers=true`, `--oidc-email-claim=sub`).
 pub const HEADER_FORWARDED_USER: &str = "x-forwarded-user";
@@ -169,15 +170,20 @@ pub fn parse_groups_header_value(
 
     for part in trimmed.split(',') {
         let token = part.trim();
-        if let Some(stream) = match_stream_from_group_token(group_scheme, factory, token) {
+        let matches = match_all_streams_and_roles_from_group_token(group_scheme, factory, token);
+        if !matches.is_empty() {
             out_groups.insert(token.to_owned());
-            out_streams.insert(stream);
+            for (stream, _) in matches {
+                out_streams.insert(stream);
+            }
         }
     }
     Ok(())
 }
 
-/// Returns `Some(StreamName)` iff `token` exactly matches `group_scheme` for `(factory, <stream>, admin|gitops)`.
+/// Returns `Some(StreamName)` iff `token` matches `group_scheme` for `(factory, <stream>, <role>)`
+/// where `<stream>` is a valid [`StreamName`] and `<role>` is `admin`, `gitops`, or any valid DNS-label
+/// role (covering `stream.applicationRoles` under `SPEC.md` §§5.8, 5.9).
 ///
 /// Any token exceeding [`MAX_SINGLE_GROUP_LEN`] or not matching the installation's exact
 /// `(group_scheme, factory)` shape returns `None` and is skipped without failing the request.
@@ -187,42 +193,152 @@ pub fn match_stream_from_group_token(
     factory: &str,
     token: &str,
 ) -> Option<StreamName> {
+    match_stream_and_role_from_group_token(group_scheme, factory, token).map(|(stream, _)| stream)
+}
+
+/// Returns `Some((StreamName, role))` iff `token` exactly matches `group_scheme` for
+/// `(factory, <stream>, <role>)`, preferring `admin`/`gitops` before general DNS-label roles.
+#[must_use]
+pub fn match_stream_and_role_from_group_token(
+    group_scheme: &str,
+    factory: &str,
+    token: &str,
+) -> Option<(StreamName, String)> {
+    match_all_streams_and_roles_from_group_token(group_scheme, factory, token)
+        .into_iter()
+        .next()
+}
+
+/// Returns every valid `(StreamName, role)` split matching `group_scheme` for `(factory, token)`
+/// (`admin`/`gitops` first, then all general DNS-label role splits). Trying all valid splits
+/// avoids ambiguity on flat hyphen-separated schemes such as `{factory}-{stream}-{role}` (`SPEC.md` §9.8).
+#[must_use]
+pub fn match_all_streams_and_roles_from_group_token(
+    group_scheme: &str,
+    factory: &str,
+    token: &str,
+) -> Vec<(StreamName, String)> {
+    let mut matches = Vec::new();
     if token.is_empty() || token.len() > MAX_SINGLE_GROUP_LEN {
-        return None;
+        return matches;
     }
     let with_factory = group_scheme.replace("{factory}", factory);
     for role in [AccessMode::Admin.as_str(), AccessMode::Gitops.as_str()] {
-        let pattern = with_factory.replace("{role}", role);
-        let mut parts = pattern.split("{stream}");
-        let prefix = parts.next()?;
-        let Some(after_prefix) = token.strip_prefix(prefix) else {
-            continue;
-        };
-        let rest: Vec<&str> = parts.collect();
-        if rest.is_empty() {
-            continue;
+        if let Some(stream) =
+            match_stream_for_fixed_role(group_scheme, &with_factory, factory, role, token)
+        {
+            let pair = (stream, role.to_owned());
+            if !matches.contains(&pair) {
+                matches.push(pair);
+            }
         }
-        if rest.len() == 1 {
-            let suffix = rest[0];
-            if let Some(candidate) = after_prefix.strip_suffix(suffix)
-                && let Ok(stream) = StreamName::parse(candidate)
-            {
-                return Some(stream);
-            }
+    }
+
+    let Some(stream_pos) = with_factory.find("{stream}") else {
+        return matches;
+    };
+    let Some(role_pos) = with_factory.find("{role}") else {
+        return matches;
+    };
+    let (first_is_stream, first_pos, first_len, second_pos, second_len) = if stream_pos < role_pos {
+        (true, stream_pos, "{stream}".len(), role_pos, "{role}".len())
+    } else {
+        (
+            false,
+            role_pos,
+            "{role}".len(),
+            stream_pos,
+            "{stream}".len(),
+        )
+    };
+    let prefix = &with_factory[..first_pos];
+    let sep = &with_factory[first_pos + first_len..second_pos];
+    let suffix = &with_factory[second_pos + second_len..];
+    if sep.is_empty() || sep.contains("{stream}") || sep.contains("{role}") {
+        return matches;
+    }
+    let Some(after_prefix) = token.strip_prefix(prefix) else {
+        return matches;
+    };
+    // When `suffix` itself contains additional placeholders (uncommon custom schemes), match up to
+    // the next literal segment; otherwise strip the exact trailing literal suffix.
+    let middle = if suffix.contains("{stream}") || suffix.contains("{role}") {
+        let next_ph = suffix
+            .find("{stream}")
+            .into_iter()
+            .chain(suffix.find("{role}"))
+            .min()
+            .unwrap_or(suffix.len());
+        let tail_lit = &suffix[..next_ph];
+        if tail_lit.is_empty() {
+            return matches;
+        }
+        let Some((head, _)) = after_prefix.split_once(tail_lit) else {
+            return matches;
+        };
+        head
+    } else {
+        let Some(head) = after_prefix.strip_suffix(suffix) else {
+            return matches;
+        };
+        head
+    };
+    for (idx, _) in middle.match_indices(sep) {
+        let first_val = &middle[..idx];
+        let second_val = &middle[idx + sep.len()..];
+        let (stream_cand, role_cand) = if first_is_stream {
+            (first_val, second_val)
         } else {
-            let next_lit = rest[0];
-            let candidate = if next_lit.is_empty() {
-                after_prefix
-            } else if let Some((head, _)) = after_prefix.split_once(next_lit) {
-                head
-            } else {
-                continue;
-            };
-            if let Ok(stream) = StreamName::parse(candidate)
-                && render_stream_group(group_scheme, factory, &stream, role) == token
-            {
-                return Some(stream);
+            (second_val, first_val)
+        };
+        if is_dns_label(role_cand)
+            && let Ok(stream) = StreamName::parse(stream_cand)
+            && render_stream_group(group_scheme, factory, &stream, role_cand) == token
+        {
+            let pair = (stream, role_cand.to_owned());
+            if !matches.contains(&pair) {
+                matches.push(pair);
             }
+        }
+    }
+    matches
+}
+
+fn match_stream_for_fixed_role(
+    group_scheme: &str,
+    with_factory: &str,
+    factory: &str,
+    role: &str,
+    token: &str,
+) -> Option<StreamName> {
+    let pattern = with_factory.replace("{role}", role);
+    let mut parts = pattern.split("{stream}");
+    let prefix = parts.next()?;
+    let after_prefix = token.strip_prefix(prefix)?;
+    let rest: Vec<&str> = parts.collect();
+    if rest.is_empty() {
+        return None;
+    }
+    if rest.len() == 1 {
+        let suffix = rest[0];
+        if let Some(candidate) = after_prefix.strip_suffix(suffix)
+            && let Ok(stream) = StreamName::parse(candidate)
+        {
+            return Some(stream);
+        }
+    } else {
+        let next_lit = rest[0];
+        let candidate = if next_lit.is_empty() {
+            after_prefix
+        } else if let Some((head, _)) = after_prefix.split_once(next_lit) {
+            head
+        } else {
+            return None;
+        };
+        if let Ok(stream) = StreamName::parse(candidate)
+            && render_stream_group(group_scheme, factory, &stream, role) == token
+        {
+            return Some(stream);
         }
     }
     None
@@ -264,6 +380,30 @@ pub fn is_stream_authorized(
     }
     let required = render_stream_group(group_scheme, factory, stream, access.as_str());
     caller.groups.contains(&required)
+}
+
+/// Returns `true` iff `caller`'s verified `X-Forwarded-Groups` match at least one declared role in
+/// `application_roles` for `(factory, stream)` (`SPEC.md` §§5.8, 5.9).
+///
+/// Detached Streams and empty `application_roles` always fail closed (`false`).
+#[must_use]
+pub fn is_stream_app_authorized(
+    group_scheme: &str,
+    factory: &str,
+    caller: &CallerIdentity,
+    stream: &StreamName,
+    lifecycle: Lifecycle,
+    application_roles: &[String],
+) -> bool {
+    if lifecycle == Lifecycle::Detached || application_roles.is_empty() {
+        return false;
+    }
+    application_roles.iter().any(|role| {
+        is_dns_label(role)
+            && caller
+                .groups
+                .contains(&render_stream_group(group_scheme, factory, stream, role))
+    })
 }
 
 #[cfg(test)]
@@ -513,5 +653,32 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["orchard"]
         );
+    }
+
+    #[test]
+    fn resolves_all_valid_splits_for_hyphen_separated_group_scheme() {
+        let scheme = "{factory}-{stream}-{role}";
+        let headers = vec![
+            hdr("x-forwarded-user", "uid-hyphen"),
+            hdr("x-forwarded-groups", "kestrel-foo-bar-baz"),
+        ];
+        let caller = extract_caller_identity(&headers, scheme, "kestrel").unwrap();
+        assert_eq!(
+            caller
+                .candidate_streams
+                .iter()
+                .map(StreamName::as_str)
+                .collect::<Vec<_>>(),
+            vec!["foo", "foo-bar"]
+        );
+        let foo_bar = StreamName::parse("foo-bar").unwrap();
+        assert!(is_stream_app_authorized(
+            scheme,
+            "kestrel",
+            &caller,
+            &foo_bar,
+            Lifecycle::Active,
+            &["baz".to_owned()],
+        ));
     }
 }

@@ -1,18 +1,21 @@
 {{- /*
-Feature: WS1d, WS3b, WS-ENT-1
-Host-level Argo CD AppProject bounding the workspace ApplicationSet's allowed
-sources, destinations, and Kubernetes resource kinds (SPEC.md §§4.4, 7.3, 8.5; W19).
-Note: Argo CD namespaceResourceWhitelist applies across all allowed destinations;
-protecting Argo CD's own Secrets in delivery.namespace relies additionally on
-the delivery.namespace Secret-guard ValidatingAdmissionPolicy rendered in WS3a
-(SPEC.md §5.5). delivery.namespace must be Argo CD's control-plane namespace.
-When installation.core is present, the gateway namespace extracted from
-installation.core.gateway.service is also admitted (deduplicated against
-delivery.namespace) for per-Stream gateway policy objects rendered in part 3;
-when installation.core.adapters is present, adapter-* destinations, adapterChart
-sourceRepos, and policy/PodDisruptionBudget are also admitted; standalone
-installations omit all core and adapter namespaces. HTTPRoute is also admitted
-when installation.entry.appDomain is set (Stream applications, SPEC.md §5.9).
+Feature: WS1d, WS2c, WS3b, WS-ENT-1
+Host-level Argo CD AppProjects bounding workspace ApplicationSets' allowed sources,
+destinations, and Kubernetes resource kinds (SPEC.md §§4.4, 7.3, 8.5; W19).
+  1. AppProject/workspace-host scopes per-Stream namespaces (`stream-*`), optional adapter
+     namespaces (`adapter-*`), and `delivery.namespace` (protected additionally by the
+     delivery.namespace Secret-guard ValidatingAdmissionPolicy rendered in WS3a). It NEVER
+     admits `installation.core.gateway.service`'s namespace or `AgentgatewayPolicy`.
+  2. When `installation.core` is present, AppProject/workspace-gateway scopes ONLY
+     `installation.core.gateway.service`'s namespace (strictly distinct from `delivery.namespace`,
+     `controller.namespace`, `stream-*`, `adapter-*`, and reserved system namespaces) with ZERO
+     cluster resources and ONLY `gateway.networking.k8s.io/HTTPRoute` +
+     `agentgateway.dev/AgentgatewayPolicy` in `namespaceResourceWhitelist` (no Secret, Role,
+     RoleBinding, ServiceAccount, Deployment, Job, Pod, Service, or ConfigMap — structurally
+     closing gateway credential exfiltration and forged gateway workloads).
+Standalone installations omit AppProject/workspace-gateway and all core/adapter destinations.
+HTTPRoute is admitted in AppProject/workspace-host only when `installation.entry.appDomain` is
+set (Stream browser applications in `stream-*`, SPEC.md §5.9).
 */ -}}
 {{- $deliveryNs := required "installation.delivery.namespace is required" .Values.installation.delivery.namespace -}}
 {{- $ctrlNs := required "installation.controller.namespace is required" .Values.installation.controller.namespace -}}
@@ -36,12 +39,17 @@ when installation.entry.appDomain is set (Stream applications, SPEC.md §5.9).
   {{- if eq $gatewayNs $ctrlNs -}}
     {{- fail (printf "installation.core.gateway.service namespace %q must be distinct from installation.controller.namespace" $gatewayNs) -}}
   {{- end -}}
+  {{- if eq $gatewayNs $deliveryNs -}}
+    {{- fail (printf "installation.core.gateway.service namespace %q must be distinct from installation.delivery.namespace (gateway AppProject isolation)" $gatewayNs) -}}
+  {{- end -}}
 {{- end -}}
 apiVersion: argoproj.io/v1alpha1
 kind: AppProject
 metadata:
   name: {{ include "installation.hostProjectName" . | quote }}
   namespace: {{ $deliveryNs | quote }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
   labels:
     {{- include "installation.labels" . | nindent 4 }}
 spec:
@@ -59,10 +67,6 @@ spec:
     {{- end }}
     - server: https://kubernetes.default.svc
       namespace: {{ $deliveryNs | quote }}
-    {{- if and $hasCore (ne $gatewayNs $deliveryNs) }}
-    - server: https://kubernetes.default.svc
-      namespace: {{ $gatewayNs | quote }}
-    {{- end }}
   clusterResourceWhitelist:
     - group: ""
       kind: Namespace
@@ -115,16 +119,39 @@ spec:
       kind: VolumeSnapshot
     - group: gateway.networking.k8s.io
       kind: TLSRoute
-    {{- /* HTTPRoute: the kernel gateway's per-Stream route, or a Stream applications' route (SPEC.md section 5.9). */ -}}
-    {{- if or $hasCore (index .Values.installation.entry "appDomain") }}
+    {{- /* HTTPRoute in stream-* for Stream browser applications (SPEC.md section 5.9); core-gateway routes live in AppProject/workspace-gateway. */ -}}
+    {{- if index .Values.installation.entry "appDomain" }}
     - group: gateway.networking.k8s.io
       kind: HTTPRoute
-    {{- end }}
-    {{- if $hasCore }}
-    - group: agentgateway.dev
-      kind: AgentgatewayPolicy
     {{- end }}
     - group: argoproj.io
       kind: AppProject
     - group: argoproj.io
       kind: Application
+{{- if $hasCore }}
+---
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: {{ include "installation.gatewayProjectName" . | quote }}
+  namespace: {{ $deliveryNs | quote }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+spec:
+  description: "Gateway-scoped AppProject admitting ONLY per-Stream HTTPRoute and AgentgatewayPolicy resources into installation.core.gateway.service's namespace."
+  sourceNamespaces:
+    - {{ $deliveryNs | quote }}
+  sourceRepos:
+    {{- include "installation.gatewaySourceRepos" . | nindent 4 }}
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: {{ $gatewayNs | quote }}
+  clusterResourceWhitelist: []
+  namespaceResourceWhitelist:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+    - group: agentgateway.dev
+      kind: AgentgatewayPolicy
+{{- end }}
