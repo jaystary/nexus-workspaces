@@ -506,6 +506,7 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
                 "host-memory": "mib-s",
                 "host-storage": "gib-h",
                 "host-node": "node-s",
+                "tokens": "token",
             },
         )
 
@@ -714,7 +715,9 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
             f"spiffe://{kv_inst['trustDomain']}/{kv_inst['controller']}",
         )
         ws_usage = {v["name"]: v["unit"] for v in ws_core["usageKinds"].values()}
-        self.assertEqual(ws_usage, kv_inst["usageKinds"])
+        for k, v in ws_usage.items():
+            self.assertEqual(kv_inst["usageKinds"].get(k), v)
+        self.assertEqual(kv_inst["usageKinds"].get("tokens"), "token")
 
         # W1 (SPEC.md §8.5): exact {name, port} set parity between throwaway kernel-values.yaml
         # egress.adapters (sole throwaway-host writer) and installation-kernel.yaml core.adapters.declared.
@@ -2389,6 +2392,196 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
         self.assertIn('FORGEJO_ADMIN_TOKEN_FILE="${THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE:-}"', core_up_text)
         self.assertNotIn("FORGEJO_ADMIN_TOKEN_FILE=\"${THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE:-${CONTROLLER_GIT_TOKEN_FILE}}\"", core_up_text)
         self.assertIn("WARNING: [8/8] Skipping Forgejo webhook and branch protection", core_up_text)
+
+        # Optional extra status contexts (e.g. bind/drift) are appended cleanly and fail closed on invalid syntax.
+        bp_extra = cfg_mod.build_branch_protection_payload(
+            branch="main",
+            status_context="workspace",
+            extra_status_contexts=["bind/drift", "workspace/check", "bind/drift"],
+        )
+        self.assertEqual(
+            bp_extra["status_check_contexts"],
+            ["workspace/check", "workspace/gate", "bind/drift"],
+        )
+        with self.assertRaisesRegex(ValueError, "invalid extra status context"):
+            cfg_mod.build_branch_protection_payload(
+                branch="main",
+                status_context="workspace",
+                extra_status_contexts=["bad context with space"],
+            )
+
+    def test_extra_rule_release_keys_merge_and_fail_closed(self) -> None:
+        render_mod = _load_render_core_module()
+        pub_a = "11" * 32
+        pub_b = "22" * 32
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            f1 = td_path / "trust-binding.json"
+            f1.write_text(
+                json.dumps(
+                    {
+                        "schema": "herkunft-trust/v1",
+                        "keys": [
+                            {
+                                "id": "key:regelautor/team-a-1",
+                                "scheme": "ed25519",
+                                "public": pub_a,
+                                "ownerRole": "regelautor",
+                                "kinds": ["rule-release"],
+                                "from": "2026-01-01T00:00:00Z",
+                                "until": "2028-01-01T00:00:00Z",
+                                "synthetic": True,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            f2 = td_path / "stage3-key.json"
+            f2.write_text(
+                json.dumps(
+                    {
+                        "schema": "herkunft-trust/v1",
+                        "keys": [
+                            {
+                                "id": "key:regelautor/team-b-1",
+                                "scheme": "ed25519",
+                                "public": pub_b,
+                                "kinds": ["rule-release"],
+                                "from": "2026-01-01T00:00:00Z",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            loaded = render_mod.load_extra_keys([f1, f2])
+            self.assertEqual(len(loaded), 2)
+            # Non-CellKeyList metadata (ownerRole, synthetic) is stripped cleanly.
+            self.assertEqual(
+                set(loaded[0].keys()),
+                {"from", "id", "kinds", "public", "scheme", "until"},
+            )
+            self.assertEqual(
+                set(loaded[1].keys()),
+                {"from", "id", "kinds", "public", "scheme"},
+            )
+
+            _, vo, _, key_list_bytes = render_mod.build_core_artifacts(
+                base_kernel_values=self.kernel_vals,
+                base_installation_doc=self.inst_doc,
+                pub_hex=TEST_PUB_HEX,
+                chart_digest=TEST_CHART_DIGEST,
+                controller_digest=TEST_CTRL_DIGEST,
+                boundary_chart_digest=TEST_BOUNDARY_CHART_DIGEST,
+                vcluster_chart_digest=TEST_VCLUSTER_CHART_DIGEST,
+                vcluster_ring1_chart_digest=TEST_VCLUSTER_RING1_CHART_DIGEST,
+                extra_keys=loaded,
+            )
+            kblock = vo["declarations"]["keys"]
+            self.assertEqual(len(kblock["list"]["keys"]), 3)
+            self.assertEqual(
+                [k["id"] for k in kblock["list"]["keys"]],
+                ["node-1", "key:regelautor/team-a-1", "key:regelautor/team-b-1"],
+            )
+            self.assertEqual(
+                kblock["digest"],
+                "sha256:" + hashlib.sha256(key_list_bytes).hexdigest(),
+            )
+            self.assertEqual(json.loads(key_list_bytes.decode("utf-8")), kblock["list"])
+
+            # Duplicate key ID across files fails closed.
+            with self.assertRaisesRegex(ValueError, "duplicate extra key id"):
+                render_mod.load_extra_keys([f1, f1])
+
+        # Fail-closed rejections: colliding with node-1, non-rule-release kind, example-*, bad hex, >64 keys.
+        for bad_keys, err_pat in (
+            (
+                [
+                    {
+                        "id": "node-1",
+                        "scheme": "ed25519",
+                        "public": pub_a,
+                        "kinds": ["rule-release"],
+                        "from": "2026-01-01T00:00:00Z",
+                    }
+                ],
+                "collides with existing key id",
+            ),
+            (
+                [
+                    {
+                        "id": "key:regelautor/bad-kind",
+                        "scheme": "ed25519",
+                        "public": pub_a,
+                        "kinds": ["gate"],
+                        "from": "2026-01-01T00:00:00Z",
+                    }
+                ],
+                r"kinds must equal \['rule-release'\]",
+            ),
+            (
+                [
+                    {
+                        "id": "example-key",
+                        "scheme": "ed25519",
+                        "public": pub_a,
+                        "kinds": ["rule-release"],
+                        "from": "2026-01-01T00:00:00Z",
+                    }
+                ],
+                "example-",
+            ),
+            (
+                [
+                    {
+                        "id": "key:regelautor/bad-hex",
+                        "scheme": "ed25519",
+                        "public": "not-hex",
+                        "kinds": ["rule-release"],
+                        "from": "2026-01-01T00:00:00Z",
+                    }
+                ],
+                "64 lowercase hex",
+            ),
+            (
+                [
+                    {
+                        "id": f"key:regelautor/overflow-{i}",
+                        "scheme": "ed25519",
+                        "public": f"{i:064x}",
+                        "kinds": ["rule-release"],
+                        "from": "2026-01-01T00:00:00Z",
+                    }
+                    for i in range(64)
+                ],
+                "exceeding max 64",
+            ),
+        ):
+            with self.assertRaisesRegex(ValueError, err_pat):
+                render_mod.build_core_artifacts(
+                    base_kernel_values=self.kernel_vals,
+                    base_installation_doc=self.inst_doc,
+                    pub_hex=TEST_PUB_HEX,
+                    chart_digest=TEST_CHART_DIGEST,
+                    controller_digest=TEST_CTRL_DIGEST,
+                    boundary_chart_digest=TEST_BOUNDARY_CHART_DIGEST,
+                    vcluster_chart_digest=TEST_VCLUSTER_CHART_DIGEST,
+                    vcluster_ring1_chart_digest=TEST_VCLUSTER_RING1_CHART_DIGEST,
+                    extra_keys=bad_keys,
+                )
+
+    def test_makefile_exports_all_throwaway_acceptance_variables(self) -> None:
+        mk = MAKEFILE.read_text(encoding="utf-8")
+        for var in (
+            "THROWAWAY_GATE_RULES_FILE",
+            "THROWAWAY_EXTRA_KEYS_FILE",
+            "THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE",
+            "THROWAWAY_CONFIGURE_FORGEJO_HOOKS",
+            "THROWAWAY_GIT_STATUS_CONTEXT",
+            "THROWAWAY_EXTRA_STATUS_CONTEXTS",
+        ):
+            self.assertIn(f"export {var}", mk, f"Makefile must export {var}")
 
     def test_live_host_stack_honors_kernel_image_dir_override(self) -> None:
         stack_src = (REPO_ROOT / "harness" / "probes" / "live_host" / "stack.py").read_text(

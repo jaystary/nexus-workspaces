@@ -44,8 +44,15 @@ pub use workspace_model::declarations::{TreeSide, ValidationFinding as CheckFind
 use crate::cli::{CheckArgs, OutputFormat};
 use crate::error::ControllerError;
 
-/// Maximum permitted size of a single declaration YAML file (1 MiB).
+/// Maximum permitted size of a single hand-authored declaration YAML file (1 MiB).
 pub const MAX_DECLARATION_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Maximum permitted size of `kernel/enterprise.generated.yaml` (4 MiB).
+///
+/// Full multi-capability enterprise bundles with signed rule sets and Stage-3 multi-version
+/// coexistence exceed 1 MiB (`nexus_v2#249` shards rendered inputs across ConfigMaps in chart
+/// `0.2.2`), while hand-authored declarations remain capped at [`MAX_DECLARATION_FILE_BYTES`].
+pub const MAX_KERNEL_GENERATED_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Typed overall outcome of `workspace-controller check`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -677,7 +684,14 @@ fn load_kernel_dir(
             continue;
         }
 
-        if let Some((value, spans)) = read_and_parse_strict(&path, &rel, side, checked, findings) {
+        if let Some((value, spans)) = read_and_parse_strict_bounded(
+            &path,
+            &rel,
+            MAX_KERNEL_GENERATED_FILE_BYTES,
+            side,
+            checked,
+            findings,
+        ) {
             let (doc, schema_findings) =
                 validate_kernel_generated_value(&value, &spans, &rel, side);
             findings.extend(schema_findings);
@@ -1241,7 +1255,25 @@ fn read_and_parse_strict(
     checked: &mut usize,
     findings: &mut Vec<CheckFinding>,
 ) -> Option<(serde_json::Value, SpanMap)> {
-    let content = match read_bounded_regular_file(path, MAX_DECLARATION_FILE_BYTES, true) {
+    read_and_parse_strict_bounded(
+        path,
+        rel,
+        MAX_DECLARATION_FILE_BYTES,
+        side,
+        checked,
+        findings,
+    )
+}
+
+fn read_and_parse_strict_bounded(
+    path: &Path,
+    rel: &str,
+    max_bytes: u64,
+    side: TreeSide,
+    checked: &mut usize,
+    findings: &mut Vec<CheckFinding>,
+) -> Option<(serde_json::Value, SpanMap)> {
+    let content = match read_bounded_regular_file(path, max_bytes, true) {
         Ok(text) => text,
         Err(BoundedReadError::Symlink) => {
             findings.push(CheckFinding::new(
@@ -1263,9 +1295,7 @@ fn read_and_parse_strict(
                 1,
                 1,
                 "D20",
-                format!(
-                    "declaration file exceeds maximum size of {MAX_DECLARATION_FILE_BYTES} bytes"
-                ),
+                format!("declaration file exceeds maximum size of {max_bytes} bytes"),
             ));
             return None;
         }

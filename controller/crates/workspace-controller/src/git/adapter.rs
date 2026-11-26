@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use workspace_model::error::{ErrorClass, Redacted};
 
-use crate::check::MAX_DECLARATION_FILE_BYTES;
+use crate::check::{MAX_DECLARATION_FILE_BYTES, MAX_KERNEL_GENERATED_FILE_BYTES};
 
 /// Maximum permitted length of a commit status description (`schemas/contracts/git.schema.json`).
 pub const MAX_STATUS_DESCRIPTION_BYTES: usize = 1024;
@@ -368,8 +368,18 @@ impl TreeFileEntry {
     /// Constructs a regular UTF-8 file entry, enforcing [`MAX_DECLARATION_FILE_BYTES`].
     #[must_use]
     pub fn regular_utf8(name: impl Into<String>, content: impl Into<String>) -> Self {
+        Self::regular_utf8_with_limit(name, content, MAX_DECLARATION_FILE_BYTES)
+    }
+
+    /// Constructs a regular UTF-8 file entry, enforcing an explicit `max_bytes` bound.
+    #[must_use]
+    pub fn regular_utf8_with_limit(
+        name: impl Into<String>,
+        content: impl Into<String>,
+        max_bytes: u64,
+    ) -> Self {
         let text = content.into();
-        let entry_content = if text.len() as u64 > MAX_DECLARATION_FILE_BYTES {
+        let entry_content = if text.len() as u64 > max_bytes {
             TreeEntryContent::TooLarge
         } else {
             TreeEntryContent::Utf8(text)
@@ -513,8 +523,14 @@ impl DeclarationTreeSnapshot {
         if !self.root_entries.iter().any(|e| e.name == "kernel") {
             self.root_entries.push(TreeFileEntry::directory("kernel"));
         }
+        let fname = file_name.into();
+        let limit = if fname == workspace_model::enterprise::KERNEL_GENERATED_FILENAME {
+            MAX_KERNEL_GENERATED_FILE_BYTES
+        } else {
+            MAX_DECLARATION_FILE_BYTES
+        };
         self.kernel_entries
-            .push(TreeFileEntry::regular_utf8(file_name, body));
+            .push(TreeFileEntry::regular_utf8_with_limit(fname, body, limit));
         self
     }
 

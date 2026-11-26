@@ -33,6 +33,7 @@ installation:
     host-memory: mib-s
     host-storage: gib-h
     host-node: node-s
+    tokens: token
 forge:
   endpoint: forgejo.git-sys.svc.cluster.local:3000
   name: forgejo.git-sys.svc.cluster.local

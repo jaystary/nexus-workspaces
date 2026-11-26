@@ -50,6 +50,7 @@ ADAPTER_SPIFFE_HELPER_IMAGE="${THROWAWAY_ADAPTER_SPIFFE_HELPER_IMAGE:-}"
 DATA_CLASSES="${THROWAWAY_DATA_CLASSES:-}"
 EXTRA_GATE_RULES_FILE="${THROWAWAY_GATE_RULES_FILE:-}"
 EXTRA_GATE_CLASSES_JSON="${THROWAWAY_GATE_CLASSES_JSON:-}"
+EXTRA_KEYS_FILE="${THROWAWAY_EXTRA_KEYS_FILE:-}"
 
 WITH_SNAPSHOTS="${THROWAWAY_WITH_SNAPSHOTS:-0}"
 STORAGE_CLASS="${THROWAWAY_STORAGE_CLASS:-}"
@@ -62,6 +63,7 @@ CONTROLLER_GIT_TOKEN_FILE="${THROWAWAY_CONTROLLER_GIT_TOKEN_FILE:-}"
 FORGEJO_ADMIN_TOKEN_FILE="${THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE:-}"
 CONFIGURE_FORGEJO_HOOKS="${THROWAWAY_CONFIGURE_FORGEJO_HOOKS:-auto}"
 GIT_STATUS_CONTEXT="${THROWAWAY_GIT_STATUS_CONTEXT:-workspace}"
+EXTRA_STATUS_CONTEXTS="${THROWAWAY_EXTRA_STATUS_CONTEXTS:-}"
 ARGOCD_GIT_TOKEN_FILE="${THROWAWAY_ARGOCD_GIT_TOKEN_FILE:-${CONTROLLER_GIT_TOKEN_FILE}}"
 ARGOCD_GIT_USERNAME="${THROWAWAY_ARGOCD_GIT_USERNAME:-git}"
 SKIP_REPO_PREFLIGHT="${THROWAWAY_SKIP_REPO_PREFLIGHT:-0}"
@@ -138,6 +140,16 @@ fi
 if [ -n "$EXTRA_GATE_RULES_FILE" ] && [ ! -s "$EXTRA_GATE_RULES_FILE" ]; then
   printf 'error: THROWAWAY_GATE_RULES_FILE=%q is missing or empty\n' "$EXTRA_GATE_RULES_FILE" >&2
   exit 1
+fi
+if [ -n "$EXTRA_KEYS_FILE" ]; then
+  IFS=',' read -r -a _extra_key_files <<< "$EXTRA_KEYS_FILE"
+  for _kf in "${_extra_key_files[@]}"; do
+    [ -n "$_kf" ] || continue
+    if [ ! -s "$_kf" ]; then
+      printf 'error: THROWAWAY_EXTRA_KEYS_FILE entry %q is missing or empty\n' "$_kf" >&2
+      exit 1
+    fi
+  done
 fi
 case "$CONFIGURE_FORGEJO_HOOKS" in
   auto|0|1|true|false) ;;
@@ -771,6 +783,7 @@ RENDER_ARGS=(
   --controller-git-token-secret "$CTRL_GIT_TOKEN_SECRET"
   --extra-gate-rules-file "$EXTRA_GATE_RULES_FILE"
   --extra-gate-classes-json "$EXTRA_GATE_CLASSES_JSON"
+  --extra-keys-file "$EXTRA_KEYS_FILE"
   --boundary-chart-digest "$BOUNDARY_CHART_DIGEST"
   --vcluster-chart-digest "$VCLUSTER_CHART_DIGEST"
   --vcluster-ring1-chart-digest "$VCLUSTER_RING1_CHART_DIGEST"
@@ -907,6 +920,7 @@ PY
     --webhook-secret-file "${TMPDIR_CORE}/live-webhook-hmac" \
     --token-file "${TMPDIR_CORE}/forgejo-admin-token" \
     --status-context "$GIT_STATUS_CONTEXT" \
+    --extra-status-context "$EXTRA_STATUS_CONTEXTS" \
     --connect-host 127.0.0.1 \
     --connect-port "$FG_PF_PORT" \
     --sni-host "forgejo.${NS_GIT}.svc.cluster.local" \

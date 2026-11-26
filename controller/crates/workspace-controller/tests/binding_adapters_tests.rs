@@ -955,6 +955,41 @@ fn w1_refusal_matrix_catches_every_spec_violation_with_webhook_parity() {
         assert_has_code(&fx.run_with_webhook_parity(), code);
     }
 
+    // `keys.json` carrying `rule-release` keys (`nexus_v2#238`) beside a `gate` key passes cleanly.
+    let fx_rr_keys = W1Fixture::from_vocab("nordwerk");
+    fx_rr_keys.write_both("installation.yaml", &inst_ok);
+    fx_rr_keys.write_base("adapters/bestand-pg/adapter.yaml", &ad_disabled);
+    fx_rr_keys.write_head("enterprise/ent.yaml", &ent_ok);
+    fx_rr_keys.write_head(KERNEL_GENERATED_REPO_PATH, &kern_ok);
+    fx_rr_keys.write_head("adapters/bestand-pg/adapter.yaml", &ad_active);
+    fx_rr_keys.write_head("adapters/bestand-pg/binding.json", &bind_ok);
+    let keys_with_rr = r#"{
+  "keys": [
+    {
+      "id": "node-1",
+      "scheme": "ed25519",
+      "public": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+      "kinds": ["gate", "checkpoint", "report"],
+      "from": "2026-01-01T00:00:00Z"
+    },
+    {
+      "id": "key:regelautor/team-a-1",
+      "scheme": "ed25519",
+      "public": "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+      "kinds": ["rule-release"],
+      "from": "2026-01-01T00:00:00Z",
+      "until": "2028-01-01T00:00:00Z"
+    }
+  ]
+}"#;
+    fx_rr_keys.write_head("adapters/bestand-pg/keys.json", keys_with_rr);
+    let rep_rr = fx_rr_keys.run_with_webhook_parity();
+    assert!(
+        rep_rr.is_ok(),
+        "keys.json with rule-release key must pass: {:?}",
+        rep_rr.findings
+    );
+
     // Oversized `keys.json` (> 256 KiB) refused fail-closed in BOTH offline check and webhook!
     let fx_big_keys = W1Fixture::from_vocab("nordwerk");
     fx_big_keys.write_both("installation.yaml", &inst_ok);

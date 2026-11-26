@@ -33,7 +33,7 @@ use workspace_model::adapter::{
 use workspace_model::error::Redacted;
 use workspace_model::quantities::{is_adapter_name, is_board_repo};
 
-use crate::check::MAX_DECLARATION_FILE_BYTES;
+use crate::check::{MAX_DECLARATION_FILE_BYTES, MAX_KERNEL_GENERATED_FILE_BYTES};
 use crate::gate::mtls::{
     Http1Error, Http1Response, build_http1_request, build_https_client_config_from_ca_bundle,
     http1_roundtrip_plain, http1_roundtrip_tls,
@@ -537,7 +537,10 @@ impl<T: TokenProvider> ForgejoGitAdapter<T> {
                         kind,
                         content: TreeEntryContent::None,
                     });
-                } else if item.size.is_some_and(|sz| sz > MAX_DECLARATION_FILE_BYTES) {
+                } else if item
+                    .size
+                    .is_some_and(|sz| sz > MAX_KERNEL_GENERATED_FILE_BYTES)
+                {
                     kernel_entries.push(TreeFileEntry {
                         name: item.path,
                         kind: TreeEntryKind::File,
@@ -550,7 +553,7 @@ impl<T: TokenProvider> ForgejoGitAdapter<T> {
                             commit_sha,
                             &full_repo_path,
                             item.sha.as_deref(),
-                            MAX_DECLARATION_FILE_BYTES,
+                            MAX_KERNEL_GENERATED_FILE_BYTES,
                             blob_cache,
                         )
                         .await?;
@@ -1018,7 +1021,12 @@ impl<T: TokenProvider> GitAdapter for ForgejoGitAdapter<T> {
             "/repos/{}/{}/raw/{encoded_path}?ref={encoded_branch}",
             self.config.owner, self.config.repo
         );
-        let max_bytes = usize::try_from(MAX_DECLARATION_FILE_BYTES).unwrap_or(1024 * 1024);
+        let limit = if repo_path == workspace_model::enterprise::KERNEL_GENERATED_REPO_PATH {
+            MAX_KERNEL_GENERATED_FILE_BYTES
+        } else {
+            MAX_DECLARATION_FILE_BYTES
+        };
+        let max_bytes = usize::try_from(limit).unwrap_or(1024 * 1024);
         let resp = self
             .send_request("get_branch_raw_file", "GET", &url_path, None, max_bytes)
             .await?;

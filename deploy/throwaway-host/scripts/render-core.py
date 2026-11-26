@@ -159,6 +159,72 @@ ALLOWED_EXTRA_GATE_BUNDLE_KEYS = frozenset({"rules", "required", "names", "nulla
 REQUIRED_GATE_RULE_FIELDS_ORDER: tuple[str, ...] = ("gilt", "meldung", "name", "regel")
 REQUIRED_GATE_RULE_FIELDS = frozenset(REQUIRED_GATE_RULE_FIELDS_ORDER)
 ALLOWED_GATE_FACT_TYPES = frozenset({"bool", "int", "text", "ints", "texts"})
+MAX_CELL_KEY_LIST_COUNT = 64
+RFC3339_UTC_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})$"
+)
+
+
+def load_extra_keys(paths: Sequence[Path]) -> list[dict[str, Any]]:
+    """Loads one or more JSON/YAML `rule-release` key files (e.g. `herkunft/trust-binding.json` or
+    `e2e/stage3/trust-key.json`), validating fail-closed and stripping non-CellKeyList metadata."""
+    normalized: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for path in paths:
+        raw = path.read_text(encoding="utf-8")
+        if path.suffix.lower() == ".json":
+            doc = json.loads(raw)
+        else:
+            doc = yaml.load(raw, Loader=_UniqueKeySafeLoader)
+        if not isinstance(doc, Mapping):
+            raise ValueError(f"extra keys file {path} must contain a JSON/YAML object")
+        if "keys" in doc:
+            raw_keys = doc["keys"]
+            if not isinstance(raw_keys, list) or not raw_keys:
+                raise ValueError(f"extra keys file {path} `keys` must be a non-empty list")
+        else:
+            raw_keys = [doc]
+        for idx, item in enumerate(raw_keys):
+            if not isinstance(item, Mapping):
+                raise ValueError(f"extra keys file {path} entry [{idx}] must be a mapping")
+            key_id = item.get("id")
+            if not isinstance(key_id, str) or not key_id.strip() or key_id != key_id.strip():
+                raise ValueError(f"extra keys file {path} entry [{idx}].id must be a trimmed non-empty string")
+            if key_id.startswith("example-"):
+                raise ValueError(f"extra keys file {path} entry [{idx}].id must not start with 'example-': {key_id!r}")
+            if key_id in seen_ids:
+                raise ValueError(f"duplicate extra key id {key_id!r} in {path}")
+            scheme = item.get("scheme")
+            if scheme != "ed25519":
+                raise ValueError(f"extra key {key_id!r} scheme must be 'ed25519', got {scheme!r}")
+            pub = item.get("public")
+            if not isinstance(pub, str) or not HEX64_RE.fullmatch(pub):
+                raise ValueError(f"extra key {key_id!r} public must be 64 lowercase hex chars")
+            kinds = item.get("kinds")
+            if not isinstance(kinds, list) or kinds != ["rule-release"]:
+                raise ValueError(
+                    f"extra key {key_id!r} kinds must equal ['rule-release'] (least-privilege rule-release keys only), got {kinds!r}"
+                )
+            valid_from = item.get("from")
+            if not isinstance(valid_from, str) or not RFC3339_UTC_RE.fullmatch(valid_from):
+                raise ValueError(f"extra key {key_id!r} from must be a valid RFC 3339 timestamp, got {valid_from!r}")
+            entry: dict[str, Any] = {
+                "from": valid_from,
+                "id": key_id,
+                "kinds": ["rule-release"],
+                "public": pub,
+                "scheme": "ed25519",
+            }
+            if "until" in item and item["until"] is not None:
+                valid_until = item["until"]
+                if not isinstance(valid_until, str) or not RFC3339_UTC_RE.fullmatch(valid_until):
+                    raise ValueError(
+                        f"extra key {key_id!r} until must be a valid RFC 3339 timestamp, got {valid_until!r}"
+                    )
+                entry["until"] = valid_until
+            seen_ids.add(key_id)
+            normalized.append(entry)
+    return normalized
 
 
 class _UniqueKeySafeLoader(yaml.SafeLoader):
@@ -706,6 +772,7 @@ def build_core_artifacts(
     controller_git_token_secret: str = "",
     extra_gate_rules: Mapping[str, Any] | None = None,
     extra_gate_classes: Mapping[str, int] | None = None,
+    extra_keys: Sequence[Mapping[str, Any]] = (),
     boundary_chart_digest: str,
     vcluster_chart_digest: str,
     vcluster_ring1_chart_digest: str,
@@ -808,17 +875,55 @@ def build_core_artifacts(
     img_digest = str(kv["image"]).split("@", 1)[1]
     kv["image"] = f"localhost:{pull_proxy_nodeport}/nexus/kernel-node@{img_digest}"
 
-    key_list = {
-        "keys": [
-            {
-                "from": "1970-01-01T00:00:00Z",
-                "id": "node-1",
-                "kinds": ["gate", "checkpoint", "report"],
-                "public": pub_hex,
-                "scheme": "ed25519",
-            }
-        ]
-    }
+    merged_keys: list[dict[str, Any]] = [
+        {
+            "from": "1970-01-01T00:00:00Z",
+            "id": "node-1",
+            "kinds": ["gate", "checkpoint", "report"],
+            "public": pub_hex,
+            "scheme": "ed25519",
+        }
+    ]
+    seen_key_ids: set[str] = {"node-1"}
+    for extra_k in extra_keys:
+        if not isinstance(extra_k, Mapping):
+            raise ValueError("extra_keys entries must be mappings")
+        ek_id = extra_k.get("id")
+        if not isinstance(ek_id, str) or not ek_id.strip() or ek_id != ek_id.strip():
+            raise ValueError(f"extra_keys entry id must be a trimmed non-empty string, got {ek_id!r}")
+        if ek_id.startswith("example-"):
+            raise ValueError(f"extra_keys entry id must not start with 'example-': {ek_id!r}")
+        if ek_id in seen_key_ids:
+            raise ValueError(f"extra_keys collides with existing key id {ek_id!r}")
+        if extra_k.get("scheme") != "ed25519":
+            raise ValueError(f"extra_keys {ek_id!r} scheme must be 'ed25519'")
+        ek_pub = extra_k.get("public")
+        if not isinstance(ek_pub, str) or not HEX64_RE.fullmatch(ek_pub):
+            raise ValueError(f"extra_keys {ek_id!r} public must be 64 lowercase hex chars")
+        if extra_k.get("kinds") != ["rule-release"]:
+            raise ValueError(f"extra_keys {ek_id!r} kinds must equal ['rule-release']")
+        ek_from = extra_k.get("from")
+        if not isinstance(ek_from, str) or not RFC3339_UTC_RE.fullmatch(ek_from):
+            raise ValueError(f"extra_keys {ek_id!r} from must be a valid RFC 3339 timestamp")
+        norm_entry: dict[str, Any] = {
+            "from": ek_from,
+            "id": ek_id,
+            "kinds": ["rule-release"],
+            "public": ek_pub,
+            "scheme": "ed25519",
+        }
+        if "until" in extra_k and extra_k["until"] is not None:
+            ek_until = extra_k["until"]
+            if not isinstance(ek_until, str) or not RFC3339_UTC_RE.fullmatch(ek_until):
+                raise ValueError(f"extra_keys {ek_id!r} until must be a valid RFC 3339 timestamp")
+            norm_entry["until"] = ek_until
+        seen_key_ids.add(ek_id)
+        merged_keys.append(norm_entry)
+    if len(merged_keys) > MAX_CELL_KEY_LIST_COUNT:
+        raise ValueError(
+            f"merged declarations.keys.list has {len(merged_keys)} entries, exceeding max {MAX_CELL_KEY_LIST_COUNT}"
+        )
+    key_list = {"keys": merged_keys}
     key_list_canon = canonical_json_bytes(key_list)
     kv["declarations"]["keys"] = {
         "digest": "sha256:" + hashlib.sha256(key_list_canon).hexdigest(),
@@ -1101,6 +1206,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--controller-git-token-secret", default="")
     parser.add_argument("--extra-gate-rules-file", default="")
     parser.add_argument("--extra-gate-classes-json", default="")
+    parser.add_argument("--extra-keys-file", action="append", default=[])
     parser.add_argument("--boundary-chart-digest", required=True)
     parser.add_argument("--vcluster-chart-digest", required=True)
     parser.add_argument("--vcluster-ring1-chart-digest", required=True)
@@ -1120,6 +1226,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         else None
     )
     extra_gate = json.loads(args.extra_gate_classes_json) if args.extra_gate_classes_json.strip() else None
+    extra_key_paths: list[Path] = []
+    for raw_spec in args.extra_keys_file:
+        for part in _parse_csv(raw_spec):
+            extra_key_paths.append(Path(part))
+    extra_keys = load_extra_keys(extra_key_paths) if extra_key_paths else []
 
     app_doc, values_obj, inst_overlay, key_list_bytes = build_core_artifacts(
         base_kernel_values=base_kv,
@@ -1159,6 +1270,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         controller_git_token_secret=args.controller_git_token_secret,
         extra_gate_rules=extra_gate_rules,
         extra_gate_classes=extra_gate,
+        extra_keys=extra_keys,
         boundary_chart_digest=args.boundary_chart_digest,
         vcluster_chart_digest=args.vcluster_chart_digest,
         vcluster_ring1_chart_digest=args.vcluster_ring1_chart_digest,
