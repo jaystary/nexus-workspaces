@@ -160,10 +160,10 @@ impl core::error::Error for BudgetError {}
 pub struct StreamBudgetCard {
     pub board_item: u64,
     pub allocation_key: String,
-    pub currency: BudgetCurrency,
+    pub currency: Option<BudgetCurrency>,
     pub month: String,
-    pub monthly_budget_cents: u64,
-    pub spent_cents: u64,
+    pub monthly_budget_cents: Option<u64>,
+    pub spent_cents: Option<u64>,
     pub provisional: bool,
     pub state: BudgetState,
 }
@@ -173,10 +173,10 @@ impl From<&EpicBudgetEvaluation> for StreamBudgetCard {
         Self {
             board_item: eval.board_item,
             allocation_key: eval.allocation_key.clone(),
-            currency: eval.currency,
+            currency: Some(eval.currency),
             month: eval.month.clone(),
-            monthly_budget_cents: eval.monthly_budget_cents,
-            spent_cents: eval.spent_cents,
+            monthly_budget_cents: Some(eval.monthly_budget_cents),
+            spent_cents: Some(eval.spent_cents),
             provisional: eval.provisional,
             state: eval.state,
         }
@@ -1380,10 +1380,10 @@ where
                                 StreamBudgetCard {
                                     board_item,
                                     allocation_key: String::new(),
-                                    currency: BudgetCurrency::Eur,
+                                    currency: None,
                                     month: quota.month,
-                                    monthly_budget_cents: quota.epic_cap_cents,
-                                    spent_cents: quota.epic_cap_cents,
+                                    monthly_budget_cents: None,
+                                    spent_cents: None,
                                     provisional: true,
                                     state: BudgetState::Suspended,
                                 }

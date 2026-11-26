@@ -1085,10 +1085,10 @@ async fn unified_portal_renders_role_gated_app_links_and_handles_paused_states()
         StreamBudgetCard {
             board_item: 42,
             allocation_key: "ALLOC-42".to_owned(),
-            currency: BudgetCurrency::Eur,
+            currency: Some(BudgetCurrency::Eur),
             month: "2026-11".to_owned(),
-            monthly_budget_cents: 100_000,
-            spent_cents: 100_000,
+            monthly_budget_cents: Some(100_000),
+            spent_cents: Some(100_000),
             provisional: false,
             state: BudgetState::Suspended,
         },

@@ -1353,7 +1353,7 @@ async fn reconciler_enforces_79_80_idempotent_100_quiesce_projection_lift_and_mo
             .get(&StreamName::parse("alpha").unwrap())
             .unwrap()
             .spent_cents,
-        0
+        Some(0)
     );
 
     // 8. R4: Foreign installation `mtd.json` logs a warning, flags `spend_snapshot_invalid`,
@@ -1879,10 +1879,10 @@ async fn connect_server_displays_budget_status_without_person_names_or_js() {
         StreamBudgetCard {
             board_item: 17,
             allocation_key: "ALLOC-17-<script>x</script>".to_owned(),
-            currency: BudgetCurrency::Eur,
+            currency: Some(BudgetCurrency::Eur),
             month: "2026-11".to_owned(),
-            monthly_budget_cents: 100_000,
-            spent_cents: 84_000,
+            monthly_budget_cents: Some(100_000),
+            spent_cents: Some(84_000),
             provisional: true,
             state: BudgetState::Warning,
         },
@@ -3560,7 +3560,9 @@ async fn budgets_absent_cleanup_propagates_quota_delete_failure_and_recovers_on_
     let synth = cold_cache.get(&alpha).unwrap();
     assert_eq!(synth.state, BudgetState::Suspended);
     assert_eq!(synth.board_item, 17);
-    assert_eq!(synth.monthly_budget_cents, 100_000);
+    assert_eq!(synth.currency, None);
+    assert_eq!(synth.monthly_budget_cents, None);
+    assert_eq!(synth.spent_cents, None);
 
     // 2c. Detached stream whose absence cleanup fails MUST also preserve its cached card (SF2).
     cluster.lock().unwrap().streams[0].lifecycle = Lifecycle::Detached;

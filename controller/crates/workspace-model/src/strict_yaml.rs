@@ -431,6 +431,7 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
     let mut plain_scalar_parent_indent: Option<isize> = None;
 
     let mut at_line_start = true;
+    let mut in_directive_preamble = true;
     let mut current_line_indent: usize = 0;
     let mut active_block_indent: usize = 0;
     let mut pending_key_indent: Option<usize> = None;
@@ -548,6 +549,15 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
                 plain_scalar_parent_indent = None;
                 skip_to_after_line_break(bytes, &mut i, &mut line, &mut col);
                 continue;
+            }
+            if in_directive_preamble && indent == 0 && i < len && bytes[i] == b'%' {
+                // Skip reserved directive lines (`%FOO ...`) in the preamble before document
+                // content (`%YAML`/`%TAG` were already rejected by `reject_yaml_directives`).
+                skip_to_after_line_break(bytes, &mut i, &mut line, &mut col);
+                continue;
+            }
+            if !(is_doc_marker && bytes[line_start..].starts_with(b"...")) {
+                in_directive_preamble = false;
             }
 
             at_line_start = false;
@@ -910,7 +920,6 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
         // Block-context indicators (`:`, `-`, `?`, `---`, `...`) that open a new node position.
         if b == b':'
             && (just_closed_quote
-                || after_closed_quote
                 || bytes
                     .get(i + 1)
                     .is_none_or(|nb| matches!(nb, b' ' | b'\t' | b'\r' | b'\n')))
@@ -948,13 +957,16 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
             after_closed_quote = false;
             continue;
         }
-        if !seen_non_ws_on_line
+        if col == 1
             && current_line_indent == 0
             && (bytes[i..].starts_with(b"---") || bytes[i..].starts_with(b"..."))
             && bytes
                 .get(i + 3)
                 .is_none_or(|nb| matches!(nb, b' ' | b'\t' | b'\r' | b'\n'))
         {
+            if bytes[i..].starts_with(b"...") {
+                in_directive_preamble = true;
+            }
             i += 3;
             col += 3;
             last_block_header_indent = None;
@@ -1091,6 +1103,21 @@ fn reject_yaml_directives(input: &str) -> Result<(), ModelError> {
             line_num = line_num.saturating_add(1);
             rest = next_rest;
             continue;
+        }
+        // Saphyr skips leading document-end markers (`...`) before parsing directives for the
+        // first document, so continue scanning past column-0 `...` lines (with optional ASCII
+        // whitespace and `#` comment).
+        if let Some(after_end) = line_no_bom.strip_prefix("...") {
+            let valid_doc_end = after_end.is_empty()
+                || (matches!(after_end.as_bytes()[0], b' ' | b'\t') && {
+                    let t = after_end.trim_start_matches([' ', '\t']);
+                    t.is_empty() || t.starts_with('#')
+                });
+            if valid_doc_end {
+                line_num = line_num.saturating_add(1);
+                rest = next_rest;
+                continue;
+            }
         }
         if line_no_bom.starts_with('%') {
             if is_directive_name(line_no_bom, "%YAML") {
@@ -2090,6 +2117,25 @@ stream:
                 .code(),
             "yaml-tag-forbidden"
         );
+        // Leading `...` document-end markers before directives must still reject `%YAML`/`%TAG` (`M2`).
+        assert_eq!(
+            parse_strict_yaml("...\n%YAML 1.1\n---\na: 1\n")
+                .unwrap_err()
+                .code(),
+            "yaml-syntax-error"
+        );
+        assert_eq!(
+            parse_strict_yaml("... # end\n%TAG ! tag:example.org,2026:\n---\na: 1\n")
+                .unwrap_err()
+                .code(),
+            "yaml-tag-forbidden"
+        );
+        // Malformed block-context `"k" :[[[[...` reports syntax error (not nesting limit, `SF2`).
+        let block_bad_colon = format!("\"k\" :{}", "[".repeat(MAX_YAML_NESTING_DEPTH + 4));
+        assert_eq!(
+            parse_strict_yaml(&block_bad_colon).unwrap_err().code(),
+            "yaml-syntax-error"
+        );
     }
 
     #[test]
@@ -2185,6 +2231,20 @@ stream:
         // Leading non-ASCII whitespace before `%YAML` is a valid plain scalar, NOT a directive (`M6`).
         let nbsp_scalar = parse_strict_yaml("\u{00A0}%YAML\n").unwrap();
         assert_eq!(nbsp_scalar, json!("\u{00A0}%YAML"));
+
+        // `--- ... [[[[...` is a valid root plain scalar after `---` (`M3a`).
+        let doc_start_dots = format!("--- ... {deep_brackets}\n");
+        let parsed_dots = parse_strict_yaml(&doc_start_dots).unwrap();
+        assert_eq!(parsed_dots, json!(format!("... {deep_brackets}")));
+
+        // Reserved directive argument carrying `: [[[[...` in preamble (including after `...`)
+        // must not trigger a false nesting rejection (`M3b`).
+        let reserved_preamble = format!("%TAG_x : {deep_brackets}\n---\na: 1\n");
+        let parsed_reserved = parse_strict_yaml(&reserved_preamble).unwrap();
+        assert_eq!(parsed_reserved["a"], json!(1));
+        let reserved_after_end = format!("...\n%TAG_x : {deep_brackets}\n---\na: 2\n");
+        let parsed_reserved_end = parse_strict_yaml(&reserved_after_end).unwrap();
+        assert_eq!(parsed_reserved_end["a"], json!(2));
     }
 
     #[test]

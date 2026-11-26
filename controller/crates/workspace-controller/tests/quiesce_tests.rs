@@ -2341,10 +2341,10 @@ async fn kube_quiesce_stream_source_checks_durable_quota_authoritatively_over_st
         StreamBudgetCard {
             board_item: 17,
             allocation_key: "ALLOC-17".to_owned(),
-            currency: BudgetCurrency::Eur,
+            currency: Some(BudgetCurrency::Eur),
             month: "2026-11".to_owned(),
-            monthly_budget_cents: 100_000,
-            spent_cents: 100_000,
+            monthly_budget_cents: Some(100_000),
+            spent_cents: Some(100_000),
             provisional: true,
             state: BudgetState::Suspended,
         },

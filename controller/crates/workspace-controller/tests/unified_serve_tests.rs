@@ -2318,13 +2318,15 @@ async fn panicked_leader_supervisor_detected_on_renewal_fences_without_respawn_o
         .await
     });
 
-    // Server MUST fence and exit cleanly on its own at the next renewal without waiting for
-    // external shutdown, without respawning a second worker set, and without releasing the Lease.
-    tokio::time::timeout(Duration::from_secs(10), serve_task)
+    // Server MUST fence and exit with a typed error (`leader-unclean-drain-fenced`) on its own
+    // at the next renewal without waiting for external shutdown, without respawning a second
+    // worker set, and without releasing the Lease (`M1`/`M2`).
+    let fenced_err = tokio::time::timeout(Duration::from_secs(10), serve_task)
         .await
         .expect("serve loop must fence and exit after detecting panicked supervisor on renewal")
         .unwrap()
-        .unwrap();
+        .unwrap_err();
+    assert_eq!(fenced_err.code(), "leader-unclean-drain-fenced");
     assert_eq!(
         spawns.load(Ordering::SeqCst),
         1,
@@ -2421,11 +2423,12 @@ async fn unclean_stepdown_then_shutdown_skips_voluntary_lease_release() {
         .await
     });
 
-    tokio::time::timeout(Duration::from_secs(10), serve_task)
+    let fenced_err = tokio::time::timeout(Duration::from_secs(10), serve_task)
         .await
-        .expect("serve loop must fence and exit cleanly after unclean stepdown")
+        .expect("serve loop must fence and exit after unclean stepdown")
         .unwrap()
-        .unwrap();
+        .unwrap_err();
+    assert_eq!(fenced_err.code(), "leader-unclean-drain-fenced");
     assert_eq!(
         started.load(Ordering::SeqCst),
         1,

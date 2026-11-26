@@ -1398,6 +1398,7 @@ where
                     is_leader = false;
                     may_still_hold_lease = false;
                     last_renewed_at = None;
+                    probe_state.set_ready(false, false);
                     if !stop_leader_task(&mut active_leader_task, WORKER_STEPDOWN_TIMEOUT).await {
                         had_unclean_drain = true;
                     }
@@ -1419,20 +1420,25 @@ where
                     );
                 }
                 // Standby replica is healthy and connected to the API server: report ready with
-                // `leader: false` so RollingUpdate Deployments complete without deadlocking.
-                probe_state.set_ready(true, false);
+                // `leader: false` only when drain succeeded cleanly (`SF1`).
+                if !had_unclean_drain {
+                    probe_state.set_ready(true, false);
+                }
                 renew_interval
             }
             Ok(LeaseStepOutcome::Contended) => {
                 if is_leader {
                     is_leader = false;
                     last_renewed_at = None;
+                    probe_state.set_ready(false, false);
                     if !stop_leader_task(&mut active_leader_task, WORKER_STEPDOWN_TIMEOUT).await {
                         had_unclean_drain = true;
                     }
                     probe_state.clear_metering_auth_config_error();
                 }
-                probe_state.set_ready(true, false);
+                if !had_unclean_drain {
+                    probe_state.set_ready(true, false);
+                }
                 tracing::warn!(
                     event = "leader_contended",
                     namespace = %config.namespace,
@@ -1446,6 +1452,7 @@ where
                 if is_leader && (deadline_exceeded || err.class() == ErrorClass::Invalid) {
                     is_leader = false;
                     last_renewed_at = None;
+                    probe_state.set_ready(false, false);
                     if !stop_leader_task(&mut active_leader_task, WORKER_STEPDOWN_TIMEOUT).await {
                         had_unclean_drain = true;
                     }
@@ -1579,6 +1586,9 @@ where
 
     probe_state.set_alive(false);
     tracing::info!(event = "shutdown_complete");
+    if had_unclean_drain {
+        return Err(ControllerError::LeaderUncleanDrainFenced);
+    }
     Ok(())
 }
 
