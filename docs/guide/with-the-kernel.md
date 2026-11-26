@@ -51,7 +51,7 @@ People who call the kernel's Client API use a token from the same identity servi
 
 This runs the kernel and the controller on the test host's base from [`first-stream.md`](first-stream.md) (steps 1 to 3 done). It needs three things this repository does not contain:
 
-- **The kernel's handed-over build.** The kernel repository `nexus_v2`, built at the commit pinned in [`../../fixtures/kernel-contract/kernel-pin.json`](../../fixtures/kernel-contract/kernel-pin.json), hands over two directories on a Linux x86_64 machine: `/opt/nexus-kernel/<commit>/` with the binaries `kernel-node`, `kernel-worker`, `key-stand-in` (a stand-in signing service for the test host) and `decl`, and `/opt/nexus-kernel-image/<commit>/kernel.tar`, the kernel's multi-arch OCI image archive. The pin file holds the checksum of every binary and the archive's digest. How the kernel repository builds them is documented there.
+- **The kernel's handed-over build.** The kernel repository `nexus_v2`, built at the commit pinned in [`../../fixtures/kernel-contract/kernel-pin.json`](../../fixtures/kernel-contract/kernel-pin.json), hands over two directories on a Linux x86_64 machine: `/opt/nexus-kernel/<commit>/` (overridable via `KERNEL_HANDOVER_DIR`) with the binaries `kernel-node`, `kernel-worker`, `key-stand-in` (a stand-in signing service for the test host) and `decl`, and `/opt/nexus-kernel-image/<commit>/kernel.tar` (overridable via `KERNEL_IMAGE_DIR`), the kernel's multi-arch OCI image archive. The pin file holds the checksum of every binary and the archive's digest. How the kernel repository builds them is documented there.
 - **A checkout of `nexus_v2`** for its Helm chart in `kernel/deploy`.
 - **A Keycloak realm `throwaway` and a Forgejo repository `throwaway/declarations`** on the base. No script creates them; create them in the Keycloak and Forgejo admin consoles.
 
@@ -66,7 +66,7 @@ Push the kernel image and package the controller and `key-stand-in` into images 
 ```sh
 COMMIT=$(python3 -c 'import json; print(json.load(open("fixtures/kernel-contract/kernel-pin.json"))["commit"])')
 IMG_DIGEST=$(python3 -c 'import json; print(json.load(open("fixtures/kernel-contract/kernel-pin.json"))["binaries"]["image_manifest_digest"])')
-KERNEL_TAR=/opt/nexus-kernel-image/$COMMIT/kernel.tar
+KERNEL_TAR="${KERNEL_IMAGE_DIR:-/opt/nexus-kernel-image/$COMMIT}/kernel.tar"
 kubectl -n registry-sys get configmap registry-ca -o jsonpath='{.data.ca\.pem}' > reg-ca.pem
 kubectl -n registry-sys port-forward svc/oci-registry 15000:5000 >/dev/null 2>&1 &
 REG_PF=$!

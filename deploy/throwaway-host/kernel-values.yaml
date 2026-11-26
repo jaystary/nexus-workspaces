@@ -1,16 +1,17 @@
 # Feature: WS-INST-4, WS-ENT-1, WS-ENT-2
 # Installation-owned Layer-2 Helm valuesObject for `nexus_v2` `kernel/deploy/` (pinned at commit
-# `60f28c5c4b04dd9a89e27edf3c68471c289cec51` (chart `0.2.0`) in `fixtures/kernel-contract/kernel-pin.json`,
+# `84a131fefdb4e421f5f71ba495c3fcd6a28383c1` (chart `0.2.2`) in `fixtures/kernel-contract/kernel-pin.json`,
 # validated against `fixtures/kernel-contract/kernel-values.schema.json`).
 #
 # W2 two-layer GitOps contract (`SPEC.md` §8.4):
 #   - Layer 1 (lower precedence): `$declaration/kernel/enterprise.generated.yaml` from the
 #     declaration repository owns enterprise `declarations.*` (`authority`, `calls`, `capabilities`,
-#     `new_runs`, `rule_sets`, `flow`, `four_eyes`, `tables`, `bindings`, `adapters`, `duties`,
-#     `views`) and `streams.reads`.
+#     `new_runs`, `rule_sets`, `rule_signatures`, `flow`, `four_eyes`, `duties`, `tables`,
+#     `bindings`, `adapters`, `inbound`, `questions`, `views`) and `streams.reads`.
 #   - Layer 2 (this file, overlaid as `Application/kernel` `valuesObject`): owns installation
 #     coordinates, defence-in-depth pins (`input`, `imagePullPolicy`, `shutdown`, `edgeKeys`,
-#     `signer`, `secrets`, `objectStore`, `telemetry`, `serviceAccount`), `forge.declarations`,
+#     `signer`, `secrets`, `objectStore`, `telemetry`, `serviceAccount`, `nodeSelector`,
+#     `tolerations`, `affinity`, `topologySpreadConstraints`), `forge.declarations`,
 #     `declarations.{gate, keys, publish}`, top-level `installationCalls`, `callers`, and `egress`
 #     (including sole throwaway-host `egress.adapters` per `SPEC.md` §8.5).
 #   - Placeholder Layer-1 keys (`streams`, `declarations.authority`, `declarations.calls`) are
@@ -94,7 +95,7 @@ declarations:
     chain: authority/blobs
     task: betrieb/authority
     max: 786423
-# Installation-owned operator & governance rights (`nexus_v2@60f28c5c` chart `0.2.0`, N13i, W2 `SPEC.md` §8.4).
+# Installation-owned operator & governance rights (`nexus_v2@84a131fe` chart `0.2.2`, N13i, W2 `SPEC.md` §8.4).
 # Parameterized at install time by `render-core.py` (factory, operator subject, capability reads,
 # and standing capability Tasks `c-<capability>`). Never writes `declarations.calls`.
 installationCalls:
@@ -146,10 +147,10 @@ installationCalls:
     object_type: throwaway
     tasks:
       - betrieb/{stream}
-# Pinned `nexus_v2` `60f28c5c` (`0.2.0-60f28c5`) multi-arch OCI index digest (matching
+# Pinned `nexus_v2` `84a131fe` (`0.2.2-84a131f`) multi-arch OCI index digest (matching
 # `fixtures/kernel-contract/kernel-pin.json`) pulled through the throwaway host's read-only
 # pull-through proxy (`localhost:30500` -> HTTPS verified `oci-registry`).
-image: localhost:30500/nexus/kernel-node@sha256:c22e2b918bfffa9f087630df6f3c4c1cb92ca2a355ec7524b3a33205fab2b8f2
+image: localhost:30500/nexus/kernel-node@sha256:bfd7a6f571f98d269fbcedb8b280efa472ef8551c411661de1ae58d5386c1236
 imagePullPolicy: IfNotPresent
 input: ""
 replicas: 2
@@ -164,6 +165,10 @@ resources:
   limits:
     cpu: 500m
     memory: 256Mi
+nodeSelector: {}
+tolerations: []
+affinity: {}
+topologySpreadConstraints: []
 serviceAccount: ""
 migration:
   role: kern_node

@@ -1,9 +1,9 @@
 {
   "schema": "nexus-workspaces/kernel-contract-pin/v1",
   "repository": "jaystary/nexus_v2",
-  "commit": "60f28c5c4b04dd9a89e27edf3c68471c289cec51",
-  "short_commit": "60f28c5c",
-  "pr": 219,
+  "commit": "84a131fefdb4e421f5f71ba495c3fcd6a28383c1",
+  "short_commit": "84a131fe",
+  "pr": 250,
   "merged_prs_included": [
     143,
     157,
@@ -28,29 +28,40 @@
     213,
     214,
     218,
-    219
+    219,
+    223,
+    225,
+    227,
+    229,
+    233,
+    234,
+    235,
+    236,
+    245,
+    247,
+    250
   ],
   "openapi": {
     "source_path": "kernel/crates/kernel-node/openapi.json",
     "version": "3.1.0",
-    "routes_count": 46,
-    "sha256": "99e88918c3c4baa587c9b433db7a15429e7d5b1b72a6dae2ea88e0fcb59cb2e4",
+    "routes_count": 47,
+    "sha256": "070efb889a02831692f20acc8083dcfe21cce832e8f95bdda8b409fd815e4920",
     "subset_path": "fixtures/kernel-contract/gate-openapi-subset.json",
-    "subset_sha256": "69de4b545326b81fdaae20ad45f99b28f56db43d3806c8b6bd05041ae0da0d10"
+    "subset_sha256": "fd3a240e1dbad5f2534205e51904afcc9d0ce51e8d551c4ac514322c0a27c966"
   },
   "binaries": {
     "handover_root": "/opt/nexus-kernel",
-    "binary_handover_status": "image-only-pending-bare-binary-handover",
-    "kernel_node_sha256": null,
-    "kernel_worker_sha256": null,
-    "key_stand_in_sha256": null,
-    "decl_sha256": null,
+    "binary_handover_status": "bare-and-multi-arch-oci-handover",
+    "kernel_node_sha256": "abe761fb8bdcc845c0bf199f3ff2b0b4e18ac0e29da593bef30fff87ed922717",
+    "kernel_worker_sha256": "82937e11d21fc2575510ac2fe61291fb7f18f3e24c4304c669cc2d5bda3ab72b",
+    "key_stand_in_sha256": "06f083efc3bf695211a8341f2a65266663d87f4440419946ca5e77c937006cf8",
+    "decl_sha256": "9dfc841d68075f8fa11729bf21195aabaf6a606ad47567609a7360d6bec8ece4",
     "image_handover_root": "/opt/nexus-kernel-image",
-    "image_tag": "0.2.0-60f28c5",
-    "image_manifest_digest": "sha256:c22e2b918bfffa9f087630df6f3c4c1cb92ca2a355ec7524b3a33205fab2b8f2",
+    "image_tag": "0.2.2-84a131f",
+    "image_manifest_digest": "sha256:bfd7a6f571f98d269fbcedb8b280efa472ef8551c411661de1ae58d5386c1236",
     "image_platform_digests": {
-      "linux/amd64": "sha256:ba5a81139ddcefba80c9255d2916a76d4136c16a2d827ccbde03aaa4a34f280c",
-      "linux/arm64": "sha256:d71d7f45bf8d960d674a1bc17711852a19853b1e01092ce6bc519062d659d102"
+      "linux/amd64": "sha256:2789d775a2ea60e8750ab46f432331e82694dee2230da31d5fa745814b9ca035",
+      "linux/arm64": "sha256:75335c6e51629cbcb8991dd3da68994e93401775f42eff3f2b1418e9c3900b30"
     },
     "profile": "multi-arch-oci-image-handover"
   },
@@ -223,8 +234,8 @@
   },
   "chart": {
     "source_path": "kernel/deploy",
-    "version": "0.2.0",
+    "version": "0.2.2",
     "values_schema_path": "fixtures/kernel-contract/kernel-values.schema.json",
-    "values_schema_sha256": "69e3c92eba8005122a3539603a344070b0f489ee79e1ef34c9b42b858fd70a7f"
+    "values_schema_sha256": "8302921e8b74bbb48c053c908d115e83782651b85bc4ad78d66c598462d46b39"
   }
 }

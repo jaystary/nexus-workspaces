@@ -21,7 +21,7 @@ use crate::domain::{AccessMode, Lifecycle, PoolKind, validate_rfc1035_label};
 use crate::enterprise::{
     AuthoritySubjectContext, EnterpriseBindingFile, KERNEL_GENERATED_REPO_PATH,
     KernelGeneratedFile, is_valid_authority_entity_subject, is_valid_authority_row_subject,
-    match_group_subject_against_scheme, match_role_path_against_scheme,
+    match_group_subject_against_scheme, match_role_path_against_scheme, split_optional_unit_suffix,
 };
 use crate::quantities::{
     CpuMillicores, ExactBytes, is_ipv4_literal_host, oci_chart_authority, oci_chart_repo_path,
@@ -2605,6 +2605,23 @@ fn check_enterprise_and_kernel_for_side(
             }
         }
 
+        if let Some(ref questions_factory) = kgen_doc.doc.questions_factory
+            && questions_factory != &inst.factory
+        {
+            push_side(
+                findings,
+                side,
+                kgen_doc,
+                "/declarations/questions/factory",
+                "kernel-questions-foreign-factory",
+                "W31",
+                format!(
+                    "`declarations.questions.factory` (`{questions_factory}`) must equal `installation.factory` (`{}`) (`SPEC.md` §8.4)",
+                    inst.factory
+                ),
+            );
+        }
+
         for call in &kgen_doc.doc.calls {
             let entry_ptr = join_index("/declarations/calls", call.index);
             let subj_ptr = join_pointer(&entry_ptr, "subject");
@@ -2628,8 +2645,9 @@ fn check_enterprise_and_kernel_for_side(
                 // `project`, `records`, `holds`, and `signals`; Factory-scoped `object_type` is
                 // checked below.
             } else {
-                match match_group_subject_against_scheme(&call.subject, &inst.identity.group_scheme)
-                {
+                match split_optional_unit_suffix(&call.subject).and_then(|(base, _)| {
+                    match_group_subject_against_scheme(base, &inst.identity.group_scheme)
+                }) {
                     None => push_side(
                         findings,
                         side,
@@ -2687,7 +2705,8 @@ fn check_enterprise_and_kernel_for_side(
                 }
             }
 
-            if call.capability.is_empty()
+            if call.call != "inbound"
+                && call.capability.is_empty()
                 && !call.object_type.is_empty()
                 && call.object_type != inst.factory
             {
@@ -2730,10 +2749,9 @@ fn check_enterprise_and_kernel_for_side(
                                 "authority-limit-invalid-role",
                             )
                         };
-                    match match_group_subject_against_scheme(
-                        &subj.subject,
-                        &inst.identity.group_scheme,
-                    ) {
+                    match split_optional_unit_suffix(&subj.subject).and_then(|(base, _)| {
+                        match_group_subject_against_scheme(base, &inst.identity.group_scheme)
+                    }) {
                         None => push_side(
                             findings,
                             side,
@@ -2804,10 +2822,9 @@ fn check_enterprise_and_kernel_for_side(
                     }
                 }
                 AuthoritySubjectContext::GroupTarget => {
-                    match match_group_subject_against_scheme(
-                        &subj.subject,
-                        &inst.identity.group_scheme,
-                    ) {
+                    match split_optional_unit_suffix(&subj.subject).and_then(|(base, _)| {
+                        match_group_subject_against_scheme(base, &inst.identity.group_scheme)
+                    }) {
                         None => push_side(
                             findings,
                             side,
@@ -2871,11 +2888,10 @@ fn check_enterprise_and_kernel_for_side(
             if is_valid_authority_row_subject(&mem.subject) {
                 continue;
             }
-            let parsed =
-                match_group_subject_against_scheme(&mem.subject, &inst.identity.group_scheme)
-                    .or_else(|| {
-                        match_role_path_against_scheme(&mem.subject, &inst.identity.group_scheme)
-                    });
+            let parsed = split_optional_unit_suffix(&mem.subject).and_then(|(base, _)| {
+                match_group_subject_against_scheme(base, &inst.identity.group_scheme)
+                    .or_else(|| match_role_path_against_scheme(base, &inst.identity.group_scheme))
+            });
             match parsed {
                 None => push_side(
                     findings,

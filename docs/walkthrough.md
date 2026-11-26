@@ -151,12 +151,7 @@ kubectl label node "$NODE_NAME" \
 
 ### 2.2 Author `installation.yaml` and `stream.yaml`
 
-Query the host Kubernetes API server cluster IP and endpoint IP (for `host.apiServerEgress: cidrs` on a Flannel/standard-CNI throwaway host):
-
-```sh
-API_SVC_IP=$(kubectl get svc kubernetes -n default -o jsonpath='{.spec.clusterIP}')
-API_EP_IP=$(kubectl get endpoints kubernetes -n default -o jsonpath='{.subsets[0].addresses[0].ip}')
-```
+With pinned Cilium `1.20.5` installed by `make throwaway-base-up` (`#123`), set `host.cniPolicyKind: CiliumNetworkPolicy` and `host.apiServerEgress: cniEntity` (matching a real installation with no CIDR fallback).
 
 Write `installation.yaml` (omitting `installation.core` for Standalone mode, setting `controller.namespace: ws-ctrl-standalone`, `storage.controlPlaneClass: local-path-retain`, `delivery.namespace: argocd-sys`, `identity.issuer: https://keycloak.id-sys.svc.cluster.local:8443/realms/master`, `git.apiUrl: https://forgejo.git-sys.svc.cluster.local/api/v1`, `registry.url: https://oci-registry.registry-sys.svc.cluster.local:5000`, `pools.controlPlane.nodeSelector: { ws.throwaway.example.invalid/cp-pool: "true" }`, `pools.shared.nodeSelector: { ws.throwaway.example.invalid/shared-pool: "true" }`, and `rings["0"]` pinned to `vcluster 0.38.0` + `kubernetes 1.36.6` + `coredns 1.15.0` from `deps.txt`).
 
@@ -195,7 +190,7 @@ stream:
 
 ### 2.3 Install `charts/installation`
 
-Render and apply `charts/installation` (supplying the built `workspace-controller` OCI digest via `--set controller.image.digest=sha256:...`). On a single-node Flannel host without Cilium CRDs, filter out `CiliumNetworkPolicy` manifests while retaining standard `NetworkPolicy` and all cluster-wide policies:
+Render and apply `charts/installation` (supplying the built `workspace-controller` OCI digest via `--set controller.image.digest=sha256:...`), applying both standard `NetworkPolicy` and `CiliumNetworkPolicy` (`workspace-controller-cni-egress`) unmodified on the Cilium throwaway host:
 
 ```sh
 kubectl create ns ws-ctrl-standalone --dry-run=client -o yaml | kubectl apply -f -
@@ -203,7 +198,6 @@ helm template standalone-inst charts/installation \
   -f installation.yaml \
   --set controller.replicas=1 \
   --set controller.image.digest="sha256:<controller-digest>" \
-  | python3 -c 'import sys, yaml; docs=[d for d in yaml.safe_load_all(sys.stdin) if isinstance(d, dict) and d.get("kind")!="CiliumNetworkPolicy"]; yaml.safe_dump_all(docs, sys.stdout, sort_keys=False)' \
   | kubectl apply -f -
 ```
 
@@ -292,36 +286,37 @@ PF_PID=$!
 
 <!-- Feature: WS-INST-4, WS-ENT-2 -->
 
-This section connects the running `throwaway-host-base` stack (Part 1) to `nexus_v2`'s `kernel/deploy/` Helm chart (pinned in `fixtures/kernel-contract/kernel-pin.json` at `60f28c5c`, PR `#219`, chart `0.2.0`), `key-stand-in`, and `charts/installation` (`2x workspace-controller` in kernel-integrated `spiffe-helper` mode) via a declarative **W2 multi-source Argo CD `Application/kernel`** (`SPEC.md` §8.4), and verifies full pod-to-pod TLS 1.3 SPIFFE X.509-SVID mTLS end-to-end. For the full four-layer acceptance bring-up (`base` + `throwaway-snapshots` CSI for Property 14 + `throwaway-gateway` + `core`) and `harbor` Factory parameterization reference, see [`deploy/throwaway-host/README.md`](../deploy/throwaway-host/README.md).
+This section connects the running `throwaway-host-base` stack (Part 1) to `nexus_v2`'s `kernel/deploy/` Helm chart (pinned in `fixtures/kernel-contract/kernel-pin.json` at `84a131fe`, PR `#250`, chart `0.2.2`), `key-stand-in`, and `charts/installation` (`2x workspace-controller` in kernel-integrated `spiffe-helper` mode) via a declarative **W2 multi-source Argo CD `Application/kernel`** (`SPEC.md` §8.4), and verifies full pod-to-pod TLS 1.3 SPIFFE X.509-SVID mTLS end-to-end. For the full four-layer acceptance bring-up (`base` + `throwaway-snapshots` CSI for Property 14 + `throwaway-gateway` + `core`) and `harbor` Factory parameterization reference, see [`deploy/throwaway-host/README.md`](../deploy/throwaway-host/README.md).
 
 ### 3.1 In-Cluster Image Push & Pull-Through Proxy Workflow
 
 On a single-node throwaway k3s host without node-level `/etc/rancher/k3s/registries.yaml` edits:
 
 1. `oci-registry.registry-sys.svc.cluster.local:5000` remains the authoritative, PVC-backed, HTTPS TLS-verified OCI Distribution v2 registry (`registry-sys/registry-ca`).
-2. `deploy/throwaway-host/scripts/oci-push.py` pushes the handed-over `nexus_v2` multi-arch OCI archive (`kernel.tar`, preserving exact index digest `sha256:c22e2b918bfffa9f087630df6f3c4c1cb92ca2a355ec7524b3a33205fab2b8f2`), packages/pushes `workspace-controller` and `key-stand-in` on the pinned `gcr.io/distroless/cc-debian13:nonroot` base layers over verified HTTPS via `kubectl port-forward`, and packages/pushes `nexus_v2`'s `kernel/deploy` Helm chart (`push-chart`) so Argo CD pulls it by immutable OCI digest:
+2. `deploy/throwaway-host/scripts/oci-push.py` pushes the handed-over `nexus_v2` multi-arch OCI archive (`kernel.tar`, preserving exact index digest `sha256:bfd7a6f571f98d269fbcedb8b280efa472ef8551c411661de1ae58d5386c1236`), packages/pushes `workspace-controller` and `key-stand-in` on the pinned `gcr.io/distroless/cc-debian13:nonroot` base layers over verified HTTPS via `kubectl port-forward`, and packages/pushes `nexus_v2`'s `kernel/deploy` Helm chart (`push-chart`) so Argo CD pulls it by immutable OCI digest:
    ```sh
    COMMIT=$(python3 -c 'import json; print(json.load(open("fixtures/kernel-contract/kernel-pin.json"))["commit"])')
    IMG_DIGEST=$(python3 -c 'import json; print(json.load(open("fixtures/kernel-contract/kernel-pin.json"))["binaries"]["image_manifest_digest"])')
+   KERNEL_TAR="${KERNEL_IMAGE_DIR:-/opt/nexus-kernel-image/${COMMIT}}/kernel.tar"
    kubectl -n registry-sys get configmap registry-ca -o jsonpath='{.data.ca\.pem}' > /tmp/reg-ca.pem
    kubectl -n registry-sys port-forward svc/oci-registry 15000:5000 >/tmp/pf-reg.log 2>&1 &
    PF_PID=$!
 
    # 1. Push handed-over nexus_v2 kernel.tar preserving exact multi-arch OCI index digest:
    python3 deploy/throwaway-host/scripts/oci-push.py --ca-file /tmp/reg-ca.pem push-archive \
-     --archive "/opt/nexus-kernel-image/${COMMIT}/kernel.tar" \
+     --archive "$KERNEL_TAR" \
      --repo nexus/kernel-node --tag "${COMMIT:0:8}" \
      --expected-digest "$IMG_DIGEST"
 
    # 2. Package & push non-root (65532:65532) distroless workspace-controller & key-stand-in:
    CTRL_DIGEST=$(python3 deploy/throwaway-host/scripts/oci-push.py --ca-file /tmp/reg-ca.pem package-binary \
-     --base-archive "/opt/nexus-kernel-image/${COMMIT}/kernel.tar" \
+     --base-archive "$KERNEL_TAR" \
      --binary controller/target/release/workspace-controller \
      --dest /usr/local/bin/workspace-controller --cmd serve \
      --repo nexus/workspace-controller --tag 0.1.0)
 
    SIGNER_DIGEST=$(python3 deploy/throwaway-host/scripts/oci-push.py --ca-file /tmp/reg-ca.pem package-binary \
-     --base-archive "/opt/nexus-kernel-image/${COMMIT}/kernel.tar" \
+     --base-archive "$KERNEL_TAR" \
      --binary /path/to/key-stand-in \
      --dest /usr/local/bin/key-stand-in \
      --repo nexus/key-stand-in --tag "${COMMIT:0:8}")
@@ -334,7 +329,7 @@ On a single-node throwaway k3s host without node-level `/etc/rancher/k3s/registr
 
 | File | Purpose |
 |---|---|
-| `deploy/throwaway-host/kernel-values.yaml` | Layer-2 installation `valuesObject` template for `nexus_v2@60f28c5c` `kernel/deploy/` `0.2.0` (strictly schema-valid against `fixtures/kernel-contract/kernel-values.schema.json` when layered over chart defaults; omits Layer-1 enterprise keys `streams`, `declarations.authority`, `declarations.calls`; pins `spire.helper`, `secrets.databaseCa: kern-db-ca`, `secrets.viewsKey: ""`, `forge.declarations`, `declarations.publish`, D21+W2+W1 `declarations.gate`, operator `installationCalls`, and sole throwaway-host `egress.adapters`; zero committed secrets, IPv4 literals, or fixture names) |
+| `deploy/throwaway-host/kernel-values.yaml` | Layer-2 installation `valuesObject` template for `nexus_v2@84a131fe` `kernel/deploy/` `0.2.2` (strictly schema-valid against `fixtures/kernel-contract/kernel-values.schema.json` when layered over chart defaults; omits Layer-1 enterprise keys `streams`, `declarations.authority`, `declarations.calls`; pins `spire.helper`, `secrets.databaseCa: kern-db-ca`, `secrets.viewsKey: ""`, `nodeSelector`/`tolerations`/`affinity`/`topologySpreadConstraints`, `forge.declarations`, `declarations.publish`, D21+W2+W1 `declarations.gate`, operator `installationCalls`, and sole throwaway-host `egress.adapters`; zero committed secrets, IPv4 literals, or fixture names) |
 | `deploy/throwaway-host/installation-kernel.yaml` | Schema-valid `workspaces/v1` kernel-integrated installation declaration (`installation.core` wired to `ws-core/nexus-core-node:8443`, `obs-sys/prometheus:9090`, `spire-sys/spire-bundle`, and canonical `host-cpu`/`host-memory`/`host-storage`/`host-node` units) |
 | `deploy/throwaway-host/controller-values.yaml` | `charts/installation` Helm overlay (`controller.replicas: 2`, `spire.mode: spiffe-helper` pinned to `spiffe-helper:0.12.3`, custom `git-ca`/`identity-ca` bundles, explicit NetworkPolicy peers) |
 | `deploy/throwaway-host/stream-kernel.yaml` | Schema-valid `workspaces/v1` declaration for a Kernel-Integrated Stream (`kern01`, `usesKernel: true`) |
@@ -374,7 +369,7 @@ Expected steady-state status:
 
 ### 3.4 Deploy Live Kernel-Integrated (`stream-kern01`) and Standalone (`stream-stand01`) Streams
 
-`deploy/throwaway-host/installation-kernel.yaml` mirrors `rings["0"].images` (`vcluster 0.38.0` / `kubernetes 1.36.6`; `rings["1"]` retains `0.37.7` / `1.35.10`) under `oci-registry.registry-sys.svc.cluster.local:5000/mirror/...` to satisfy `W31` (`workspace-controller check`). On a single-node throwaway k3s host without `/etc/rancher/k3s/registries.yaml` configured, either mirror those four digest-pinned ring images into `oci-registry` and overlay `rings["0"].images` to `localhost:30500/mirror/...` at render time, or supply a throwaway overlay with the same upstream pinned digests when invoking `helm template` for `charts/boundary` and `charts/vcluster-values` (`stream-kernel.yaml` and `stream-standalone.yaml`, plus the cluster's live `apiServerCidrs` overlay on Flannel), then boot real `vcluster 0.38.0` instances (`vc-kern01` and `vc-stand01`).
+`deploy/throwaway-host/installation-kernel.yaml` mirrors `rings["0"].images` (`vcluster 0.38.0` / `kubernetes 1.36.6`; `rings["1"]` retains `0.37.7` / `1.35.10`) under `oci-registry.registry-sys.svc.cluster.local:5000/mirror/...` to satisfy `W31` (`workspace-controller check`). With `/etc/rancher/k3s/registries.yaml` mirroring `oci-registry.registry-sys.svc.cluster.local:5000` to `http://localhost:30500` (see `deploy/throwaway-host/README.md`) and those digest-pinned ring images mirrored into `oci-registry`, containerd pulls them directly from the in-cluster registry while `charts/boundary` and `charts/vcluster-values` enforce `CiliumNetworkPolicy` with `host.apiServerEgress: cniEntity`.
 
 Verified live end-to-end integration matrix on `wegwerf-host` (`k3s v1.35.10+k3s1`, total footprint `92m` CPU / `3103 MiB` RAM = 12% of 24 GiB with full base + 2x `kernel-node` + 2x `workspace-controller` + 2x `vcluster` Streams):
 

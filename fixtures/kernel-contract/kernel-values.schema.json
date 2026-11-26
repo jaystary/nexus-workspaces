@@ -54,6 +54,79 @@
         "cpu": {"type": ["string", "number"]},
         "memory": {"type": ["string", "integer"]}
       }
+    },
+    "labelSelector": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "matchLabels": {"type": "object", "additionalProperties": {"type": "string"}},
+        "matchExpressions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["key", "operator"],
+            "properties": {
+              "key": {"type": "string", "minLength": 1},
+              "operator": {"enum": ["In", "NotIn", "Exists", "DoesNotExist"]},
+              "values": {"type": "array", "items": {"type": "string"}}
+            }
+          }
+        }
+      }
+    },
+    "nodeSelectorRequirement": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key", "operator"],
+      "properties": {
+        "key": {"type": "string", "minLength": 1},
+        "operator": {"enum": ["In", "NotIn", "Exists", "DoesNotExist", "Gt", "Lt"]},
+        "values": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "nodeSelectorTerm": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "matchExpressions": {"type": "array", "items": {"$ref": "#/definitions/nodeSelectorRequirement"}},
+        "matchFields": {"type": "array", "items": {"$ref": "#/definitions/nodeSelectorRequirement"}}
+      }
+    },
+    "podAffinityTerm": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["topologyKey"],
+      "properties": {
+        "labelSelector": {"$ref": "#/definitions/labelSelector"},
+        "namespaces": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "topologyKey": {"type": "string", "minLength": 1},
+        "namespaceSelector": {"$ref": "#/definitions/labelSelector"},
+        "matchLabelKeys": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "mismatchLabelKeys": {"type": "array", "items": {"type": "string", "minLength": 1}}
+      }
+    },
+    "podAffinityRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "requiredDuringSchedulingIgnoredDuringExecution": {
+          "type": "array",
+          "items": {"$ref": "#/definitions/podAffinityTerm"}
+        },
+        "preferredDuringSchedulingIgnoredDuringExecution": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["weight", "podAffinityTerm"],
+            "properties": {
+              "weight": {"type": "integer", "minimum": 1, "maximum": 100},
+              "podAffinityTerm": {"$ref": "#/definitions/podAffinityTerm"}
+            }
+          }
+        }
+      }
     }
   },
   "properties": {
@@ -118,6 +191,7 @@
         "principles": {"type": "object"},
         "questions": {"type": "object"},
         "rule_sets": {"type": "array"},
+        "rule_signatures": {"type": "array"},
         "tables": {"type": "object"},
         "views": {"type": "array"},
         "windows": {"type": "object"},
@@ -149,6 +223,84 @@
       "properties": {
         "requests": {"$ref": "#/definitions/quantities"},
         "limits": {"$ref": "#/definitions/quantities"}
+      }
+    },
+    "nodeSelector": {
+      "$comment": "Feature: N56b (#248). Node labels the pods of the chart require.",
+      "type": "object",
+      "additionalProperties": {"type": "string"}
+    },
+    "tolerations": {
+      "$comment": "Feature: N56b (#248). Taints the pods of the chart tolerate.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "key": {"type": "string"},
+          "operator": {"enum": ["Exists", "Equal"]},
+          "value": {"type": "string"},
+          "effect": {"enum": ["", "NoSchedule", "PreferNoSchedule", "NoExecute"]},
+          "tolerationSeconds": {"type": "integer", "minimum": 0}
+        }
+      }
+    },
+    "affinity": {
+      "$comment": "Feature: N56b (#248). Pod and node affinity; empty keeps the default preferred hostname anti-affinity on the nodes.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "nodeAffinity": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "requiredDuringSchedulingIgnoredDuringExecution": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["nodeSelectorTerms"],
+              "properties": {
+                "nodeSelectorTerms": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {"$ref": "#/definitions/nodeSelectorTerm"}
+                }
+              }
+            },
+            "preferredDuringSchedulingIgnoredDuringExecution": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["weight", "preference"],
+                "properties": {
+                  "weight": {"type": "integer", "minimum": 1, "maximum": 100},
+                  "preference": {"$ref": "#/definitions/nodeSelectorTerm"}
+                }
+              }
+            }
+          }
+        },
+        "podAffinity": {"$ref": "#/definitions/podAffinityRule"},
+        "podAntiAffinity": {"$ref": "#/definitions/podAffinityRule"}
+      }
+    },
+    "topologySpreadConstraints": {
+      "$comment": "Feature: N56b (#248). How pods spread across failure domains.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["maxSkew", "topologyKey", "whenUnsatisfiable"],
+        "properties": {
+          "maxSkew": {"type": "integer", "minimum": 1},
+          "topologyKey": {"type": "string", "minLength": 1},
+          "whenUnsatisfiable": {"enum": ["DoNotSchedule", "ScheduleAnyway"]},
+          "labelSelector": {"$ref": "#/definitions/labelSelector"},
+          "minDomains": {"type": "integer", "minimum": 1},
+          "nodeAffinityPolicy": {"enum": ["Honor", "Ignore"]},
+          "nodeTaintsPolicy": {"enum": ["Honor", "Ignore"]},
+          "matchLabelKeys": {"type": "array", "items": {"type": "string", "minLength": 1}}
+        }
       }
     },
     "shutdown": {
