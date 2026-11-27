@@ -51,6 +51,39 @@
 {{- end -}}
 {{- end -}}
 
+{{- define "adapter.assertExactPinnedMapKeys" -}}
+{{- $pinObj := .pinObj -}}
+{{- $pinPrefix := .pinPrefix -}}
+{{- $pinKey := .pinKey -}}
+{{- $field := .field -}}
+{{- $target := .target -}}
+{{- if not (hasKey $pinObj $pinKey) -}}
+  {{- fail (printf "%s.%s is required when _pinned is present (valueFile smuggling forbidden)" $pinPrefix $pinKey) -}}
+{{- end -}}
+{{- $pinList := index $pinObj $pinKey -}}
+{{- if not (kindIs "slice" $pinList) -}}
+  {{- fail (printf "%s.%s must be a list of strings (valueFile smuggling forbidden)" $pinPrefix $pinKey) -}}
+{{- end -}}
+{{- $seen := dict -}}
+{{- range $idx, $k := $pinList -}}
+  {{- if not (kindIs "string" $k) -}}
+    {{- fail (printf "%s.%s[%d] must be a string (valueFile smuggling forbidden)" $pinPrefix $pinKey $idx) -}}
+  {{- end -}}
+  {{- if hasKey $seen $k -}}
+    {{- fail (printf "duplicate key %q in %s.%s (valueFile smuggling forbidden)" $k $pinPrefix $pinKey) -}}
+  {{- end -}}
+  {{- $_ := set $seen $k true -}}
+  {{- if not (hasKey $target $k) -}}
+    {{- fail (printf "surplus pinned key %q in %s.%s not present in %s (valueFile smuggling forbidden)" $k $pinPrefix $pinKey $field) -}}
+  {{- end -}}
+{{- end -}}
+{{- range $tk, $_ := $target -}}
+  {{- if not (hasKey $seen $tk) -}}
+    {{- fail (printf "unpinned %s.%s detected (valueFile smuggling forbidden)" $field $tk) -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "adapter.validateDnsSubdomain" -}}
 {{- $field := .field -}}
 {{- $val := .value -}}
@@ -807,48 +840,24 @@ EOF
   {{- if and (hasKey $coreAdapters "credentialGateway") (kindIs "map" $coreAdapters.credentialGateway) (hasKey $coreAdapters.credentialGateway "spiffeId") (not (index $pinInst "credentialGatewaySpiffeId")) -}}
     {{- fail "unpinned installation.core.adapters.credentialGateway.spiffeId detected (valueFile smuggling forbidden)" -}}
   {{- end -}}
-  {{- $pinDnsSel := index $pinInst "dnsPodSelectorKeys" | default list -}}
-  {{- range $sk, $_ := $inst.host.dns.podSelector -}}
-    {{- if not (has $sk $pinDnsSel) -}}
-      {{- fail (printf "unpinned installation.host.dns.podSelector.%s detected (valueFile smuggling forbidden)" $sk) -}}
-    {{- end -}}
-  {{- end -}}
-  {{- $pinCpSel := index $pinInst "controlPlaneNodeSelectorKeys" | default list -}}
+  {{- include "adapter.assertExactPinnedMapKeys" (dict "pinObj" $pinInst "pinPrefix" "_pinned.installation" "pinKey" "dnsPodSelectorKeys" "field" "installation.host.dns.podSelector" "target" $inst.host.dns.podSelector) -}}
+  {{- $cpSel := dict -}}
   {{- if and (hasKey $inst "pools") (kindIs "map" $inst.pools) (hasKey $inst.pools "controlPlane") (kindIs "map" $inst.pools.controlPlane) (hasKey $inst.pools.controlPlane "nodeSelector") (kindIs "map" $inst.pools.controlPlane.nodeSelector) -}}
-    {{- range $sk, $_ := $inst.pools.controlPlane.nodeSelector -}}
-      {{- if not (has $sk $pinCpSel) -}}
-        {{- fail (printf "unpinned installation.pools.controlPlane.nodeSelector.%s detected (valueFile smuggling forbidden)" $sk) -}}
-      {{- end -}}
-    {{- end -}}
+    {{- $cpSel = $inst.pools.controlPlane.nodeSelector -}}
   {{- end -}}
-  {{- $pinShSel := index $pinInst "sharedNodeSelectorKeys" | default list -}}
+  {{- include "adapter.assertExactPinnedMapKeys" (dict "pinObj" $pinInst "pinPrefix" "_pinned.installation" "pinKey" "controlPlaneNodeSelectorKeys" "field" "installation.pools.controlPlane.nodeSelector" "target" $cpSel) -}}
+  {{- $shSel := dict -}}
   {{- if and (hasKey $inst "pools") (kindIs "map" $inst.pools) (hasKey $inst.pools "shared") (kindIs "map" $inst.pools.shared) (hasKey $inst.pools.shared "nodeSelector") (kindIs "map" $inst.pools.shared.nodeSelector) -}}
-    {{- range $sk, $_ := $inst.pools.shared.nodeSelector -}}
-      {{- if not (has $sk $pinShSel) -}}
-        {{- fail (printf "unpinned installation.pools.shared.nodeSelector.%s detected (valueFile smuggling forbidden)" $sk) -}}
-      {{- end -}}
-    {{- end -}}
+    {{- $shSel = $inst.pools.shared.nodeSelector -}}
   {{- end -}}
-  {{- $pinKernSel := index $pinInst "kernelPodSelectorKeys" | default list -}}
-  {{- range $sk, $_ := $core.kernel.podSelector -}}
-    {{- if not (has $sk $pinKernSel) -}}
-      {{- fail (printf "unpinned installation.core.kernel.podSelector.%s detected (valueFile smuggling forbidden)" $sk) -}}
-    {{- end -}}
-  {{- end -}}
-  {{- $pinAdSel := index $pinInst "adapterNodeSelectorKeys" | default list -}}
-  {{- range $sk, $_ := $coreAdapters.nodeSelector -}}
-    {{- if not (has $sk $pinAdSel) -}}
-      {{- fail (printf "unpinned installation.core.adapters.nodeSelector.%s detected (valueFile smuggling forbidden)" $sk) -}}
-    {{- end -}}
-  {{- end -}}
-  {{- $pinCgwSel := index $pinInst "credentialGatewayPodSelectorKeys" | default list -}}
+  {{- include "adapter.assertExactPinnedMapKeys" (dict "pinObj" $pinInst "pinPrefix" "_pinned.installation" "pinKey" "sharedNodeSelectorKeys" "field" "installation.pools.shared.nodeSelector" "target" $shSel) -}}
+  {{- include "adapter.assertExactPinnedMapKeys" (dict "pinObj" $pinInst "pinPrefix" "_pinned.installation" "pinKey" "kernelPodSelectorKeys" "field" "installation.core.kernel.podSelector" "target" $core.kernel.podSelector) -}}
+  {{- include "adapter.assertExactPinnedMapKeys" (dict "pinObj" $pinInst "pinPrefix" "_pinned.installation" "pinKey" "adapterNodeSelectorKeys" "field" "installation.core.adapters.nodeSelector" "target" $coreAdapters.nodeSelector) -}}
+  {{- $cgwSel := dict -}}
   {{- if and (hasKey $coreAdapters "credentialGateway") (kindIs "map" $coreAdapters.credentialGateway) (hasKey $coreAdapters.credentialGateway "podSelector") (kindIs "map" $coreAdapters.credentialGateway.podSelector) -}}
-    {{- range $sk, $_ := $coreAdapters.credentialGateway.podSelector -}}
-      {{- if not (has $sk $pinCgwSel) -}}
-        {{- fail (printf "unpinned installation.core.adapters.credentialGateway.podSelector.%s detected (valueFile smuggling forbidden)" $sk) -}}
-      {{- end -}}
-    {{- end -}}
+    {{- $cgwSel = $coreAdapters.credentialGateway.podSelector -}}
   {{- end -}}
+  {{- include "adapter.assertExactPinnedMapKeys" (dict "pinObj" $pinInst "pinPrefix" "_pinned.installation" "pinKey" "credentialGatewayPodSelectorKeys" "field" "installation.core.adapters.credentialGateway.podSelector" "target" $cgwSel) -}}
   {{- if and (hasKey $ad "databaseStorage") (kindIs "map" $ad.databaseStorage) (hasKey $ad.databaseStorage "storageClassName") (not (index $pinAd "databaseStorageClassName")) -}}
     {{- fail "unpinned adapter.databaseStorage.storageClassName detected (valueFile smuggling forbidden)" -}}
   {{- end -}}
@@ -881,14 +890,11 @@ EOF
   {{- if and (hasKey $ad "env") (not (index $pinAd "env")) -}}
     {{- fail "unpinned adapter.env detected (valueFile smuggling forbidden)" -}}
   {{- end -}}
+  {{- $envSel := dict -}}
   {{- if and (hasKey $ad "env") (kindIs "map" $ad.env) -}}
-    {{- $pinnedEnvKeys := index $pinAd "envKeys" | default list -}}
-    {{- range $ek, $_ := $ad.env -}}
-      {{- if not (has $ek $pinnedEnvKeys) -}}
-        {{- fail (printf "unpinned adapter.env.%s detected (valueFile smuggling forbidden)" $ek) -}}
-      {{- end -}}
-    {{- end -}}
+    {{- $envSel = $ad.env -}}
   {{- end -}}
+  {{- include "adapter.assertExactPinnedMapKeys" (dict "pinObj" $pinAd "pinPrefix" "_pinned.adapter" "pinKey" "envKeys" "field" "adapter.env" "target" $envSel) -}}
   {{- if ne (int64 (len ($ad.extraCallers | default list))) (int64 (index $pinAd "extraCallersCount")) -}}
     {{- fail "unpinned adapter.extraCallers length mismatch (valueFile smuggling forbidden)" -}}
   {{- end -}}

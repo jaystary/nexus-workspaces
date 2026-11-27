@@ -1478,24 +1478,50 @@ class AdapterAndInstallationW1ChartTest(unittest.TestCase):
 
         appset_tmpl = inst_kn[("ApplicationSet", "workspace-adapters")]["spec"]["template"]
 
-        # Cover BOTH full optional fields and minimal declarations (omitting optional catalog/hooks/env/extraCallers).
+        # Cover full optional fields, minimal declarations, explicit hook deadlines (30 & 540), and empty hooks `{}`.
         spg_min = copy.deepcopy(spg_vals)
         for opt_k in ("catalogBundleConfigMap", "catalogSecret", "hooks", "extraCallers"):
             spg_min["adapter"].pop(opt_k, None)
+        spg_hooks_dl = copy.deepcopy(spg_min)
+        spg_hooks_dl["adapter"]["hooks"] = {
+            "enabled": True,
+            "migrationDeadlineSeconds": 30,
+            "catalogSyncDeadlineSeconds": 540,
+            "rolesPrebootstrapped": True,
+        }
+        spg_hooks_empty = copy.deepcopy(spg_vals)
+        spg_hooks_empty["adapter"]["hooks"] = {}
         rds_min = copy.deepcopy(rds_vals)
         for opt_k in ("migrationSecret", "catalogBundleConfigMap", "catalogSecret", "hooks", "extraCallers"):
             rds_min["adapter"].pop(opt_k, None)
+        rds_hooks_dl = _schema_pg_rds_values("nordwerk", lifecycle="active", replicas=2, level=2, hooks_enabled=True)
+        for opt_k in ("catalogBundleConfigMap", "catalogSecret", "extraCallers"):
+            rds_hooks_dl["adapter"].pop(opt_k, None)
+        rds_hooks_dl["adapter"]["hooks"] = {
+            "enabled": True,
+            "migrationDeadlineSeconds": 30,
+            "catalogSyncDeadlineSeconds": 540,
+            "rolesPrebootstrapped": True,
+        }
+        rds_hooks_empty = copy.deepcopy(rds_min)
+        rds_hooks_empty["adapter"]["hooks"] = {}
         gw_full = _gateway_values("nordwerk", lifecycle="active", replicas=1, level=1)
         gw_min = copy.deepcopy(gw_full)
         for opt_k in ("env", "extraCallers"):
             gw_min["adapter"].pop(opt_k, None)
         gw_min["installation"].pop("controller", None)
         gw_min["installation"]["core"]["adapters"]["credentialGateway"].pop("spiffeId", None)
+        spg_min_val_obj: dict[str, Any] | None = None
+        spg_min_binding_doc: dict[str, Any] | None = None
         for label, src_vals in (
             ("schema-pg", spg_vals),
             ("schema-pg-minimal", spg_min),
+            ("schema-pg-hooks-deadlines", spg_hooks_dl),
+            ("schema-pg-hooks-empty", spg_hooks_empty),
             ("schema-pg-rds", rds_vals),
             ("schema-pg-rds-minimal", rds_min),
+            ("schema-pg-rds-hooks-deadlines", rds_hooks_dl),
+            ("schema-pg-rds-hooks-empty", rds_hooks_empty),
             ("gateway", gw_full),
             ("gateway-minimal", gw_min),
         ):
@@ -1519,10 +1545,20 @@ class AdapterAndInstallationW1ChartTest(unittest.TestCase):
                 )
                 merged_app = _apply_smp(appset_tmpl, raw_patch_obj)
                 val_obj = merged_app["spec"]["sources"][1]["helm"]["valuesObject"]
+                if label in ("schema-pg-hooks-deadlines", "schema-pg-rds-hooks-deadlines"):
+                    self.assertEqual(val_obj["adapter"]["hooks"]["enabled"], True)
+                    self.assertEqual(val_obj["adapter"]["hooks"]["migrationDeadlineSeconds"], 30)
+                    self.assertEqual(val_obj["adapter"]["hooks"]["catalogSyncDeadlineSeconds"], 540)
+                    self.assertEqual(val_obj["adapter"]["hooks"]["rolesPrebootstrapped"], True)
+                elif label in ("schema-pg-hooks-empty", "schema-pg-rds-hooks-empty"):
+                    self.assertEqual(val_obj["adapter"]["hooks"], {})
                 binding_doc = {
                     bkey: copy.deepcopy(src_vals[bkey])
                     for bkey in ("name", "system", "level", "backends", "types", "failure", "contract", "keys")
                 }
+                if label == "schema-pg-minimal":
+                    spg_min_val_obj = copy.deepcopy(val_obj)
+                    spg_min_binding_doc = copy.deepcopy(binding_doc)
                 with tempfile.TemporaryDirectory() as td_clean:
                     b_path = Path(td_clean) / "binding.json"
                     vo_path = Path(td_clean) / "valuesObject.yaml"
@@ -1663,26 +1699,31 @@ class AdapterAndInstallationW1ChartTest(unittest.TestCase):
                     )
 
         # SF2 & M7/M6: templatePatch fail-closed checks on declared[] parity, closed per-kind .adapter keys,
-        # and explicit null values in hooks.* and optional installation.* fields.
-        for tp_bad_label, tp_mut in (
+        # selector/env null-or-empty rejection, and explicit null/non-integer/non-bool values in hooks.*.
+        for tp_bad_label, tp_base, tp_mut in (
             (
                 "missing-from-declared",
+                spg_vals,
                 lambda c: c["installation"]["core"]["adapters"].__setitem__("declared", []),
             ),
             (
                 "port-mismatch-declared",
+                spg_vals,
                 lambda c: c["installation"]["core"]["adapters"]["declared"][0].__setitem__("port", 9999),
             ),
             (
                 "kind-mismatch-declared",
+                spg_vals,
                 lambda c: c["installation"]["core"]["adapters"]["declared"][0].__setitem__("kind", "gateway"),
             ),
             (
                 "unknown-adapter-key",
+                spg_vals,
                 lambda c: c["adapter"].__setitem__("unknownSmuggledKey", "boom"),
             ),
             (
                 "wrong-kind-key-on-gateway",
+                spg_vals,
                 lambda c: (
                     c["adapter"].__setitem__("kind", "gateway"),
                     c["installation"]["core"]["adapters"]["declared"][0].__setitem__("kind", "gateway"),
@@ -1690,48 +1731,162 @@ class AdapterAndInstallationW1ChartTest(unittest.TestCase):
             ),
             (
                 "hooks-rolesPrebootstrapped-null",
+                spg_vals,
                 lambda c: c["adapter"].__setitem__("hooks", {"rolesPrebootstrapped": None}),
             ),
             (
                 "hooks-enabled-null",
+                spg_vals,
                 lambda c: c["adapter"].__setitem__("hooks", {"enabled": None}),
             ),
             (
                 "hooks-migrationDeadlineSeconds-null",
+                spg_vals,
                 lambda c: c["adapter"].__setitem__("hooks", {"migrationDeadlineSeconds": None}),
             ),
             (
                 "hooks-unknown-key",
+                spg_vals,
                 lambda c: c["adapter"].__setitem__("hooks", {"unknownHookKey": True}),
             ),
             (
                 "hooks-enabled-string-type",
+                spg_vals,
                 lambda c: c["adapter"].__setitem__("hooks", {"enabled": "true"}),
             ),
             (
+                "hooks-migrationDeadlineSeconds-float",
+                spg_vals,
+                lambda c: c["adapter"].__setitem__("hooks", {"migrationDeadlineSeconds": 240.5}),
+            ),
+            (
+                "hooks-catalogSyncDeadlineSeconds-float",
+                spg_vals,
+                lambda c: c["adapter"].__setitem__("hooks", {"catalogSyncDeadlineSeconds": 30.25}),
+            ),
+            (
+                "hooks-migrationDeadlineSeconds-string",
+                spg_vals,
+                lambda c: c["adapter"].__setitem__("hooks", {"migrationDeadlineSeconds": "120"}),
+            ),
+            (
+                "hooks-migrationDeadlineSeconds-bool",
+                spg_vals,
+                lambda c: c["adapter"].__setitem__("hooks", {"migrationDeadlineSeconds": True}),
+            ),
+            (
+                "hooks-empty-list",
+                spg_vals,
+                lambda c: c["adapter"].__setitem__("hooks", []),
+            ),
+            (
                 "installation-entry-gateway-null",
+                spg_vals,
                 lambda c: c["installation"].__setitem__("entry", {"gateway": None}),
             ),
             (
                 "installation-core-spiffeTrustBundleConfigMap-null",
+                spg_vals,
                 lambda c: c["installation"]["core"].__setitem__("spiffeTrustBundleConfigMap", None),
+            ),
+            (
+                "dns-podSelector-null-value",
+                spg_vals,
+                lambda c: c["installation"]["host"]["dns"]["podSelector"].__setitem__("rogue", None),
+            ),
+            (
+                "adapter-nodeSelector-empty",
+                spg_vals,
+                lambda c: c["installation"]["core"]["adapters"].__setitem__("nodeSelector", {}),
+            ),
+            (
+                "cgw-podSelector-null-value",
+                gw_full,
+                lambda c: c["installation"]["core"]["adapters"]["credentialGateway"]["podSelector"].__setitem__("rogue", None),
+            ),
+            (
+                "gateway-env-null-value",
+                gw_full,
+                lambda c: c["adapter"].__setitem__("env", {"TARGET_REALM": "nordwerk", "SMUG": None}),
+            ),
+            (
+                "gateway-env-empty",
+                gw_full,
+                lambda c: c["adapter"].__setitem__("env", {}),
             ),
         ):
             with self.subTest(template_patch_refusal=tp_bad_label):
                 bad_ctx = {
-                    "installation": copy.deepcopy(spg_vals["installation"]),
-                    "adapter": copy.deepcopy(spg_vals["adapter"]),
+                    "installation": copy.deepcopy(tp_base["installation"]),
+                    "adapter": copy.deepcopy(tp_base["adapter"]),
                     "adapterFile": {
                         "path": {
                             "filename": "adapter.yaml",
-                            "basename": spg_vals["adapter"]["name"],
-                            "path": f"adapters/{spg_vals['adapter']['name']}",
+                            "basename": tp_base["adapter"]["name"],
+                            "path": f"adapters/{tp_base['adapter']['name']}",
                         }
                     },
                 }
                 tp_mut(bad_ctx)
                 with self.assertRaises(Exception, msg=f"templatePatch MUST fail closed on `{tp_bad_label}`"):
                     ARGOCD_MOD.evaluate_go_template_via_helm(patch, bad_ctx)
+
+        # Two-way selector & env pin enforcement in _helpers.tpl even under --skip-schema-validation:
+        self.assertIsNotNone(spg_min_val_obj)
+        self.assertIsNotNone(spg_min_binding_doc)
+        assert spg_min_val_obj is not None and spg_min_binding_doc is not None
+        for pin_bad_label, pin_mut, pin_err in (
+            (
+                "surplus-cgw-selector-pin-when-absent",
+                lambda vo: vo["_pinned"]["installation"].__setitem__("credentialGatewayPodSelectorKeys", ["evil"]),
+                "surplus pinned key",
+            ),
+            (
+                "duplicate-adapter-selector-pin",
+                lambda vo: vo["_pinned"]["installation"].__setitem__(
+                    "adapterNodeSelectorKeys",
+                    vo["_pinned"]["installation"]["adapterNodeSelectorKeys"] * 2,
+                ),
+                "duplicate key",
+            ),
+            (
+                "missing-dns-selector-pin",
+                lambda vo: vo["_pinned"]["installation"].pop("dnsPodSelectorKeys"),
+                "is required when _pinned is present",
+            ),
+            (
+                "surplus-env-pin-when-absent",
+                lambda vo: vo["_pinned"]["adapter"].__setitem__("envKeys", ["SMUG"]),
+                "surplus pinned key",
+            ),
+        ):
+            with self.subTest(two_way_pin_refusal=pin_bad_label):
+                bad_vo = copy.deepcopy(spg_min_val_obj)
+                pin_mut(bad_vo)
+                with tempfile.TemporaryDirectory() as td_pin:
+                    pb_path = Path(td_pin) / "binding.json"
+                    pvo_path = Path(td_pin) / "valuesObject.yaml"
+                    pb_path.write_text(json.dumps(spg_min_binding_doc), encoding="utf-8")
+                    pvo_path.write_text(yaml.safe_dump(bad_vo, sort_keys=False), encoding="utf-8")
+                    proc_pin = subprocess.run(
+                        [
+                            "helm",
+                            "template",
+                            "pin-test",
+                            str(ADAPTER_CHART_DIR),
+                            "--skip-schema-validation",
+                            "-f",
+                            str(pb_path),
+                            "-f",
+                            str(pvo_path),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                self.assertNotEqual(proc_pin.returncode, 0, f"{pin_bad_label} MUST fail closed")
+                self.assertIn(pin_err, proc_pin.stderr, f"{pin_bad_label} unexpected error: {proc_pin.stderr}")
+                self.assertIn("valueFile smuggling forbidden", proc_pin.stderr)
 
         # --- D2. Disabled lifecycle across schema-pg, schema-pg-rds, and gateway ---
         for dis_label, dis_vals in (
