@@ -249,6 +249,7 @@ pub struct AdapterHooksSpec {
     pub enabled: Option<bool>,
     pub migration_deadline_seconds: Option<u16>,
     pub catalog_sync_deadline_seconds: Option<u16>,
+    pub roles_prebootstrapped: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1644,6 +1645,7 @@ fn validate_adapter_hooks(ctx: &mut AdapterCtx<'_>, val: &Value) -> Option<Adapt
             "enabled",
             "migrationDeadlineSeconds",
             "catalogSyncDeadlineSeconds",
+            "rolesPrebootstrapped",
         ],
     );
     let enabled = match obj.get("enabled") {
@@ -1691,10 +1693,26 @@ fn validate_adapter_hooks(ctx: &mut AdapterCtx<'_>, val: &Value) -> Option<Adapt
         },
         None => None,
     };
+    let roles_prebootstrapped = match obj.get("rolesPrebootstrapped") {
+        Some(v) => match v.as_bool() {
+            Some(b) => Some(b),
+            None => {
+                ctx.err_val(
+                    "/adapter/hooks/rolesPrebootstrapped",
+                    "schema-invalid-type",
+                    "schema",
+                    "`/adapter/hooks/rolesPrebootstrapped` must be a boolean",
+                );
+                None
+            }
+        },
+        None => None,
+    };
     Some(AdapterHooksSpec {
         enabled,
         migration_deadline_seconds,
         catalog_sync_deadline_seconds,
+        roles_prebootstrapped,
     })
 }
 

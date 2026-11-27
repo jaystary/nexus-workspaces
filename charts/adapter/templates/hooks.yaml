@@ -1,5 +1,5 @@
 {{- /* Feature: WS-ENT-1 */ -}}
-{{- /* Pre-upgrade schema-migrate and optional catalog-sync hook Jobs for schema-pg (default enabled) and schema-pg-rds (opt-in). */ -}}
+{{- /* Post-install,post-upgrade (Argo CD Sync wave 1/2) schema-migrate and optional catalog-sync hook Jobs for schema-pg (default enabled) and schema-pg-rds (opt-in). */ -}}
 {{- include "adapter.requireInputs" . -}}
 {{- $ad := .Values.adapter -}}
 {{- if and (eq $ad.lifecycle "active") (eq (include "adapter.hooksEnabled" .) "true") }}
@@ -10,7 +10,7 @@
 {{- $tols := $coreAdapters.tolerations | default list -}}
 {{- $migDeadline := int64 (include "adapter.migrationDeadline" .) -}}
 {{- $catDeadline := int64 (include "adapter.catalogSyncDeadline" .) -}}
-{{- $isRds := eq $ad.kind "schema-pg-rds" -}}
+{{- $rolesPre := eq (include "adapter.rolesPrebootstrapped" .) "true" -}}
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -22,12 +22,13 @@ metadata:
   annotations:
     helm.sh/hook: post-install,post-upgrade
     helm.sh/hook-weight: "1"
-    helm.sh/hook-delete-policy: before-hook-creation
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
     argocd.argoproj.io/hook: Sync
     argocd.argoproj.io/sync-wave: "1"
-    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation,HookSucceeded
 spec:
   backoffLimit: 3
+  ttlSecondsAfterFinished: 60
   activeDeadlineSeconds: {{ $migDeadline }}
   template:
     metadata:
@@ -64,7 +65,7 @@ spec:
           imagePullPolicy: IfNotPresent
           args:
             - schema-migrate
-            {{- if $isRds }}
+            {{- if $rolesPre }}
             - --roles-prebootstrapped
             {{- end }}
             - {{ printf "/etc/adapter-schema/%s" $ad.schemaBundleConfigMap.key | quote }}
@@ -132,12 +133,13 @@ metadata:
   annotations:
     helm.sh/hook: post-install,post-upgrade
     helm.sh/hook-weight: "2"
-    helm.sh/hook-delete-policy: before-hook-creation
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
     argocd.argoproj.io/hook: Sync
     argocd.argoproj.io/sync-wave: "2"
-    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation,HookSucceeded
 spec:
   backoffLimit: 3
+  ttlSecondsAfterFinished: 60
   activeDeadlineSeconds: {{ $catDeadline }}
   template:
     metadata:

@@ -36,10 +36,14 @@ metadata:
 spec:
   replicas: {{ if $active }}{{ int64 $ad.replicas }}{{ else }}0{{ end }}
   strategy:
+    {{- if and (eq $kind "gateway") (eq (int64 $ad.replicas) 1) }}
+    type: Recreate
+    {{- else }}
     type: RollingUpdate
     rollingUpdate:
       maxUnavailable: 0
       maxSurge: 1
+    {{- end }}
   selector:
     matchLabels:
       app.kubernetes.io/name: binding-adapter

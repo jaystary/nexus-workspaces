@@ -293,10 +293,9 @@ spec:
                     spiffeHelperImage: {{ $coreAdapters.spiffeHelperImage | quote }}
                     podSecurityVersion: {{ $coreAdapters.podSecurityVersion | quote }}
                     declared: {{- $coreAdapters.declared | toYaml | nindent 18 }}
-                    {{- if and (hasKey $coreAdapters "credentialGateway") (ne (index $coreAdapters "credentialGateway") nil) }}
+                    {{- $hasCgw := and (hasKey $coreAdapters "credentialGateway") (ne (index $coreAdapters "credentialGateway") nil) }}
+                    {{- if $hasCgw }}
                     credentialGateway: {{- (index $coreAdapters "credentialGateway") | toYaml | nindent 18 }}
-                    {{- else }}
-                    credentialGateway: null
                     {{- end }}
                     nodeSelector: {{- $coreAdapters.nodeSelector | toYaml | nindent 18 }}
                     tolerations: {{- $adapterTols | toYaml | nindent 18 }}
@@ -318,6 +317,16 @@ spec:
                     cpu: {{ .adapter.resources.limits.cpu | quote }}
                     memory: {{ .adapter.resources.limits.memory | quote }}
                     ephemeralStorage: {{ .adapter.resources.limits.ephemeralStorage | quote }}
+                {{- $hasDbStorageSc := false }}
+                {{- $hasCatCm := false }}
+                {{- $hasCatSec := false }}
+                {{- $hasMigSec := false }}
+                {{- $hasHooks := false }}
+                {{- $hasHooksEnabled := false }}
+                {{- $hasHooksMigDl := false }}
+                {{- $hasHooksCatDl := false }}
+                {{- $hasHooksRolesPre := false }}
+                {{- $hasEnv := false }}
                 {{- if eq $adKind "reference-pg" }}
                 {{- range $reqKey := list "schema" "databaseImage" "databaseTarget" "databaseSecret" "databaseTlsSecret" "databaseCaConfigMap" }}
                   {{- if or (not (hasKey $ad $reqKey)) (eq (index $ad $reqKey) nil) }}
@@ -336,6 +345,8 @@ spec:
                     {{- fail (printf "adapter.%s is required when adapter.kind is schema-pg" $reqKey) }}
                   {{- end }}
                 {{- end }}
+                {{- $hasDbStorageSc = and (hasKey (index $ad "databaseStorage") "storageClassName") (ne (index (index $ad "databaseStorage") "storageClassName") nil) }}
+                {{- $hasMigSec = true }}
                 databaseImage: {{ index $ad "databaseImage" | quote }}
                 databaseTarget: {{- (index $ad "databaseTarget") | toYaml | nindent 18 }}
                 databaseStorage: {{- (index $ad "databaseStorage") | toYaml | nindent 18 }}
@@ -347,20 +358,21 @@ spec:
                 assertionKeysSecret: {{- (index $ad "assertionKeysSecret") | toYaml | nindent 18 }}
                 migrationSecret: {{- (index $ad "migrationSecret") | toYaml | nindent 18 }}
                 {{- if and (hasKey $ad "catalogBundleConfigMap") (ne (index $ad "catalogBundleConfigMap") nil) }}
+                {{- $hasCatCm = true }}
                 catalogBundleConfigMap: {{- (index $ad "catalogBundleConfigMap") | toYaml | nindent 18 }}
-                {{- else }}
-                catalogBundleConfigMap: null
                 {{- end }}
                 {{- if and (hasKey $ad "catalogSecret") (ne (index $ad "catalogSecret") nil) }}
+                {{- $hasCatSec = true }}
                 catalogSecret: {{- (index $ad "catalogSecret") | toYaml | nindent 18 }}
-                {{- else }}
-                catalogSecret: null
                 {{- end }}
                 {{- if and (hasKey $ad "hooks") (ne (index $ad "hooks") nil) }}
-                hooks: {{- (index $ad "hooks") | toYaml | nindent 18 }}
-                {{- else }}
-                hooks:
-                  enabled: true
+                {{- $hasHooks = true }}
+                {{- $hooksVal := index $ad "hooks" }}
+                {{- $hasHooksEnabled = hasKey $hooksVal "enabled" }}
+                {{- $hasHooksMigDl = hasKey $hooksVal "migrationDeadlineSeconds" }}
+                {{- $hasHooksCatDl = hasKey $hooksVal "catalogSyncDeadlineSeconds" }}
+                {{- $hasHooksRolesPre = hasKey $hooksVal "rolesPrebootstrapped" }}
+                hooks: {{- $hooksVal | toYaml | nindent 18 }}
                 {{- end }}
                 {{- else if eq $adKind "schema-pg-rds" }}
                 {{- range $reqKey := list "rdsTarget" "databaseSecret" "databaseCaConfigMap" "schemaBundleConfigMap" "sealSecret" "assertionKeysSecret" }}
@@ -375,32 +387,63 @@ spec:
                 sealSecret: {{- (index $ad "sealSecret") | toYaml | nindent 18 }}
                 assertionKeysSecret: {{- (index $ad "assertionKeysSecret") | toYaml | nindent 18 }}
                 {{- if and (hasKey $ad "migrationSecret") (ne (index $ad "migrationSecret") nil) }}
+                {{- $hasMigSec = true }}
                 migrationSecret: {{- (index $ad "migrationSecret") | toYaml | nindent 18 }}
-                {{- else }}
-                migrationSecret: null
                 {{- end }}
                 {{- if and (hasKey $ad "catalogBundleConfigMap") (ne (index $ad "catalogBundleConfigMap") nil) }}
+                {{- $hasCatCm = true }}
                 catalogBundleConfigMap: {{- (index $ad "catalogBundleConfigMap") | toYaml | nindent 18 }}
-                {{- else }}
-                catalogBundleConfigMap: null
                 {{- end }}
                 {{- if and (hasKey $ad "catalogSecret") (ne (index $ad "catalogSecret") nil) }}
+                {{- $hasCatSec = true }}
                 catalogSecret: {{- (index $ad "catalogSecret") | toYaml | nindent 18 }}
-                {{- else }}
-                catalogSecret: null
                 {{- end }}
                 {{- if and (hasKey $ad "hooks") (ne (index $ad "hooks") nil) }}
-                hooks: {{- (index $ad "hooks") | toYaml | nindent 18 }}
-                {{- else }}
-                hooks:
-                  enabled: false
+                {{- $hasHooks = true }}
+                {{- $hooksVal := index $ad "hooks" }}
+                {{- $hasHooksEnabled = hasKey $hooksVal "enabled" }}
+                {{- $hasHooksMigDl = hasKey $hooksVal "migrationDeadlineSeconds" }}
+                {{- $hasHooksCatDl = hasKey $hooksVal "catalogSyncDeadlineSeconds" }}
+                {{- $hasHooksRolesPre = hasKey $hooksVal "rolesPrebootstrapped" }}
+                hooks: {{- $hooksVal | toYaml | nindent 18 }}
                 {{- end }}
                 {{- else if eq $adKind "gateway" }}
                 {{- if and (hasKey $ad "env") (ne (index $ad "env") nil) }}
+                {{- $hasEnv = true }}
                 env: {{- (index $ad "env") | toYaml | nindent 18 }}
-                {{- else }}
-                env: null
                 {{- end }}
                 {{- end }}
+              _pinned:
+                installation:
+                  controller: {{ if and (hasKey .installation "controller") (ne (index .installation "controller") nil) }}true{{ else }}false{{ end }}
+                  delivery: {{ if and (hasKey .installation "delivery") (ne (index .installation "delivery") nil) }}true{{ else }}false{{ end }}
+                  entryGateway: {{ if and (hasKey .installation "entry") (ne (index .installation "entry") nil) (hasKey (index .installation "entry") "gateway") }}true{{ else }}false{{ end }}
+                  entryDataPlane: {{ if and (hasKey .installation "entry") (ne (index .installation "entry") nil) (hasKey (index .installation "entry") "dataPlaneNamespace") }}true{{ else }}false{{ end }}
+                  identity: {{ if and (hasKey .installation "identity") (ne (index .installation "identity") nil) (hasKey (index .installation "identity") "service") }}true{{ else }}false{{ end }}
+                  coreGateway: {{ if and (hasKey $coreVal "gateway") (ne (index $coreVal "gateway") nil) (hasKey (index $coreVal "gateway") "service") }}true{{ else }}false{{ end }}
+                  coreTelemetry: {{ if and (hasKey $coreVal "telemetry") (ne (index $coreVal "telemetry") nil) (hasKey (index $coreVal "telemetry") "service") }}true{{ else }}false{{ end }}
+                  spiffeTrustBundleConfigMap: {{ if hasKey $coreVal "spiffeTrustBundleConfigMap" }}true{{ else }}false{{ end }}
+                  credentialGateway: {{ if $hasCgw }}true{{ else }}false{{ end }}
+                  credentialGatewaySpiffeId: {{ if and $hasCgw (hasKey (index $coreAdapters "credentialGateway") "spiffeId") (ne (index (index $coreAdapters "credentialGateway") "spiffeId") nil) }}true{{ else }}false{{ end }}
+                adapter:
+                  databaseStorageClassName: {{ if $hasDbStorageSc }}true{{ else }}false{{ end }}
+                  catalogBundleConfigMap: {{ if $hasCatCm }}true{{ else }}false{{ end }}
+                  catalogSecret: {{ if $hasCatSec }}true{{ else }}false{{ end }}
+                  migrationSecret: {{ if $hasMigSec }}true{{ else }}false{{ end }}
+                  hooks: {{ if $hasHooks }}true{{ else }}false{{ end }}
+                  hooksEnabled: {{ if $hasHooksEnabled }}true{{ else }}false{{ end }}
+                  hooksMigrationDeadline: {{ if $hasHooksMigDl }}true{{ else }}false{{ end }}
+                  hooksCatalogSyncDeadline: {{ if $hasHooksCatDl }}true{{ else }}false{{ end }}
+                  hooksRolesPrebootstrapped: {{ if $hasHooksRolesPre }}true{{ else }}false{{ end }}
+                  env: {{ if $hasEnv }}true{{ else }}false{{ end }}
+                  {{- if $hasEnv }}
+                  envKeys:
+                    {{- range $ek, $_ := index $ad "env" }}
+                    - {{ $ek | quote }}
+                    {{- end }}
+                  {{- else }}
+                  envKeys: []
+                  {{- end }}
+                  extraCallersCount: {{ len $extraCallers }}
 `}}
 {{- end }}

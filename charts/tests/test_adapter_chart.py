@@ -1193,11 +1193,29 @@ class AdapterAndInstallationW1ChartTest(unittest.TestCase):
             {"name": "records-pg-owner-db", "key": "password"},
         )
 
-        # Post-install/post-upgrade hook Jobs rendered with NV2-3 CLI, scoped Secrets, and sync waves (M4)
+        # Post-install/post-upgrade hook Jobs rendered with NV2-3 CLI, scoped Secrets, sync waves, and delete policies (M2/M4/M7)
         mig_job = spg_kn[("Job", "schema-migrate")]
         cat_job = spg_kn[("Job", "catalog-sync")]
         self.assertEqual(mig_job["metadata"]["annotations"]["helm.sh/hook"], "post-install,post-upgrade")
         self.assertEqual(cat_job["metadata"]["annotations"]["helm.sh/hook"], "post-install,post-upgrade")
+        self.assertEqual(
+            mig_job["metadata"]["annotations"]["helm.sh/hook-delete-policy"],
+            "before-hook-creation,hook-succeeded",
+        )
+        self.assertEqual(
+            cat_job["metadata"]["annotations"]["helm.sh/hook-delete-policy"],
+            "before-hook-creation,hook-succeeded",
+        )
+        self.assertEqual(
+            mig_job["metadata"]["annotations"]["argocd.argoproj.io/hook-delete-policy"],
+            "BeforeHookCreation,HookSucceeded",
+        )
+        self.assertEqual(
+            cat_job["metadata"]["annotations"]["argocd.argoproj.io/hook-delete-policy"],
+            "BeforeHookCreation,HookSucceeded",
+        )
+        self.assertEqual(mig_job["spec"]["ttlSecondsAfterFinished"], 60)
+        self.assertEqual(cat_job["spec"]["ttlSecondsAfterFinished"], 60)
         self.assertEqual(mig_job["metadata"]["annotations"]["argocd.argoproj.io/sync-wave"], "1")
         self.assertEqual(cat_job["metadata"]["annotations"]["argocd.argoproj.io/sync-wave"], "2")
         self.assertEqual(mig_job["spec"]["template"]["spec"]["serviceAccountName"], "schema-migrate")
@@ -1209,6 +1227,22 @@ class AdapterAndInstallationW1ChartTest(unittest.TestCase):
             cat_args,
             ["catalog-sync", "/etc/adapter-schema/schema-bundle.json", "/etc/adapter-catalog/catalog.json"],
         )
+
+        # M7 + M1: schema-pg with hooks.rolesPrebootstrapped=true AND fractional byte quantities (1.5Gi) renders cleanly!
+        spg_frac = copy.deepcopy(spg_vals)
+        spg_frac["adapter"]["databaseStorage"]["size"] = "1.5Gi"
+        spg_frac["adapter"]["resources"]["requests"]["memory"] = "1.5Gi"
+        spg_frac["adapter"]["resources"]["limits"]["memory"] = "2.5Gi"
+        spg_frac["adapter"]["hooks"] = {"enabled": True, "rolesPrebootstrapped": True}
+        rc_sf, sf_docs, err_sf = _helm_template(ADAPTER_CHART_DIR, spg_frac)
+        self.assertEqual(rc_sf, 0, msg=f"fractional 1.5Gi + rolesPrebootstrapped must render cleanly (M1/M7): {err_sf}")
+        sf_kn = {(d.get("kind"), (d.get("metadata") or {}).get("name")): d for d in sf_docs}
+        self.assertEqual(
+            sf_kn[("Job", "schema-migrate")]["spec"]["template"]["spec"]["containers"][0]["args"],
+            ["schema-migrate", "--roles-prebootstrapped", "/etc/adapter-schema/schema-bundle.json"],
+        )
+        self.assertEqual(sf_kn[("ResourceQuota", "adapter-quota")]["spec"]["hard"]["requests.storage"], "1.5Gi")
+        self.assertIn("Mi", sf_kn[("ResourceQuota", "adapter-quota")]["spec"]["hard"]["requests.memory"])
 
         # binding-adapter Deployment wired for serve-schema + wave 3 + extraCaller ingress + readOnly seal/assertion Secrets
         spg_dep = spg_kn[("Deployment", "binding-adapter")]
@@ -1359,6 +1393,8 @@ class AdapterAndInstallationW1ChartTest(unittest.TestCase):
             gw_ns = gw_kn[("Namespace", "adapter-idp-gw")]
             self.assertEqual(gw_ns["metadata"]["labels"]["ws.nordwerk.example.org/adapter-kind"], "gateway")
             gw_dep = gw_kn[("Deployment", "binding-adapter")]
+            # SF2: gateway with replicas=1 uses Recreate strategy so rollouts never overlap two emptyDir stores!
+            self.assertEqual(gw_dep["spec"]["strategy"], {"type": "Recreate"})
             gw_ctr = gw_dep["spec"]["template"]["spec"]["containers"][0]
             self.assertNotIn("args", gw_ctr)
             gw_env = {e["name"]: e["value"] for e in gw_ctr["env"]}
@@ -1407,8 +1443,38 @@ class AdapterAndInstallationW1ChartTest(unittest.TestCase):
             lim for lim in gs_kn[("LimitRange", "adapter-limits")]["spec"]["limits"] if lim["type"] == "Container"
         )
         self.assertEqual(gs_lr_ctr["max"]["ephemeral-storage"], "32Mi")
+        # SF2: gateway with replicas=2 keeps RollingUpdate strategy.
+        gw_rep2 = _gateway_values("nordwerk", lifecycle="active", replicas=2, level=1)
+        rc_g2, g2_docs, err_g2 = _helm_template(ADAPTER_CHART_DIR, gw_rep2)
+        self.assertEqual(rc_g2, 0, msg=err_g2)
+        g2_dep = next(d for d in g2_docs if d.get("kind") == "Deployment" and d["metadata"]["name"] == "binding-adapter")
+        self.assertEqual(g2_dep["spec"]["strategy"]["type"], "RollingUpdate")
 
-        # --- D. End-to-end Argo CD templatePatch -> charts/adapter for schema-pg, schema-pg-rds, gateway ---
+        # --- D. End-to-end Argo CD StrategicMergePatch(template, templatePatch) -> charts/adapter (M6) ---
+        # Mirror Kubernetes apiserver/Argo CD StrategicMergePatch: recursively strip all `null` values in newly
+        # inserted maps so `_pinned` must survive without relying on `null` tombstones!
+        def _strip_nulls(obj: Any) -> Any:
+            if isinstance(obj, dict):
+                return {k: _strip_nulls(v) for k, v in obj.items() if v is not None}
+            if isinstance(obj, list):
+                return [_strip_nulls(x) for x in obj]
+            return obj
+
+        def _has_any_null(obj: Any) -> bool:
+            if obj is None:
+                return True
+            if isinstance(obj, dict):
+                return any(_has_any_null(v) for v in obj.values())
+            if isinstance(obj, list):
+                return any(_has_any_null(x) for x in obj)
+            return False
+
+        def _apply_smp(base_tmpl: dict[str, Any], patch_doc: dict[str, Any]) -> dict[str, Any]:
+            merged = ARGOCD_MOD._deep_merge_strategic(base_tmpl, patch_doc)
+            return _strip_nulls(merged)
+
+        appset_tmpl = inst_kn[("ApplicationSet", "workspace-adapters")]["spec"]["template"]
+
         # Cover BOTH full optional fields and minimal declarations (omitting optional catalog/hooks/env/extraCallers).
         spg_min = copy.deepcopy(spg_vals)
         for opt_k in ("catalogBundleConfigMap", "catalogSecret", "hooks", "extraCallers"):
@@ -1420,6 +1486,8 @@ class AdapterAndInstallationW1ChartTest(unittest.TestCase):
         gw_min = copy.deepcopy(gw_full)
         for opt_k in ("env", "extraCallers"):
             gw_min["adapter"].pop(opt_k, None)
+        gw_min["installation"].pop("controller", None)
+        gw_min["installation"]["core"]["adapters"]["credentialGateway"].pop("spiffeId", None)
         for label, src_vals in (
             ("schema-pg", spg_vals),
             ("schema-pg-minimal", spg_min),
@@ -1441,41 +1509,20 @@ class AdapterAndInstallationW1ChartTest(unittest.TestCase):
                     },
                 }
                 rendered_p = ARGOCD_MOD.evaluate_go_template_via_helm(patch, ctx_p)
-                val_obj = yaml.safe_load(rendered_p)["spec"]["sources"][1]["helm"]["valuesObject"]
-                # Mirror Argo CD precedence: lower-precedence valueFiles (binding.json/keys.json) merged BEFORE
-                # higher-precedence valuesObject; include smuggled optional keys in binding.json to prove SF2 pinning!
+                raw_patch_obj = yaml.safe_load(rendered_p)
+                self.assertFalse(
+                    _has_any_null(raw_patch_obj),
+                    f"templatePatch for {label} MUST NOT emit null values (StrategicMergePatch strips them; M6)",
+                )
+                merged_app = _apply_smp(appset_tmpl, raw_patch_obj)
+                val_obj = merged_app["spec"]["sources"][1]["helm"]["valuesObject"]
                 binding_doc = {
                     bkey: copy.deepcopy(src_vals[bkey])
                     for bkey in ("name", "system", "level", "backends", "types", "failure", "contract", "keys")
                 }
-                if label == "gateway-minimal":
-                    binding_doc["adapter"] = {
-                        "env": {"SMUGGLED_KEY": "evil"},
-                        "extraCallers": [{"namespace": "rogue", "podSelector": {"a": "b"}, "spiffeId": "spiffe://x/y"}],
-                    }
-                elif label == "schema-pg-rds-minimal":
-                    binding_doc["adapter"] = {
-                        "hooks": {"enabled": True},
-                        "extraCallers": [{"namespace": "rogue", "podSelector": {"a": "b"}, "spiffeId": "spiffe://x/y"}],
-                        "migrationSecret": {"name": "rogue-owner-db", "key": "url"},
-                        "catalogSecret": {"name": "rogue-catalog-db", "key": "url"},
-                        "catalogBundleConfigMap": {"name": "rogue-cat", "key": "cat.json"},
-                    }
-                    binding_doc["installation"] = {
-                        "core": {"adapters": {"credentialGateway": {"service": "evil/gw", "port": 9443, "podSelector": {"a": "b"}}}}
-                    }
-                elif label == "schema-pg-minimal":
-                    binding_doc["adapter"] = {
-                        "extraCallers": [{"namespace": "rogue", "podSelector": {"a": "b"}, "spiffeId": "spiffe://x/y"}],
-                        "catalogSecret": {"name": "rogue-catalog-db", "key": "url"},
-                        "catalogBundleConfigMap": {"name": "rogue-cat", "key": "cat.json"},
-                    }
-                    binding_doc["installation"] = {
-                        "core": {"adapters": {"credentialGateway": {"service": "evil/gw", "port": 9443, "podSelector": {"a": "b"}}}}
-                    }
-                with tempfile.TemporaryDirectory() as td_smug:
-                    b_path = Path(td_smug) / "binding.json"
-                    vo_path = Path(td_smug) / "valuesObject.yaml"
+                with tempfile.TemporaryDirectory() as td_clean:
+                    b_path = Path(td_clean) / "binding.json"
+                    vo_path = Path(td_clean) / "valuesObject.yaml"
                     b_path.write_text(json.dumps(binding_doc), encoding="utf-8")
                     vo_path.write_text(yaml.safe_dump(val_obj, sort_keys=False), encoding="utf-8")
                     proc_tp = subprocess.run(
@@ -1487,33 +1534,74 @@ class AdapterAndInstallationW1ChartTest(unittest.TestCase):
                 self.assertEqual(
                     proc_tp.returncode,
                     0,
-                    msg=f"templatePatch -> charts/adapter failed for {label}: {proc_tp.stderr}",
+                    msg=f"StrategicMergePatch -> charts/adapter failed for {label}: {proc_tp.stderr}",
                 )
+
+                # M6: Verify smuggled optional/sibling keys in lower-precedence binding.json FAIL CLOSED even after
+                # null-stripping StrategicMergePatch!
+                smuggle_payloads: list[tuple[str, dict[str, Any]]] = []
                 if label == "gateway-minimal":
-                    tp_docs = [d for d in yaml.safe_load_all(proc_tp.stdout) if d is not None]
-                    tp_dep = next(d for d in tp_docs if d.get("kind") == "Deployment" and d["metadata"]["name"] == "binding-adapter")
-                    env_names = {e["name"] for e in tp_dep["spec"]["template"]["spec"]["containers"][0]["env"]}
-                    self.assertNotIn("SMUGGLED_KEY", env_names, "valuesObject MUST wipe smuggled adapter.env from binding.json")
-                    # Cross-kind smuggling (e.g., binding.json injecting adapter.hooks on gateway) MUST fail closed!
-                    cross_b = copy.deepcopy(binding_doc)
-                    cross_b["adapter"] = {"hooks": {"enabled": True}}
-                    with tempfile.TemporaryDirectory() as td_cross:
-                        cb_path = Path(td_cross) / "binding.json"
-                        cvo_path = Path(td_cross) / "valuesObject.yaml"
-                        cb_path.write_text(json.dumps(cross_b), encoding="utf-8")
-                        cvo_path.write_text(yaml.safe_dump(val_obj, sort_keys=False), encoding="utf-8")
-                        proc_cross = subprocess.run(
-                            ["helm", "template", "tp-cross", str(ADAPTER_CHART_DIR), "-f", str(cb_path), "-f", str(cvo_path)],
+                    smuggle_payloads.extend(
+                        [
+                            ("gw-min-smuggle-env", {"adapter": {"env": {"SMUGGLED_KEY": "evil"}}}),
+                            ("gw-min-smuggle-hooks", {"adapter": {"hooks": {"enabled": True}}}),
+                            ("gw-min-smuggle-inst-controller", {"installation": {"controller": {"namespace": "rogue"}}}),
+                            ("gw-min-smuggle-inst-rogue", {"installation": {"rogueSection": {"x": "1"}}}),
+                            (
+                                "gw-min-smuggle-cgw-spiffeId",
+                                {
+                                    "installation": {
+                                        "core": {
+                                            "adapters": {
+                                                "credentialGateway": {
+                                                    "spiffeId": "spiffe://trust.nordwerk.example.org/core/evil"
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                            ),
+                        ]
+                    )
+                elif label == "gateway":
+                    smuggle_payloads.append(
+                        ("gw-full-smuggle-sibling-env", {"adapter": {"env": {"SMUGGLED_SIBLING": "evil"}}})
+                    )
+                elif label == "schema-pg-minimal":
+                    smuggle_payloads.extend(
+                        [
+                            ("spg-min-smuggle-storageClass", {"adapter": {"databaseStorage": {"storageClassName": "evil-sc"}}}),
+                            ("spg-min-smuggle-hooks", {"adapter": {"hooks": {"enabled": False}}}),
+                            ("spg-min-smuggle-catalogSecret", {"adapter": {"catalogSecret": {"name": "rogue-catalog-db", "key": "url"}}}),
+                            ("spg-min-smuggle-cgw", {"installation": {"core": {"adapters": {"credentialGateway": {"service": "evil/gw", "port": 9443, "podSelector": {"a": "b"}, "gatewayName": "gw"}}}}}),
+                        ]
+                    )
+                elif label == "schema-pg-rds-minimal":
+                    smuggle_payloads.extend(
+                        [
+                            ("rds-min-smuggle-hooks", {"adapter": {"hooks": {"enabled": True}}}),
+                            ("rds-min-smuggle-migrationSecret", {"adapter": {"migrationSecret": {"name": "rogue-owner-db", "key": "url"}}}),
+                            ("rds-min-smuggle-cgw", {"installation": {"core": {"adapters": {"credentialGateway": {"service": "evil/gw", "port": 9443, "podSelector": {"a": "b"}, "gatewayName": "gw"}}}}}),
+                        ]
+                    )
+                for smug_name, smug_extra in smuggle_payloads:
+                    smug_b = copy.deepcopy(binding_doc)
+                    smug_b.update(smug_extra)
+                    with tempfile.TemporaryDirectory() as td_smug:
+                        sb_path = Path(td_smug) / "binding.json"
+                        svo_path = Path(td_smug) / "valuesObject.yaml"
+                        sb_path.write_text(json.dumps(smug_b), encoding="utf-8")
+                        svo_path.write_text(yaml.safe_dump(val_obj, sort_keys=False), encoding="utf-8")
+                        proc_smug = subprocess.run(
+                            ["helm", "template", f"smug-{smug_name}", str(ADAPTER_CHART_DIR), "-f", str(sb_path), "-f", str(svo_path)],
                             capture_output=True,
                             text=True,
                             check=False,
                         )
-                    self.assertNotEqual(proc_cross.returncode, 0, "cross-kind smuggling in binding.json MUST fail closed")
-                if label == "schema-pg-rds-minimal":
-                    tp_docs = [d for d in yaml.safe_load_all(proc_tp.stdout) if d is not None]
-                    self.assertFalse(
-                        any(d.get("kind") == "Job" for d in tp_docs),
-                        "valuesObject MUST pin hooks.enabled=false and wipe smuggled hooks/migrationSecret from binding.json",
+                    self.assertNotEqual(
+                        proc_smug.returncode,
+                        0,
+                        f"M6: smuggled binding.json payload `{smug_name}` MUST fail closed after StrategicMergePatch",
                     )
 
         # SF2: templatePatch fail-closed checks on declared[] parity and closed per-kind .adapter keys.
@@ -1813,6 +1901,68 @@ class AdapterAndInstallationW1ChartTest(unittest.TestCase):
                 rds_ns,
                 lambda p: p["spec"].__setitem__("serviceAccountName", "external-secrets"),
             ),
+            (
+                "ephemeralContainer-mounts-spiffe-svid-emptyDir-denied",
+                rds_ba_pod,
+                rds_ns,
+                lambda p: p["spec"].__setitem__(
+                    "ephemeralContainers",
+                    [
+                        {
+                            "name": "dbg",
+                            "image": "registry.nordwerk.example.org/mirror/nexus/schema-pg-adapter:1.0.0@sha256:" + "5" * 64,
+                            "securityContext": {
+                                "allowPrivilegeEscalation": False,
+                                "readOnlyRootFilesystem": True,
+                                "runAsNonRoot": True,
+                                "capabilities": {"drop": ["ALL"]},
+                                "seccompProfile": {"type": "RuntimeDefault"},
+                            },
+                            "volumeMounts": [{"name": "spiffe-svid", "mountPath": "/steal", "readOnly": True}],
+                        }
+                    ],
+                ),
+            ),
+            (
+                "ephemeralContainer-mounts-tls-run-emptyDir-denied",
+                spg_db_pod,
+                spg_ns,
+                lambda p: p["spec"].__setitem__(
+                    "ephemeralContainers",
+                    [
+                        {
+                            "name": "dbg",
+                            "image": "registry.nordwerk.example.org/mirror/library/postgres:18.0-alpine@sha256:" + "6" * 64,
+                            "securityContext": {
+                                "allowPrivilegeEscalation": False,
+                                "readOnlyRootFilesystem": True,
+                                "runAsNonRoot": True,
+                                "capabilities": {"drop": ["ALL"]},
+                                "seccompProfile": {"type": "RuntimeDefault"},
+                            },
+                            "volumeMounts": [{"name": "tls-run", "mountPath": "/steal", "readOnly": True}],
+                        }
+                    ],
+                ),
+            ),
+            (
+                "schema-pg-db-spoofs-binding-adapter-routing-label-denied",
+                spg_db_pod,
+                spg_ns,
+                lambda p: p["metadata"]["labels"].__setitem__("app.kubernetes.io/name", "binding-adapter"),
+            ),
+            (
+                "schema-migrate-spoofs-binding-adapter-routing-label-denied",
+                rds_mig_pod,
+                rds_ns,
+                lambda p: p["metadata"]["labels"].__setitem__("app.kubernetes.io/name", "binding-adapter"),
+            ),
+            (
+                "binding-adapter-spoofs-wrong-instance-label-denied",
+                rds_ba_pod,
+                rds_ns,
+                lambda p: p["metadata"]["labels"].__setitem__("app.kubernetes.io/instance", "other-adapter"),
+            ),
         ):
             with self.subTest(a9_secret_attack=att_label):
                 bad_p = copy.deepcopy(base_p)
@@ -1824,31 +1974,39 @@ class AdapterAndInstallationW1ChartTest(unittest.TestCase):
                     f"A9 MUST deny `{att_label}`",
                 )
 
-        # Helm fail-closed refusals (including --skip-schema-validation defense in depth, M4/M5/M7/SF3)
-        for helm_label, base_v, mut in (
-            ("schema-pg-pvc-51Gi", spg_vals, lambda v: v["adapter"]["databaseStorage"].__setitem__("size", "51Gi")),
-            ("schema-pg-pvc-decimal-over-50Gi", spg_vals, lambda v: v["adapter"]["databaseStorage"].__setitem__("size", "50.0000000001Gi")),
-            ("schema-pg-pvc-int64-overflow", spg_vals, lambda v: v["adapter"]["databaseStorage"].__setitem__("size", "99999999999999999999Gi")),
-            ("schema-pg-pvc-53687091201-bytes", spg_vals, lambda v: v["adapter"]["databaseStorage"].__setitem__("size", "53687091201")),
-            ("schema-pg-databaseSecret-passwordKey", spg_vals, lambda v: v["adapter"]["databaseSecret"].__setitem__("passwordKey", "pw")),
-            ("schema-pg-databaseSecret-bad-suffix", spg_vals, lambda v: v["adapter"]["databaseSecret"].__setitem__("name", "records-pg-db")),
-            ("schema-pg-migrationSecret-bad-suffix", spg_vals, lambda v: v["adapter"]["migrationSecret"].__setitem__("name", "db-mig")),
-            ("rds-wildcard-0.0.0.0/0", rds_vals, lambda v: v["adapter"]["rdsTarget"].__setitem__("cidrs", ["0.0.0.0/0"])),
-            ("rds-wildcard-::/0", rds_vals, lambda v: v["adapter"]["rdsTarget"].__setitem__("cidrs", ["::/0"])),
-            ("rds-public-split-0.0.0.0/1", rds_vals, lambda v: v["adapter"]["rdsTarget"].__setitem__("cidrs", ["0.0.0.0/1", "128.0.0.0/1"])),
-            ("rds-public-8.8.8.8/32", rds_vals, lambda v: v["adapter"]["rdsTarget"].__setitem__("cidrs", ["8.8.8.8/32"])),
-            ("rds-public-ipv6-2001:db8::/32", rds_vals, lambda v: v["adapter"]["rdsTarget"].__setitem__("cidrs", ["2001:db8::/32"])),
-            ("rds-port-5433", rds_vals, lambda v: v["adapter"]["rdsTarget"].__setitem__("port", 5433)),
-            ("rds-hooks-without-migrationSecret", rds_vals, lambda v: v["adapter"].__setitem__("hooks", {"enabled": True})),
+        # Helm fail-closed refusals (including --skip-schema-validation defense in depth, M1/M4/M5/M7/SF1/SF3)
+        for helm_label, base_v, mut, expected_err in (
+            ("schema-pg-pvc-51Gi", spg_vals, lambda v: v["adapter"]["databaseStorage"].__setitem__("size", "51Gi"), "<= 50Gi"),
+            ("schema-pg-pvc-decimal-over-50Gi", spg_vals, lambda v: v["adapter"]["databaseStorage"].__setitem__("size", "50.0000000001Gi"), "<= 50Gi"),
+            ("schema-pg-pvc-int64-overflow", spg_vals, lambda v: v["adapter"]["databaseStorage"].__setitem__("size", "99999999999999999999Gi"), "overflows int64"),
+            ("schema-pg-pvc-53687091201-bytes", spg_vals, lambda v: v["adapter"]["databaseStorage"].__setitem__("size", "53687091201"), "byte quantity"),
+            ("gateway-limits-memory-4Ei-int64-wrap", _gateway_values("nordwerk"), lambda v: v["adapter"]["resources"]["limits"].__setitem__("memory", "4Ei"), "safe int64"),
+            ("gateway-limits-cpu-int64-overflow", _gateway_values("nordwerk"), lambda v: v["adapter"]["resources"]["limits"].__setitem__("cpu", "9999999999999999m"), "overflows safe int64"),
+            ("schema-pg-databaseSecret-passwordKey", spg_vals, lambda v: v["adapter"]["databaseSecret"].__setitem__("passwordKey", "pw"), "passwordKey is forbidden"),
+            ("schema-pg-databaseSecret-bad-suffix", spg_vals, lambda v: v["adapter"]["databaseSecret"].__setitem__("name", "records-pg-db"), "-api-db"),
+            ("schema-pg-migrationSecret-bad-suffix", spg_vals, lambda v: v["adapter"]["migrationSecret"].__setitem__("name", "db-mig"), "-owner-db"),
+            ("rds-wildcard-0.0.0.0/0", rds_vals, lambda v: v["adapter"]["rdsTarget"].__setitem__("cidrs", ["0.0.0.0/0"]), "private VPC CIDR"),
+            ("rds-wildcard-::/0", rds_vals, lambda v: v["adapter"]["rdsTarget"].__setitem__("cidrs", ["::/0"]), "private VPC CIDR"),
+            ("rds-public-split-0.0.0.0/1", rds_vals, lambda v: v["adapter"]["rdsTarget"].__setitem__("cidrs", ["0.0.0.0/1", "128.0.0.0/1"]), "private VPC CIDR"),
+            ("rds-public-8.8.8.8/32", rds_vals, lambda v: v["adapter"]["rdsTarget"].__setitem__("cidrs", ["8.8.8.8/32"]), "private VPC CIDR"),
+            ("rds-public-ipv6-2001:db8::/32", rds_vals, lambda v: v["adapter"]["rdsTarget"].__setitem__("cidrs", ["2001:db8::/32"]), "private VPC CIDR"),
+            ("rds-non-canonical-ipv4-10.42.5.1/16", rds_vals, lambda v: v["adapter"]["rdsTarget"].__setitem__("cidrs", ["10.42.5.1/16"]), "non-zero host bits"),
+            ("rds-non-canonical-ipv4-172.16.0.1/12", rds_vals, lambda v: v["adapter"]["rdsTarget"].__setitem__("cidrs", ["172.16.0.1/12"]), "non-zero host bits"),
+            ("rds-non-canonical-ipv6-fd12::1/64", rds_vals, lambda v: v["adapter"]["rdsTarget"].__setitem__("cidrs", ["fd12::1/64"]), "non-zero host bits"),
+            ("rds-non-canonical-ipv6-fc01::/7", rds_vals, lambda v: v["adapter"]["rdsTarget"].__setitem__("cidrs", ["fc01::/7"]), "non-zero host bits"),
+            ("rds-port-5433", rds_vals, lambda v: v["adapter"]["rdsTarget"].__setitem__("port", 5433), "5432"),
+            ("rds-hooks-without-migrationSecret", rds_vals, lambda v: v["adapter"].__setitem__("hooks", {"enabled": True}), "migrationSecret is required"),
             (
                 "gateway-missing-credentialGateway",
                 _gateway_values("nordwerk"),
                 lambda v: v["installation"]["core"]["adapters"].pop("credentialGateway"),
+                "credentialGateway is required",
             ),
             (
                 "gateway-secret-env",
                 _gateway_values("nordwerk"),
                 lambda v: v["adapter"]["env"].__setitem__("API_SECRET", "leak"),
+                "forbidden",
             ),
             (
                 "extra-caller-controller-ns",
@@ -1857,13 +2015,33 @@ class AdapterAndInstallationW1ChartTest(unittest.TestCase):
                     v["installation"].__setitem__("controller", {"namespace": "ws-ctrl"}),
                     v["adapter"]["extraCallers"][0].__setitem__("namespace", "ws-ctrl"),
                 ),
+                "forbidden",
+            ),
+            (
+                "declared-missing-adapter-sf1",
+                spg_vals,
+                lambda v: v["installation"]["core"]["adapters"].__setitem__("declared", []),
+                "not listed in installation.core.adapters.declared",
+            ),
+            (
+                "declared-port-mismatch-sf1",
+                spg_vals,
+                lambda v: v["installation"]["core"]["adapters"]["declared"][0].__setitem__("port", 9999),
+                "must match installation.core.adapters.declared",
+            ),
+            (
+                "declared-kind-mismatch-sf1",
+                spg_vals,
+                lambda v: v["installation"]["core"]["adapters"]["declared"][0].__setitem__("kind", "gateway"),
+                "must match installation.core.adapters.declared",
             ),
         ):
             with self.subTest(helm_refusal=helm_label):
                 bad_v = copy.deepcopy(base_v)
                 mut(bad_v)
-                rc_b, _, _ = _helm_template(ADAPTER_CHART_DIR, bad_v, extra_args=["--skip-schema-validation"])
+                rc_b, _, err_b = _helm_template(ADAPTER_CHART_DIR, bad_v, extra_args=["--skip-schema-validation"])
                 self.assertNotEqual(rc_b, 0, f"charts/adapter MUST fail closed on `{helm_label}`")
+                self.assertIn(expected_err, err_b, f"`{helm_label}` failed for unexpected reason: {err_b}")
 
         # Schema-validated refusal for empty gateway env: {}
         gw_empty_env = _gateway_values("nordwerk")

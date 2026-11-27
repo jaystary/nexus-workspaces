@@ -2526,7 +2526,26 @@ class InstallationPoliciesTests(unittest.TestCase):
                 obj=rebound_pvc, old_obj=bound_pvc, namespace_obj=spg_ns, username="system:kube-controller-manager",
             ),
         )
-        # Denied: mutating storageClassName on UPDATE
+        # Denied (M4): clearing a bound volumeName back to "" or omitting it (even by PV binder)
+        cleared_empty_pvc = copy.deepcopy(bound_pvc)
+        cleared_empty_pvc["spec"]["volumeName"] = ""
+        self.assertTrue(
+            evaluate_admission(
+                a9_policies, a9_bindings, resource="persistentvolumeclaims", operation="UPDATE",
+                obj=cleared_empty_pvc, old_obj=bound_pvc, namespace_obj=spg_ns, username="system:kube-controller-manager",
+            ),
+            "A9 MUST deny bound -> empty volumeName on UPDATE",
+        )
+        cleared_omitted_pvc = copy.deepcopy(bound_pvc)
+        cleared_omitted_pvc["spec"].pop("volumeName")
+        self.assertTrue(
+            evaluate_admission(
+                a9_policies, a9_bindings, resource="persistentvolumeclaims", operation="UPDATE",
+                obj=cleared_omitted_pvc, old_obj=bound_pvc, namespace_obj=spg_ns, username="system:kube-controller-manager",
+            ),
+            "A9 MUST deny bound -> omitted volumeName on UPDATE",
+        )
+        # Denied: mutating storageClassName on UPDATE (including absent <-> "")
         sc_mut_pvc = copy.deepcopy(bound_pvc)
         sc_mut_pvc["spec"]["storageClassName"] = "other-sc"
         self.assertTrue(
@@ -2534,6 +2553,24 @@ class InstallationPoliciesTests(unittest.TestCase):
                 a9_policies, a9_bindings, resource="persistentvolumeclaims", operation="UPDATE",
                 obj=sc_mut_pvc, old_obj=bound_pvc, namespace_obj=spg_ns, username="system:kube-controller-manager",
             ),
+        )
+        absent_sc_pvc = copy.deepcopy(unbound_pvc)
+        absent_sc_pvc["spec"].pop("storageClassName")
+        empty_sc_pvc = copy.deepcopy(absent_sc_pvc)
+        empty_sc_pvc["spec"]["storageClassName"] = ""
+        self.assertTrue(
+            evaluate_admission(
+                a9_policies, a9_bindings, resource="persistentvolumeclaims", operation="UPDATE",
+                obj=empty_sc_pvc, old_obj=absent_sc_pvc, namespace_obj=spg_ns, username="system:kube-controller-manager",
+            ),
+            "A9 MUST NOT conflate absent storageClassName with empty string on UPDATE",
+        )
+        self.assertTrue(
+            evaluate_admission(
+                a9_policies, a9_bindings, resource="persistentvolumeclaims", operation="UPDATE",
+                obj=absent_sc_pvc, old_obj=empty_sc_pvc, namespace_obj=spg_ns, username="system:kube-controller-manager",
+            ),
+            "A9 MUST NOT conflate empty string storageClassName with absent on UPDATE",
         )
         # Denied: second ordinal PVC name `data-schema-pg-db-1`
         pvc_ord1 = copy.deepcopy(unbound_pvc)

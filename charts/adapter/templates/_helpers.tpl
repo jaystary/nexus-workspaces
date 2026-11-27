@@ -78,6 +78,70 @@
 {{- if or (not (kindIs "string" $val)) (not (or (regexMatch $p10 $val) (regexMatch $p172 $val) (regexMatch $p192 $val) (regexMatch $p100 $val) (regexMatch $pUla $val))) -}}
   {{- fail (printf "%s must be a private VPC CIDR strictly within 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, or fc00::/7, got %q" $field $val) -}}
 {{- end -}}
+{{- /* Enforce canonical zero host bits (Kubernetes StrictIPCIDRValidation parity). */ -}}
+{{- $cidrParts := splitList "/" $val -}}
+{{- $ipStr := index $cidrParts 0 -}}
+{{- $pfx := int64 (index $cidrParts 1) -}}
+{{- if contains "." $ipStr -}}
+  {{- $octs := splitList "." $ipStr -}}
+  {{- $ipVal := add (mul (int64 (index $octs 0)) 16777216) (add (mul (int64 (index $octs 1)) 65536) (add (mul (int64 (index $octs 2)) 256) (int64 (index $octs 3)))) -}}
+  {{- $hostBits := sub (int64 32) $pfx -}}
+  {{- if gt $hostBits 0 -}}
+    {{- $maskMod := int64 1 -}}
+    {{- range $_ := until (int $hostBits) -}}
+      {{- $maskMod = mul $maskMod 2 -}}
+    {{- end -}}
+    {{- if ne (mod $ipVal $maskMod) 0 -}}
+      {{- fail (printf "%s %q has non-zero host bits (must be a canonical network CIDR for StrictIPCIDRValidation)" $field $val) -}}
+    {{- end -}}
+  {{- end -}}
+{{- else -}}
+  {{- $groups := list -}}
+  {{- if contains "::" $ipStr -}}
+    {{- $halves := splitList "::" $ipStr -}}
+    {{- $left := list -}}
+    {{- if ne (index $halves 0) "" -}}{{- $left = splitList ":" (index $halves 0) -}}{{- end -}}
+    {{- $right := list -}}
+    {{- if ne (index $halves 1) "" -}}{{- $right = splitList ":" (index $halves 1) -}}{{- end -}}
+    {{- $missing := sub 8 (add (len $left) (len $right)) -}}
+    {{- if lt $missing 1 -}}
+      {{- fail (printf "%s %q is not a valid IPv6 CIDR" $field $val) -}}
+    {{- end -}}
+    {{- range $g := $left -}}{{- $groups = append $groups $g -}}{{- end -}}
+    {{- range $_ := until (int $missing) -}}{{- $groups = append $groups "0" -}}{{- end -}}
+    {{- range $g := $right -}}{{- $groups = append $groups $g -}}{{- end -}}
+  {{- else -}}
+    {{- $groups = splitList ":" $ipStr -}}
+  {{- end -}}
+  {{- if ne (len $groups) 8 -}}
+    {{- fail (printf "%s %q is not a valid IPv6 CIDR" $field $val) -}}
+  {{- end -}}
+  {{- $hexDigits := dict "0" 0 "1" 1 "2" 2 "3" 3 "4" 4 "5" 5 "6" 6 "7" 7 "8" 8 "9" 9 "a" 10 "b" 11 "c" 12 "d" 13 "e" 14 "f" 15 -}}
+  {{- range $gi, $gStr := $groups -}}
+    {{- $gLow := lower $gStr -}}
+    {{- $gVal := int64 0 -}}
+    {{- range $ci := until (len $gLow) -}}
+      {{- $ch := substr (int $ci) (int (add $ci 1)) $gLow -}}
+      {{- $gVal = add (mul $gVal 16) (int64 (index $hexDigits $ch)) -}}
+    {{- end -}}
+    {{- $bitStart := mul (int64 $gi) 16 -}}
+    {{- $bitEnd := add $bitStart 16 -}}
+    {{- if le $pfx $bitStart -}}
+      {{- if ne $gVal 0 -}}
+        {{- fail (printf "%s %q has non-zero host bits (must be a canonical network CIDR for StrictIPCIDRValidation)" $field $val) -}}
+      {{- end -}}
+    {{- else if lt $pfx $bitEnd -}}
+      {{- $hb := sub $bitEnd $pfx -}}
+      {{- $maskMod := int64 1 -}}
+      {{- range $_ := until (int $hb) -}}
+        {{- $maskMod = mul $maskMod 2 -}}
+      {{- end -}}
+      {{- if ne (mod $gVal $maskMod) 0 -}}
+        {{- fail (printf "%s %q has non-zero host bits (must be a canonical network CIDR for StrictIPCIDRValidation)" $field $val) -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "adapter.validateLabelMap" -}}
@@ -126,10 +190,18 @@
   {{- fail (printf "%s must be a valid positive CPU quantity, got %q" $field $raw) -}}
 {{- end -}}
 {{- if hasSuffix "m" $raw -}}
-  {{- printf "%d" (int64 (trimSuffix "m" $raw)) -}}
+  {{- $mStr := trimSuffix "m" $raw -}}
+  {{- if gt (len $mStr) 15 -}}
+    {{- fail (printf "%s (%q) overflows safe int64 millicore range" $field $raw) -}}
+  {{- end -}}
+  {{- printf "%d" (int64 $mStr) -}}
 {{- else if contains "." $raw -}}
   {{- $parts := splitList "." $raw -}}
-  {{- $whole := int64 (index $parts 0) -}}
+  {{- $wholeStr := index $parts 0 -}}
+  {{- if gt (len $wholeStr) 12 -}}
+    {{- fail (printf "%s (%q) overflows safe int64 millicore range" $field $raw) -}}
+  {{- end -}}
+  {{- $whole := int64 $wholeStr -}}
   {{- $fracStr := index $parts 1 -}}
   {{- $fracLen := len $fracStr -}}
   {{- $fracNorm := regexReplaceAll "^0+" $fracStr "" | default "0" -}}
@@ -138,6 +210,9 @@
   {{- if eq $fracLen 1 -}}{{- $scale = 100 -}}{{- else if eq $fracLen 2 -}}{{- $scale = 10 -}}{{- end -}}
   {{- printf "%d" (add (mul $whole 1000) (mul $fracVal $scale)) -}}
 {{- else -}}
+  {{- if gt (len $raw) 12 -}}
+    {{- fail (printf "%s (%q) overflows safe int64 millicore range" $field $raw) -}}
+  {{- end -}}
   {{- printf "%d" (mul (int64 $raw) 1000) -}}
 {{- end -}}
 {{- end -}}
@@ -188,7 +263,7 @@
     {{- $flen := len $fracTrim -}}
     {{- range $rev := until $flen -}}
       {{- $idx := sub (sub $flen 1) $rev -}}
-      {{- $d := int64 (substr $idx (add $idx 1) $fracTrim) -}}
+      {{- $d := int64 (substr (int $idx) (int (add $idx 1)) $fracTrim) -}}
       {{- $t := add (mul $d $mRem) $q -}}
       {{- if gt (mod $t 10) 0 -}}{{- $hasRem = true -}}{{- end -}}
       {{- $q = add (mul $d $mQuot) (div $t 10) -}}
@@ -272,6 +347,24 @@ false
   {{- $val = index $ad.hooks "catalogSyncDeadlineSeconds" -}}
 {{- end -}}
 {{- include "adapter.validateIntRange" (dict "field" "adapter.hooks.catalogSyncDeadlineSeconds" "value" $val "min" 30 "max" 540) -}}
+{{- end -}}
+
+{{- define "adapter.rolesPrebootstrapped" -}}
+{{- $ad := .Values.adapter -}}
+{{- if or (eq $ad.kind "reference-pg") (eq $ad.kind "gateway") -}}
+false
+{{- else -}}
+  {{- $default := eq $ad.kind "schema-pg-rds" -}}
+  {{- if and (hasKey $ad "hooks") (kindIs "map" $ad.hooks) (hasKey $ad.hooks "rolesPrebootstrapped") -}}
+    {{- $rp := index $ad.hooks "rolesPrebootstrapped" -}}
+    {{- if not (kindIs "bool" $rp) -}}
+      {{- fail "adapter.hooks.rolesPrebootstrapped must be a boolean" -}}
+    {{- end -}}
+    {{- if $rp }}true{{ else }}false{{ end -}}
+  {{- else -}}
+    {{- if $default }}true{{ else }}false{{ end -}}
+  {{- end -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "adapter.spiffeId" -}}
@@ -618,9 +711,147 @@ EOF
 {{- end -}}
 
 {{- include "adapter.validatePinnedImage" (dict "field" "adapter.image" "value" $ad.image "registryHostPath" $regHostPath) -}}
-{{- $_ := include "adapter.validateIntRange" (dict "field" "adapter.port" "value" $ad.port "min" 1024 "max" 65535) -}}
+{{- $adPort := int64 (include "adapter.validateIntRange" (dict "field" "adapter.port" "value" $ad.port "min" 1024 "max" 65535)) -}}
 {{- $_ := include "adapter.validateIntRange" (dict "field" "adapter.replicas" "value" $ad.replicas "min" 1 "max" 4) -}}
 {{- $_ := include "adapter.runAsUser" . -}}
+
+{{- /* SF1: enforce installation.core.adapters.declared[] parity (name, port, optional kind) when present. */ -}}
+{{- if hasKey $coreAdapters "declared" -}}
+  {{- $declaredList := index $coreAdapters "declared" -}}
+  {{- if not (kindIs "slice" $declaredList) -}}
+    {{- fail "installation.core.adapters.declared must be a list when present" -}}
+  {{- end -}}
+  {{- $declMatched := false -}}
+  {{- range $declEntry := $declaredList -}}
+    {{- if and (kindIs "map" $declEntry) (hasKey $declEntry "name") (eq (toString $declEntry.name) $adName) -}}
+      {{- $declMatched = true -}}
+      {{- $declPort := int64 (include "adapter.validateIntRange" (dict "field" "installation.core.adapters.declared[].port" "value" $declEntry.port "min" 1024 "max" 65535)) -}}
+      {{- if ne $declPort $adPort -}}
+        {{- fail (printf "adapter.port (%d) must match installation.core.adapters.declared[%q].port (%d)" $adPort $adName $declPort) -}}
+      {{- end -}}
+      {{- if hasKey $declEntry "kind" -}}
+        {{- if ne (toString $declEntry.kind) $kind -}}
+          {{- fail (printf "adapter.kind (%q) must match installation.core.adapters.declared[%q].kind (%q)" $kind $adName (toString $declEntry.kind)) -}}
+        {{- end -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if not $declMatched -}}
+    {{- fail (printf "adapter.name %q is not listed in installation.core.adapters.declared[]" $adName) -}}
+  {{- end -}}
+{{- end -}}
+
+{{- /* M6: when rendered via Argo CD ApplicationSet valuesObject (_pinned present, non-null across StrategicMergePatch),
+       fail closed if lower-precedence valueFiles (binding.json/keys.json) inject any unpinned installation.* or adapter.* key. */ -}}
+{{- if hasKey .Values "_pinned" -}}
+  {{- $pinned := index .Values "_pinned" -}}
+  {{- if not (kindIs "map" $pinned) -}}
+    {{- fail "_pinned must be an object" -}}
+  {{- end -}}
+  {{- range $pk, $_ := $pinned -}}
+    {{- if not (has $pk (list "installation" "adapter")) -}}
+      {{- fail (printf "unexpected key _pinned.%s" $pk) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $pinInst := index $pinned "installation" -}}
+  {{- $pinAd := index $pinned "adapter" -}}
+  {{- if or (not (kindIs "map" $pinInst)) (not (kindIs "map" $pinAd)) -}}
+    {{- fail "_pinned.installation and _pinned.adapter must be objects" -}}
+  {{- end -}}
+  {{- range $pik, $_ := $pinInst -}}
+    {{- if not (has $pik (list "controller" "delivery" "entryGateway" "entryDataPlane" "identity" "coreGateway" "coreTelemetry" "spiffeTrustBundleConfigMap" "credentialGateway" "credentialGatewaySpiffeId")) -}}
+      {{- fail (printf "unexpected key _pinned.installation.%s" $pik) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- range $pak, $_ := $pinAd -}}
+    {{- if not (has $pak (list "databaseStorageClassName" "catalogBundleConfigMap" "catalogSecret" "migrationSecret" "hooks" "hooksEnabled" "hooksMigrationDeadline" "hooksCatalogSyncDeadline" "hooksRolesPrebootstrapped" "env" "envKeys" "extraCallersCount")) -}}
+      {{- fail (printf "unexpected key _pinned.adapter.%s" $pak) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $allowedInstKeys := list "name" "factory" "labelPrefix" "registry" "host" "pools" "core" -}}
+  {{- if index $pinInst "controller" -}}{{- $allowedInstKeys = append $allowedInstKeys "controller" -}}{{- end -}}
+  {{- if index $pinInst "delivery" -}}{{- $allowedInstKeys = append $allowedInstKeys "delivery" -}}{{- end -}}
+  {{- if or (index $pinInst "entryGateway") (index $pinInst "entryDataPlane") -}}{{- $allowedInstKeys = append $allowedInstKeys "entry" -}}{{- end -}}
+  {{- if index $pinInst "identity" -}}{{- $allowedInstKeys = append $allowedInstKeys "identity" -}}{{- end -}}
+  {{- range $ik, $_ := $inst -}}
+    {{- if not (has $ik $allowedInstKeys) -}}
+      {{- fail (printf "unpinned installation.%s detected (valueFile smuggling forbidden)" $ik) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if hasKey $inst "entry" -}}
+    {{- range $ek, $_ := $inst.entry -}}
+      {{- if and (eq $ek "gateway") (not (index $pinInst "entryGateway")) -}}
+        {{- fail "unpinned installation.entry.gateway detected (valueFile smuggling forbidden)" -}}
+      {{- else if and (eq $ek "dataPlaneNamespace") (not (index $pinInst "entryDataPlane")) -}}
+        {{- fail "unpinned installation.entry.dataPlaneNamespace detected (valueFile smuggling forbidden)" -}}
+      {{- else if not (has $ek (list "gateway" "dataPlaneNamespace")) -}}
+        {{- fail (printf "unpinned installation.entry.%s detected (valueFile smuggling forbidden)" $ek) -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $allowedCoreKeys := list "kernel" "trustDomain" "kernelSpiffeId" "controllerSpiffeId" "adapters" -}}
+  {{- if index $pinInst "coreGateway" -}}{{- $allowedCoreKeys = append $allowedCoreKeys "gateway" -}}{{- end -}}
+  {{- if index $pinInst "coreTelemetry" -}}{{- $allowedCoreKeys = append $allowedCoreKeys "telemetry" -}}{{- end -}}
+  {{- if index $pinInst "spiffeTrustBundleConfigMap" -}}{{- $allowedCoreKeys = append $allowedCoreKeys "spiffeTrustBundleConfigMap" -}}{{- end -}}
+  {{- range $ck, $_ := $core -}}
+    {{- if not (has $ck $allowedCoreKeys) -}}
+      {{- fail (printf "unpinned installation.core.%s detected (valueFile smuggling forbidden)" $ck) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $allowedCoreAdKeys := list "adapterChart" "spiffeHelperImage" "podSecurityVersion" "declared" "nodeSelector" "tolerations" -}}
+  {{- if index $pinInst "credentialGateway" -}}{{- $allowedCoreAdKeys = append $allowedCoreAdKeys "credentialGateway" -}}{{- end -}}
+  {{- range $cak, $_ := $coreAdapters -}}
+    {{- if not (has $cak $allowedCoreAdKeys) -}}
+      {{- fail (printf "unpinned installation.core.adapters.%s detected (valueFile smuggling forbidden)" $cak) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if and (hasKey $coreAdapters "credentialGateway") (kindIs "map" $coreAdapters.credentialGateway) (hasKey $coreAdapters.credentialGateway "spiffeId") (not (index $pinInst "credentialGatewaySpiffeId")) -}}
+    {{- fail "unpinned installation.core.adapters.credentialGateway.spiffeId detected (valueFile smuggling forbidden)" -}}
+  {{- end -}}
+  {{- if and (hasKey $ad "databaseStorage") (kindIs "map" $ad.databaseStorage) (hasKey $ad.databaseStorage "storageClassName") (not (index $pinAd "databaseStorageClassName")) -}}
+    {{- fail "unpinned adapter.databaseStorage.storageClassName detected (valueFile smuggling forbidden)" -}}
+  {{- end -}}
+  {{- if and (hasKey $ad "catalogBundleConfigMap") (not (index $pinAd "catalogBundleConfigMap")) -}}
+    {{- fail "unpinned adapter.catalogBundleConfigMap detected (valueFile smuggling forbidden)" -}}
+  {{- end -}}
+  {{- if and (hasKey $ad "catalogSecret") (not (index $pinAd "catalogSecret")) -}}
+    {{- fail "unpinned adapter.catalogSecret detected (valueFile smuggling forbidden)" -}}
+  {{- end -}}
+  {{- if and (hasKey $ad "migrationSecret") (not (index $pinAd "migrationSecret")) -}}
+    {{- fail "unpinned adapter.migrationSecret detected (valueFile smuggling forbidden)" -}}
+  {{- end -}}
+  {{- if and (hasKey $ad "hooks") (not (index $pinAd "hooks")) -}}
+    {{- fail "unpinned adapter.hooks detected (valueFile smuggling forbidden)" -}}
+  {{- end -}}
+  {{- if and (hasKey $ad "hooks") (kindIs "map" $ad.hooks) -}}
+    {{- if and (hasKey $ad.hooks "enabled") (not (index $pinAd "hooksEnabled")) -}}
+      {{- fail "unpinned adapter.hooks.enabled detected (valueFile smuggling forbidden)" -}}
+    {{- end -}}
+    {{- if and (hasKey $ad.hooks "migrationDeadlineSeconds") (not (index $pinAd "hooksMigrationDeadline")) -}}
+      {{- fail "unpinned adapter.hooks.migrationDeadlineSeconds detected (valueFile smuggling forbidden)" -}}
+    {{- end -}}
+    {{- if and (hasKey $ad.hooks "catalogSyncDeadlineSeconds") (not (index $pinAd "hooksCatalogSyncDeadline")) -}}
+      {{- fail "unpinned adapter.hooks.catalogSyncDeadlineSeconds detected (valueFile smuggling forbidden)" -}}
+    {{- end -}}
+    {{- if and (hasKey $ad.hooks "rolesPrebootstrapped") (not (index $pinAd "hooksRolesPrebootstrapped")) -}}
+      {{- fail "unpinned adapter.hooks.rolesPrebootstrapped detected (valueFile smuggling forbidden)" -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if and (hasKey $ad "env") (not (index $pinAd "env")) -}}
+    {{- fail "unpinned adapter.env detected (valueFile smuggling forbidden)" -}}
+  {{- end -}}
+  {{- if and (hasKey $ad "env") (kindIs "map" $ad.env) -}}
+    {{- $pinnedEnvKeys := index $pinAd "envKeys" | default list -}}
+    {{- range $ek, $_ := $ad.env -}}
+      {{- if not (has $ek $pinnedEnvKeys) -}}
+        {{- fail (printf "unpinned adapter.env.%s detected (valueFile smuggling forbidden)" $ek) -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if ne (int64 (len ($ad.extraCallers | default list))) (int64 (index $pinAd "extraCallersCount")) -}}
+    {{- fail "unpinned adapter.extraCallers length mismatch (valueFile smuggling forbidden)" -}}
+  {{- end -}}
+{{- end -}}
 
 {{- if or (not (hasKey $ad "resources")) (not (kindIs "map" $ad.resources)) (not (hasKey $ad.resources "requests")) (not (hasKey $ad.resources "limits")) -}}
   {{- fail "adapter.resources.{requests,limits} are required" -}}
@@ -881,7 +1112,18 @@ EOF
     {{- end -}}
     {{- $_ := set $secretNames $sp.name $sp.field -}}
   {{- end -}}
+  {{- if hasKey $ad "hooks" -}}
+    {{- if not (kindIs "map" $ad.hooks) -}}
+      {{- fail "adapter.hooks must be an object" -}}
+    {{- end -}}
+    {{- range $hk, $_ := $ad.hooks -}}
+      {{- if not (has $hk (list "enabled" "migrationDeadlineSeconds" "catalogSyncDeadlineSeconds" "rolesPrebootstrapped")) -}}
+        {{- fail (printf "unexpected key adapter.hooks.%s" $hk) -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
   {{- $hooksEn := include "adapter.hooksEnabled" . -}}
+  {{- $_ := include "adapter.rolesPrebootstrapped" . -}}
   {{- $migD := int64 (include "adapter.migrationDeadline" .) -}}
   {{- $catD := int64 (include "adapter.catalogSyncDeadline" .) -}}
   {{- if and (eq $hooksEn "true") $hasCatCm (gt (add $migD $catD) 540) -}}
@@ -980,6 +1222,17 @@ EOF
     {{- end -}}
     {{- $_ := set $secretNames $sp.name $sp.field -}}
   {{- end -}}
+  {{- if hasKey $ad "hooks" -}}
+    {{- if not (kindIs "map" $ad.hooks) -}}
+      {{- fail "adapter.hooks must be an object" -}}
+    {{- end -}}
+    {{- range $hk, $_ := $ad.hooks -}}
+      {{- if not (has $hk (list "enabled" "migrationDeadlineSeconds" "catalogSyncDeadlineSeconds" "rolesPrebootstrapped")) -}}
+        {{- fail (printf "unexpected key adapter.hooks.%s" $hk) -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $_ := include "adapter.rolesPrebootstrapped" . -}}
   {{- $migD := int64 (include "adapter.migrationDeadline" .) -}}
   {{- $catD := int64 (include "adapter.catalogSyncDeadline" .) -}}
   {{- if and (eq $hooksEn "true") $hasCatCm (gt (add $migD $catD) 540) -}}

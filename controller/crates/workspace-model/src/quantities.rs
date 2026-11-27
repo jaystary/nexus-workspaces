@@ -1485,13 +1485,32 @@ pub fn is_private_vpc_cidr(raw: &str) -> bool {
     };
     if let Ok(v4) = addr.parse::<std::net::Ipv4Addr>() {
         let oct = v4.octets();
-        (oct[0] == 10 && prefix >= 8)
+        let in_private = (oct[0] == 10 && prefix >= 8)
             || (oct[0] == 172 && (16..=31).contains(&oct[1]) && prefix >= 12)
             || (oct[0] == 192 && oct[1] == 168 && prefix >= 16)
-            || (oct[0] == 100 && (64..=127).contains(&oct[1]) && prefix >= 10)
+            || (oct[0] == 100 && (64..=127).contains(&oct[1]) && prefix >= 10);
+        if !in_private {
+            return false;
+        }
+        let host_bits = 32_u32.saturating_sub(u32::from(prefix));
+        let mask: u32 = if host_bits == 32 {
+            0
+        } else {
+            !0_u32 << host_bits
+        };
+        (u32::from(v4) & !mask) == 0
     } else if let Ok(v6) = addr.parse::<std::net::Ipv6Addr>() {
         let seg0 = v6.segments()[0];
-        (seg0 & 0xfe00) == 0xfc00 && prefix >= 7
+        if (seg0 & 0xfe00) != 0xfc00 || prefix < 7 {
+            return false;
+        }
+        let host_bits = 128_u32.saturating_sub(u32::from(prefix));
+        let mask: u128 = if host_bits == 128 {
+            0
+        } else {
+            !0_u128 << host_bits
+        };
+        (u128::from(v6) & !mask) == 0
     } else {
         false
     }

@@ -1,6 +1,6 @@
 # Feature: WS-ENT-1
 # Synthetic CI overlay supplying an active level-1 `kind: schema-pg` binding adapter with bounded PVC
-# and pre-upgrade schema-migrate + catalog-sync hooks for `make check-helm`.
+# and post-install,post-upgrade (Argo CD Sync wave 1/2) schema-migrate + catalog-sync hooks for `make check-helm`.
 installation:
   name: default-installation
   factory: default-factory

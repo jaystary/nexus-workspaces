@@ -1988,6 +1988,21 @@ fn nw1_schema_pg_rds_and_gateway_admit_and_refuse_matrix_with_webhook_parity() {
             "- 2001:db8::/32",
             "adapter-egress-wildcard-cidr",
         ),
+        (
+            "- 10.77.0.0/16",
+            "- 10.42.5.1/16",
+            "adapter-egress-wildcard-cidr",
+        ),
+        (
+            "- 10.77.0.0/16",
+            "- 172.16.0.1/12",
+            "adapter-egress-wildcard-cidr",
+        ),
+        (
+            "- 10.77.0.0/16",
+            "- fd12::1/64",
+            "adapter-egress-wildcard-cidr",
+        ),
         ("port: 5432", "port: 5433", "schema-invalid-const"),
         (
             "host: db.rds.suedlicht.example.net",
@@ -2047,6 +2062,58 @@ fn nw1_schema_pg_rds_and_gateway_admit_and_refuse_matrix_with_webhook_parity() {
     assert_has_code(
         &fx_kc.run_with_webhook_parity(),
         "adapter-kind-change-forbidden",
+    );
+
+    // SF3: In-place `adapter.databaseStorage.{size,storageClassName}` change on `schema-pg` MUST be refused.
+    for (needle, repl) in [
+        ("size: 20Gi", "size: 30Gi"),
+        ("size: 20Gi", "size: 20Gi\n    storageClassName: gp3-retain"),
+    ] {
+        let fx_st = W1Fixture::from_vocab("nordwerk");
+        fx_st.write_base("installation.yaml", &spg_inst);
+        fx_st.write_base("adapters/records-pg/adapter.yaml", &spg_yaml);
+        fx_st.write_head("installation.yaml", &spg_inst);
+        fx_st.write_head(
+            "adapters/records-pg/adapter.yaml",
+            &spg_yaml.replace(needle, repl),
+        );
+        assert_has_code(
+            &fx_st.run_with_webhook_parity(),
+            "adapter-storage-change-forbidden",
+        );
+    }
+
+    // M2 + M7: `schema-pg` with `hooks.rolesPrebootstrapped: true` validates cleanly and supports
+    // full `active -> disabled -> removal` lifecycle sequence with webhook parity.
+    let spg_active_pre = valid_nordwerk_schema_pg_yaml("records-pg", 8444, "active").replace(
+        "catalogSyncDeadlineSeconds: 240\n",
+        "catalogSyncDeadlineSeconds: 240\n    rolesPrebootstrapped: true\n",
+    );
+    let spg_disabled_pre = valid_nordwerk_schema_pg_yaml("records-pg", 8444, "disabled").replace(
+        "catalogSyncDeadlineSeconds: 240\n",
+        "catalogSyncDeadlineSeconds: 240\n    rolesPrebootstrapped: true\n",
+    );
+    let fx_dis = W1Fixture::from_vocab("nordwerk");
+    fx_dis.write_base("installation.yaml", &spg_inst);
+    fx_dis.write_base("adapters/records-pg/adapter.yaml", &spg_active_pre);
+    fx_dis.write_base(
+        "adapters/records-pg/binding.json",
+        &valid_binding_json("records-pg", 1),
+    );
+    fx_dis.write_base("adapters/records-pg/keys.json", &keys_ok);
+    fx_dis.write_head("installation.yaml", &spg_inst);
+    fx_dis.write_head("adapters/records-pg/adapter.yaml", &spg_disabled_pre);
+    assert!(
+        fx_dis.run_with_webhook_parity().is_ok(),
+        "schema-pg active -> disabled transition must pass"
+    );
+    let fx_rem = W1Fixture::from_vocab("nordwerk");
+    fx_rem.write_base("installation.yaml", &spg_inst);
+    fx_rem.write_base("adapters/records-pg/adapter.yaml", &spg_disabled_pre);
+    fx_rem.write_head("installation.yaml", &nw_empty_inst);
+    assert!(
+        fx_rem.run_with_webhook_parity().is_ok(),
+        "schema-pg disabled -> removal transition must pass"
     );
 
     // `declared[].kind` mismatch refused fail-closed.

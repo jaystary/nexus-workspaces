@@ -2410,7 +2410,7 @@ class SchemaSuiteTest(unittest.TestCase):
                     "assertionKeysSecret": {"name": "records-assertion-keys", "key": "keys.json"},
                     "migrationSecret": {"name": "records-owner-db", "key": "url", "passwordKey": "password"},
                     "catalogSecret": {"name": "records-catalog-writer-db", "key": "url"},
-                    "hooks": {"enabled": True, "migrationDeadlineSeconds": 240, "catalogSyncDeadlineSeconds": 240},
+                    "hooks": {"enabled": True, "migrationDeadlineSeconds": 240, "catalogSyncDeadlineSeconds": 240, "rolesPrebootstrapped": True},
                 },
             },
             "suedlicht-schema-pg-rds": {
@@ -2464,7 +2464,7 @@ class SchemaSuiteTest(unittest.TestCase):
                     "assertionKeysSecret": {"name": "records-assertion-keys", "key": "keys.json"},
                     "migrationSecret": {"name": "records-migration-db", "key": "url"},
                     "catalogSecret": {"name": "catalog-writer-db", "key": "url"},
-                    "hooks": {"enabled": True, "migrationDeadlineSeconds": 240, "catalogSyncDeadlineSeconds": 240},
+                    "hooks": {"enabled": True, "migrationDeadlineSeconds": 240, "catalogSyncDeadlineSeconds": 240, "rolesPrebootstrapped": True},
                 },
             },
             "nordwerk-gateway": {
@@ -2555,6 +2555,8 @@ class SchemaSuiteTest(unittest.TestCase):
             ("rds-ip-literal-host", ad_rds, lambda d: d["adapter"]["rdsTarget"].__setitem__("host", "10.77.1.5")),
             ("rds-forbids-passwordKey", ad_rds, lambda d: d["adapter"]["databaseSecret"].__setitem__("passwordKey", "password")),
             ("rds-hooks-enabled-missing-migrationSecret", ad_rds, lambda d: d["adapter"].__setitem__("hooks", {"enabled": True})),
+            ("rds-hooks-enabled-with-rolesPrebootstrapped-missing-migrationSecret", ad_rds, lambda d: d["adapter"].__setitem__("hooks", {"enabled": True, "rolesPrebootstrapped": True})),
+            ("spg-hooks-rolesPrebootstrapped-non-bool", ad_spg, lambda d: d["adapter"]["hooks"].__setitem__("rolesPrebootstrapped", "yes")),
             (
                 "rds-migrationSecret-forbids-passwordKey",
                 valid_adapters["suedlicht-schema-pg-rds-hooks"],

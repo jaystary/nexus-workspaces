@@ -48,7 +48,7 @@
                   }
                 },
                 "credentialGateway": {
-                  "type": ["object", "null"],
+                  "type": "object",
                   "additionalProperties": false,
                   "required": [
                     "service",
@@ -497,7 +497,7 @@
           }
         },
         "catalogBundleConfigMap": {
-          "type": ["object", "null"],
+          "type": "object",
           "additionalProperties": false,
           "required": [
             "name",
@@ -564,7 +564,7 @@
           }
         },
         "migrationSecret": {
-          "type": ["object", "null"],
+          "type": "object",
           "additionalProperties": false,
           "required": [
             "name",
@@ -589,7 +589,7 @@
           }
         },
         "catalogSecret": {
-          "type": ["object", "null"],
+          "type": "object",
           "additionalProperties": false,
           "required": [
             "name",
@@ -612,11 +612,12 @@
           "properties": {
             "enabled": { "type": "boolean" },
             "migrationDeadlineSeconds": { "type": "integer", "minimum": 30, "maximum": 540 },
-            "catalogSyncDeadlineSeconds": { "type": "integer", "minimum": 30, "maximum": 540 }
+            "catalogSyncDeadlineSeconds": { "type": "integer", "minimum": 30, "maximum": 540 },
+            "rolesPrebootstrapped": { "type": "boolean" }
           }
         },
         "env": {
-          "type": ["object", "null"],
+          "type": "object",
           "minProperties": 1,
           "maxProperties": 16,
           "additionalProperties": false,
@@ -729,8 +730,7 @@
                 "not": { "required": ["passwordKey"] }
               },
               "migrationSecret": {
-                "if": { "type": "object" },
-                "then": { "not": { "required": ["passwordKey"] } }
+                "not": { "required": ["passwordKey"] }
               }
             },
             "if": {
@@ -743,10 +743,7 @@
               "required": ["hooks"]
             },
             "then": {
-              "required": ["migrationSecret"],
-              "properties": {
-                "migrationSecret": { "type": "object" }
-              }
+              "required": ["migrationSecret"]
             },
             "not": {
               "anyOf": [
@@ -800,7 +797,74 @@
     "types": { "type": "array" },
     "failure": { "type": "object" },
     "contract": { "type": "string" },
-    "keys": { "type": "array" }
+    "keys": { "type": "array" },
+    "_pinned": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["installation", "adapter"],
+      "properties": {
+        "installation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "controller",
+            "delivery",
+            "entryGateway",
+            "entryDataPlane",
+            "identity",
+            "coreGateway",
+            "coreTelemetry",
+            "spiffeTrustBundleConfigMap",
+            "credentialGateway",
+            "credentialGatewaySpiffeId"
+          ],
+          "properties": {
+            "controller": { "type": "boolean" },
+            "delivery": { "type": "boolean" },
+            "entryGateway": { "type": "boolean" },
+            "entryDataPlane": { "type": "boolean" },
+            "identity": { "type": "boolean" },
+            "coreGateway": { "type": "boolean" },
+            "coreTelemetry": { "type": "boolean" },
+            "spiffeTrustBundleConfigMap": { "type": "boolean" },
+            "credentialGateway": { "type": "boolean" },
+            "credentialGatewaySpiffeId": { "type": "boolean" }
+          }
+        },
+        "adapter": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "databaseStorageClassName",
+            "catalogBundleConfigMap",
+            "catalogSecret",
+            "migrationSecret",
+            "hooks",
+            "hooksEnabled",
+            "hooksMigrationDeadline",
+            "hooksCatalogSyncDeadline",
+            "hooksRolesPrebootstrapped",
+            "env",
+            "envKeys",
+            "extraCallersCount"
+          ],
+          "properties": {
+            "databaseStorageClassName": { "type": "boolean" },
+            "catalogBundleConfigMap": { "type": "boolean" },
+            "catalogSecret": { "type": "boolean" },
+            "migrationSecret": { "type": "boolean" },
+            "hooks": { "type": "boolean" },
+            "hooksEnabled": { "type": "boolean" },
+            "hooksMigrationDeadline": { "type": "boolean" },
+            "hooksCatalogSyncDeadline": { "type": "boolean" },
+            "hooksRolesPrebootstrapped": { "type": "boolean" },
+            "env": { "type": "boolean" },
+            "envKeys": { "type": "array", "items": { "type": "string" } },
+            "extraCallersCount": { "type": "integer", "minimum": 0, "maximum": 8 }
+          }
+        }
+      }
+    }
   },
   "allOf": [
     {

@@ -147,7 +147,7 @@
         },
         "hooks": {
           "$ref": "#/$defs/adapterHooks",
-          "description": "Optional pre-upgrade schema-migrate and catalog-sync hook Job settings (kinds schema-pg and schema-pg-rds only)."
+          "description": "Optional post-install,post-upgrade (Argo CD Sync wave 1/2) schema-migrate and catalog-sync hook Job settings (kinds schema-pg and schema-pg-rds only)."
         },
         "env": {
           "$ref": "#/$defs/gatewayEnvMap",
@@ -290,7 +290,8 @@
                       "const": true
                     },
                     "migrationDeadlineSeconds": {},
-                    "catalogSyncDeadlineSeconds": {}
+                    "catalogSyncDeadlineSeconds": {},
+                    "rolesPrebootstrapped": {}
                   },
                   "required": [
                     "enabled"
@@ -793,7 +794,7 @@
       "properties": {
         "enabled": {
           "type": "boolean",
-          "description": "Whether charts/adapter renders pre-upgrade schema-migrate and optional catalog-sync hook Jobs (defaults to true for schema-pg, false for schema-pg-rds to prevent dual-writer collisions with host-managed ESO Sync hooks)."
+          "description": "Whether charts/adapter renders post-install,post-upgrade (Argo CD Sync wave 1/2) schema-migrate and optional catalog-sync hook Jobs (defaults to true for schema-pg, false for schema-pg-rds to prevent dual-writer collisions with host-managed ESO Sync hooks)."
         },
         "migrationDeadlineSeconds": {
           "type": "integer",
@@ -804,6 +805,10 @@
           "type": "integer",
           "minimum": 30,
           "maximum": 540
+        },
+        "rolesPrebootstrapped": {
+          "type": "boolean",
+          "description": "Whether schema-migrate passes --roles-prebootstrapped so host-provisioned LOGIN roles are preserved rather than altered to NOLOGIN (defaults to true for schema-pg-rds, false for schema-pg)."
         }
       }
     },

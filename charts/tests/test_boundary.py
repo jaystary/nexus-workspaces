@@ -2661,6 +2661,8 @@ class NW1AdapterBoundaryTests(unittest.TestCase):
             (["0.0.0.0/1", "128.0.0.0/1"], "0.0.0.0/1 + 128.0.0.0/1 split"),
             (["8.8.8.8/32"], "public 8.8.8.8/32"),
             (["2001:db8::/32"], "public IPv6 2001:db8::/32"),
+            (["10.42.5.1/16"], "non-canonical IPv4 host bits 10.42.5.1/16"),
+            (["fd12::1/64"], "non-canonical IPv6 host bits fd12::1/64"),
         ):
             bad_wildcard = copy.deepcopy(mod._schema_pg_rds_values("suedlicht"))
             bad_wildcard["adapter"]["rdsTarget"]["cidrs"] = bad_cidrs

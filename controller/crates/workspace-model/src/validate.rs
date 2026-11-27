@@ -3084,20 +3084,36 @@ fn check_binding_adapters_slots(
                     head.adapters
                         .get(name)
                         .and_then(|s| s.adapter_yaml.as_ref()),
-                ) && base_ad.doc.adapter.kind != head_ad.doc.adapter.kind
-                {
-                    push_head(
-                        findings,
-                        head_ad,
-                        "/adapter/kind",
-                        "adapter-kind-change-forbidden",
-                        "W6",
-                        format!(
-                            "binding adapter `{name}` cannot mutate `adapter.kind` in place (`{}` -> `{}`); disable and delete it before creating a replacement (`SPEC.md` §8.5, `A9`)",
-                            base_ad.doc.adapter.kind.as_str(),
-                            head_ad.doc.adapter.kind.as_str()
-                        ),
-                    );
+                ) {
+                    if base_ad.doc.adapter.kind != head_ad.doc.adapter.kind {
+                        push_head(
+                            findings,
+                            head_ad,
+                            "/adapter/kind",
+                            "adapter-kind-change-forbidden",
+                            "W6",
+                            format!(
+                                "binding adapter `{name}` cannot mutate `adapter.kind` in place (`{}` -> `{}`); disable and delete it before creating a replacement (`SPEC.md` §8.5, `A9`)",
+                                base_ad.doc.adapter.kind.as_str(),
+                                head_ad.doc.adapter.kind.as_str()
+                            ),
+                        );
+                    } else if let (Some(base_st), Some(head_st)) = (
+                        base_ad.doc.adapter.database_storage.as_ref(),
+                        head_ad.doc.adapter.database_storage.as_ref(),
+                    ) && base_st != head_st
+                    {
+                        push_head(
+                            findings,
+                            head_ad,
+                            "/adapter/databaseStorage",
+                            "adapter-storage-change-forbidden",
+                            "W6",
+                            format!(
+                                "binding adapter `{name}` cannot mutate `adapter.databaseStorage` in place (`size`/`storageClassName` on `StatefulSet.spec.volumeClaimTemplates` are immutable in Kubernetes; `SPEC.md` §8.5)"
+                            ),
+                        );
+                    }
                 }
                 continue;
             }
