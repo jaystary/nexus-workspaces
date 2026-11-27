@@ -299,6 +299,7 @@ native RFC 7523 OIDC Bearer JWT exchange (with optional controller.oidcScope tar
 {{- $kernelUrl := "" -}}
 {{- $kernelAudience := "" -}}
 {{- $kernelExchangeSubject := "" -}}
+{{- $mcpExchangeSubject := "" -}}
 {{- $telemetryUrl := "" -}}
 {{- $gatewayNs := "" -}}
 {{- $ctrlSpiffeId := "" -}}
@@ -320,6 +321,9 @@ native RFC 7523 OIDC Bearer JWT exchange (with optional controller.oidcScope tar
 {{- if and (not $hasCore) (hasKey $inst.identity "kernelExchangeSubject") -}}
   {{- fail "installation.identity.kernelExchangeSubject is only permitted when installation.core is present" -}}
 {{- end -}}
+{{- if and (not $hasCore) (hasKey $inst.identity "mcpExchangeSubject") -}}
+  {{- fail "installation.identity.mcpExchangeSubject is only permitted when installation.core is present" -}}
+{{- end -}}
 {{- if $hasCore -}}
   {{- $kernelUrl = include "installation.serviceUrl" (dict "name" "installation.core.kernel" "scheme" "https" "service" $inst.core.kernel.service "port" $inst.core.kernel.port) -}}
   {{- $rawKernelAud := required "installation.core.kernelAudience is required" $inst.core.kernelAudience -}}
@@ -332,6 +336,7 @@ native RFC 7523 OIDC Bearer JWT exchange (with optional controller.oidcScope tar
   {{- $kernelAudience = $rawKernelAud -}}
   {{- $effectiveWorkloadSub := $inst.identity.workloadSubject | default "system:serviceaccount:default:workload" -}}
   {{- $effectiveKernelExchangeSub := "system:serviceaccount:default:kernel-exchange" -}}
+  {{- $effectiveMcpExchangeSub := "system:serviceaccount:default:mcp-exchange" -}}
   {{- if hasKey $inst.identity "kernelExchangeSubject" -}}
     {{- $rawKeSub := index $inst.identity "kernelExchangeSubject" -}}
     {{- if or (not (kindIs "string" $rawKeSub)) (empty $rawKeSub) (gt (len $rawKeSub) 339) (hasPrefix "system:serviceaccount:kube-system:" $rawKeSub) (not (regexMatch "^system:serviceaccount:[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?:[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?)*$" $rawKeSub)) -}}
@@ -340,8 +345,19 @@ native RFC 7523 OIDC Bearer JWT exchange (with optional controller.oidcScope tar
     {{- $kernelExchangeSubject = $rawKeSub -}}
     {{- $effectiveKernelExchangeSub = $rawKeSub -}}
   {{- end -}}
+  {{- if hasKey $inst.identity "mcpExchangeSubject" -}}
+    {{- $rawMcpSub := index $inst.identity "mcpExchangeSubject" -}}
+    {{- if or (not (kindIs "string" $rawMcpSub)) (empty $rawMcpSub) (gt (len $rawMcpSub) 339) (hasPrefix "system:serviceaccount:kube-system:" $rawMcpSub) (not (regexMatch "^system:serviceaccount:[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?:[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?)*$" $rawMcpSub)) -}}
+      {{- fail (printf "installation.identity.mcpExchangeSubject must be system:serviceaccount:<namespace>:<name> outside kube-system, got %v" $rawMcpSub) -}}
+    {{- end -}}
+    {{- $mcpExchangeSubject = $rawMcpSub -}}
+    {{- $effectiveMcpExchangeSub = $rawMcpSub -}}
+  {{- end -}}
   {{- if eq $effectiveWorkloadSub $effectiveKernelExchangeSub -}}
     {{- fail (printf "installation.identity.kernelExchangeSubject (%q) must differ from effective installation.identity.workloadSubject (%q)" $effectiveKernelExchangeSub $effectiveWorkloadSub) -}}
+  {{- end -}}
+  {{- if or (eq $effectiveMcpExchangeSub $effectiveWorkloadSub) (eq $effectiveMcpExchangeSub $effectiveKernelExchangeSub) -}}
+    {{- fail (printf "installation.identity.mcpExchangeSubject (%q) must differ from both effective workloadSubject (%q) and effective kernelExchangeSubject (%q)" $effectiveMcpExchangeSub $effectiveWorkloadSub $effectiveKernelExchangeSub) -}}
   {{- end -}}
   {{- $telemetryUrl = include "installation.serviceUrl" (dict "name" "installation.core.telemetry" "scheme" "http" "service" $inst.core.telemetry.service "port" $inst.core.telemetry.port) -}}
   {{- $gatewayNs = include "installation.serviceNamespace" (dict "name" "installation.core.gateway.service" "value" $inst.core.gateway.service) -}}
@@ -566,6 +582,14 @@ spec:
             {{- with (index $inst.entry "appDomain") }}
             - name: WORKSPACE_CONTROLLER_APP_DOMAIN
               value: {{ . | quote }}
+            {{- if and (hasKey $inst "dataClasses") (gt (len ($inst.dataClasses | default list)) 0) }}
+            - name: WORKSPACE_CONTROLLER_LOWEST_DATA_CLASS
+              value: {{ index $inst.dataClasses 0 | toString | quote }}
+            {{- end }}
+            {{- with (index $inst "hostedModelClearance") }}
+            - name: WORKSPACE_CONTROLLER_HOSTED_MODEL_CLEARANCE
+              value: {{ . | toString | quote }}
+            {{- end }}
             {{- end }}
             - name: WORKSPACE_CONTROLLER_IDENTITY_CLIENT_ID
               value: {{ $identityClientId | quote }}
@@ -648,6 +672,10 @@ spec:
             {{- if not (empty $kernelExchangeSubject) }}
             - name: WORKSPACE_CONTROLLER_IDENTITY_KERNEL_EXCHANGE_SUBJECT
               value: {{ $kernelExchangeSubject | quote }}
+            {{- end }}
+            {{- if not (empty $mcpExchangeSubject) }}
+            - name: WORKSPACE_CONTROLLER_IDENTITY_MCP_EXCHANGE_SUBJECT
+              value: {{ $mcpExchangeSubject | quote }}
             {{- end }}
             - name: WORKSPACE_CONTROLLER_KERNEL_KEY_LIST_FILE
               value: {{ printf "%s/key-list.json" (trimSuffix "/" $keyListMount) | quote }}

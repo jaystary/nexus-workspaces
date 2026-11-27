@@ -784,6 +784,105 @@ class ApplicationSetVClusterParityTests(unittest.TestCase):
                     render_vcluster_values_from_dicts(nw_inst, bad_pb)
                 self.assertIn(expected_msg, str(ctx_vc.exception))
 
+    def test_ux1a_stream_mcp_applicationset_vcluster_values_exact_parity(self) -> None:
+        nw_inst = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "installation.yaml").read_text(encoding="utf-8"))
+        nw_inst["installation"]["entry"]["appDomain"] = "apps.nordwerk.example.org"
+        s_doc = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "streams" / "lagerplanung.yaml").read_text(encoding="utf-8"))
+        mcp_stream = copy.deepcopy(s_doc)
+        mcp_stream["stream"].update(
+            {
+                "applicationRoles": ["admin"],
+                "applications": [
+                    {
+                        "namespace": "ui-app",
+                        "service": "ui-http",
+                        "port": 8080,
+                        "path": "/",
+                    }
+                ],
+                "isolatedConfirmationOrigin": True,
+                "mcp": {
+                    "namespace": "mcp-gw",
+                    "service": "mcp-server",
+                    "port": 8443,
+                    "allowedScopes": ["nexus:mcp:read", "nexus:mcp:draft"],
+                },
+            }
+        )
+        appset = render_appset_from_inst_dict(nw_inst, "par-mcp")
+        appset_vc = self._assert_exact_parity(
+            case_label="nordwerk/mcp-lagerplanung",
+            appset=appset,
+            inst_doc=nw_inst,
+            stream_doc=mcp_stream,
+            stream_filename="lagerplanung.yaml",
+            run_boundary_audit=False,
+        )
+        to_host = appset_vc["networking"]["replicateServices"]["toHost"]
+        self.assertIn({"from": "ui-app/ui-http", "to": "app-ui-http"}, to_host)
+        self.assertIn({"from": "mcp-gw/mcp-server", "to": "app-mcp-server"}, to_host)
+
+        # SF-3: detached lifecycle omits mcp from replicateServices.toHost in BOTH charts with exact parity.
+        detached_mcp = copy.deepcopy(mcp_stream)
+        detached_mcp["stream"]["lifecycle"] = "detached"
+        detached_vc = self._assert_exact_parity(
+            case_label="nordwerk/mcp-lagerplanung-detached",
+            appset=appset,
+            inst_doc=nw_inst,
+            stream_doc=detached_mcp,
+            stream_filename="lagerplanung.yaml",
+            run_boundary_audit=False,
+        )
+        self.assertNotIn(
+            {"from": "mcp-gw/mcp-server", "to": "app-mcp-server"},
+            detached_vc["networking"]["replicateServices"]["toHost"],
+        )
+
+        # Fail-closed: stream.mcp combined with stream.pushBroker is rejected across BOTH charts.
+        td = nw_inst["installation"]["core"]["trustDomain"]
+        bad_combo = copy.deepcopy(mcp_stream)
+        bad_combo["stream"].update(
+            {
+                "runtime": "sandboxed",
+                "pool": "own",
+                "usesKernel": False,
+                "modelTokensPerDay": 0,
+                "offers": [],
+                "reaches": [],
+                "pushBroker": {
+                    "zeroEgress": True,
+                    "ingressPort": 8443,
+                    "allowedCallerNamespace": "adapter-doc",
+                    "allowedCallerPodSelector": {"app": "a"},
+                    "allowedCallerSpiffeIds": [f"spiffe://{td}/adapter/doc"],
+                },
+            }
+        )
+        bad_combo["stream"].pop("applications", None)
+        bad_combo["stream"].pop("isolatedConfirmationOrigin", None)
+        with self.assertRaises(RuntimeError) as ctx_as:
+            INSTALL.render_generated_application(appset, nw_inst, bad_combo, "lagerplanung.yaml")
+        self.assertIn("mcp", str(ctx_as.exception))
+        with self.assertRaises((RuntimeError, AssertionError)) as ctx_vc:
+            render_vcluster_values_from_dicts(nw_inst, bad_combo)
+        self.assertIn("mcp", str(ctx_vc.exception))
+
+        # MF-4: both service-replication charts refuse stream.mcp.namespace == "kube-system"
+        # and stream.mcp.service == "mcp-ingress" (matching charts/boundary).
+        for field_name, bad_val, expected_err in (
+            ("namespace", "kube-system", "kube-system"),
+            ("service", "mcp-ingress", "mcp-ingress"),
+        ):
+            bad_mcp = copy.deepcopy(mcp_stream)
+            bad_mcp["stream"]["mcp"][field_name] = bad_val
+            with self.subTest(bad_mcp_field=field_name):
+                with self.assertRaises(RuntimeError) as ctx_as:
+                    INSTALL.render_generated_application(appset, nw_inst, bad_mcp, "lagerplanung.yaml")
+                self.assertIn(expected_err, str(ctx_as.exception))
+                with self.assertRaises((RuntimeError, AssertionError)) as ctx_vc:
+                    render_vcluster_values_from_dicts(nw_inst, bad_mcp)
+                self.assertIn(expected_err, str(ctx_vc.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -189,10 +189,18 @@
           "type": "array",
           "minItems": 1,
           "uniqueItems": true,
-          "description": "Roles of this Stream whose groups (identity.groupScheme with this Stream's name) may open its applications (SPEC.md section 5.9). Present together with applications.",
+          "description": "Roles of this Stream whose groups (identity.groupScheme with this Stream's name) may open its browser applications or MCP/CLI endpoint (SPEC.md sections 5.7, 5.9). Required whenever applications or mcp is declared.",
           "items": {
             "$ref": "#/$defs/dnsLabel"
           }
+        },
+        "isolatedConfirmationOrigin": {
+          "type": "boolean",
+          "description": "Optional boolean (default false when omitted). When true, enforces a single root browser application at path '/' (zero untrusted sibling Stream apps sharing <stream>.<entry.appDomain>) and excludes that application's virtual namespace from allow-workload-intra-stream so ingress onto its port comes strictly from apps-login (W5, UX-1a)."
+        },
+        "mcp": {
+          "$ref": "#/$defs/streamMcp",
+          "description": "Optional MCP/CLI Stream endpoint exposed behind entry.gateway at https://<name>-mcp.<installation.entry.appDomain> with distinct OAuth 2.1 trust-tier clients, optional operation scopes, Stream-scoped applicationRoles admission, and distinct channel RFC 8693 provenance (SPEC.md sections 5.7, 5.9, UX-1a)."
         },
         "ring": {
           "type": "integer",
@@ -213,10 +221,97 @@
         "applications": [
           "applicationRoles"
         ],
-        "applicationRoles": [
+        "mcp": [
+          "applicationRoles"
+        ],
+        "isolatedConfirmationOrigin": [
           "applications"
         ]
-      }
+      },
+      "dependentSchemas": {
+        "applicationRoles": {
+          "anyOf": [
+            {
+              "required": [
+                "applications"
+              ]
+            },
+            {
+              "required": [
+                "mcp"
+              ]
+            }
+          ]
+        },
+        "mcp": {
+          "not": {
+            "required": [
+              "pushBroker"
+            ]
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "isolatedConfirmationOrigin"
+            ],
+            "properties": {
+              "isolatedConfirmationOrigin": {
+                "const": true
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "applications"
+            ],
+            "properties": {
+              "applications": {
+                "maxItems": 1,
+                "items": {
+                  "if": {
+                    "required": [
+                      "path"
+                    ]
+                  },
+                  "then": {
+                    "properties": {
+                      "path": {
+                        "const": "/"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "applications",
+              "mcp"
+            ],
+            "properties": {
+              "usesKernel": {
+                "const": true
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "isolatedConfirmationOrigin"
+            ],
+            "properties": {
+              "isolatedConfirmationOrigin": {
+                "const": true
+              }
+            }
+          }
+        }
+      ]
     }
   },
   "$defs": {
@@ -259,7 +354,10 @@
       "type": "string",
       "minLength": 1,
       "maxLength": 59,
-      "pattern": "^[a-z](?:[a-z0-9-]{0,57}[a-z0-9])?$"
+      "pattern": "^[a-z](?:[a-z0-9-]{0,57}[a-z0-9])?$",
+      "not": {
+        "const": "mcp-ingress"
+      }
     },
     "applicationPath": {
       "type": "string",
@@ -337,6 +435,140 @@
             "$ref": "#/$defs/spiffeId"
           },
           "description": "Exact SPIFFE IDs authorized to push payloads to this zero-egress sandboxed Stream."
+        }
+      }
+    },
+    "mcpScope": {
+      "type": "string",
+      "enum": [
+        "nexus:mcp:read",
+        "nexus:mcp:draft",
+        "nexus:upload"
+      ]
+    },
+    "mcpVendorName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 20,
+      "pattern": "^[a-z](?:[a-z0-9-]{0,18}[a-z0-9])?$"
+    },
+    "httpsRedirectUri": {
+      "type": "string",
+      "minLength": 9,
+      "maxLength": 2048,
+      "pattern": "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?:/(?:(?:[A-Za-z0-9_~:+-][A-Za-z0-9._~:+-]*|\\.[A-Za-z0-9_~:+-][A-Za-z0-9._~:+-]*|\\.\\.[A-Za-z0-9._~:+-]+)(?:/(?:[A-Za-z0-9_~:+-][A-Za-z0-9._~:+-]*|\\.[A-Za-z0-9_~:+-][A-Za-z0-9._~:+-]*|\\.\\.[A-Za-z0-9._~:+-]+))*/?)?)?$",
+      "not": {
+        "pattern": "^https://(?:(?:[^/:]*\\.)?localhost|(?:[^/:]*\\.)?(?:[0-9]+|0x[0-9a-f]*)|\\[::1\\])(?:$|:|/)"
+      }
+    },
+    "loginRedirectUri": {
+      "type": "string",
+      "minLength": 9,
+      "maxLength": 2048,
+      "pattern": "^(?:https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*|http://(?:localhost|127\\.0\\.0\\.1|\\[::1\\]))(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?:/(?:(?:[A-Za-z0-9_~:+-][A-Za-z0-9._~:+-]*|\\.[A-Za-z0-9_~:+-][A-Za-z0-9._~:+-]*|\\.\\.[A-Za-z0-9._~:+-]+)(?:/(?:[A-Za-z0-9_~:+-][A-Za-z0-9._~:+-]*|\\.[A-Za-z0-9_~:+-][A-Za-z0-9._~:+-]*|\\.\\.[A-Za-z0-9._~:+-]+))*/?)?)?$"
+    },
+    "mcpManagedClient": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "redirectUris",
+        "subjectDn"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "const": true,
+          "description": "Enables the separate X.509 mTLS-authenticated managed corporate OAuth client (stream-<name>-mcp-managed, client-x509 with exact subjectDn match) eligible for elevated destination clearance up to stream.dataClass."
+        },
+        "redirectUris": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/loginRedirectUri"
+          }
+        },
+        "subjectDn": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^[A-Za-z0-9=, ._:/@+-]*[A-Za-z0-9=,._:/@+-][A-Za-z0-9=, ._:/@+-]*$",
+          "description": "Required non-blank exact X.509 client-certificate subject DN persisted in Keycloak client-x509 x509.subjectdn with x509.allow.regex.pattern.comparison disabled."
+        }
+      }
+    },
+    "mcpCloudConnector": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "vendor",
+        "redirectUris"
+      ],
+      "properties": {
+        "vendor": {
+          "$ref": "#/$defs/mcpVendorName",
+          "description": "Unique lowercase connector label (1..=20 chars) producing dedicated client stream-<name>-mcp-cloud-<vendor>."
+        },
+        "redirectUris": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/httpsRedirectUri"
+          },
+          "description": "Strictly https:// redirect URIs (zero http://, zero loopback, zero wildcards)."
+        }
+      }
+    },
+    "streamMcp": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "namespace",
+        "service",
+        "port"
+      ],
+      "properties": {
+        "namespace": {
+          "$ref": "#/$defs/dnsLabel",
+          "not": {
+            "const": "kube-system"
+          },
+          "description": "Virtual namespace inside the Stream serving the MCP/CLI backend (must not be kube-system)."
+        },
+        "service": {
+          "$ref": "#/$defs/applicationServiceName",
+          "description": "Virtual Service name replicated to host Service app-<service> (must differ from every stream.applications[].service)."
+        },
+        "port": {
+          "$ref": "#/$defs/portNumber",
+          "description": "Target container port on the MCP/CLI backend pods (must differ from stream.applications[].port when sharing a virtual namespace)."
+        },
+        "allowedScopes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 3,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/mcpScope"
+          },
+          "description": "Optional allowlist of optional operation-specific OAuth scopes bound to the Stream's MCP clients; defaults to [nexus:mcp:read, nexus:mcp:draft, nexus:upload]."
+        },
+        "managedClient": {
+          "$ref": "#/$defs/mcpManagedClient"
+        },
+        "cloudConnectors": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/mcpCloudConnector"
+          },
+          "description": "Optional opt-in hosted cloud AI connectors (disabled/omitted by default, OD-UX-4). Each entry gets a distinct HTTPS-only client capped at installation.hostedModelClearance."
         }
       }
     }

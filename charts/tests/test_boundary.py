@@ -3938,6 +3938,239 @@ class Phase3SchedulerGatewayAndPushBrokerTests(unittest.TestCase):
                     argocd_mod.evaluate_go_template_via_helm(streams_patch, as_ctx)
                 self.assertIn(expected_substr, str(a_ctx.exception))
 
+    def test_ux1a_mcp_receiving_boundary_and_isolated_confirmation_origin(self) -> None:
+        inst_doc = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "installation.yaml").read_text(encoding="utf-8"))
+        inst_doc["installation"]["entry"]["appDomain"] = "apps.nordwerk.example.org"
+        prefix = inst_doc["installation"]["labelPrefix"]
+        entry_dp_ns = inst_doc["installation"]["entry"]["dataPlaneNamespace"]
+        stream_doc = yaml.safe_load(
+            (FIXTURES_DIR / "nordwerk" / "streams" / "lagerplanung.yaml").read_text(encoding="utf-8")
+        )
+
+        # 0. Zero drift when stream.mcp and isolatedConfirmationOrigin are omitted.
+        base_docs = self._helm_render(BOUNDARY_CHART, "vc-lagerplanung", [inst_doc, stream_doc])
+        base_keys = {(d["kind"], d["metadata"]["name"]) for d in base_docs}
+        self.assertNotIn(("NetworkPolicy", "allow-app-mcp-ingress"), base_keys)
+        self.assertNotIn(("ReferenceGrant", "allow-entry-mcp-backend"), base_keys)
+        base_ns = next(d for d in base_docs if d["kind"] == "Namespace")
+        self.assertNotIn(f"{prefix}/mcp", base_ns["metadata"].get("labels", {}))
+        self.assertNotIn(f"{prefix}/mcp-config-json", base_ns["metadata"].get("annotations", {}))
+        base_intra = next(d for d in base_docs if d["kind"] == "NetworkPolicy" and d["metadata"]["name"] == "allow-workload-intra-stream")
+        self.assertNotIn("matchExpressions", base_intra["spec"]["podSelector"])
+
+        # 1. Full UX-1a Stream: isolatedConfirmationOrigin + mcp + applications + usesKernel=true.
+        mcp_stream = copy.deepcopy(stream_doc)
+        mcp_stream["stream"].update(
+            {
+                "usesKernel": True,
+                "applicationRoles": ["admin", "operator"],
+                "applications": [
+                    {
+                        "namespace": "ui-app",
+                        "service": "ui-http",
+                        "port": 8080,
+                        "path": "/",
+                    }
+                ],
+                "isolatedConfirmationOrigin": True,
+                "mcp": {
+                    "namespace": "mcp-gw",
+                    "service": "mcp-server",
+                    "port": 8443,
+                    "allowedScopes": ["nexus:mcp:read", "nexus:mcp:draft", "nexus:upload"],
+                    "managedClient": {
+                        "enabled": True,
+                        "subjectDn": "CN=managed.nordwerk.example.org",
+                        "redirectUris": ["http://127.0.0.1/callback"],
+                    },
+                    "cloudConnectors": [
+                        {
+                            "vendor": "partner",
+                            "redirectUris": ["https://partner.example.org/oauth/cb"],
+                        }
+                    ],
+                },
+            }
+        )
+        proxy_vals = {"loginProxyImage": OAUTH2_PROXY_IMAGE}
+        docs = self._helm_render(BOUNDARY_CHART, "vc-lagerplanung", [inst_doc, mcp_stream, proxy_vals])
+        by_key = {(d["kind"], d["metadata"]["name"]): d for d in docs}
+
+        # Namespace labels & annotations for controller identity reconciliation.
+        ns = by_key[("Namespace", "stream-lagerplanung")]
+        self.assertEqual(ns["metadata"]["labels"][f"{prefix}/mcp"], "true")
+        self.assertEqual(ns["metadata"]["labels"][f"{prefix}/isolated-confirmation-origin"], "true")
+        self.assertEqual(ns["metadata"]["annotations"][f"{prefix}/data-class"], mcp_stream["stream"]["dataClass"])
+        self.assertEqual(
+            json.loads(ns["metadata"]["annotations"][f"{prefix}/application-roles-json"]),
+            ["admin", "operator"],
+        )
+        self.assertEqual(
+            json.loads(ns["metadata"]["annotations"][f"{prefix}/mcp-config-json"]),
+            mcp_stream["stream"]["mcp"],
+        )
+
+        # W5 isolated confirmation origin & MCP backend isolation: BOTH `ui-app` and `mcp-gw` are
+        # excluded from allow-workload-intra-stream (podSelector, ingress, egress) AND
+        # allow-workload-from-control-plane (podSelector).
+        intra = by_key[("NetworkPolicy", "allow-workload-intra-stream")]
+        expected_not_in = [
+            {
+                "key": "vcluster.loft.sh/namespace",
+                "operator": "NotIn",
+                "values": ["ui-app", "mcp-gw"],
+            }
+        ]
+        self.assertEqual(intra["spec"]["podSelector"]["matchExpressions"], expected_not_in)
+        self.assertEqual(intra["spec"]["ingress"][0]["from"][0]["podSelector"]["matchExpressions"], expected_not_in)
+        self.assertEqual(intra["spec"]["egress"][0]["to"][0]["podSelector"]["matchExpressions"], expected_not_in)
+        from_cp = by_key[("NetworkPolicy", "allow-workload-from-control-plane")]
+        self.assertEqual(from_cp["spec"]["podSelector"]["matchExpressions"], expected_not_in)
+
+        # Receiving-side MCP NetworkPolicy + ReferenceGrant (and ZERO MCP HTTPRoute/AgentgatewayPolicy in boundary chart).
+        mcp_np = by_key[("NetworkPolicy", "allow-app-mcp-ingress")]
+        self.assertEqual(mcp_np["spec"]["policyTypes"], ["Ingress"])
+        self.assertEqual(
+            mcp_np["spec"]["podSelector"]["matchLabels"],
+            {
+                "vcluster.loft.sh/managed-by": "vc-lagerplanung",
+                "vcluster.loft.sh/namespace": "mcp-gw",
+            },
+        )
+        self.assertEqual(
+            mcp_np["spec"]["ingress"][0]["from"][0]["namespaceSelector"]["matchLabels"],
+            {"kubernetes.io/metadata.name": entry_dp_ns},
+        )
+        self.assertEqual(mcp_np["spec"]["ingress"][0]["ports"], [{"protocol": "TCP", "port": 8443}])
+
+        mcp_rg = by_key[("ReferenceGrant", "allow-entry-mcp-backend")]
+        self.assertEqual(mcp_rg["apiVersion"], "gateway.networking.k8s.io/v1beta1")
+        self.assertEqual(mcp_rg["metadata"]["namespace"], "stream-lagerplanung")
+        self.assertEqual(
+            mcp_rg["spec"]["from"],
+            [{"group": "gateway.networking.k8s.io", "kind": "HTTPRoute", "namespace": entry_dp_ns}],
+        )
+        self.assertEqual(
+            mcp_rg["spec"]["to"],
+            [{"group": "", "kind": "Service", "name": "app-mcp-server"}],
+        )
+        mcp_routes = [
+            d for d in docs
+            if d["kind"] == "HTTPRoute" and "mcp" in d["metadata"]["name"]
+        ]
+        self.assertEqual(mcp_routes, [], "MCP HTTPRoute belongs to nexus_iac, never charts/boundary")
+
+        # 2. Detached lifecycle suppresses MCP NetworkPolicy, ReferenceGrant, and MCP/isolated Namespace labels/annotations.
+        detached_mcp = copy.deepcopy(mcp_stream)
+        detached_mcp["stream"]["lifecycle"] = "detached"
+        det_docs = self._helm_render(BOUNDARY_CHART, "vc-lagerplanung", [inst_doc, detached_mcp, proxy_vals])
+        det_keys = {(d["kind"], d["metadata"]["name"]) for d in det_docs}
+        self.assertNotIn(("NetworkPolicy", "allow-app-mcp-ingress"), det_keys)
+        self.assertNotIn(("ReferenceGrant", "allow-entry-mcp-backend"), det_keys)
+        det_ns = next(d for d in det_docs if d["kind"] == "Namespace")
+        self.assertNotIn(f"{prefix}/mcp", det_ns["metadata"].get("labels", {}))
+        self.assertNotIn(f"{prefix}/isolated-confirmation-origin", det_ns["metadata"].get("labels", {}))
+        self.assertNotIn(f"{prefix}/mcp-config-json", det_ns["metadata"].get("annotations", {}))
+
+        # 3. Fail-closed negative boundary rendering cases.
+        for bad_label, mut_inst, mut_stream in (
+            (
+                "mcp-without-app-domain",
+                lambda i: i["installation"]["entry"].pop("appDomain"),
+                lambda s: None,
+            ),
+            (
+                "mcp-without-application-roles",
+                lambda i: None,
+                lambda s: s["stream"].pop("applicationRoles"),
+            ),
+            (
+                "mcp-apps-kernel-without-isolated-origin",
+                lambda i: None,
+                lambda s: s["stream"].__setitem__("isolatedConfirmationOrigin", False),
+            ),
+            (
+                "isolated-origin-two-apps",
+                lambda i: None,
+                lambda s: s["stream"]["applications"].append(
+                    {"namespace": "other-ns", "service": "other-svc", "port": 9090, "path": "/other/"}
+                ),
+            ),
+            (
+                "isolated-origin-subpath",
+                lambda i: None,
+                lambda s: s["stream"]["applications"][0].__setitem__("path", "/app/"),
+            ),
+            (
+                "mcp-service-collision-with-app",
+                lambda i: None,
+                lambda s: s["stream"]["mcp"].__setitem__("service", "ui-http"),
+            ),
+            (
+                "app-service-reserved-mcp-ingress",
+                lambda i: None,
+                lambda s: s["stream"]["applications"][0].__setitem__("service", "mcp-ingress"),
+            ),
+            (
+                "mcp-service-reserved-mcp-ingress",
+                lambda i: None,
+                lambda s: s["stream"]["mcp"].__setitem__("service", "mcp-ingress"),
+            ),
+            (
+                "mcp-kube-system-ns",
+                lambda i: None,
+                lambda s: s["stream"]["mcp"].__setitem__("namespace", "kube-system"),
+            ),
+            (
+                "mcp-isolated-ns-collision",
+                lambda i: None,
+                lambda s: s["stream"]["mcp"].__setitem__("namespace", "ui-app"),
+            ),
+            (
+                "mcp-port-collision-same-ns-unisolated",
+                lambda i: None,
+                lambda s: (
+                    s["stream"].__setitem__("usesKernel", False),
+                    s["stream"].__setitem__("isolatedConfirmationOrigin", False),
+                    s["stream"]["mcp"].__setitem__("namespace", "ui-app"),
+                    s["stream"]["mcp"].__setitem__("port", 8080),
+                ),
+            ),
+            (
+                "offer-targets-isolated-app-ns",
+                lambda i: None,
+                lambda s: s["stream"]["offers"].append(
+                    {"namespace": "ui-app", "service": "shared-offer", "port": 8080}
+                ),
+            ),
+            (
+                "offer-targets-mcp-ns",
+                lambda i: None,
+                lambda s: s["stream"]["offers"].append(
+                    {"namespace": "mcp-gw", "service": "mcp-offer", "port": 8443}
+                ),
+            ),
+            (
+                "mcp-hostname-over-253",
+                lambda i: i["installation"]["entry"].__setitem__(
+                    "appDomain", ".".join(["a" * 60, "b" * 60, "c" * 60, "d" * 60])
+                ),
+                lambda s: None,
+            ),
+        ):
+            with self.subTest(bad_boundary_mcp=bad_label):
+                bi = copy.deepcopy(inst_doc)
+                bs = copy.deepcopy(mcp_stream)
+                mut_inst(bi)
+                mut_stream(bs)
+                with self.assertRaises(AssertionError, msg=f"charts/boundary must reject {bad_label}"):
+                    self._helm_render(
+                        BOUNDARY_CHART,
+                        "vc-lagerplanung",
+                        [bi, bs, proxy_vals],
+                        ["--skip-schema-validation"],
+                    )
+
 
 def _cpu_milli(qty: str) -> int:
     return int(qty[:-1]) if qty.endswith("m") else round(float(qty) * 1000)

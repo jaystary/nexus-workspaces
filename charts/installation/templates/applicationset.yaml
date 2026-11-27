@@ -432,6 +432,24 @@ spec:
                     enabled: false
                 {{- $isPushBroker := hasKey .stream "pushBroker" }}
                 {{- $apps := index .stream "applications" | default list }}
+                {{- $hasMcp := and (hasKey .stream "mcp") (ne (index .stream "mcp") nil) }}
+                {{- $mcpMap := dict }}
+                {{- if $hasMcp }}
+                  {{- $mcpVal := index .stream "mcp" }}
+                  {{- if or (ne (printf "%T" $mcpVal) "map[string]interface {}") (eq (len $mcpVal) 0) }}
+                    {{- fail "stream.mcp must be a non-empty mapping when present (UX-1a)" }}
+                  {{- end }}
+                  {{- if or (not (hasKey $mcpVal "namespace")) (not (hasKey $mcpVal "service")) (ne (printf "%T" (index $mcpVal "namespace")) "string") (ne (printf "%T" (index $mcpVal "service")) "string") (eq (index $mcpVal "namespace") "") (eq (index $mcpVal "service") "") }}
+                    {{- fail "stream.mcp requires non-empty string namespace and service (UX-1a)" }}
+                  {{- end }}
+                  {{- if eq (index $mcpVal "namespace") "kube-system" }}
+                    {{- fail "stream.mcp.namespace must not be \"kube-system\" (UX-1a)" }}
+                  {{- end }}
+                  {{- if eq (index $mcpVal "service") "mcp-ingress" }}
+                    {{- fail "stream.mcp.service must not be \"mcp-ingress\" (reserved for host MCP ingress service, UX-1a)" }}
+                  {{- end }}
+                  {{- $mcpMap = $mcpVal }}
+                {{- end }}
                 {{- $pbIngressPort := 0 }}
                 {{- $pbCallerNs := "" }}
                 {{- $pbSpiffeIds := list }}
@@ -489,6 +507,9 @@ spec:
                   {{- end }}
                   {{- if hasKey .stream "applications" }}
                     {{- fail "stream.pushBroker zero-egress profile forbids stream.applications (SPEC.md section 8.7)" }}
+                  {{- end }}
+                  {{- if $hasMcp }}
+                    {{- fail "stream.pushBroker zero-egress profile forbids stream.mcp (SPEC.md section 8.7)" }}
                   {{- end }}
                   {{- if not (hasKey $pb "ingressPort") }}
                     {{- fail "stream.pushBroker.ingressPort is required (SPEC.md section 8.7)" }}
@@ -618,7 +639,8 @@ spec:
                       to: {{ printf "workspace/%s-%s" .stream .service | quote }}
                     {{- end }}
                     {{- end }}
-                  {{- if or $isPushBroker (and (eq (len .stream.offers) 0) (eq (len $apps) 0)) }}
+                  {{- $replicateMcp := and $hasMcp (not $detached) }}
+                  {{- if or $isPushBroker (and (eq (len .stream.offers) 0) (eq (len $apps) 0) (not $replicateMcp)) }}
                   toHost: []
                   {{- else }}
                   toHost:
@@ -629,6 +651,10 @@ spec:
                     {{- range $app := $apps }}
                     - from: {{ printf "%s/%s" $app.namespace $app.service | quote }}
                       to: {{ printf "app-%s" $app.service | quote }}
+                    {{- end }}
+                    {{- if $replicateMcp }}
+                    - from: {{ printf "%s/%s" (index $mcpMap "namespace") (index $mcpMap "service") | quote }}
+                      to: {{ printf "app-%s" (index $mcpMap "service") | quote }}
                     {{- end }}
                   {{- end }}
               policies:

@@ -3069,6 +3069,154 @@ class SchemaSuiteTest(unittest.TestCase):
                     f"schemas/adapter.schema.json must reject {bad_label}",
                 )
 
+    def test_ux1a_mcp_and_isolated_confirmation_origin_schemas(self) -> None:
+        inst_validator = Ecma262Draft202012Validator(load_json(SCHEMAS_DIR / "installation.schema.json"))
+        stream_validator = Ecma262Draft202012Validator(load_json(SCHEMAS_DIR / "stream.schema.json"))
+        inst_doc = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "installation.yaml").read_text(encoding="utf-8"))
+        stream_doc = yaml.safe_load(
+            (FIXTURES_DIR / "nordwerk" / "streams" / "lagerplanung.yaml").read_text(encoding="utf-8")
+        )
+
+        # Positive: installation.identity.mcpExchangeSubject with installation.core present.
+        inst_ok = copy.deepcopy(inst_doc)
+        inst_ok["installation"]["identity"]["mcpExchangeSubject"] = "system:serviceaccount:mcp-gw:mcp-exchange"
+        self.assertEqual(list(inst_validator.iter_errors(inst_ok)), [])
+
+        # Negative: installation.identity.mcpExchangeSubject invalid SA / kube-system / without installation.core.
+        for label, mutate in (
+            ("bad-sa-format", lambda d: d["installation"]["identity"].__setitem__("mcpExchangeSubject", "not-a-sa")),
+            ("kube-system-sa", lambda d: d["installation"]["identity"].__setitem__("mcpExchangeSubject", "system:serviceaccount:kube-system:mcp")),
+            ("without-core", lambda d: d["installation"].pop("core")),
+        ):
+            with self.subTest(bad_inst_mcp=label):
+                bad = copy.deepcopy(inst_ok)
+                mutate(bad)
+                self.assertTrue(list(inst_validator.iter_errors(bad)), f"accepted invalid installation mcpExchangeSubject case {label}")
+
+        # Positive: stream.mcp + isolatedConfirmationOrigin + applicationRoles + managedClient + cloudConnectors.
+        mcp_ok = copy.deepcopy(stream_doc)
+        mcp_ok["stream"].update(
+            {
+                "applicationRoles": ["admin", "operator"],
+                "applications": [
+                    {
+                        "namespace": "ui-app",
+                        "service": "ui-http",
+                        "port": 8080,
+                        "path": "/",
+                    }
+                ],
+                "isolatedConfirmationOrigin": True,
+                "mcp": {
+                    "namespace": "mcp-gw",
+                    "service": "mcp-server",
+                    "port": 8443,
+                    "allowedScopes": ["nexus:mcp:read", "nexus:mcp:draft", "nexus:upload"],
+                    "managedClient": {
+                        "enabled": True,
+                        "subjectDn": "CN=managed-desktop.example.org,O=Nordwerk",
+                        "redirectUris": ["http://127.0.0.1/callback", "https://desktop.nordwerk.example.org/cb"],
+                    },
+                    "cloudConnectors": [
+                        {
+                            "vendor": "partner-ai",
+                            "redirectUris": ["https://connector.partner.example.org/oauth/callback"],
+                        }
+                    ],
+                },
+            }
+        )
+        self.assertEqual(list(stream_validator.iter_errors(mcp_ok)), [])
+
+        # Positive: non-loopback https://localhost.example.org/cb is allowed on cloudConnectors.
+        localhost_subdomain_ok = copy.deepcopy(mcp_ok)
+        localhost_subdomain_ok["stream"]["mcp"]["cloudConnectors"][0]["redirectUris"] = [
+            "https://localhost.example.org/oauth/cb"
+        ]
+        self.assertEqual(list(stream_validator.iter_errors(localhost_subdomain_ok)), [])
+
+        # Positive: minimal stream.mcp (only namespace, service, port, allowedScopes) without applications.
+        mcp_min = copy.deepcopy(stream_doc)
+        mcp_min["stream"].update(
+            {
+                "applicationRoles": ["reader"],
+                "mcp": {
+                    "namespace": "mcp-gw",
+                    "service": "mcp-server",
+                    "port": 8443,
+                    "allowedScopes": ["nexus:mcp:read"],
+                },
+            }
+        )
+        self.assertEqual(list(stream_validator.iter_errors(mcp_min)), [])
+
+        # Negative matrix for stream.mcp and stream.isolatedConfirmationOrigin.
+        for label, mutate in (
+            ("isolated-without-apps", lambda d: (d["stream"].pop("applications"), d["stream"].pop("mcp"))),
+            ("isolated-subpath-app", lambda d: d["stream"]["applications"][0].__setitem__("path", "/ui/")),
+            ("isolated-two-apps", lambda d: d["stream"]["applications"].append(
+                {"namespace": "other-ns", "service": "other-svc", "port": 9090, "path": "/other/"}
+            )),
+            ("kernel-apps-mcp-without-isolated", lambda d: (
+                d["stream"].__setitem__("usesKernel", True),
+                d["stream"].__setitem__("isolatedConfirmationOrigin", False),
+            )),
+            ("app-service-mcp-ingress-reserved", lambda d: d["stream"]["applications"][0].__setitem__("service", "mcp-ingress")),
+            ("mcp-service-mcp-ingress-reserved", lambda d: d["stream"]["mcp"].__setitem__("service", "mcp-ingress")),
+            ("mcp-without-app-roles", lambda d: d["stream"].pop("applicationRoles")),
+            ("mcp-empty-scopes", lambda d: d["stream"]["mcp"].__setitem__("allowedScopes", [])),
+            ("mcp-unknown-scope", lambda d: d["stream"]["mcp"].__setitem__("allowedScopes", ["nexus:mcp:write"])),
+            ("mcp-duplicate-scope", lambda d: d["stream"]["mcp"].__setitem__("allowedScopes", ["nexus:mcp:read", "nexus:mcp:read"])),
+            ("mcp-kube-system-ns", lambda d: d["stream"]["mcp"].__setitem__("namespace", "kube-system")),
+            ("mcp-port-0", lambda d: d["stream"]["mcp"].__setitem__("port", 0)),
+            ("mcp-port-65536", lambda d: d["stream"]["mcp"].__setitem__("port", 65536)),
+            ("mcp-unknown-key", lambda d: d["stream"]["mcp"].__setitem__("extra", True)),
+            ("managed-disabled-false", lambda d: d["stream"]["mcp"]["managedClient"].__setitem__("enabled", False)),
+            ("managed-missing-subjectdn", lambda d: d["stream"]["mcp"]["managedClient"].pop("subjectDn")),
+            ("managed-empty-subjectdn", lambda d: d["stream"]["mcp"]["managedClient"].__setitem__("subjectDn", "")),
+            ("managed-whitespace-subjectdn", lambda d: d["stream"]["mcp"]["managedClient"].__setitem__("subjectDn", "   ")),
+            ("managed-ctrl-subjectdn", lambda d: d["stream"]["mcp"]["managedClient"].__setitem__("subjectDn", "CN=bad\nO=x")),
+            ("managed-http-non-loopback", lambda d: d["stream"]["mcp"]["managedClient"].__setitem__("redirectUris", ["http://evil.example.org/cb"])),
+            ("managed-wildcard-redirect", lambda d: d["stream"]["mcp"]["managedClient"].__setitem__("redirectUris", ["https://desktop.nordwerk.example.org/*"])),
+            ("cloud-vendor-too-long", lambda d: d["stream"]["mcp"]["cloudConnectors"][0].__setitem__("vendor", "a" * 21)),
+            ("cloud-vendor-uppercase", lambda d: d["stream"]["mcp"]["cloudConnectors"][0].__setitem__("vendor", "Partner")),
+            ("cloud-http-redirect", lambda d: d["stream"]["mcp"]["cloudConnectors"][0].__setitem__("redirectUris", ["http://partner.example.org/cb"])),
+            ("cloud-http-loopback-redirect", lambda d: d["stream"]["mcp"]["cloudConnectors"][0].__setitem__("redirectUris", ["http://127.0.0.1/callback"])),
+            ("cloud-https-localhost-redirect", lambda d: d["stream"]["mcp"]["cloudConnectors"][0].__setitem__("redirectUris", ["https://localhost/cb"])),
+            ("cloud-https-sub-localhost-redirect", lambda d: d["stream"]["mcp"]["cloudConnectors"][0].__setitem__("redirectUris", ["https://app.localhost:8443/cb"])),
+            ("cloud-https-127-redirect", lambda d: d["stream"]["mcp"]["cloudConnectors"][0].__setitem__("redirectUris", ["https://127.0.0.1/cb"])),
+            ("cloud-https-127-8-redirect", lambda d: d["stream"]["mcp"]["cloudConnectors"][0].__setitem__("redirectUris", ["https://127.0.1.2:8443/cb"])),
+            ("cloud-https-127-1-shorthand", lambda d: d["stream"]["mcp"]["cloudConnectors"][0].__setitem__("redirectUris", ["https://127.1/cb"])),
+            ("cloud-https-127-0-1-shorthand", lambda d: d["stream"]["mcp"]["cloudConnectors"][0].__setitem__("redirectUris", ["https://127.0.1/cb"])),
+            ("cloud-https-octal-loopback", lambda d: d["stream"]["mcp"]["cloudConnectors"][0].__setitem__("redirectUris", ["https://0177.0.0.1/cb"])),
+            ("cloud-https-decimal-loopback", lambda d: d["stream"]["mcp"]["cloudConnectors"][0].__setitem__("redirectUris", ["https://2130706433/cb"])),
+            ("cloud-https-hex-loopback", lambda d: d["stream"]["mcp"]["cloudConnectors"][0].__setitem__("redirectUris", ["https://0x7f000001/cb"])),
+            ("cloud-https-unspecified-0000", lambda d: d["stream"]["mcp"]["cloudConnectors"][0].__setitem__("redirectUris", ["https://0.0.0.0/cb"])),
+            ("cloud-https-unspecified-0", lambda d: d["stream"]["mcp"]["cloudConnectors"][0].__setitem__("redirectUris", ["https://0/cb"])),
+            ("cloud-https-ipv6-loopback-redirect", lambda d: d["stream"]["mcp"]["cloudConnectors"][0].__setitem__("redirectUris", ["https://[::1]/cb"])),
+            ("cloud-wildcard-redirect", lambda d: d["stream"]["mcp"]["cloudConnectors"][0].__setitem__("redirectUris", ["https://partner.example.org/*"])),
+            ("cloud-empty-redirects", lambda d: d["stream"]["mcp"]["cloudConnectors"][0].__setitem__("redirectUris", [])),
+            ("cloud-empty-connectors", lambda d: d["stream"]["mcp"].__setitem__("cloudConnectors", [])),
+            ("cloud-too-many-connectors", lambda d: d["stream"]["mcp"].__setitem__(
+                "cloudConnectors",
+                [{"vendor": f"v{i}", "redirectUris": [f"https://v{i}.example.org/cb"]} for i in range(9)],
+            )),
+            ("mcp-with-push-broker", lambda d: d["stream"].__setitem__(
+                "pushBroker",
+                {
+                    "zeroEgress": True,
+                    "ingressPort": 8443,
+                    "allowedCallerNamespace": "adapter-doc",
+                    "allowedCallerPodSelector": {"app": "a"},
+                    "allowedCallerSpiffeIds": ["spiffe://nordwerk.example.org/adapter/doc"],
+                },
+            )),
+        ):
+            with self.subTest(bad_stream_mcp=label):
+                bad = copy.deepcopy(mcp_ok)
+                mutate(bad)
+                self.assertTrue(list(stream_validator.iter_errors(bad)), f"accepted invalid stream.mcp case {label}")
+
 
 if __name__ == "__main__":
     unittest.main()

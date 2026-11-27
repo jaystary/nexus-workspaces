@@ -18,16 +18,21 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use workspace_model::declarations::InstallationSpec;
+use workspace_model::declarations::{InstallationSpec, McpManagedClientSpec};
 use workspace_model::domain::StreamName;
 use workspace_model::error::Redacted;
 use workspace_model::quantities::{
-    MAX_LOGIN_REDIRECT_URIS, is_group_claim, is_kernel_audience, is_login_redirect_uri,
+    MAX_LOGIN_REDIRECT_URIS, is_dns_label, is_group_claim, is_https_redirect_uri,
+    is_kernel_audience, is_login_redirect_uri, is_mcp_scope, is_mcp_subject_dn, is_mcp_vendor_name,
     parse_pem_ca_bundle_with_limit,
+};
+use workspace_model::{
+    MAX_MCP_CLOUD_CONNECTORS, MAX_MCP_CLOUD_REDIRECT_URIS, MAX_MCP_MANAGED_REDIRECT_URIS,
 };
 
 use crate::identity::adapter::{
-    DeleteOutcome, IdentityAdapter, MAX_CLIENT_ID_LEN, StreamClientIdTemplate, UpsertOutcome,
+    DeleteOutcome, IdentityAdapter, MAX_CLIENT_ID_LEN, StreamClientIdTemplate,
+    StreamMcpRegistration, UpsertOutcome,
 };
 use crate::identity::jwks::{PublicJwks, is_valid_base64url};
 use crate::identity::{IdentityError, StreamSaIssuer};
@@ -93,6 +98,12 @@ pub const STREAM_WORKLOAD_SUBJECT: &str = "system:serviceaccount:default:workloa
 /// enabled clients in the same realm share the same pair.
 pub const STREAM_KERNEL_EXCHANGE_SUBJECT: &str = "system:serviceaccount:default:kernel-exchange";
 
+/// Default subject of the virtual service account whose token a Stream's RFC 8693 MCP
+/// token-exchange client (`stream-<name>-mcp-kernel`, `W5`, `UX-1a`) accepts *(Vorschlag)*.
+///
+/// Strictly distinct from both [`STREAM_WORKLOAD_SUBJECT`] and [`STREAM_KERNEL_EXCHANGE_SUBJECT`].
+pub const STREAM_MCP_EXCHANGE_SUBJECT: &str = "system:serviceaccount:default:mcp-exchange";
+
 /// Keycloak identity provider type that accepts a static key set (`useJwksUrl=false`), so the
 /// identity service needs no network path to a virtual API server (`SPEC.md` §5.7).
 pub const IDP_PROVIDER_ID: &str = "oidc";
@@ -130,6 +141,91 @@ pub const CLIENT_ROLE_KERNEL_EXCHANGE: &str = "kernel-token-exchange";
 /// Value of [`ATTR_WORKSPACE_CLIENT_ROLE`] on a Stream's public PKCE application login client
 /// (`stream-<name>-apps`, `SPEC.md` §§5.7, 5.9).
 pub const CLIENT_ROLE_APP_LOGIN: &str = "app-login";
+
+/// Value of [`ATTR_WORKSPACE_CLIENT_ROLE`] on a Stream's public loopback PKCE MCP/CLI client
+/// (`stream-<name>-mcp`, `SPEC.md` §§5.7, 5.9, `UX-1a`).
+pub const CLIENT_ROLE_MCP_PUBLIC: &str = "mcp-public";
+
+/// Value of [`ATTR_WORKSPACE_CLIENT_ROLE`] on a Stream's presenter-bound RFC 8705 §3 mTLS
+/// managed corporate MCP client (`stream-<name>-mcp-managed`, `UX-1a`).
+pub const CLIENT_ROLE_MCP_MANAGED: &str = "mcp-managed";
+
+/// Value of [`ATTR_WORKSPACE_CLIENT_ROLE`] on a Stream's opt-in hosted cloud AI connector client
+/// (`stream-<name>-mcp-cloud-<vendor>`, `UX-1a`).
+pub const CLIENT_ROLE_MCP_CLOUD: &str = "mcp-cloud";
+
+/// Value of [`ATTR_WORKSPACE_CLIENT_ROLE`] on a Stream's confidential RFC 8693 MCP kernel
+/// token-exchange client (`stream-<name>-mcp-kernel`, `UX-1a`).
+pub const CLIENT_ROLE_MCP_KERNEL_EXCHANGE: &str = "mcp-kernel-token-exchange";
+
+/// Exact RFC 8252 §8.6 loopback redirect URI registered on `stream-<name>-mcp` (zero wildcards;
+/// Keycloak permits any ephemeral port on `127.0.0.1` with exact path `/callback`).
+pub const MCP_LOOPBACK_REDIRECT_URI: &str = "http://127.0.0.1/callback";
+
+/// Optional OAuth 2.1 scope admitting read-only MCP/CLI operations (`UX-1a`).
+pub const MCP_SCOPE_READ: &str = "nexus:mcp:read";
+
+/// Optional OAuth 2.1 scope admitting draft creation/editing MCP/CLI operations (`UX-1a`).
+pub const MCP_SCOPE_DRAFT: &str = "nexus:mcp:draft";
+
+/// Optional OAuth 2.1 scope admitting upload MCP/CLI operations (`UX-1a`).
+pub const MCP_SCOPE_UPLOAD: &str = "nexus:upload";
+
+/// All three optional operation-specific MCP/CLI OAuth 2.1 scopes (`UX-1a`).
+pub const MCP_ALL_SCOPES: [&str; 3] = [MCP_SCOPE_READ, MCP_SCOPE_DRAFT, MCP_SCOPE_UPLOAD];
+
+/// Hardcoded `nexus_channel` claim stamped on isolated first-party application and kernel
+/// exchange tokens (`stream-<name>-apps` and `stream-<name>-kernel` ONLY when
+/// `stream.isolatedConfirmationOrigin == true`, `W5`, `W7`, `UX-1a`).
+pub const CHANNEL_FIRST_PARTY: &str = "first-party";
+
+/// Hardcoded `nexus_channel` claim stamped on public loopback PKCE MCP/CLI tokens
+/// (`stream-<name>-mcp`, `UX-1a`).
+pub const CHANNEL_MCP_PUBLIC: &str = "mcp-public";
+
+/// Hardcoded `nexus_channel` claim stamped on X.509 mTLS-authenticated managed corporate MCP/CLI
+/// tokens (`stream-<name>-mcp-managed`, `UX-1a`).
+pub const CHANNEL_MCP_MANAGED: &str = "mcp-managed";
+
+/// Hardcoded `nexus_channel` claim stamped on opt-in cloud AI connector MCP tokens
+/// (`stream-<name>-mcp-cloud-<vendor>`, `UX-1a`).
+pub const CHANNEL_MCP_CLOUD: &str = "mcp-cloud";
+
+/// Hardcoded `nexus_channel` claim stamped on MCP/CLI RFC 8693 exchanged kernel tokens
+/// (`stream-<name>-mcp-kernel`, `W5`, `UX-1a`).
+pub const CHANNEL_MCP: &str = "mcp";
+
+/// `client_trust_tier` claim for public loopback PKCE MCP/CLI clients (`UX-1a`).
+pub const TRUST_TIER_PUBLIC_LOOPBACK: &str = "public-loopback";
+
+/// `client_trust_tier` claim for X.509 mTLS-authenticated managed corporate clients (`UX-1a`).
+pub const TRUST_TIER_MANAGED_MTLS: &str = "managed-mtls";
+
+/// `client_trust_tier` claim for opt-in hosted cloud AI connector clients (`UX-1a`).
+pub const TRUST_TIER_CLOUD_CONNECTOR: &str = "cloud-connector";
+
+/// Keycloak client authenticator enforcing X.509 client-certificate authentication (`RFC 8705`).
+pub const CLIENT_AUTH_X509: &str = "client-x509";
+
+/// Keycloak client attribute binding access tokens to the presenter's TLS client certificate
+/// thumbprint (`cnf.x5t#S256`, RFC 8705 §3). Kept `"false"` in Phase 1 on
+/// `stream-<name>-mcp-managed` so Keycloak 26.8.2 `StandardTokenExchangeProvider` admits RFC 8693
+/// exchange via `stream-<name>-mcp-kernel`.
+pub const ATTR_TLS_CLIENT_CERT_BOUND_ACCESS_TOKENS: &str =
+    "tls.client.certificate.bound.access.tokens";
+
+/// Keycloak `client-x509` attribute matching the presenter certificate's exact subject DN.
+pub const ATTR_X509_SUBJECTDN: &str = "x509.subjectdn";
+
+/// Keycloak `client-x509` attribute disabling Java regex evaluation on `x509.subjectdn` (Keycloak
+/// defaults this to `"true"` when omitted; must be pinned to `"false"` for exact DN matching).
+pub const ATTR_X509_ALLOW_REGEX: &str = "x509.allow.regex.pattern.comparison";
+
+/// Default lowest data class (`installation.dataClasses[0]`) capping public loopback MCP clients.
+pub const DEFAULT_LOWEST_DATA_CLASS: &str = "normal";
+
+/// Default hosted-model clearance (`installation.hostedModelClearance`) capping cloud connectors.
+pub const DEFAULT_HOSTED_MODEL_CLEARANCE: &str = "normal";
 
 /// Keycloak client attribute enforcing PKCE code challenge method (`S256`).
 pub const ATTR_PKCE_CODE_CHALLENGE_METHOD: &str = "pkce.code.challenge.method";
@@ -203,6 +299,10 @@ pub const MAPPER_APP_HUMAN: &str = "app-human";
 /// `stream-<name>-kernel` exchanges (`SPEC.md` §5.9).
 pub const MAPPER_APP_KERNEL_EXCHANGE_AUDIENCE: &str = "app-kernel-exchange-audience";
 
+/// Protocol mapper name on `stream-<name>-apps` emitting `nexus_channel: "first-party"` when
+/// `stream.isolatedConfirmationOrigin == true`.
+pub const MAPPER_APP_CHANNEL: &str = "app-channel";
+
 /// Protocol mapper name on `stream-<name>-kernel` emitting `aud: <core.kernelAudience>` onto
 /// exchanged access tokens (`D19`, `W5`).
 pub const MAPPER_KERNEL_AUDIENCE: &str = "kernel-audience";
@@ -214,6 +314,26 @@ pub const MAPPER_KERNEL_ROLES: &str = "kernel-roles";
 /// Protocol mapper name on `stream-<name>-kernel` emitting boolean `human: true` onto exchanged
 /// access tokens (`W5`, `nexus_v2` `edge.rs`).
 pub const MAPPER_KERNEL_HUMAN: &str = "kernel-human";
+
+/// Protocol mapper name on `stream-<name>-kernel` emitting `nexus_channel: "first-party"` when
+/// `stream.isolatedConfirmationOrigin == true`.
+pub const MAPPER_KERNEL_CHANNEL: &str = "kernel-channel";
+
+/// Protocol mapper names for `stream-<name>-mcp`, `stream-<name>-mcp-managed`, and
+/// `stream-<name>-mcp-cloud-<vendor>` (`UX-1a`).
+pub const MAPPER_MCP_RESOURCE_AUDIENCE: &str = "mcp-resource-audience";
+pub const MAPPER_MCP_KERNEL_EXCHANGE_AUDIENCE: &str = "mcp-kernel-exchange-audience";
+pub const MAPPER_MCP_HUMAN: &str = "mcp-human";
+pub const MAPPER_MCP_CHANNEL: &str = "mcp-channel";
+pub const MAPPER_MCP_TRUST_TIER: &str = "mcp-trust-tier";
+pub const MAPPER_MCP_DESTINATION_CLEARANCE: &str = "mcp-destination-clearance";
+pub const MAPPER_MCP_APPLICATION_ROLES: &str = "mcp-application-roles";
+
+/// Protocol mapper names for `stream-<name>-mcp-kernel` (`UX-1a`, zero realm group mapper).
+pub const MAPPER_MCP_KERNEL_AUDIENCE: &str = "mcp-kernel-audience";
+pub const MAPPER_MCP_KERNEL_HUMAN: &str = "mcp-kernel-human";
+pub const MAPPER_MCP_KERNEL_CHANNEL: &str = "mcp-kernel-channel";
+pub const MAPPER_MCP_KERNEL_APPLICATION_ROLES: &str = "mcp-kernel-application-roles";
 
 /// Sole Keycloak default client scope permitted on `stream-<name>-login` and
 /// `stream-<name>-kernel` (`basic` emits the standard `sub` claim in Keycloak 25+/26 while
@@ -272,6 +392,17 @@ pub struct KeycloakAdapterConfig {
     /// (`stream-<name>-kernel`, `W5`) accepts (`installation.identity.kernelExchangeSubject`),
     /// required to differ from `workload_subject` when `kernel_audience` is configured.
     pub kernel_exchange_subject: String,
+    /// The one virtual service-account subject each Stream's RFC 8693 MCP token-exchange client
+    /// (`stream-<name>-mcp-kernel`, `W5`, `UX-1a`) accepts (`installation.identity.mcpExchangeSubject`),
+    /// required to differ from both `workload_subject` and `kernel_exchange_subject` when
+    /// `kernel_audience` is configured.
+    pub mcp_exchange_subject: String,
+    /// Lowest declared data class (`installation.dataClasses[0]`) capping public loopback MCP
+    /// clients (`stream-<name>-mcp`, `UX-1a`).
+    pub lowest_data_class: String,
+    /// Installation hosted-model clearance (`installation.hostedModelClearance`) capping opt-in
+    /// cloud AI connectors (`stream-<name>-mcp-cloud-<vendor>`, `UX-1a`).
+    pub hosted_model_clearance: String,
     /// OIDC claim name carrying group paths (`installation.identity.groupClaim`), mapped onto each
     /// Stream's public PKCE login client (`stream-<name>-login`).
     pub group_claim: String,
@@ -315,6 +446,9 @@ impl KeycloakAdapterConfig {
             client_id_template: StreamClientIdTemplate::default(),
             workload_subject: STREAM_WORKLOAD_SUBJECT.to_owned(),
             kernel_exchange_subject: STREAM_KERNEL_EXCHANGE_SUBJECT.to_owned(),
+            mcp_exchange_subject: STREAM_MCP_EXCHANGE_SUBJECT.to_owned(),
+            lowest_data_class: DEFAULT_LOWEST_DATA_CLASS.to_owned(),
+            hosted_model_clearance: DEFAULT_HOSTED_MODEL_CLEARANCE.to_owned(),
             group_claim: DEFAULT_GROUP_CLAIM.to_owned(),
             login_redirect_uris: DEFAULT_LOGIN_REDIRECT_URIS
                 .iter()
@@ -361,6 +495,14 @@ impl KeycloakAdapterConfig {
         if let Some(ref subject) = spec.identity.kernel_exchange_subject {
             cfg.kernel_exchange_subject.clone_from(subject);
         }
+        if let Some(ref subject) = spec.identity.mcp_exchange_subject {
+            cfg.mcp_exchange_subject.clone_from(subject);
+        }
+        if let Some(lowest_dc) = spec.data_classes.first() {
+            cfg.lowest_data_class.clone_from(lowest_dc);
+        }
+        cfg.hosted_model_clearance
+            .clone_from(&spec.hosted_model_clearance);
         if let Some(ref uris) = spec.identity.login_redirect_uris {
             cfg.login_redirect_uris.clone_from(uris);
         }
@@ -382,6 +524,9 @@ impl KeycloakAdapterConfig {
         validate_client_id(&self.controller_client_id, "controllerClientId")?;
         validate_workload_subject(&self.workload_subject)?;
         validate_kernel_exchange_subject(&self.kernel_exchange_subject)?;
+        validate_mcp_exchange_subject(&self.mcp_exchange_subject)?;
+        validate_data_class_label(&self.lowest_data_class, "lowestDataClass")?;
+        validate_data_class_label(&self.hosted_model_clearance, "hostedModelClearance")?;
         validate_group_claim(&self.group_claim)?;
         validate_login_redirect_uris(&self.login_redirect_uris)?;
         validate_optional_kernel_audience(self.kernel_audience.as_deref())?;
@@ -392,11 +537,21 @@ impl KeycloakAdapterConfig {
                 reason: "must be between 1 and 65535",
             });
         }
-        if self.kernel_audience.is_some() && self.kernel_exchange_subject == self.workload_subject {
-            return Err(IdentityError::InvalidConfig {
-                field: "kernelExchangeSubject",
-                reason: "must differ from workloadSubject so Keycloak federated-jwt lookup stays unambiguous",
-            });
+        if self.kernel_audience.is_some() {
+            if self.kernel_exchange_subject == self.workload_subject {
+                return Err(IdentityError::InvalidConfig {
+                    field: "kernelExchangeSubject",
+                    reason: "must differ from workloadSubject so Keycloak federated-jwt lookup stays unambiguous",
+                });
+            }
+            if self.mcp_exchange_subject == self.workload_subject
+                || self.mcp_exchange_subject == self.kernel_exchange_subject
+            {
+                return Err(IdentityError::InvalidConfig {
+                    field: "mcpExchangeSubject",
+                    reason: "must differ from workloadSubject and kernelExchangeSubject so Keycloak federated-jwt lookup stays unambiguous",
+                });
+            }
         }
         if self.request_timeout.is_zero() {
             return Err(IdentityError::InvalidConfig {
@@ -448,6 +603,9 @@ impl fmt::Debug for KeycloakAdapterConfig {
             .field("client_id_template", &self.client_id_template)
             .field("workload_subject", &self.workload_subject)
             .field("kernel_exchange_subject", &self.kernel_exchange_subject)
+            .field("mcp_exchange_subject", &self.mcp_exchange_subject)
+            .field("lowest_data_class", &self.lowest_data_class)
+            .field("hosted_model_clearance", &self.hosted_model_clearance)
             .field("group_claim", &self.group_claim)
             .field("login_redirect_uris", &self.login_redirect_uris)
             .field("kernel_audience", &self.kernel_audience)
@@ -489,6 +647,9 @@ pub struct KeycloakIdentityAdapter {
     client_id_template: StreamClientIdTemplate,
     workload_subject: String,
     kernel_exchange_subject: String,
+    mcp_exchange_subject: String,
+    lowest_data_class: String,
+    hosted_model_clearance: String,
     group_claim: String,
     login_redirect_uris: Vec<String>,
     kernel_audience: Option<String>,
@@ -520,6 +681,9 @@ impl KeycloakIdentityAdapter {
         validate_client_id(&config.controller_client_id, "controllerClientId")?;
         validate_workload_subject(&config.workload_subject)?;
         validate_kernel_exchange_subject(&config.kernel_exchange_subject)?;
+        validate_mcp_exchange_subject(&config.mcp_exchange_subject)?;
+        validate_data_class_label(&config.lowest_data_class, "lowestDataClass")?;
+        validate_data_class_label(&config.hosted_model_clearance, "hostedModelClearance")?;
         validate_group_claim(&config.group_claim)?;
         validate_login_redirect_uris(&config.login_redirect_uris)?;
         validate_optional_kernel_audience(config.kernel_audience.as_deref())?;
@@ -530,13 +694,21 @@ impl KeycloakIdentityAdapter {
                 reason: "must be between 1 and 65535",
             });
         }
-        if config.kernel_audience.is_some()
-            && config.kernel_exchange_subject == config.workload_subject
-        {
-            return Err(IdentityError::InvalidConfig {
-                field: "kernelExchangeSubject",
-                reason: "must differ from workloadSubject so Keycloak federated-jwt lookup stays unambiguous",
-            });
+        if config.kernel_audience.is_some() {
+            if config.kernel_exchange_subject == config.workload_subject {
+                return Err(IdentityError::InvalidConfig {
+                    field: "kernelExchangeSubject",
+                    reason: "must differ from workloadSubject so Keycloak federated-jwt lookup stays unambiguous",
+                });
+            }
+            if config.mcp_exchange_subject == config.workload_subject
+                || config.mcp_exchange_subject == config.kernel_exchange_subject
+            {
+                return Err(IdentityError::InvalidConfig {
+                    field: "mcpExchangeSubject",
+                    reason: "must differ from workloadSubject and kernelExchangeSubject so Keycloak federated-jwt lookup stays unambiguous",
+                });
+            }
         }
 
         if config.request_timeout.is_zero() {
@@ -594,6 +766,9 @@ impl KeycloakIdentityAdapter {
             client_id_template: config.client_id_template,
             workload_subject: config.workload_subject,
             kernel_exchange_subject: config.kernel_exchange_subject,
+            mcp_exchange_subject: config.mcp_exchange_subject,
+            lowest_data_class: config.lowest_data_class,
+            hosted_model_clearance: config.hosted_model_clearance,
             group_claim: config.group_claim,
             login_redirect_uris: config.login_redirect_uris,
             kernel_audience: config.kernel_audience,
@@ -631,6 +806,36 @@ impl KeycloakIdentityAdapter {
     #[must_use]
     pub fn stream_apps_client_id(&self, stream: &StreamName) -> String {
         self.client_id_template.render_apps(stream)
+    }
+
+    /// Renders the Keycloak public loopback PKCE MCP/CLI `clientId` (`stream-<name>-mcp`).
+    #[must_use]
+    pub fn stream_mcp_client_id(&self, stream: &StreamName) -> String {
+        self.client_id_template.render_mcp(stream)
+    }
+
+    /// Renders the Keycloak presenter-bound mTLS managed MCP `clientId` (`stream-<name>-mcp-managed`).
+    #[must_use]
+    pub fn stream_mcp_managed_client_id(&self, stream: &StreamName) -> String {
+        self.client_id_template.render_mcp_managed(stream)
+    }
+
+    /// Renders the Keycloak RFC 8693 MCP kernel token-exchange `clientId` (`stream-<name>-mcp-kernel`).
+    #[must_use]
+    pub fn stream_mcp_kernel_exchange_client_id(&self, stream: &StreamName) -> String {
+        self.client_id_template.render_mcp_kernel_exchange(stream)
+    }
+
+    /// Renders an opt-in hosted cloud AI connector `clientId` (`stream-<name>-mcp-cloud-<vendor>`).
+    #[must_use]
+    pub fn stream_mcp_cloud_client_id(&self, stream: &StreamName, vendor: &str) -> String {
+        self.client_id_template.render_mcp_cloud(stream, vendor)
+    }
+
+    /// Renders the prefix `<workload>-mcp-cloud-` for discovering owned cloud connector clients.
+    #[must_use]
+    pub fn stream_mcp_cloud_prefix(&self, stream: &StreamName) -> String {
+        self.client_id_template.render_mcp_cloud_prefix(stream)
     }
 
     /// Clears the in-memory short-lived admin bearer token cache.
@@ -889,6 +1094,48 @@ impl KeycloakIdentityAdapter {
         Ok(matched)
     }
 
+    async fn find_clients_by_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<Map<String, Value>>, IdentityError> {
+        let path = format!(
+            "{}/clients?clientId={}&search=true",
+            self.admin_base_path,
+            percent_encode_component(prefix),
+        );
+        let (status, body) = self
+            .send_admin_request(http::Method::GET, &path, None, "lookup_clients_by_prefix")
+            .await?;
+        if status != http::StatusCode::OK {
+            return Err(classify_admin_status("lookup_clients_by_prefix", status));
+        }
+        let list: Vec<Value> =
+            serde_json::from_slice(&body).map_err(|_| IdentityError::AdminApiFailed {
+                operation: "lookup_clients_by_prefix",
+                status_code: Some(status.as_u16()),
+                retryable: false,
+            })?;
+        let mut out = Vec::new();
+        for item in list {
+            let Value::Object(obj) = item else {
+                continue;
+            };
+            if obj
+                .get("clientId")
+                .and_then(Value::as_str)
+                .is_some_and(|cid| cid.starts_with(prefix))
+            {
+                out.push(obj);
+            }
+        }
+        out.sort_by(|a, b| {
+            a.get("clientId")
+                .and_then(Value::as_str)
+                .cmp(&b.get("clientId").and_then(Value::as_str))
+        });
+        Ok(out)
+    }
+
     fn idp_path(&self, alias: &str) -> String {
         format!(
             "{}/identity-provider/instances/{}",
@@ -1077,12 +1324,13 @@ impl KeycloakIdentityAdapter {
         Ok(())
     }
 
-    /// Creates or repairs one public PKCE client of `stream` (`stream-<name>-login` or
-    /// `stream-<name>-apps`): fields, `redirect_uris`, ownership `role`, exactly `desired_mappers`,
-    /// and the single default client scope `basic`.
+    /// Creates or repairs one public PKCE client of `stream` (`stream-<name>-login`,
+    /// `stream-<name>-apps`, `stream-<name>-mcp`, or `stream-<name>-mcp-cloud-<vendor>`): fields,
+    /// `redirect_uris`, ownership `role`, exactly `desired_mappers`, `defaultClientScopes == ["basic"]`,
+    /// and exact `desired_optional_scopes`.
     #[allow(
         clippy::too_many_arguments,
-        reason = "one public client's full desired state, shared by -login and -apps"
+        reason = "one public client's full desired state, shared by -login, -apps, -mcp, and -mcp-cloud-*"
     )]
     async fn upsert_public_client(
         &self,
@@ -1092,6 +1340,7 @@ impl KeycloakIdentityAdapter {
         post_logout_redirect_uri: Option<&str>,
         role: &'static str,
         desired_mappers: &[DesiredProtocolMapper],
+        desired_optional_scopes: &[String],
         stream: &StreamName,
         issuer: &StreamSaIssuer,
     ) -> Result<UpsertOutcome, IdentityError> {
@@ -1111,7 +1360,15 @@ impl KeycloakIdentityAdapter {
                     "defaultClientScopes".to_owned(),
                     Value::Array(vec![Value::String(LOGIN_DEFAULT_CLIENT_SCOPE.to_owned())]),
                 );
-                obj.insert("optionalClientScopes".to_owned(), Value::Array(Vec::new()));
+                obj.insert(
+                    "optionalClientScopes".to_owned(),
+                    Value::Array(
+                        desired_optional_scopes
+                            .iter()
+                            .map(|s| Value::String(s.clone()))
+                            .collect(),
+                    ),
+                );
                 obj.insert(
                     "protocolMappers".to_owned(),
                     Value::Array(
@@ -1136,7 +1393,8 @@ impl KeycloakIdentityAdapter {
                     stream,
                     issuer,
                 );
-                let scopes_match_from_list = login_client_scopes_match_desired(&obj);
+                let scopes_match_from_list =
+                    client_scopes_match_desired(&obj, desired_optional_scopes);
                 let mappers_match =
                     if let Some(arr) = obj.get("protocolMappers").and_then(Value::as_array) {
                         protocol_mappers_match_desired(arr, desired_mappers)
@@ -1187,7 +1445,248 @@ impl KeycloakIdentityAdapter {
                         mutated = true;
                     }
                     if scopes_match_from_list != Some(true)
-                        && self.reconcile_login_client_scopes(&internal_id).await?
+                        && self
+                            .reconcile_client_scopes(&internal_id, desired_optional_scopes)
+                            .await?
+                    {
+                        mutated = true;
+                    }
+                    if mutated {
+                        UpsertOutcome::Updated
+                    } else {
+                        UpsertOutcome::Unchanged
+                    }
+                }
+            }
+        })
+    }
+
+    /// Creates or repairs a Phase-1 managed corporate X.509 MCP client (`stream-<name>-mcp-managed`,
+    /// `client-x509` with required non-blank exact `subjectDn`, `x509.allow.regex.pattern.comparison: "false"`,
+    /// and `tls.client.certificate.bound.access.tokens: "false"` so `stream-<name>-mcp-kernel` can
+    /// complete RFC 8693 token exchange in Keycloak `26.8.2`).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "managed corporate mTLS MCP client full desired state"
+    )]
+    async fn upsert_managed_mcp_client(
+        &self,
+        existing: Option<Map<String, Value>>,
+        client_id: &str,
+        managed: &McpManagedClientSpec,
+        desired_mappers: &[DesiredProtocolMapper],
+        desired_optional_scopes: &[String],
+        stream: &StreamName,
+        issuer: &StreamSaIssuer,
+    ) -> Result<UpsertOutcome, IdentityError> {
+        Ok(match existing {
+            None => {
+                let mut obj = Map::new();
+                apply_managed_mcp_client_fields(&mut obj, client_id, managed, stream, issuer);
+                obj.insert(
+                    "defaultClientScopes".to_owned(),
+                    Value::Array(vec![Value::String(LOGIN_DEFAULT_CLIENT_SCOPE.to_owned())]),
+                );
+                obj.insert(
+                    "optionalClientScopes".to_owned(),
+                    Value::Array(
+                        desired_optional_scopes
+                            .iter()
+                            .map(|s| Value::String(s.clone()))
+                            .collect(),
+                    ),
+                );
+                obj.insert(
+                    "protocolMappers".to_owned(),
+                    Value::Array(
+                        desired_mappers
+                            .iter()
+                            .map(|m| Value::Object(m.to_json_map()))
+                            .collect(),
+                    ),
+                );
+                let path = format!("{}/clients", self.admin_base_path);
+                self.write_admin_object(
+                    http::Method::POST,
+                    &path,
+                    obj,
+                    "create_mcp_managed_client",
+                )
+                .await?;
+                UpsertOutcome::Created
+            }
+            Some(mut obj) => {
+                let fields_match =
+                    managed_mcp_client_matches_desired(&obj, client_id, managed, stream, issuer);
+                let scopes_match_from_list =
+                    client_scopes_match_desired(&obj, desired_optional_scopes);
+                let mappers_match =
+                    if let Some(arr) = obj.get("protocolMappers").and_then(Value::as_array) {
+                        protocol_mappers_match_desired(arr, desired_mappers)
+                    } else {
+                        let internal_id =
+                            extract_safe_client_uuid(&obj, "list_mcp_managed_protocol_mappers")?;
+                        let fetched = self.list_client_protocol_mappers(&internal_id).await?;
+                        let fetched_values: Vec<Value> =
+                            fetched.into_iter().map(Value::Object).collect();
+                        protocol_mappers_match_desired(&fetched_values, desired_mappers)
+                    };
+
+                if fields_match && mappers_match && scopes_match_from_list == Some(true) {
+                    UpsertOutcome::Unchanged
+                } else {
+                    let internal_id = extract_safe_client_uuid(&obj, "update_mcp_managed_client")?;
+                    let mut mutated = false;
+                    if !fields_match {
+                        apply_managed_mcp_client_fields(
+                            &mut obj, client_id, managed, stream, issuer,
+                        );
+                        obj.remove("protocolMappers");
+                        obj.remove("defaultClientScopes");
+                        obj.remove("optionalClientScopes");
+                        let path = format!(
+                            "{}/clients/{}",
+                            self.admin_base_path,
+                            percent_encode_component(&internal_id),
+                        );
+                        self.write_admin_object(
+                            http::Method::PUT,
+                            &path,
+                            obj,
+                            "update_mcp_managed_client",
+                        )
+                        .await?;
+                        mutated = true;
+                    }
+                    if !mappers_match {
+                        self.reconcile_login_protocol_mappers(&internal_id, desired_mappers)
+                            .await?;
+                        mutated = true;
+                    }
+                    if scopes_match_from_list != Some(true)
+                        && self
+                            .reconcile_client_scopes(&internal_id, desired_optional_scopes)
+                            .await?
+                    {
+                        mutated = true;
+                    }
+                    if mutated {
+                        UpsertOutcome::Updated
+                    } else {
+                        UpsertOutcome::Unchanged
+                    }
+                }
+            }
+        })
+    }
+
+    /// Creates or repairs one confidential RFC 8693 token-exchange client (`stream-<name>-kernel`
+    /// or `stream-<name>-mcp-kernel`).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "confidential RFC 8693 exchange client full desired state"
+    )]
+    async fn upsert_kernel_exchange_client(
+        &self,
+        existing: Option<Map<String, Value>>,
+        client_id: &str,
+        idp_alias: &str,
+        subject: &str,
+        role: &'static str,
+        desired_mappers: &[DesiredProtocolMapper],
+        stream: &StreamName,
+        issuer: &StreamSaIssuer,
+    ) -> Result<UpsertOutcome, IdentityError> {
+        Ok(match existing {
+            None => {
+                let mut obj = Map::new();
+                apply_managed_kernel_exchange_client_fields(
+                    &mut obj, client_id, idp_alias, subject, role, stream, issuer,
+                );
+                // Keycloak 26.8.2 (`RepresentationToModel.createClient`) synthesizes wildcard
+                // `redirectUris: ["/*"]` and `webOrigins: ["/*"]` on `POST /clients` whenever
+                // `rootUrl` is present (even as `""`) with an empty `redirectUris` array. Omit
+                // empty URL fields on initial `POST` so `redirectUris` and `webOrigins` stay `[]`;
+                // drift-repair `PUT` still clears tampered URL fields explicitly to `""`.
+                for url_key in EMPTY_CLIENT_URL_FIELDS {
+                    obj.remove(url_key);
+                }
+                obj.insert(
+                    "defaultClientScopes".to_owned(),
+                    Value::Array(vec![Value::String(LOGIN_DEFAULT_CLIENT_SCOPE.to_owned())]),
+                );
+                obj.insert("optionalClientScopes".to_owned(), Value::Array(Vec::new()));
+                obj.insert(
+                    "protocolMappers".to_owned(),
+                    Value::Array(
+                        desired_mappers
+                            .iter()
+                            .map(|m| Value::Object(m.to_json_map()))
+                            .collect(),
+                    ),
+                );
+                let path = format!("{}/clients", self.admin_base_path);
+                self.write_admin_object(
+                    http::Method::POST,
+                    &path,
+                    obj,
+                    "create_kernel_exchange_client",
+                )
+                .await?;
+                UpsertOutcome::Created
+            }
+            Some(mut obj) => {
+                let fields_match = kernel_exchange_client_matches_desired(
+                    &obj, client_id, idp_alias, subject, role, stream, issuer,
+                );
+                let scopes_match_from_list = client_scopes_match_desired(&obj, &[]);
+                let mappers_match = if let Some(arr) =
+                    obj.get("protocolMappers").and_then(Value::as_array)
+                {
+                    protocol_mappers_match_desired(arr, desired_mappers)
+                } else {
+                    let internal_id =
+                        extract_safe_client_uuid(&obj, "list_kernel_exchange_protocol_mappers")?;
+                    let fetched = self.list_client_protocol_mappers(&internal_id).await?;
+                    let fetched_values: Vec<Value> =
+                        fetched.into_iter().map(Value::Object).collect();
+                    protocol_mappers_match_desired(&fetched_values, desired_mappers)
+                };
+
+                if fields_match && mappers_match && scopes_match_from_list == Some(true) {
+                    UpsertOutcome::Unchanged
+                } else {
+                    let internal_id =
+                        extract_safe_client_uuid(&obj, "update_kernel_exchange_client")?;
+                    let mut mutated = false;
+                    if !fields_match {
+                        apply_managed_kernel_exchange_client_fields(
+                            &mut obj, client_id, idp_alias, subject, role, stream, issuer,
+                        );
+                        obj.remove("protocolMappers");
+                        obj.remove("defaultClientScopes");
+                        obj.remove("optionalClientScopes");
+                        let path = format!(
+                            "{}/clients/{}",
+                            self.admin_base_path,
+                            percent_encode_component(&internal_id),
+                        );
+                        self.write_admin_object(
+                            http::Method::PUT,
+                            &path,
+                            obj,
+                            "update_kernel_exchange_client",
+                        )
+                        .await?;
+                        mutated = true;
+                    }
+                    if !mappers_match {
+                        self.reconcile_login_protocol_mappers(&internal_id, desired_mappers)
+                            .await?;
+                        mutated = true;
+                    }
+                    if scopes_match_from_list != Some(true)
+                        && self.reconcile_client_scopes(&internal_id, &[]).await?
                     {
                         mutated = true;
                     }
@@ -1250,16 +1749,16 @@ impl KeycloakIdentityAdapter {
         }
     }
 
-    /// Reconciles `stream-<name>-login` default and optional client scopes via Keycloak's
+    /// Reconciles default and optional client scopes via Keycloak's
     /// `/clients/{id}/{default,optional}-client-scopes` sub-resources (`PUT /clients/{id}` ignores
     /// scope arrays in Keycloak 26.8.2). Enforces `defaultClientScopes == ["basic"]` and
-    /// `optionalClientScopes == []` so no realm-default or manually attached scope (such as
-    /// `kc-admin-api`, `roles`, or a custom kernel audience scope) can violate D19.
+    /// `optionalClientScopes == desired_optional_scopes` strictly.
     ///
     /// Returns `Ok(true)` if any scope binding was added or removed, or `Ok(false)` when already exact.
-    async fn reconcile_login_client_scopes(
+    async fn reconcile_client_scopes(
         &self,
         client_uuid: &str,
+        desired_optional_scopes: &[String],
     ) -> Result<bool, IdentityError> {
         let encoded_uuid = percent_encode_component(client_uuid);
         let default_base = format!(
@@ -1294,52 +1793,411 @@ impl KeycloakIdentityAdapter {
             }
         }
 
-        if !has_basic {
-            let realm_scopes = self
-                .list_admin_objects(
-                    &format!("{}/client-scopes", self.admin_base_path),
-                    "list_realm_client_scopes",
-                )
-                .await?;
-            let basic_scope = realm_scopes.iter().find(|s| {
-                s.get("name").and_then(Value::as_str) == Some(LOGIN_DEFAULT_CLIENT_SCOPE)
-            });
-            if let Some(basic_obj) = basic_scope {
-                let basic_id =
-                    extract_safe_client_uuid(basic_obj, "add_login_default_client_scope")?;
-                let path = format!("{default_base}/{}", percent_encode_component(&basic_id));
-                self.put_empty_admin_object(&path, "add_login_default_client_scope")
-                    .await?;
-                changed = true;
-            } else {
-                return Err(IdentityError::AdminApiFailed {
-                    operation: "add_login_default_client_scope",
-                    status_code: Some(404),
-                    retryable: false,
-                });
-            }
-        }
-
+        let desired_opt_set: BTreeSet<&str> =
+            desired_optional_scopes.iter().map(String::as_str).collect();
+        let mut present_opt_set: BTreeSet<String> = BTreeSet::new();
         for scope in optional_scopes {
             let scope_id = extract_safe_client_uuid(&scope, "reconcile_login_client_scope")?;
+            let scope_name = scope.get("name").and_then(Value::as_str).unwrap_or("");
+            if desired_opt_set.contains(scope_name) && present_opt_set.insert(scope_name.to_owned())
+            {
+                continue;
+            }
             let path = format!("{optional_base}/{}", percent_encode_component(&scope_id));
             self.delete_admin_object(&path, "delete_login_optional_client_scope")
                 .await?;
             changed = true;
         }
 
+        let missing_opt: Vec<&str> = desired_optional_scopes
+            .iter()
+            .map(String::as_str)
+            .filter(|name| !present_opt_set.contains(*name))
+            .collect();
+
+        if !has_basic || !missing_opt.is_empty() {
+            let realm_scopes = self
+                .list_admin_objects(
+                    &format!("{}/client-scopes", self.admin_base_path),
+                    "list_realm_client_scopes",
+                )
+                .await?;
+            if !has_basic {
+                let basic_scope = realm_scopes.iter().find(|s| {
+                    s.get("name").and_then(Value::as_str) == Some(LOGIN_DEFAULT_CLIENT_SCOPE)
+                });
+                if let Some(basic_obj) = basic_scope {
+                    let basic_id =
+                        extract_safe_client_uuid(basic_obj, "add_login_default_client_scope")?;
+                    let path = format!("{default_base}/{}", percent_encode_component(&basic_id));
+                    self.put_empty_admin_object(&path, "add_login_default_client_scope")
+                        .await?;
+                    changed = true;
+                } else {
+                    return Err(IdentityError::AdminApiFailed {
+                        operation: "add_login_default_client_scope",
+                        status_code: Some(404),
+                        retryable: false,
+                    });
+                }
+            }
+            for scope_name in missing_opt {
+                let found = realm_scopes
+                    .iter()
+                    .find(|s| s.get("name").and_then(Value::as_str) == Some(scope_name));
+                if let Some(scope_obj) = found {
+                    let scope_id =
+                        extract_safe_client_uuid(scope_obj, "add_login_optional_client_scope")?;
+                    let path = format!("{optional_base}/{}", percent_encode_component(&scope_id));
+                    self.put_empty_admin_object(&path, "add_login_optional_client_scope")
+                        .await?;
+                    changed = true;
+                } else {
+                    return Err(IdentityError::AdminApiFailed {
+                        operation: "add_login_optional_client_scope",
+                        status_code: Some(404),
+                        retryable: false,
+                    });
+                }
+            }
+        }
+
         Ok(changed)
     }
 
-    /// Reads the Stream's identity provider, workload client, public PKCE human login client, and
-    /// confidential RFC 8693 kernel token-exchange client, refusing ANY of them when it is not
-    /// owned by workspace-controller for this exact `(stream, issuer)` pair and expected client
-    /// role (prevents hijacking unmanaged objects, prevents `stream-<name>` vs
-    /// `stream-<other>-login` / `stream-<other>-kernel` collisions, and isolates installations
-    /// sharing a realm during §10.4 Stream moves).
+    /// Idempotently creates or repairs optional operation-specific realm client scopes
+    /// (`nexus:mcp:read`, `nexus:mcp:draft`, `nexus:upload`):
+    /// - fails closed (`OwnershipConflict`) if ANY of the three reserved MCP scopes was promoted
+    ///   into the realm's default client scopes (`/default-default-client-scopes`), regardless of
+    ///   which subset `desired_scopes` declares,
+    /// - verifies and repairs `protocol: "openid-connect"`, `include.in.token.scope: "true"`,
+    ///   `display.on.consent.screen: "false"` (omitting `consent.screen.text`), and removes any
+    ///   stray protocol mappers attached to those scopes (`UX-1a`, `SF-2`).
+    async fn ensure_mcp_realm_client_scopes(
+        &self,
+        stream: &StreamName,
+        desired_scopes: &[String],
+    ) -> Result<bool, IdentityError> {
+        let default_realm_scopes = self
+            .list_admin_objects(
+                &format!("{}/default-default-client-scopes", self.admin_base_path),
+                "list_default_realm_client_scopes",
+            )
+            .await?;
+        let default_realm_names: BTreeSet<&str> = default_realm_scopes
+            .iter()
+            .filter_map(|s| s.get("name").and_then(Value::as_str))
+            .collect();
+        for reserved_scope in MCP_ALL_SCOPES {
+            if default_realm_names.contains(reserved_scope) {
+                return Err(IdentityError::OwnershipConflict {
+                    stream: stream.as_str().to_owned(),
+                });
+            }
+        }
+
+        let scopes_path = format!("{}/client-scopes", self.admin_base_path);
+        let existing = self
+            .list_admin_objects(&scopes_path, "list_realm_client_scopes")
+            .await?;
+        let existing_by_name: std::collections::BTreeMap<&str, &Map<String, Value>> = existing
+            .iter()
+            .filter_map(|s| s.get("name").and_then(Value::as_str).map(|n| (n, s)))
+            .collect();
+        let mut mutated = false;
+        for scope_name in desired_scopes {
+            let mut desired_attrs = Map::new();
+            desired_attrs.insert(
+                "include.in.token.scope".to_owned(),
+                Value::String("true".to_owned()),
+            );
+            desired_attrs.insert(
+                "display.on.consent.screen".to_owned(),
+                Value::String("false".to_owned()),
+            );
+
+            if let Some(&scope_obj) = existing_by_name.get(scope_name.as_str()) {
+                let scope_id = extract_safe_client_uuid(scope_obj, "update_mcp_client_scope")?;
+                let attrs = scope_obj.get("attributes").and_then(Value::as_object);
+                let protocol_ok =
+                    scope_obj.get("protocol").and_then(Value::as_str) == Some("openid-connect");
+                let include_ok = attrs
+                    .and_then(|a| a.get("include.in.token.scope"))
+                    .and_then(Value::as_str)
+                    == Some("true");
+                let consent_ok = attrs
+                    .and_then(|a| a.get("display.on.consent.screen"))
+                    .and_then(Value::as_str)
+                    == Some("false");
+                let consent_text_empty = match attrs.and_then(|a| a.get("consent.screen.text")) {
+                    None | Some(Value::Null) => true,
+                    Some(Value::String(s)) => s.is_empty(),
+                    Some(_) => false,
+                };
+                if !(protocol_ok && include_ok && consent_ok && consent_text_empty) {
+                    let mut payload = scope_obj.clone();
+                    payload.remove("protocolMappers");
+                    payload.insert("id".to_owned(), Value::String(scope_id.clone()));
+                    payload.insert("name".to_owned(), Value::String(scope_name.clone()));
+                    payload.insert(
+                        "protocol".to_owned(),
+                        Value::String("openid-connect".to_owned()),
+                    );
+                    let mut repaired_attrs = attrs.cloned().unwrap_or_default();
+                    repaired_attrs.insert(
+                        "include.in.token.scope".to_owned(),
+                        Value::String("true".to_owned()),
+                    );
+                    repaired_attrs.insert(
+                        "display.on.consent.screen".to_owned(),
+                        Value::String("false".to_owned()),
+                    );
+                    repaired_attrs.remove("consent.screen.text");
+                    payload.insert("attributes".to_owned(), Value::Object(repaired_attrs));
+                    let update_path =
+                        format!("{scopes_path}/{}", percent_encode_component(&scope_id));
+                    self.write_admin_object(
+                        http::Method::PUT,
+                        &update_path,
+                        payload,
+                        "update_mcp_client_scope",
+                    )
+                    .await?;
+                    mutated = true;
+                }
+
+                // Remove any stray protocol mappers attached to the operation scope so it stays a
+                // pure scope marker and never injects arbitrary claims.
+                let mappers_path = format!(
+                    "{scopes_path}/{}/protocol-mappers/models",
+                    percent_encode_component(&scope_id)
+                );
+                let scope_mappers = self
+                    .list_admin_objects(&mappers_path, "list_mcp_scope_protocol_mappers")
+                    .await?;
+                for mapper in scope_mappers {
+                    let mid =
+                        extract_safe_client_uuid(&mapper, "delete_mcp_scope_protocol_mapper")?;
+                    let del_path = format!("{mappers_path}/{}", percent_encode_component(&mid));
+                    self.delete_admin_object(&del_path, "delete_mcp_scope_protocol_mapper")
+                        .await?;
+                    mutated = true;
+                }
+                continue;
+            }
+
+            let mut payload = Map::new();
+            payload.insert("name".to_owned(), Value::String(scope_name.clone()));
+            payload.insert(
+                "protocol".to_owned(),
+                Value::String("openid-connect".to_owned()),
+            );
+            payload.insert("attributes".to_owned(), Value::Object(desired_attrs));
+            self.write_admin_object(
+                http::Method::POST,
+                &scopes_path,
+                payload,
+                "create_mcp_client_scope",
+            )
+            .await?;
+            mutated = true;
+        }
+        Ok(mutated)
+    }
+
+    /// Reconciles per-Stream client roles on `stream-<name>` matching `stream.applicationRoles`
+    /// (`UX-1a`), creating missing roles and deleting stale roles removed from the declaration.
+    async fn reconcile_stream_application_roles(
+        &self,
+        workload_uuid: &str,
+        desired_roles: &[String],
+    ) -> Result<(Vec<Map<String, Value>>, bool), IdentityError> {
+        let roles_path = format!(
+            "{}/clients/{}/roles",
+            self.admin_base_path,
+            percent_encode_component(workload_uuid),
+        );
+        let existing = self
+            .list_admin_objects(&roles_path, "list_stream_client_roles")
+            .await?;
+        let desired_set: BTreeSet<&str> = desired_roles.iter().map(String::as_str).collect();
+        let mut existing_names: BTreeSet<String> = BTreeSet::new();
+        let mut mutated = false;
+
+        for role_obj in &existing {
+            if let Some(name) = role_obj.get("name").and_then(Value::as_str) {
+                if desired_set.contains(name) {
+                    existing_names.insert(name.to_owned());
+                } else {
+                    let del_path = format!("{roles_path}/{}", percent_encode_component(name));
+                    self.delete_admin_object(&del_path, "delete_stream_client_role")
+                        .await?;
+                    mutated = true;
+                }
+            }
+        }
+
+        for role_name in desired_roles {
+            if !existing_names.contains(role_name.as_str()) {
+                let mut payload = Map::new();
+                payload.insert("name".to_owned(), Value::String(role_name.clone()));
+                self.write_admin_object(
+                    http::Method::POST,
+                    &roles_path,
+                    payload,
+                    "create_stream_client_role",
+                )
+                .await?;
+                mutated = true;
+            }
+        }
+
+        let final_roles = if mutated {
+            self.list_admin_objects(&roles_path, "list_stream_client_roles")
+                .await?
+        } else {
+            existing
+        };
+        let matching: Vec<Map<String, Value>> = final_roles
+            .into_iter()
+            .filter(|r| {
+                r.get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|n| desired_set.contains(n))
+            })
+            .collect();
+        if matching.len() != desired_set.len() {
+            return Err(IdentityError::AdminApiFailed {
+                operation: "list_stream_client_roles",
+                status_code: None,
+                retryable: true,
+            });
+        }
+        Ok((matching, mutated))
+    }
+
+    /// Reconciles exact client role scope-mappings on `client_uuid` for `workload_uuid`'s client
+    /// roles so `oidc-usermodel-client-role-mapper` emits ONLY this Stream's `applicationRoles`
+    /// while `fullScopeAllowed` stays `false` (`UX-1a`).
+    async fn reconcile_client_role_scope_mappings(
+        &self,
+        client_uuid: &str,
+        workload_uuid: &str,
+        desired_roles: &[Map<String, Value>],
+    ) -> Result<bool, IdentityError> {
+        let path = format!(
+            "{}/clients/{}/scope-mappings/clients/{}",
+            self.admin_base_path,
+            percent_encode_component(client_uuid),
+            percent_encode_component(workload_uuid),
+        );
+        let existing = self
+            .list_admin_objects(&path, "list_client_role_scope_mappings")
+            .await?;
+        let desired_names: BTreeSet<&str> = desired_roles
+            .iter()
+            .filter_map(|r| r.get("name").and_then(Value::as_str))
+            .collect();
+        let existing_names: BTreeSet<&str> = existing
+            .iter()
+            .filter_map(|r| r.get("name").and_then(Value::as_str))
+            .collect();
+
+        let to_add: Vec<Value> = desired_roles
+            .iter()
+            .filter(|r| {
+                r.get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|n| !existing_names.contains(n))
+            })
+            .map(|r| {
+                let mut minimal = Map::new();
+                if let Some(id) = r.get("id") {
+                    minimal.insert("id".to_owned(), id.clone());
+                }
+                if let Some(name) = r.get("name") {
+                    minimal.insert("name".to_owned(), name.clone());
+                }
+                Value::Object(minimal)
+            })
+            .collect();
+        let to_remove: Vec<Value> = existing
+            .iter()
+            .filter(|r| {
+                r.get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|n| !desired_names.contains(n))
+            })
+            .map(|r| {
+                let mut minimal = Map::new();
+                if let Some(id) = r.get("id") {
+                    minimal.insert("id".to_owned(), id.clone());
+                }
+                if let Some(name) = r.get("name") {
+                    minimal.insert("name".to_owned(), name.clone());
+                }
+                Value::Object(minimal)
+            })
+            .collect();
+
+        let mut mutated = false;
+        if !to_remove.is_empty() {
+            let body = serde_json::to_vec(&Value::Array(to_remove)).map_err(|_| {
+                IdentityError::SerializationFailed {
+                    context: "Keycloak scope-mappings delete payload",
+                }
+            })?;
+            let (status, _) = self
+                .send_admin_request(
+                    http::Method::DELETE,
+                    &path,
+                    Some(&body),
+                    "delete_client_role_scope_mappings",
+                )
+                .await?;
+            if !matches!(status, http::StatusCode::NO_CONTENT | http::StatusCode::OK) {
+                return Err(classify_admin_status(
+                    "delete_client_role_scope_mappings",
+                    status,
+                ));
+            }
+            mutated = true;
+        }
+        if !to_add.is_empty() {
+            let body = serde_json::to_vec(&Value::Array(to_add)).map_err(|_| {
+                IdentityError::SerializationFailed {
+                    context: "Keycloak scope-mappings add payload",
+                }
+            })?;
+            let (status, _) = self
+                .send_admin_request(
+                    http::Method::POST,
+                    &path,
+                    Some(&body),
+                    "add_client_role_scope_mappings",
+                )
+                .await?;
+            if !matches!(
+                status,
+                http::StatusCode::NO_CONTENT | http::StatusCode::OK | http::StatusCode::CREATED
+            ) {
+                return Err(classify_admin_status(
+                    "add_client_role_scope_mappings",
+                    status,
+                ));
+            }
+            mutated = true;
+        }
+        Ok(mutated)
+    }
+
+    /// Reads the Stream's identity provider, workload client, public PKCE human login client,
+    /// confidential RFC 8693 kernel token-exchange client, application login client, and MCP
+    /// clients, refusing ANY of them when it is not owned by workspace-controller for this exact
+    /// `(stream, issuer)` pair and expected client role.
     #[allow(
         clippy::too_many_arguments,
-        reason = "the four client names of one Stream and which optional clients are wanted"
+        reason = "all client names of one Stream and which optional clients are wanted"
     )]
     async fn find_owned_registration(
         &self,
@@ -1347,15 +2205,31 @@ impl KeycloakIdentityAdapter {
         login_name: &str,
         kernel_exchange_name: &str,
         apps_name: &str,
+        mcp_name: &str,
+        mcp_managed_name: &str,
+        mcp_kernel_exchange_name: &str,
+        mcp_cloud_prefix: &str,
         stream: &StreamName,
         issuer: &StreamSaIssuer,
         want_kernel_exchange: bool,
         want_apps: bool,
+        want_mcp: bool,
+        want_mcp_managed: bool,
+        want_mcp_kernel_exchange: bool,
+        desired_cloud_client_ids: &BTreeSet<String>,
     ) -> Result<OwnedStreamRegistration, IdentityError> {
         if workload_name == self.controller_client_id
             || login_name == self.controller_client_id
             || kernel_exchange_name == self.controller_client_id
             || apps_name == self.controller_client_id
+            || mcp_name == self.controller_client_id
+            || mcp_managed_name == self.controller_client_id
+            || mcp_kernel_exchange_name == self.controller_client_id
+            || desired_cloud_client_ids.contains(&self.controller_client_id)
+            || self
+                .controller_client_id
+                .strip_prefix(mcp_cloud_prefix)
+                .is_some_and(is_mcp_vendor_name)
         {
             return Err(IdentityError::OwnershipConflict {
                 stream: stream.as_str().to_owned(),
@@ -1366,6 +2240,12 @@ impl KeycloakIdentityAdapter {
         let login_client = self.find_client_by_id(login_name).await?;
         let mut kernel_exchange_client = self.find_client_by_id(kernel_exchange_name).await?;
         let mut apps_client = self.find_client_by_id(apps_name).await?;
+        let mut mcp_client = self.find_client_by_id(mcp_name).await?;
+        let mut mcp_managed_client = self.find_client_by_id(mcp_managed_name).await?;
+        let mut mcp_kernel_exchange_client =
+            self.find_client_by_id(mcp_kernel_exchange_name).await?;
+        let raw_mcp_cloud_clients = self.find_clients_by_prefix(mcp_cloud_prefix).await?;
+
         if let Some(ref obj) = idp {
             verify_idp_ownership(obj, stream, issuer)?;
         }
@@ -1379,9 +2259,9 @@ impl KeycloakIdentityAdapter {
             && let Err(err) =
                 verify_public_client_ownership(obj, stream, issuer, CLIENT_ROLE_APP_LOGIN)
         {
-            // As for `-kernel`: a sibling Stream named `<stream>-apps` keeps its own workload client.
+            // As for `-kernel`: a sibling Stream keeps any controller-owned client of its own.
             if !want_apps
-                && is_controller_owned_sibling_workload(
+                && is_controller_owned_sibling_client(
                     obj,
                     stream,
                     issuer,
@@ -1394,29 +2274,100 @@ impl KeycloakIdentityAdapter {
                 return Err(err);
             }
         }
-        if let Some(ref obj) = kernel_exchange_client {
-            match verify_kernel_exchange_client_ownership(obj, stream, issuer) {
-                Ok(()) => {}
+        if let Some(ref obj) = kernel_exchange_client
+            && let Err(err) = verify_kernel_exchange_client_ownership(obj, stream, issuer)
+        {
+            let is_sibling = !want_kernel_exchange
+                && is_controller_owned_sibling_client(
+                    obj,
+                    stream,
+                    issuer,
+                    kernel_exchange_name,
+                    &self.client_id_template,
+                );
+            if is_sibling {
+                kernel_exchange_client = None;
+            } else {
+                return Err(err);
+            }
+        }
+        if let Some(ref obj) = mcp_client
+            && let Err(err) =
+                verify_public_client_ownership(obj, stream, issuer, CLIENT_ROLE_MCP_PUBLIC)
+        {
+            if !want_mcp
+                && is_controller_owned_sibling_client(
+                    obj,
+                    stream,
+                    issuer,
+                    mcp_name,
+                    &self.client_id_template,
+                )
+            {
+                mcp_client = None;
+            } else {
+                return Err(err);
+            }
+        }
+        if let Some(ref obj) = mcp_managed_client
+            && let Err(err) =
+                verify_public_client_ownership(obj, stream, issuer, CLIENT_ROLE_MCP_MANAGED)
+        {
+            if !want_mcp_managed
+                && is_controller_owned_sibling_client(
+                    obj,
+                    stream,
+                    issuer,
+                    mcp_managed_name,
+                    &self.client_id_template,
+                )
+            {
+                mcp_managed_client = None;
+            } else {
+                return Err(err);
+            }
+        }
+        if let Some(ref obj) = mcp_kernel_exchange_client
+            && let Err(err) =
+                verify_public_client_ownership(obj, stream, issuer, CLIENT_ROLE_MCP_KERNEL_EXCHANGE)
+        {
+            if !want_mcp_kernel_exchange
+                && is_controller_owned_sibling_client(
+                    obj,
+                    stream,
+                    issuer,
+                    mcp_kernel_exchange_name,
+                    &self.client_id_template,
+                )
+            {
+                mcp_kernel_exchange_client = None;
+            } else {
+                return Err(err);
+            }
+        }
+        let mut mcp_cloud_clients = Vec::new();
+        for obj in raw_mcp_cloud_clients {
+            let cid = obj
+                .get("clientId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            match verify_public_client_ownership(&obj, stream, issuer, CLIENT_ROLE_MCP_CLOUD) {
+                Ok(()) => mcp_cloud_clients.push(obj),
                 Err(err) => {
-                    // When this Stream does NOT require a `-kernel` exchange client (standalone
-                    // mode, `usesKernel: false`, or detach cleanup), do not collide with a
-                    // controller-managed sibling Stream whose own name happens to be
-                    // `<stream>-kernel` (whose workload client carries its own stream/issuer and
-                    // no `workspace.client-role`). All unmanaged, tampered, or same-Stream foreign
-                    // objects still fail closed.
-                    let is_sibling_workload = !want_kernel_exchange
-                        && is_controller_owned_sibling_workload(
-                            obj,
+                    let wanted = desired_cloud_client_ids.contains(&cid);
+                    if !wanted
+                        && (is_controller_owned_sibling_client(
+                            &obj,
                             stream,
                             issuer,
-                            kernel_exchange_name,
+                            &cid,
                             &self.client_id_template,
-                        );
-                    if is_sibling_workload {
-                        kernel_exchange_client = None;
-                    } else {
-                        return Err(err);
+                        ) || is_other_installation_owned_client(&obj, issuer))
+                    {
+                        continue;
                     }
+                    return Err(err);
                 }
             }
         }
@@ -1426,22 +2377,16 @@ impl KeycloakIdentityAdapter {
             login_client,
             kernel_exchange_client,
             apps_client,
+            mcp_client,
+            mcp_managed_client,
+            mcp_kernel_exchange_client,
+            mcp_cloud_clients,
         })
     }
 
-    /// Read-only probe inspecting all four Keycloak objects belonging to `stream` (`stream-<name>`
-    /// IdP, `stream-<name>` workload client, `stream-<name>-login` PKCE login client, and
-    /// `stream-<name>-kernel` RFC 8693 kernel token-exchange client) for `issuer`.
-    ///
-    /// - Returns `Ok(Some(id))` naming the remaining owned registration (`stream-<name>` if the
-    ///   IdP or workload client remains, `stream-<name>-login` if only the login client remains,
-    ///   or `stream-<name>-kernel` if only the kernel token-exchange client remains).
-    /// - Returns `Ok(None)` when all four are absent or belong cleanly to a different
-    ///   installation's issuer in a shared realm (`SPEC.md` §10.4).
-    /// - Fails closed with [`IdentityError::OwnershipConflict`] if any of the four objects still
-    ///   carries *this* installation's `issuer` while its ownership markers drifted/were stripped
-    ///   (matching `delete_stream_client_jwks` so Gate never passes a tombstone PR while our
-    ///   issuer remains live in Keycloak).
+    /// Read-only probe inspecting all Keycloak objects belonging to `stream` (IdP, workload,
+    /// `-login`, `-kernel`, `-apps`, `-mcp`, `-mcp-managed`, `-mcp-kernel`, and `-mcp-cloud-*`)
+    /// for `issuer`.
     pub async fn find_remaining_stream_registration(
         &self,
         stream: &StreamName,
@@ -1451,6 +2396,10 @@ impl KeycloakIdentityAdapter {
         let login_name = self.stream_login_client_id(stream);
         let kernel_exchange_name = self.stream_kernel_exchange_client_id(stream);
         let apps_name = self.stream_apps_client_id(stream);
+        let mcp_name = self.stream_mcp_client_id(stream);
+        let mcp_managed_name = self.stream_mcp_managed_client_id(stream);
+        let mcp_kernel_exchange_name = self.stream_mcp_kernel_exchange_client_id(stream);
+        let mcp_cloud_prefix = self.stream_mcp_cloud_prefix(stream);
 
         let idp_owned = match self.find_idp(&workload_name).await? {
             Some(obj) => match verify_idp_ownership(&obj, stream, issuer) {
@@ -1470,9 +2419,18 @@ impl KeycloakIdentityAdapter {
             None => false,
         };
 
-        let workload_owned = match self.find_client_by_id(&workload_name).await? {
-            Some(obj) => match verify_workload_client_ownership(&obj, stream, issuer) {
-                Ok(()) => true,
+        let check_client_owned = |obj: Option<Map<String, Value>>,
+                                  role: Option<&'static str>|
+         -> Result<bool, IdentityError> {
+            let Some(obj) = obj else {
+                return Ok(false);
+            };
+            let check = match role {
+                None => verify_workload_client_ownership(&obj, stream, issuer),
+                Some(r) => verify_public_client_ownership(&obj, stream, issuer, r),
+            };
+            match check {
+                Ok(()) => Ok(true),
                 Err(err) => {
                     let obj_issuer = obj
                         .get("attributes")
@@ -1482,70 +2440,50 @@ impl KeycloakIdentityAdapter {
                     if obj_issuer == Some(issuer.as_str()) {
                         return Err(err);
                     }
-                    false
-                }
-            },
-            None => false,
-        };
-
-        let login_owned = match self.find_client_by_id(&login_name).await? {
-            Some(obj) => {
-                match verify_public_client_ownership(&obj, stream, issuer, CLIENT_ROLE_HUMAN_LOGIN)
-                {
-                    Ok(()) => true,
-                    Err(err) => {
-                        let obj_issuer = obj
-                            .get("attributes")
-                            .and_then(Value::as_object)
-                            .and_then(|a| a.get(ATTR_WORKSPACE_ISSUER))
-                            .and_then(Value::as_str);
-                        if obj_issuer == Some(issuer.as_str()) {
-                            return Err(err);
-                        }
-                        false
-                    }
+                    Ok(false)
                 }
             }
-            None => false,
         };
 
-        let kernel_exchange_owned = match self.find_client_by_id(&kernel_exchange_name).await? {
-            Some(obj) => match verify_kernel_exchange_client_ownership(&obj, stream, issuer) {
-                Ok(()) => true,
-                Err(err) => {
-                    let obj_issuer = obj
-                        .get("attributes")
-                        .and_then(Value::as_object)
-                        .and_then(|a| a.get(ATTR_WORKSPACE_ISSUER))
-                        .and_then(Value::as_str);
-                    if obj_issuer == Some(issuer.as_str()) {
-                        return Err(err);
-                    }
-                    false
-                }
-            },
-            None => false,
-        };
-
-        let apps_owned = match self.find_client_by_id(&apps_name).await? {
-            Some(obj) => {
-                match verify_public_client_ownership(&obj, stream, issuer, CLIENT_ROLE_APP_LOGIN) {
-                    Ok(()) => true,
-                    Err(err) => {
-                        let obj_issuer = obj
-                            .get("attributes")
-                            .and_then(Value::as_object)
-                            .and_then(|a| a.get(ATTR_WORKSPACE_ISSUER))
-                            .and_then(Value::as_str);
-                        if obj_issuer == Some(issuer.as_str()) {
-                            return Err(err);
-                        }
-                        false
-                    }
-                }
+        let workload_owned =
+            check_client_owned(self.find_client_by_id(&workload_name).await?, None)?;
+        let login_owned = check_client_owned(
+            self.find_client_by_id(&login_name).await?,
+            Some(CLIENT_ROLE_HUMAN_LOGIN),
+        )?;
+        let kernel_exchange_owned = check_client_owned(
+            self.find_client_by_id(&kernel_exchange_name).await?,
+            Some(CLIENT_ROLE_KERNEL_EXCHANGE),
+        )?;
+        let apps_owned = check_client_owned(
+            self.find_client_by_id(&apps_name).await?,
+            Some(CLIENT_ROLE_APP_LOGIN),
+        )?;
+        let mcp_owned = check_client_owned(
+            self.find_client_by_id(&mcp_name).await?,
+            Some(CLIENT_ROLE_MCP_PUBLIC),
+        )?;
+        let mcp_managed_owned = check_client_owned(
+            self.find_client_by_id(&mcp_managed_name).await?,
+            Some(CLIENT_ROLE_MCP_MANAGED),
+        )?;
+        let mcp_kernel_exchange_owned = check_client_owned(
+            self.find_client_by_id(&mcp_kernel_exchange_name).await?,
+            Some(CLIENT_ROLE_MCP_KERNEL_EXCHANGE),
+        )?;
+        let mut remaining_cloud_id: Option<String> = None;
+        for obj in self.find_clients_by_prefix(&mcp_cloud_prefix).await? {
+            let cid = obj
+                .get("clientId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            if check_client_owned(Some(obj), Some(CLIENT_ROLE_MCP_CLOUD))?
+                && remaining_cloud_id.is_none()
+            {
+                remaining_cloud_id = Some(cid);
             }
-            None => false,
-        };
+        }
 
         if idp_owned || workload_owned {
             Ok(Some(workload_name))
@@ -1555,6 +2493,14 @@ impl KeycloakIdentityAdapter {
             Ok(Some(kernel_exchange_name))
         } else if apps_owned {
             Ok(Some(apps_name))
+        } else if mcp_owned {
+            Ok(Some(mcp_name))
+        } else if mcp_managed_owned {
+            Ok(Some(mcp_managed_name))
+        } else if mcp_kernel_exchange_owned {
+            Ok(Some(mcp_kernel_exchange_name))
+        } else if let Some(cloud_id) = remaining_cloud_id {
+            Ok(Some(cloud_id))
         } else {
             Ok(None)
         }
@@ -1567,6 +2513,10 @@ struct OwnedStreamRegistration {
     login_client: Option<Map<String, Value>>,
     kernel_exchange_client: Option<Map<String, Value>>,
     apps_client: Option<Map<String, Value>>,
+    mcp_client: Option<Map<String, Value>>,
+    mcp_managed_client: Option<Map<String, Value>>,
+    mcp_kernel_exchange_client: Option<Map<String, Value>>,
+    mcp_cloud_clients: Vec<Map<String, Value>>,
 }
 
 impl IdentityAdapter for KeycloakIdentityAdapter {
@@ -1577,14 +2527,18 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
         jwks: &PublicJwks,
         uses_kernel: bool,
         applications: bool,
+        isolated_confirmation_origin: bool,
+        mcp: Option<&StreamMcpRegistration>,
     ) -> Result<UpsertOutcome, IdentityError> {
-        // One base name per Stream: the workload client id is also the alias of its identity
-        // provider, `<workload>-login` is its paired public PKCE human login client, and
-        // `<workload>-kernel` is its conditional RFC 8693 human token-exchange client (`W5`).
         let workload_name = self.stream_client_id(stream);
         let login_name = self.stream_login_client_id(stream);
         let kernel_exchange_name = self.stream_kernel_exchange_client_id(stream);
         let apps_name = self.stream_apps_client_id(stream);
+        let mcp_name = self.stream_mcp_client_id(stream);
+        let mcp_managed_name = self.stream_mcp_managed_client_id(stream);
+        let mcp_kernel_exchange_name = self.stream_mcp_kernel_exchange_client_id(stream);
+        let mcp_cloud_prefix = self.stream_mcp_cloud_prefix(stream);
+
         let desired_kernel_audience = uses_kernel
             .then_some(())
             .and(self.kernel_audience.as_deref());
@@ -1610,6 +2564,34 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
         } else {
             None
         };
+        let desired_mcp_resource = if let Some(mcp_reg) = mcp {
+            validate_mcp_registration(mcp_reg)?;
+            let app_domain = self.app_domain.as_deref().ok_or(IdentityError::InvalidConfig {
+                field: "appDomain",
+                reason: "a Stream declares mcp but WORKSPACE_CONTROLLER_APP_DOMAIN (installation.entry.appDomain) is not configured",
+            })?;
+            let resource_uri = mcp_resource_uri(stream, app_domain, self.app_entry_port)?;
+            if self.kernel_audience.as_deref() == Some(resource_uri.as_str()) {
+                return Err(IdentityError::InvalidConfig {
+                    field: "kernelAudience",
+                    reason: "core.kernelAudience must not equal a Stream's derived MCP resource URI (would bypass RFC 8693 token exchange)",
+                });
+            }
+            Some(resource_uri)
+        } else {
+            None
+        };
+        let desired_cloud_client_ids: BTreeSet<String> = mcp
+            .map(|m| {
+                m.cloud_connectors
+                    .iter()
+                    .map(|cc| self.stream_mcp_cloud_client_id(stream, &cc.vendor))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let want_mcp_managed = mcp.and_then(|m| m.managed_client.as_ref()).is_some();
+        let want_mcp_kernel = mcp.is_some() && desired_kernel_audience.is_some();
+
         // Defense in depth: re-serialize canonical validated public JWKS.
         let canonical_jwks = jwks.to_canonical_json()?;
         let reg = self
@@ -1618,19 +2600,24 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
                 &login_name,
                 &kernel_exchange_name,
                 &apps_name,
+                &mcp_name,
+                &mcp_managed_name,
+                &mcp_kernel_exchange_name,
+                &mcp_cloud_prefix,
                 stream,
                 issuer,
                 desired_kernel_audience.is_some(),
                 desired_apps_uris.is_some(),
+                mcp.is_some(),
+                want_mcp_managed,
+                want_mcp_kernel,
+                &desired_cloud_client_ids,
             )
             .await?;
 
-        // shortcut: the Keycloak Admin REST API exposes no optimistic-concurrency ETag, and an
-        // upsert across IdP + workload client + login client + kernel exchange client/mappers can
-        // outlast `serve.rs` `WORKER_STEPDOWN_TIMEOUT` (2 s), so a step-down can abort it between
-        // writes. Each write is idempotent and the next pass re-reads all objects, so an aborted
-        // upsert or delete is resumed and two leaders writing at once converge to the same state;
-        // replace with ETags if Keycloak offers them.
+        let mut outcomes: Vec<UpsertOutcome> = Vec::new();
+
+        // 1. Identity Provider
         let idp_outcome = match reg.idp {
             None => {
                 let mut obj = Map::new();
@@ -1655,7 +2642,13 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
                 UpsertOutcome::Updated
             }
         };
+        outcomes.push(idp_outcome);
 
+        // 2. Workload federated-jwt client (`stream-<name>`)
+        let mut workload_uuid_opt: Option<String> = reg
+            .workload_client
+            .as_ref()
+            .and_then(|obj| obj.get("id").and_then(Value::as_str).map(str::to_owned));
         let workload_outcome = match reg.workload_client {
             None => {
                 let mut obj = Map::new();
@@ -1666,6 +2659,11 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
                     stream,
                     issuer,
                 );
+                // Avoid Keycloak 26.8.2 synthesizing `redirectUris`/`webOrigins: ["/*"]` when
+                // `rootUrl: ""` is sent on `POST /clients`.
+                for url_key in EMPTY_CLIENT_URL_FIELDS {
+                    obj.remove(url_key);
+                }
                 let path = format!("{}/clients", self.admin_base_path);
                 self.write_admin_object(http::Method::POST, &path, obj, "create_client")
                     .await?;
@@ -1684,6 +2682,7 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
             }
             Some(mut obj) => {
                 let internal_id = extract_safe_client_uuid(&obj, "update_client")?;
+                workload_uuid_opt = Some(internal_id.clone());
                 apply_managed_client_fields(
                     &mut obj,
                     &workload_name,
@@ -1701,26 +2700,32 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
                 UpsertOutcome::Updated
             }
         };
+        outcomes.push(workload_outcome);
 
+        // 3. Public PKCE kubectl login client (`stream-<name>-login`)
         let desired_mappers = desired_login_protocol_mappers(stream, &self.group_claim);
-        let login_outcome = self
-            .upsert_public_client(
+        outcomes.push(
+            self.upsert_public_client(
                 reg.login_client,
                 &login_name,
                 &self.login_redirect_uris,
                 None,
                 CLIENT_ROLE_HUMAN_LOGIN,
                 &desired_mappers,
+                &[],
                 stream,
                 issuer,
             )
-            .await?;
+            .await?,
+        );
 
+        // 4. Public PKCE browser application login client (`stream-<name>-apps`)
         let apps_outcome = match (desired_apps_uris, reg.apps_client) {
             (Some((redirect_uris, post_logout_uri)), existing) => {
                 let desired_app_mappers = desired_app_protocol_mappers(
                     &self.group_claim,
                     desired_kernel_audience.map(|_| kernel_exchange_name.as_str()),
+                    isolated_confirmation_origin,
                 );
                 self.upsert_public_client(
                     existing,
@@ -1729,13 +2734,13 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
                     Some(&post_logout_uri),
                     CLIENT_ROLE_APP_LOGIN,
                     &desired_app_mappers,
+                    &[],
                     stream,
                     issuer,
                 )
                 .await?
             }
             (None, Some(obj)) => {
-                // `applications` became empty: remove the owned application login client only.
                 let internal_id = extract_safe_client_uuid(&obj, "delete_apps_client")?;
                 let path = format!(
                     "{}/clients/{}",
@@ -1748,120 +2753,28 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
             }
             (None, None) => UpsertOutcome::Unchanged,
         };
+        outcomes.push(apps_outcome);
 
+        // 5. RFC 8693 human kernel token-exchange client (`stream-<name>-kernel`)
         let kernel_exchange_outcome = match (desired_kernel_audience, reg.kernel_exchange_client) {
-            (Some(kernel_aud), None) => {
-                let desired_ke_mappers = desired_kernel_exchange_protocol_mappers(kernel_aud);
-                let mut obj = Map::new();
-                apply_managed_kernel_exchange_client_fields(
-                    &mut obj,
+            (Some(kernel_aud), existing) => {
+                let desired_ke_mappers = desired_kernel_exchange_protocol_mappers(
+                    kernel_aud,
+                    isolated_confirmation_origin,
+                );
+                self.upsert_kernel_exchange_client(
+                    existing,
                     &kernel_exchange_name,
                     &workload_name,
                     &self.kernel_exchange_subject,
+                    CLIENT_ROLE_KERNEL_EXCHANGE,
+                    &desired_ke_mappers,
                     stream,
                     issuer,
-                );
-                obj.insert(
-                    "defaultClientScopes".to_owned(),
-                    Value::Array(vec![Value::String(LOGIN_DEFAULT_CLIENT_SCOPE.to_owned())]),
-                );
-                obj.insert("optionalClientScopes".to_owned(), Value::Array(Vec::new()));
-                obj.insert(
-                    "protocolMappers".to_owned(),
-                    Value::Array(
-                        desired_ke_mappers
-                            .iter()
-                            .map(|m| Value::Object(m.to_json_map()))
-                            .collect(),
-                    ),
-                );
-                let path = format!("{}/clients", self.admin_base_path);
-                self.write_admin_object(
-                    http::Method::POST,
-                    &path,
-                    obj,
-                    "create_kernel_exchange_client",
                 )
-                .await?;
-                UpsertOutcome::Created
-            }
-            (Some(kernel_aud), Some(mut obj)) => {
-                let desired_ke_mappers = desired_kernel_exchange_protocol_mappers(kernel_aud);
-                let fields_match = kernel_exchange_client_matches_desired(
-                    &obj,
-                    &kernel_exchange_name,
-                    &workload_name,
-                    &self.kernel_exchange_subject,
-                    stream,
-                    issuer,
-                );
-                let scopes_match_from_list = login_client_scopes_match_desired(&obj);
-                let mappers_match = if let Some(arr) =
-                    obj.get("protocolMappers").and_then(Value::as_array)
-                {
-                    protocol_mappers_match_desired(arr, &desired_ke_mappers)
-                } else {
-                    let internal_id =
-                        extract_safe_client_uuid(&obj, "list_kernel_exchange_protocol_mappers")?;
-                    let fetched = self.list_client_protocol_mappers(&internal_id).await?;
-                    let fetched_values: Vec<Value> =
-                        fetched.into_iter().map(Value::Object).collect();
-                    protocol_mappers_match_desired(&fetched_values, &desired_ke_mappers)
-                };
-
-                if fields_match && mappers_match && scopes_match_from_list == Some(true) {
-                    UpsertOutcome::Unchanged
-                } else {
-                    let internal_id =
-                        extract_safe_client_uuid(&obj, "update_kernel_exchange_client")?;
-                    let mut mutated = false;
-                    if !fields_match {
-                        apply_managed_kernel_exchange_client_fields(
-                            &mut obj,
-                            &kernel_exchange_name,
-                            &workload_name,
-                            &self.kernel_exchange_subject,
-                            stream,
-                            issuer,
-                        );
-                        obj.remove("protocolMappers");
-                        obj.remove("defaultClientScopes");
-                        obj.remove("optionalClientScopes");
-                        let path = format!(
-                            "{}/clients/{}",
-                            self.admin_base_path,
-                            percent_encode_component(&internal_id),
-                        );
-                        self.write_admin_object(
-                            http::Method::PUT,
-                            &path,
-                            obj,
-                            "update_kernel_exchange_client",
-                        )
-                        .await?;
-                        mutated = true;
-                    }
-                    if !mappers_match {
-                        self.reconcile_login_protocol_mappers(&internal_id, &desired_ke_mappers)
-                            .await?;
-                        mutated = true;
-                    }
-                    if scopes_match_from_list != Some(true)
-                        && self.reconcile_login_client_scopes(&internal_id).await?
-                    {
-                        mutated = true;
-                    }
-                    if mutated {
-                        UpsertOutcome::Updated
-                    } else {
-                        UpsertOutcome::Unchanged
-                    }
-                }
+                .await?
             }
             (None, Some(obj)) => {
-                // Stream switched `usesKernel: true -> false` (or installation dropped `core`):
-                // cleanly remove the owned token-exchange client while preserving `stream-<name>`
-                // and `stream-<name>-login`.
                 let internal_id = extract_safe_client_uuid(&obj, "delete_kernel_exchange_client")?;
                 let path = format!(
                     "{}/clients/{}",
@@ -1874,14 +2787,348 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
             }
             (None, None) => UpsertOutcome::Unchanged,
         };
+        outcomes.push(kernel_exchange_outcome);
 
-        let outcomes = [
-            idp_outcome,
-            workload_outcome,
-            login_outcome,
-            kernel_exchange_outcome,
-            apps_outcome,
-        ];
+        // 6. MCP/CLI OAuth 2.1 trust-tier clients, optional scopes, Stream-scoped roles, and
+        //    dedicated MCP RFC 8693 kernel exchange client (`UX-1a`, `SPEC.md` §§5.7, 5.9).
+        if let (Some(mcp_reg), Some(mcp_resource)) = (mcp, desired_mcp_resource.as_deref()) {
+            if self
+                .ensure_mcp_realm_client_scopes(stream, &mcp_reg.allowed_scopes)
+                .await?
+            {
+                outcomes.push(UpsertOutcome::Updated);
+            }
+
+            let workload_uuid = match workload_uuid_opt {
+                Some(uuid) => uuid,
+                None => {
+                    let fetched = self.find_client_by_id(&workload_name).await?.ok_or(
+                        IdentityError::AdminApiFailed {
+                            operation: "lookup_client",
+                            status_code: Some(404),
+                            retryable: true,
+                        },
+                    )?;
+                    extract_safe_client_uuid(&fetched, "lookup_client")?
+                }
+            };
+            let (stream_roles, roles_mutated) = self
+                .reconcile_stream_application_roles(&workload_uuid, &mcp_reg.application_roles)
+                .await?;
+            if roles_mutated {
+                outcomes.push(UpsertOutcome::Updated);
+            }
+
+            let mcp_ke_aud = desired_kernel_audience.map(|_| mcp_kernel_exchange_name.as_str());
+
+            // 6a. Public loopback MCP/CLI client (`stream-<name>-mcp`)
+            let loopback_redirects = vec![MCP_LOOPBACK_REDIRECT_URI.to_owned()];
+            let desired_mcp_public_mappers = desired_mcp_protocol_mappers(
+                mcp_resource,
+                mcp_ke_aud,
+                CHANNEL_MCP_PUBLIC,
+                TRUST_TIER_PUBLIC_LOOPBACK,
+                &self.lowest_data_class,
+                &workload_name,
+            );
+            let existing_mcp_uuid = reg
+                .mcp_client
+                .as_ref()
+                .and_then(|o| o.get("id").and_then(Value::as_str).map(str::to_owned));
+            let mcp_public_outcome = self
+                .upsert_public_client(
+                    reg.mcp_client,
+                    &mcp_name,
+                    &loopback_redirects,
+                    None,
+                    CLIENT_ROLE_MCP_PUBLIC,
+                    &desired_mcp_public_mappers,
+                    &mcp_reg.allowed_scopes,
+                    stream,
+                    issuer,
+                )
+                .await?;
+            outcomes.push(mcp_public_outcome);
+            let mcp_public_uuid = match existing_mcp_uuid {
+                Some(id) => id,
+                None => {
+                    let created_obj = self.find_client_by_id(&mcp_name).await?.ok_or(
+                        IdentityError::AdminApiFailed {
+                            operation: "lookup_client",
+                            status_code: Some(404),
+                            retryable: true,
+                        },
+                    )?;
+                    let id = extract_safe_client_uuid(&created_obj, "lookup_client")?;
+                    if client_scopes_match_desired(&created_obj, &mcp_reg.allowed_scopes)
+                        != Some(true)
+                    {
+                        self.reconcile_client_scopes(&id, &mcp_reg.allowed_scopes)
+                            .await?;
+                    }
+                    id
+                }
+            };
+            if self
+                .reconcile_client_role_scope_mappings(
+                    &mcp_public_uuid,
+                    &workload_uuid,
+                    &stream_roles,
+                )
+                .await?
+            {
+                outcomes.push(UpsertOutcome::Updated);
+            }
+
+            // 6b. Optional X.509 mTLS-authenticated managed corporate client (`stream-<name>-mcp-managed`)
+            match (&mcp_reg.managed_client, reg.mcp_managed_client) {
+                (Some(managed_spec), existing) => {
+                    let desired_managed_mappers = desired_mcp_protocol_mappers(
+                        mcp_resource,
+                        mcp_ke_aud,
+                        CHANNEL_MCP_MANAGED,
+                        TRUST_TIER_MANAGED_MTLS,
+                        &mcp_reg.data_class,
+                        &workload_name,
+                    );
+                    let existing_managed_uuid = existing
+                        .as_ref()
+                        .and_then(|o| o.get("id").and_then(Value::as_str).map(str::to_owned));
+                    let managed_outcome = self
+                        .upsert_managed_mcp_client(
+                            existing,
+                            &mcp_managed_name,
+                            managed_spec,
+                            &desired_managed_mappers,
+                            &mcp_reg.allowed_scopes,
+                            stream,
+                            issuer,
+                        )
+                        .await?;
+                    outcomes.push(managed_outcome);
+                    let managed_uuid = match existing_managed_uuid {
+                        Some(id) => id,
+                        None => {
+                            let created_obj = self
+                                .find_client_by_id(&mcp_managed_name)
+                                .await?
+                                .ok_or(IdentityError::AdminApiFailed {
+                                    operation: "lookup_client",
+                                    status_code: Some(404),
+                                    retryable: true,
+                                })?;
+                            let id = extract_safe_client_uuid(&created_obj, "lookup_client")?;
+                            if client_scopes_match_desired(&created_obj, &mcp_reg.allowed_scopes)
+                                != Some(true)
+                            {
+                                self.reconcile_client_scopes(&id, &mcp_reg.allowed_scopes)
+                                    .await?;
+                            }
+                            id
+                        }
+                    };
+                    if self
+                        .reconcile_client_role_scope_mappings(
+                            &managed_uuid,
+                            &workload_uuid,
+                            &stream_roles,
+                        )
+                        .await?
+                    {
+                        outcomes.push(UpsertOutcome::Updated);
+                    }
+                }
+                (None, Some(obj)) => {
+                    let internal_id = extract_safe_client_uuid(&obj, "delete_mcp_managed_client")?;
+                    let path = format!(
+                        "{}/clients/{}",
+                        self.admin_base_path,
+                        percent_encode_component(&internal_id),
+                    );
+                    self.delete_admin_object(&path, "delete_mcp_managed_client")
+                        .await?;
+                    outcomes.push(UpsertOutcome::Updated);
+                }
+                (None, None) => {}
+            }
+
+            // 6c. Optional opt-in hosted cloud AI connectors (`stream-<name>-mcp-cloud-<vendor>`)
+            let mut existing_cloud_by_id: std::collections::BTreeMap<String, Map<String, Value>> =
+                std::collections::BTreeMap::new();
+            for obj in reg.mcp_cloud_clients {
+                if let Some(cid) = obj.get("clientId").and_then(Value::as_str) {
+                    existing_cloud_by_id.insert(cid.to_owned(), obj);
+                }
+            }
+            let desired_cloud_mappers = desired_mcp_protocol_mappers(
+                mcp_resource,
+                mcp_ke_aud,
+                CHANNEL_MCP_CLOUD,
+                TRUST_TIER_CLOUD_CONNECTOR,
+                &self.hosted_model_clearance,
+                &workload_name,
+            );
+            for cc in &mcp_reg.cloud_connectors {
+                let cid = self.stream_mcp_cloud_client_id(stream, &cc.vendor);
+                let existing = existing_cloud_by_id.remove(&cid);
+                let existing_cc_uuid = existing
+                    .as_ref()
+                    .and_then(|o| o.get("id").and_then(Value::as_str).map(str::to_owned));
+                let cc_outcome = self
+                    .upsert_public_client(
+                        existing,
+                        &cid,
+                        &cc.redirect_uris,
+                        None,
+                        CLIENT_ROLE_MCP_CLOUD,
+                        &desired_cloud_mappers,
+                        &mcp_reg.allowed_scopes,
+                        stream,
+                        issuer,
+                    )
+                    .await?;
+                outcomes.push(cc_outcome);
+                let cc_uuid = match existing_cc_uuid {
+                    Some(id) => id,
+                    None => {
+                        let created_obj = self.find_client_by_id(&cid).await?.ok_or(
+                            IdentityError::AdminApiFailed {
+                                operation: "lookup_client",
+                                status_code: Some(404),
+                                retryable: true,
+                            },
+                        )?;
+                        let id = extract_safe_client_uuid(&created_obj, "lookup_client")?;
+                        if client_scopes_match_desired(&created_obj, &mcp_reg.allowed_scopes)
+                            != Some(true)
+                        {
+                            self.reconcile_client_scopes(&id, &mcp_reg.allowed_scopes)
+                                .await?;
+                        }
+                        id
+                    }
+                };
+                if self
+                    .reconcile_client_role_scope_mappings(&cc_uuid, &workload_uuid, &stream_roles)
+                    .await?
+                {
+                    outcomes.push(UpsertOutcome::Updated);
+                }
+            }
+            for (_stale_cid, stale_obj) in existing_cloud_by_id {
+                let internal_id = extract_safe_client_uuid(&stale_obj, "delete_mcp_cloud_client")?;
+                let path = format!(
+                    "{}/clients/{}",
+                    self.admin_base_path,
+                    percent_encode_component(&internal_id),
+                );
+                self.delete_admin_object(&path, "delete_mcp_cloud_client")
+                    .await?;
+                outcomes.push(UpsertOutcome::Updated);
+            }
+
+            // 6d. Dedicated MCP RFC 8693 kernel token-exchange client (`stream-<name>-mcp-kernel`)
+            match (desired_kernel_audience, reg.mcp_kernel_exchange_client) {
+                (Some(kernel_aud), existing) => {
+                    let desired_mcp_ke_mappers =
+                        desired_mcp_kernel_exchange_protocol_mappers(kernel_aud, &workload_name);
+                    let existing_mcp_ke_uuid = existing
+                        .as_ref()
+                        .and_then(|o| o.get("id").and_then(Value::as_str).map(str::to_owned));
+                    let mcp_ke_outcome = self
+                        .upsert_kernel_exchange_client(
+                            existing,
+                            &mcp_kernel_exchange_name,
+                            &workload_name,
+                            &self.mcp_exchange_subject,
+                            CLIENT_ROLE_MCP_KERNEL_EXCHANGE,
+                            &desired_mcp_ke_mappers,
+                            stream,
+                            issuer,
+                        )
+                        .await?;
+                    outcomes.push(mcp_ke_outcome);
+                    let mcp_ke_uuid = match existing_mcp_ke_uuid {
+                        Some(id) => id,
+                        None => {
+                            let created_obj = self
+                                .find_client_by_id(&mcp_kernel_exchange_name)
+                                .await?
+                                .ok_or(IdentityError::AdminApiFailed {
+                                    operation: "lookup_client",
+                                    status_code: Some(404),
+                                    retryable: true,
+                                })?;
+                            extract_safe_client_uuid(&created_obj, "lookup_client")?
+                        }
+                    };
+                    if self
+                        .reconcile_client_role_scope_mappings(
+                            &mcp_ke_uuid,
+                            &workload_uuid,
+                            &stream_roles,
+                        )
+                        .await?
+                    {
+                        outcomes.push(UpsertOutcome::Updated);
+                    }
+                }
+                (None, Some(obj)) => {
+                    let internal_id =
+                        extract_safe_client_uuid(&obj, "delete_mcp_kernel_exchange_client")?;
+                    let path = format!(
+                        "{}/clients/{}",
+                        self.admin_base_path,
+                        percent_encode_component(&internal_id),
+                    );
+                    self.delete_admin_object(&path, "delete_mcp_kernel_exchange_client")
+                        .await?;
+                    outcomes.push(UpsertOutcome::Updated);
+                }
+                (None, None) => {}
+            }
+        } else {
+            // `stream.mcp` omitted/removed: delete any owned stale MCP clients cleanly.
+            for (stale_opt, op) in [
+                (reg.mcp_client, "delete_mcp_client"),
+                (reg.mcp_managed_client, "delete_mcp_managed_client"),
+                (
+                    reg.mcp_kernel_exchange_client,
+                    "delete_mcp_kernel_exchange_client",
+                ),
+            ] {
+                if let Some(obj) = stale_opt {
+                    let internal_id = extract_safe_client_uuid(&obj, op)?;
+                    let path = format!(
+                        "{}/clients/{}",
+                        self.admin_base_path,
+                        percent_encode_component(&internal_id),
+                    );
+                    self.delete_admin_object(&path, op).await?;
+                    outcomes.push(UpsertOutcome::Updated);
+                }
+            }
+            for obj in reg.mcp_cloud_clients {
+                let internal_id = extract_safe_client_uuid(&obj, "delete_mcp_cloud_client")?;
+                let path = format!(
+                    "{}/clients/{}",
+                    self.admin_base_path,
+                    percent_encode_component(&internal_id),
+                );
+                self.delete_admin_object(&path, "delete_mcp_cloud_client")
+                    .await?;
+                outcomes.push(UpsertOutcome::Updated);
+            }
+            if let Some(ref workload_uuid) = workload_uuid_opt {
+                let (_, roles_mutated) = self
+                    .reconcile_stream_application_roles(workload_uuid, &[])
+                    .await?;
+                if roles_mutated {
+                    outcomes.push(UpsertOutcome::Updated);
+                }
+            }
+        }
+
         Ok(if outcomes.contains(&UpsertOutcome::Created) {
             UpsertOutcome::Created
         } else if outcomes.contains(&UpsertOutcome::Updated) {
@@ -1900,16 +3147,29 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
         let login_name = self.stream_login_client_id(stream);
         let kernel_exchange_name = self.stream_kernel_exchange_client_id(stream);
         let apps_name = self.stream_apps_client_id(stream);
+        let mcp_name = self.stream_mcp_client_id(stream);
+        let mcp_managed_name = self.stream_mcp_managed_client_id(stream);
+        let mcp_kernel_exchange_name = self.stream_mcp_kernel_exchange_client_id(stream);
+        let mcp_cloud_prefix = self.stream_mcp_cloud_prefix(stream);
+        let empty_clouds = BTreeSet::new();
         let reg = self
             .find_owned_registration(
                 &workload_name,
                 &login_name,
                 &kernel_exchange_name,
                 &apps_name,
+                &mcp_name,
+                &mcp_managed_name,
+                &mcp_kernel_exchange_name,
+                &mcp_cloud_prefix,
                 stream,
                 issuer,
                 false,
                 false,
+                false,
+                false,
+                false,
+                &empty_clouds,
             )
             .await?;
         if reg.idp.is_none()
@@ -1917,48 +3177,45 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
             && reg.login_client.is_none()
             && reg.kernel_exchange_client.is_none()
             && reg.apps_client.is_none()
+            && reg.mcp_client.is_none()
+            && reg.mcp_managed_client.is_none()
+            && reg.mcp_kernel_exchange_client.is_none()
+            && reg.mcp_cloud_clients.is_empty()
         {
             return Ok(DeleteOutcome::NotFound);
         }
-        // Clients first: without them neither workload assertions, human logins, nor kernel token
-        // exchanges are accepted.
-        if let Some(obj) = reg.workload_client {
-            let internal_id = extract_safe_client_uuid(&obj, "delete_client")?;
-            let path = format!(
-                "{}/clients/{}",
-                self.admin_base_path,
-                percent_encode_component(&internal_id),
-            );
-            self.delete_admin_object(&path, "delete_client").await?;
+        // Clients first: without them neither workload assertions, human logins, MCP logins, nor
+        // kernel token exchanges are accepted.
+        for (client_opt, op) in [
+            (reg.mcp_client, "delete_mcp_client"),
+            (reg.mcp_managed_client, "delete_mcp_managed_client"),
+            (
+                reg.mcp_kernel_exchange_client,
+                "delete_mcp_kernel_exchange_client",
+            ),
+            (reg.workload_client, "delete_client"),
+            (reg.login_client, "delete_login_client"),
+            (reg.kernel_exchange_client, "delete_kernel_exchange_client"),
+            (reg.apps_client, "delete_apps_client"),
+        ] {
+            if let Some(obj) = client_opt {
+                let internal_id = extract_safe_client_uuid(&obj, op)?;
+                let path = format!(
+                    "{}/clients/{}",
+                    self.admin_base_path,
+                    percent_encode_component(&internal_id),
+                );
+                self.delete_admin_object(&path, op).await?;
+            }
         }
-        if let Some(obj) = reg.login_client {
-            let internal_id = extract_safe_client_uuid(&obj, "delete_login_client")?;
+        for obj in reg.mcp_cloud_clients {
+            let internal_id = extract_safe_client_uuid(&obj, "delete_mcp_cloud_client")?;
             let path = format!(
                 "{}/clients/{}",
                 self.admin_base_path,
                 percent_encode_component(&internal_id),
             );
-            self.delete_admin_object(&path, "delete_login_client")
-                .await?;
-        }
-        if let Some(obj) = reg.kernel_exchange_client {
-            let internal_id = extract_safe_client_uuid(&obj, "delete_kernel_exchange_client")?;
-            let path = format!(
-                "{}/clients/{}",
-                self.admin_base_path,
-                percent_encode_component(&internal_id),
-            );
-            self.delete_admin_object(&path, "delete_kernel_exchange_client")
-                .await?;
-        }
-        if let Some(obj) = reg.apps_client {
-            let internal_id = extract_safe_client_uuid(&obj, "delete_apps_client")?;
-            let path = format!(
-                "{}/clients/{}",
-                self.admin_base_path,
-                percent_encode_component(&internal_id),
-            );
-            self.delete_admin_object(&path, "delete_apps_client")
+            self.delete_admin_object(&path, "delete_mcp_cloud_client")
                 .await?;
         }
         if reg.idp.is_some() {
@@ -2177,12 +3434,14 @@ fn desired_login_protocol_mappers(
 }
 
 /// Desired protocol mappers for `stream-<name>-apps` (`SPEC.md` §§5.7, 5.9): group paths for the
-/// login proxy's `--allowed-group`, `human: true`, and — only while `stream-<name>-kernel` is
-/// reconciled — `aud: stream-<name>-kernel` on the access token so that client may exchange it.
-/// Never `aud: stream-<name>` nor `<core.kernelAudience>` (`D19`).
+/// login proxy's `--allowed-group`, `human: true`, — exclusively when
+/// `isolated_confirmation_origin == true` — `nexus_channel: "first-party"`, and — only while
+/// `stream-<name>-kernel` is reconciled — `aud: stream-<name>-kernel` on the access token so that
+/// client may exchange it. Never `aud: stream-<name>` nor `<core.kernelAudience>` (`D19`).
 fn desired_app_protocol_mappers(
     group_claim: &str,
     kernel_exchange_client: Option<&str>,
+    isolated_confirmation_origin: bool,
 ) -> Vec<DesiredProtocolMapper> {
     let mut mappers = vec![
         DesiredProtocolMapper {
@@ -2213,6 +3472,21 @@ fn desired_app_protocol_mappers(
             ],
         },
     ];
+    if isolated_confirmation_origin {
+        mappers.push(DesiredProtocolMapper {
+            name: MAPPER_APP_CHANNEL,
+            protocol: "openid-connect",
+            protocol_mapper: "oidc-hardcoded-claim-mapper",
+            config: vec![
+                ("claim.name", "nexus_channel".to_owned()),
+                ("claim.value", CHANNEL_FIRST_PARTY.to_owned()),
+                ("jsonType.label", "String".to_owned()),
+                ("id.token.claim", "false".to_owned()),
+                ("access.token.claim", "true".to_owned()),
+                ("userinfo.token.claim", "false".to_owned()),
+            ],
+        });
+    }
     if let Some(kernel_client) = kernel_exchange_client {
         mappers.push(DesiredProtocolMapper {
             name: MAPPER_APP_KERNEL_EXCHANGE_AUDIENCE,
@@ -2229,16 +3503,131 @@ fn desired_app_protocol_mappers(
     mappers
 }
 
-/// Top-level fields and `attributes` of a Stream's confidential RFC 8693 human token-exchange
-/// client representation (`stream-<name>-kernel`, `SPEC.md` §§5.7, 7.1, `D19`, `W5`).
+/// Desired protocol mappers for `stream-<name>-mcp`, `stream-<name>-mcp-managed`, and
+/// `stream-<name>-mcp-cloud-<vendor>` (`UX-1a`, `SPEC.md` §§5.7, 5.9):
+/// - NEVER maps `oidc-group-membership-mapper` (zero foreign-Stream group-path leakage),
+/// - maps `aud: <mcp_resource_uri>` (and `aud: stream-<name>-mcp-kernel` when `usesKernel`),
+/// - stamps `human: true`, tier-specific `nexus_channel` (`"mcp-public"`, `"mcp-managed"`, or
+///   `"mcp-cloud"`), `client_trust_tier`, and `destination_clearance`,
+/// - maps Stream-scoped bare `applicationRoles` via `oidc-usermodel-client-role-mapper` on
+///   `stream-<name>`.
+fn desired_mcp_protocol_mappers(
+    mcp_resource_uri: &str,
+    mcp_kernel_exchange_client: Option<&str>,
+    channel: &str,
+    trust_tier: &str,
+    destination_clearance: &str,
+    workload_client_id: &str,
+) -> Vec<DesiredProtocolMapper> {
+    let mut mappers = vec![
+        DesiredProtocolMapper {
+            name: MAPPER_MCP_RESOURCE_AUDIENCE,
+            protocol: "openid-connect",
+            protocol_mapper: "oidc-audience-mapper",
+            config: vec![
+                ("included.custom.audience", mcp_resource_uri.to_owned()),
+                ("id.token.claim", "false".to_owned()),
+                ("access.token.claim", "true".to_owned()),
+                ("lightweight.claim", "false".to_owned()),
+            ],
+        },
+        DesiredProtocolMapper {
+            name: MAPPER_MCP_HUMAN,
+            protocol: "openid-connect",
+            protocol_mapper: "oidc-hardcoded-claim-mapper",
+            config: vec![
+                ("claim.name", "human".to_owned()),
+                ("claim.value", "true".to_owned()),
+                ("jsonType.label", "boolean".to_owned()),
+                ("id.token.claim", "true".to_owned()),
+                ("access.token.claim", "true".to_owned()),
+                ("userinfo.token.claim", "true".to_owned()),
+            ],
+        },
+        DesiredProtocolMapper {
+            name: MAPPER_MCP_CHANNEL,
+            protocol: "openid-connect",
+            protocol_mapper: "oidc-hardcoded-claim-mapper",
+            config: vec![
+                ("claim.name", "nexus_channel".to_owned()),
+                ("claim.value", channel.to_owned()),
+                ("jsonType.label", "String".to_owned()),
+                ("id.token.claim", "false".to_owned()),
+                ("access.token.claim", "true".to_owned()),
+                ("userinfo.token.claim", "false".to_owned()),
+            ],
+        },
+        DesiredProtocolMapper {
+            name: MAPPER_MCP_TRUST_TIER,
+            protocol: "openid-connect",
+            protocol_mapper: "oidc-hardcoded-claim-mapper",
+            config: vec![
+                ("claim.name", "client_trust_tier".to_owned()),
+                ("claim.value", trust_tier.to_owned()),
+                ("jsonType.label", "String".to_owned()),
+                ("id.token.claim", "false".to_owned()),
+                ("access.token.claim", "true".to_owned()),
+                ("userinfo.token.claim", "false".to_owned()),
+            ],
+        },
+        DesiredProtocolMapper {
+            name: MAPPER_MCP_DESTINATION_CLEARANCE,
+            protocol: "openid-connect",
+            protocol_mapper: "oidc-hardcoded-claim-mapper",
+            config: vec![
+                ("claim.name", "destination_clearance".to_owned()),
+                ("claim.value", destination_clearance.to_owned()),
+                ("jsonType.label", "String".to_owned()),
+                ("id.token.claim", "false".to_owned()),
+                ("access.token.claim", "true".to_owned()),
+                ("userinfo.token.claim", "false".to_owned()),
+            ],
+        },
+        DesiredProtocolMapper {
+            name: MAPPER_MCP_APPLICATION_ROLES,
+            protocol: "openid-connect",
+            protocol_mapper: "oidc-usermodel-client-role-mapper",
+            config: vec![
+                (
+                    "usermodel.clientRoleMapping.clientId",
+                    workload_client_id.to_owned(),
+                ),
+                ("claim.name", "applicationRoles".to_owned()),
+                ("jsonType.label", "String".to_owned()),
+                ("multivalued", "true".to_owned()),
+                ("id.token.claim", "false".to_owned()),
+                ("access.token.claim", "true".to_owned()),
+                ("userinfo.token.claim", "false".to_owned()),
+            ],
+        },
+    ];
+    if let Some(mcp_ke_client) = mcp_kernel_exchange_client {
+        mappers.push(DesiredProtocolMapper {
+            name: MAPPER_MCP_KERNEL_EXCHANGE_AUDIENCE,
+            protocol: "openid-connect",
+            protocol_mapper: "oidc-audience-mapper",
+            config: vec![
+                ("included.custom.audience", mcp_ke_client.to_owned()),
+                ("id.token.claim", "false".to_owned()),
+                ("access.token.claim", "true".to_owned()),
+                ("lightweight.claim", "false".to_owned()),
+            ],
+        });
+    }
+    mappers
+}
+
+/// Top-level fields and `attributes` of a Stream's confidential RFC 8693 token-exchange
+/// client representation (`stream-<name>-kernel` or `stream-<name>-mcp-kernel`).
 type KernelExchangeClientFields = ([(&'static str, Value); 12], [(&'static str, String); 9]);
 
-/// Desired top-level fields and `attributes` of a Stream's confidential RFC 8693 human
-/// token-exchange client (`stream-<name>-kernel`, `SPEC.md` §§5.7, 7.1, `D19`, `W5`).
+/// Desired top-level fields and `attributes` of a Stream's confidential RFC 8693 token-exchange
+/// client (`stream-<name>-kernel` or `stream-<name>-mcp-kernel`, `SPEC.md` §§5.7, 7.1, `D19`, `W5`).
 fn desired_kernel_exchange_client_fields(
     kernel_client_id: &str,
     idp_alias: &str,
     subject: &str,
+    role: &'static str,
     stream: &StreamName,
     issuer: &StreamSaIssuer,
 ) -> KernelExchangeClientFields {
@@ -2277,23 +3666,22 @@ fn desired_kernel_exchange_client_fields(
             ),
             (ATTR_WORKSPACE_STREAM, stream.as_str().to_owned()),
             (ATTR_WORKSPACE_ISSUER, issuer.as_str().to_owned()),
-            (
-                ATTR_WORKSPACE_CLIENT_ROLE,
-                CLIENT_ROLE_KERNEL_EXCHANGE.to_owned(),
-            ),
+            (ATTR_WORKSPACE_CLIENT_ROLE, role.to_owned()),
         ],
     )
 }
 
-/// Desired three protocol mappers for `stream-<name>-kernel` (`D19`, `W5`, `SPEC.md` §§5.7, 7.1):
-/// 1. `kernel-audience`: maps `aud: <core.kernelAudience>` onto exchanged access tokens (never
-///    `stream-<name>`, and never `included.client.audience`).
-/// 2. `kernel-roles`: maps full group paths into `roles` on exchanged access tokens (matching
-///    `nexus_v2` `edge.rs`).
-/// 3. `kernel-human`: emits JSON boolean `human: true` on exchanged access tokens (matching
-///    `nexus_v2` `edge.rs`).
-fn desired_kernel_exchange_protocol_mappers(kernel_audience: &str) -> [DesiredProtocolMapper; 3] {
-    [
+/// Desired protocol mappers for `stream-<name>-kernel` (`D19`, `W5`, `UX-1a`):
+/// 1. `kernel-audience`: `aud: <core.kernelAudience>`
+/// 2. `kernel-roles`: full group paths into `roles`
+/// 3. `kernel-human`: boolean `human: true`
+/// 4. `kernel-channel` (ONLY when `isolated_confirmation_origin == true`):
+///    `nexus_channel: "first-party"`
+fn desired_kernel_exchange_protocol_mappers(
+    kernel_audience: &str,
+    isolated_confirmation_origin: bool,
+) -> Vec<DesiredProtocolMapper> {
+    let mut mappers = vec![
         DesiredProtocolMapper {
             name: MAPPER_KERNEL_AUDIENCE,
             protocol: "openid-connect",
@@ -2330,6 +3718,88 @@ fn desired_kernel_exchange_protocol_mappers(kernel_audience: &str) -> [DesiredPr
                 ("userinfo.token.claim", "false".to_owned()),
             ],
         },
+    ];
+    if isolated_confirmation_origin {
+        mappers.push(DesiredProtocolMapper {
+            name: MAPPER_KERNEL_CHANNEL,
+            protocol: "openid-connect",
+            protocol_mapper: "oidc-hardcoded-claim-mapper",
+            config: vec![
+                ("claim.name", "nexus_channel".to_owned()),
+                ("claim.value", CHANNEL_FIRST_PARTY.to_owned()),
+                ("jsonType.label", "String".to_owned()),
+                ("id.token.claim", "false".to_owned()),
+                ("access.token.claim", "true".to_owned()),
+                ("userinfo.token.claim", "false".to_owned()),
+            ],
+        });
+    }
+    mappers
+}
+
+/// Desired four protocol mappers for `stream-<name>-mcp-kernel` (`UX-1a`, `W5`, `D19`):
+/// stamps `aud: <core.kernelAudience>`, `human: true`, `nexus_channel: "mcp"` (never
+/// `"first-party"`), and Stream-scoped bare `applicationRoles`. NEVER attaches
+/// `oidc-group-membership-mapper` so foreign-Stream group paths never leak onto exchanged tokens.
+fn desired_mcp_kernel_exchange_protocol_mappers(
+    kernel_audience: &str,
+    workload_client_id: &str,
+) -> [DesiredProtocolMapper; 4] {
+    [
+        DesiredProtocolMapper {
+            name: MAPPER_MCP_KERNEL_AUDIENCE,
+            protocol: "openid-connect",
+            protocol_mapper: "oidc-audience-mapper",
+            config: vec![
+                ("included.custom.audience", kernel_audience.to_owned()),
+                ("id.token.claim", "false".to_owned()),
+                ("access.token.claim", "true".to_owned()),
+                ("lightweight.claim", "false".to_owned()),
+            ],
+        },
+        DesiredProtocolMapper {
+            name: MAPPER_MCP_KERNEL_HUMAN,
+            protocol: "openid-connect",
+            protocol_mapper: "oidc-hardcoded-claim-mapper",
+            config: vec![
+                ("claim.name", "human".to_owned()),
+                ("claim.value", "true".to_owned()),
+                ("jsonType.label", "boolean".to_owned()),
+                ("id.token.claim", "false".to_owned()),
+                ("access.token.claim", "true".to_owned()),
+                ("userinfo.token.claim", "false".to_owned()),
+            ],
+        },
+        DesiredProtocolMapper {
+            name: MAPPER_MCP_KERNEL_CHANNEL,
+            protocol: "openid-connect",
+            protocol_mapper: "oidc-hardcoded-claim-mapper",
+            config: vec![
+                ("claim.name", "nexus_channel".to_owned()),
+                ("claim.value", CHANNEL_MCP.to_owned()),
+                ("jsonType.label", "String".to_owned()),
+                ("id.token.claim", "false".to_owned()),
+                ("access.token.claim", "true".to_owned()),
+                ("userinfo.token.claim", "false".to_owned()),
+            ],
+        },
+        DesiredProtocolMapper {
+            name: MAPPER_MCP_KERNEL_APPLICATION_ROLES,
+            protocol: "openid-connect",
+            protocol_mapper: "oidc-usermodel-client-role-mapper",
+            config: vec![
+                (
+                    "usermodel.clientRoleMapping.clientId",
+                    workload_client_id.to_owned(),
+                ),
+                ("claim.name", "applicationRoles".to_owned()),
+                ("jsonType.label", "String".to_owned()),
+                ("multivalued", "true".to_owned()),
+                ("id.token.claim", "false".to_owned()),
+                ("access.token.claim", "true".to_owned()),
+                ("userinfo.token.claim", "false".to_owned()),
+            ],
+        },
     ]
 }
 
@@ -2338,14 +3808,21 @@ fn apply_managed_kernel_exchange_client_fields(
     kernel_client_id: &str,
     idp_alias: &str,
     subject: &str,
+    role: &'static str,
     stream: &StreamName,
     issuer: &StreamSaIssuer,
 ) {
     // Keycloak returns a generated `secret` on every confidential client and refuses it while the
     // authenticator is `federated-jwt` (U5); never send it back (SPEC.md §5.7, W5, W16).
     obj.remove("secret");
-    let (fields, attributes) =
-        desired_kernel_exchange_client_fields(kernel_client_id, idp_alias, subject, stream, issuer);
+    let (fields, attributes) = desired_kernel_exchange_client_fields(
+        kernel_client_id,
+        idp_alias,
+        subject,
+        role,
+        stream,
+        issuer,
+    );
     for (key, value) in fields {
         obj.insert(key.to_owned(), value);
     }
@@ -2380,6 +3857,111 @@ fn apply_managed_kernel_exchange_client_fields(
         Value::String("false".to_owned()),
     );
     for grant_attr in FORBIDDEN_KERNEL_EXCHANGE_GRANT_ATTRS {
+        attrs.insert(grant_attr.to_owned(), Value::String("false".to_owned()));
+    }
+    obj.insert("attributes".to_owned(), Value::Object(attrs));
+}
+
+/// Top-level fields and `attributes` of an X.509 mTLS-authenticated managed corporate MCP client
+/// (`stream-<name>-mcp-managed`, `UX-1a`).
+type ManagedMcpClientFields = ([(&'static str, Value); 12], [(&'static str, String); 7]);
+
+fn desired_managed_mcp_client_fields(
+    client_id: &str,
+    stream: &StreamName,
+    issuer: &StreamSaIssuer,
+) -> ManagedMcpClientFields {
+    (
+        [
+            ("clientId", Value::String(client_id.to_owned())),
+            ("protocol", Value::String("openid-connect".to_owned())),
+            ("enabled", Value::Bool(true)),
+            ("publicClient", Value::Bool(false)),
+            ("standardFlowEnabled", Value::Bool(true)),
+            ("implicitFlowEnabled", Value::Bool(false)),
+            ("directAccessGrantsEnabled", Value::Bool(false)),
+            ("serviceAccountsEnabled", Value::Bool(false)),
+            ("bearerOnly", Value::Bool(false)),
+            ("consentRequired", Value::Bool(false)),
+            ("fullScopeAllowed", Value::Bool(false)),
+            (
+                "clientAuthenticatorType",
+                Value::String(CLIENT_AUTH_X509.to_owned()),
+            ),
+        ],
+        [
+            (
+                ATTR_PKCE_CODE_CHALLENGE_METHOD,
+                LOGIN_PKCE_METHOD.to_owned(),
+            ),
+            (
+                ATTR_ACCESS_TOKEN_LIFESPAN,
+                LOGIN_ACCESS_TOKEN_LIFESPAN_SECS.to_owned(),
+            ),
+            (ATTR_X509_ALLOW_REGEX, "false".to_owned()),
+            (
+                ATTR_WORKSPACE_MANAGED_BY,
+                WORKSPACE_CONTROLLER_OWNER.to_owned(),
+            ),
+            (ATTR_WORKSPACE_STREAM, stream.as_str().to_owned()),
+            (ATTR_WORKSPACE_ISSUER, issuer.as_str().to_owned()),
+            (
+                ATTR_WORKSPACE_CLIENT_ROLE,
+                CLIENT_ROLE_MCP_MANAGED.to_owned(),
+            ),
+        ],
+    )
+}
+
+fn apply_managed_mcp_client_fields(
+    obj: &mut Map<String, Value>,
+    client_id: &str,
+    managed: &McpManagedClientSpec,
+    stream: &StreamName,
+    issuer: &StreamSaIssuer,
+) {
+    obj.remove("secret");
+    let (fields, attributes) = desired_managed_mcp_client_fields(client_id, stream, issuer);
+    for (key, value) in fields {
+        obj.insert(key.to_owned(), value);
+    }
+    obj.insert(
+        "authorizationServicesEnabled".to_owned(),
+        Value::Bool(false),
+    );
+    obj.insert(
+        "redirectUris".to_owned(),
+        Value::Array(
+            managed
+                .redirect_uris
+                .iter()
+                .map(|uri| Value::String(uri.clone()))
+                .collect(),
+        ),
+    );
+    obj.insert("webOrigins".to_owned(), Value::Array(Vec::new()));
+    for url_key in EMPTY_CLIENT_URL_FIELDS {
+        obj.insert(url_key.to_owned(), Value::String(String::new()));
+    }
+    let mut attrs = match obj.remove("attributes") {
+        Some(Value::Object(existing)) => existing,
+        _ => Map::new(),
+    };
+    for (key, value) in attributes {
+        attrs.insert(key.to_owned(), Value::String(value));
+    }
+    // Phase 1: authenticate client via mandatory `client-x509` + exact `x509.subjectdn` while
+    // keeping `tls.client.certificate.bound.access.tokens: "false"` so Keycloak 26.8.2
+    // `StandardTokenExchangeProvider` admits RFC 8693 exchange via `stream-<name>-mcp-kernel`.
+    attrs.insert(
+        ATTR_TLS_CLIENT_CERT_BOUND_ACCESS_TOKENS.to_owned(),
+        Value::String("false".to_owned()),
+    );
+    attrs.insert(
+        ATTR_X509_SUBJECTDN.to_owned(),
+        Value::String(managed.subject_dn.clone()),
+    );
+    for grant_attr in FORBIDDEN_GRANT_ATTRS {
         attrs.insert(grant_attr.to_owned(), Value::String("false".to_owned()));
     }
     obj.insert("attributes".to_owned(), Value::Object(attrs));
@@ -2579,28 +4161,61 @@ fn verify_kernel_exchange_client_ownership(
     Ok(())
 }
 
-/// Returns `true` iff `obj` is a controller-owned workload client belonging to a different sibling
-/// Stream (e.g., Stream `alpha-kernel`'s own workload client `stream-alpha-kernel` inspected while
-/// Stream `alpha` has `usesKernel: false` or is detaching).
-fn is_controller_owned_sibling_workload(
+/// Returns `true` iff `obj` is any valid controller-owned client belonging to a different sibling
+/// Stream (e.g., `alpha-mcp`'s own workload client `stream-alpha-mcp` or `stream-alpha-mcp-kernel`
+/// inspected while `alpha` has `mcp: None`, or `alpha-mcp-cloud-foo`'s `-login` client matched by
+/// the prefix query `stream-alpha-mcp-cloud-`).
+fn is_controller_owned_sibling_client(
     obj: &Map<String, Value>,
     stream: &StreamName,
     issuer: &StreamSaIssuer,
-    kernel_exchange_name: &str,
+    probed_client_id: &str,
     template: &StreamClientIdTemplate,
 ) -> bool {
     let Some(attrs) = obj.get("attributes").and_then(Value::as_object) else {
         return false;
     };
     let get = |key: &str| attrs.get(key).and_then(Value::as_str);
+    if get(ATTR_WORKSPACE_MANAGED_BY) != Some(WORKSPACE_CONTROLLER_OWNER) {
+        return false;
+    }
+    let Some(sib_name) = get(ATTR_WORKSPACE_STREAM) else {
+        return false;
+    };
+    if sib_name == stream.as_str() {
+        return false;
+    }
+    let Ok(sib) = StreamName::parse(sib_name) else {
+        return false;
+    };
+    if !get(ATTR_WORKSPACE_ISSUER).is_some_and(|i| !i.is_empty() && i != issuer.as_str()) {
+        return false;
+    }
+    let sib_base = template.render(&sib);
+    match get(ATTR_WORKSPACE_CLIENT_ROLE) {
+        None | Some("") => probed_client_id == sib_base,
+        Some(CLIENT_ROLE_HUMAN_LOGIN) => probed_client_id == format!("{sib_base}-login"),
+        Some(CLIENT_ROLE_APP_LOGIN) => probed_client_id == format!("{sib_base}-apps"),
+        Some(CLIENT_ROLE_KERNEL_EXCHANGE) => probed_client_id == format!("{sib_base}-kernel"),
+        Some(CLIENT_ROLE_MCP_PUBLIC) => probed_client_id == format!("{sib_base}-mcp"),
+        Some(CLIENT_ROLE_MCP_MANAGED) => probed_client_id == format!("{sib_base}-mcp-managed"),
+        Some(CLIENT_ROLE_MCP_KERNEL_EXCHANGE) => {
+            probed_client_id == format!("{sib_base}-mcp-kernel")
+        }
+        Some(CLIENT_ROLE_MCP_CLOUD) => probed_client_id
+            .strip_prefix(&format!("{sib_base}-mcp-cloud-"))
+            .is_some_and(is_mcp_vendor_name),
+        Some(_) => false,
+    }
+}
+
+fn is_other_installation_owned_client(obj: &Map<String, Value>, issuer: &StreamSaIssuer) -> bool {
+    let Some(attrs) = obj.get("attributes").and_then(Value::as_object) else {
+        return false;
+    };
+    let get = |key: &str| attrs.get(key).and_then(Value::as_str);
     get(ATTR_WORKSPACE_MANAGED_BY) == Some(WORKSPACE_CONTROLLER_OWNER)
-        && get(ATTR_WORKSPACE_STREAM).is_some_and(|s| {
-            s != stream.as_str()
-                && StreamName::parse(s)
-                    .is_ok_and(|sib| template.render(&sib) == kernel_exchange_name)
-        })
-        && get(ATTR_WORKSPACE_ISSUER).is_some_and(|i| i != issuer.as_str())
-        && get(ATTR_WORKSPACE_CLIENT_ROLE).is_none_or(str::is_empty)
+        && get(ATTR_WORKSPACE_ISSUER).is_some_and(|i| !i.is_empty() && i != issuer.as_str())
 }
 
 fn verify_idp_ownership(
@@ -2645,11 +4260,18 @@ fn kernel_exchange_client_matches_desired(
     kernel_client_id: &str,
     idp_alias: &str,
     subject: &str,
+    role: &'static str,
     stream: &StreamName,
     issuer: &StreamSaIssuer,
 ) -> bool {
-    let (fields, attributes) =
-        desired_kernel_exchange_client_fields(kernel_client_id, idp_alias, subject, stream, issuer);
+    let (fields, attributes) = desired_kernel_exchange_client_fields(
+        kernel_client_id,
+        idp_alias,
+        subject,
+        role,
+        stream,
+        issuer,
+    );
     let attrs = obj.get("attributes").and_then(Value::as_object);
     if !fields
         .iter()
@@ -2696,6 +4318,65 @@ fn kernel_exchange_client_matches_desired(
         && optional_empty_string_array(obj, "webOrigins")
 }
 
+fn managed_mcp_client_matches_desired(
+    obj: &Map<String, Value>,
+    client_id: &str,
+    managed: &McpManagedClientSpec,
+    stream: &StreamName,
+    issuer: &StreamSaIssuer,
+) -> bool {
+    let (fields, attributes) = desired_managed_mcp_client_fields(client_id, stream, issuer);
+    let attrs = obj.get("attributes").and_then(Value::as_object);
+    if !fields
+        .iter()
+        .all(|(key, value)| obj.get(*key) == Some(value))
+    {
+        return false;
+    }
+    if !attributes.iter().all(|(key, value)| {
+        attrs.and_then(|a| a.get(*key)).and_then(Value::as_str) == Some(value.as_str())
+    }) {
+        return false;
+    }
+    let dn_ok = attrs
+        .and_then(|a| a.get(ATTR_X509_SUBJECTDN))
+        .and_then(Value::as_str)
+        == Some(managed.subject_dn.as_str());
+    let cert_bound_disabled = attrs
+        .and_then(|a| a.get(ATTR_TLS_CLIENT_CERT_BOUND_ACCESS_TOKENS))
+        .and_then(Value::as_str)
+        == Some("false");
+    let authz_services_disabled = matches!(
+        obj.get("authorizationServicesEnabled"),
+        None | Some(Value::Null) | Some(Value::Bool(false))
+    );
+    if !dn_ok
+        || !cert_bound_disabled
+        || !authz_services_disabled
+        || !forbidden_grants_disabled(attrs)
+        || !client_urls_empty(obj)
+    {
+        return false;
+    }
+    let Some(actual_redirects) = obj.get("redirectUris").and_then(Value::as_array) else {
+        return false;
+    };
+    if actual_redirects.len() != managed.redirect_uris.len() {
+        return false;
+    }
+    let mut actual_set = BTreeSet::new();
+    for item in actual_redirects {
+        let Some(s) = item.as_str() else {
+            return false;
+        };
+        if !actual_set.insert(s) {
+            return false;
+        }
+    }
+    let desired_set: BTreeSet<&str> = managed.redirect_uris.iter().map(String::as_str).collect();
+    actual_set == desired_set && optional_empty_string_array(obj, "webOrigins")
+}
+
 fn client_urls_empty(obj: &Map<String, Value>) -> bool {
     EMPTY_CLIENT_URL_FIELDS
         .iter()
@@ -2706,15 +4387,31 @@ fn client_urls_empty(obj: &Map<String, Value>) -> bool {
         })
 }
 
-/// Checks `defaultClientScopes` and `optionalClientScopes` when present on a client listing
-/// response; returns `None` if either array is omitted so the caller checks via sub-resources.
-fn login_client_scopes_match_desired(obj: &Map<String, Value>) -> Option<bool> {
+/// Checks `defaultClientScopes == ["basic"]` and `optionalClientScopes == desired_optional_scopes`
+/// when present on a client listing response; returns `None` if either array is omitted so the
+/// caller reconciles via sub-resources.
+fn client_scopes_match_desired(
+    obj: &Map<String, Value>,
+    desired_optional_scopes: &[String],
+) -> Option<bool> {
     let default_arr = obj.get("defaultClientScopes")?.as_array()?;
     let optional_arr = obj.get("optionalClientScopes")?.as_array()?;
     let default_ok = default_arr.len() == 1
         && default_arr.first().and_then(Value::as_str) == Some(LOGIN_DEFAULT_CLIENT_SCOPE);
-    let optional_ok = optional_arr.is_empty();
-    Some(default_ok && optional_ok)
+    if !default_ok || optional_arr.len() != desired_optional_scopes.len() {
+        return Some(false);
+    }
+    let mut actual_opt = BTreeSet::new();
+    for item in optional_arr {
+        let Some(s) = item.as_str() else {
+            return Some(false);
+        };
+        if !actual_opt.insert(s) {
+            return Some(false);
+        }
+    }
+    let desired_opt: BTreeSet<&str> = desired_optional_scopes.iter().map(String::as_str).collect();
+    Some(actual_opt == desired_opt)
 }
 
 #[allow(
@@ -2810,9 +4507,8 @@ fn single_protocol_mapper_matches(
         return false;
     }
     // D19 guard: never allow an injected `included.client.audience` alongside custom audience
-    // (reject both non-empty strings and unexpected non-string JSON types) on either login or
-    // kernel exchange audience mappers.
-    if desired.name == MAPPER_STREAM_AUDIENCE || desired.name == MAPPER_KERNEL_AUDIENCE {
+    // (reject both non-empty strings and unexpected non-string JSON types) on any audience mapper.
+    if desired.protocol_mapper == "oidc-audience-mapper" {
         match cfg.get("included.client.audience") {
             None | Some(Value::Null) => {}
             Some(Value::String(v)) if v.is_empty() => {}
@@ -3040,6 +4736,138 @@ fn validate_kernel_exchange_subject(value: &str) -> Result<(), IdentityError> {
             reason: "must be system:serviceaccount:<namespace>:<name> outside kube-system",
         })
     }
+}
+
+fn validate_mcp_exchange_subject(value: &str) -> Result<(), IdentityError> {
+    if workspace_model::quantities::is_workload_subject(value) {
+        Ok(())
+    } else {
+        Err(IdentityError::InvalidConfig {
+            field: "mcpExchangeSubject",
+            reason: "must be system:serviceaccount:<namespace>:<name> outside kube-system",
+        })
+    }
+}
+
+fn validate_data_class_label(value: &str, field: &'static str) -> Result<(), IdentityError> {
+    if is_dns_label(value) {
+        Ok(())
+    } else {
+        Err(IdentityError::InvalidConfig {
+            field,
+            reason: "must be a valid lowercase DNS label (1..=63)",
+        })
+    }
+}
+
+fn mcp_resource_uri(
+    stream: &StreamName,
+    app_domain: &str,
+    entry_port: u16,
+) -> Result<String, IdentityError> {
+    let host = format!("{}-mcp.{app_domain}", stream.as_str());
+    if host.len() > 253 {
+        return Err(IdentityError::InvalidConfig {
+            field: "appDomain",
+            reason: "derived MCP hostname <stream>-mcp.<appDomain> exceeds 253 characters",
+        });
+    }
+    if entry_port == 443 {
+        Ok(format!("https://{host}/mcp"))
+    } else {
+        Ok(format!("https://{host}:{entry_port}/mcp"))
+    }
+}
+
+fn validate_mcp_registration(reg: &StreamMcpRegistration) -> Result<(), IdentityError> {
+    if reg.application_roles.is_empty() {
+        return Err(IdentityError::InvalidConfig {
+            field: "mcp.applicationRoles",
+            reason: "must contain at least one role",
+        });
+    }
+    let mut seen_roles = BTreeSet::new();
+    for role in &reg.application_roles {
+        if !is_dns_label(role) || !seen_roles.insert(role.as_str()) {
+            return Err(IdentityError::InvalidConfig {
+                field: "mcp.applicationRoles",
+                reason: "must contain unique lowercase DNS labels",
+            });
+        }
+    }
+    validate_data_class_label(&reg.data_class, "mcp.dataClass")?;
+    if reg.allowed_scopes.is_empty() || reg.allowed_scopes.len() > MCP_ALL_SCOPES.len() {
+        return Err(IdentityError::InvalidConfig {
+            field: "mcp.allowedScopes",
+            reason: "must contain 1..=3 unique allowed MCP scopes",
+        });
+    }
+    let mut seen_scopes = BTreeSet::new();
+    for scope in &reg.allowed_scopes {
+        if !is_mcp_scope(scope) || !seen_scopes.insert(scope.as_str()) {
+            return Err(IdentityError::InvalidConfig {
+                field: "mcp.allowedScopes",
+                reason: "every scope must be one of nexus:mcp:read, nexus:mcp:draft, nexus:upload without duplicates",
+            });
+        }
+    }
+    if let Some(ref managed) = reg.managed_client {
+        if !managed.enabled
+            || managed.redirect_uris.is_empty()
+            || managed.redirect_uris.len() > MAX_MCP_MANAGED_REDIRECT_URIS
+        {
+            return Err(IdentityError::InvalidConfig {
+                field: "mcp.managedClient",
+                reason: "managedClient must be enabled with 1..=16 redirect URIs",
+            });
+        }
+        let mut seen_uris = BTreeSet::new();
+        for uri in &managed.redirect_uris {
+            if !is_login_redirect_uri(uri) || !seen_uris.insert(uri.as_str()) {
+                return Err(IdentityError::InvalidConfig {
+                    field: "mcp.managedClient.redirectUris",
+                    reason: "must contain unique https:// or loopback http:// redirect URIs without wildcards",
+                });
+            }
+        }
+        if !is_mcp_subject_dn(&managed.subject_dn) {
+            return Err(IdentityError::InvalidConfig {
+                field: "mcp.managedClient.subjectDn",
+                reason: "must be a non-blank X.509 subject DN (1..=256)",
+            });
+        }
+    }
+    if reg.cloud_connectors.len() > MAX_MCP_CLOUD_CONNECTORS {
+        return Err(IdentityError::InvalidConfig {
+            field: "mcp.cloudConnectors",
+            reason: "may contain at most 8 cloud connectors",
+        });
+    }
+    let mut seen_vendors = BTreeSet::new();
+    for cc in &reg.cloud_connectors {
+        if !is_mcp_vendor_name(&cc.vendor) || !seen_vendors.insert(cc.vendor.as_str()) {
+            return Err(IdentityError::InvalidConfig {
+                field: "mcp.cloudConnectors.vendor",
+                reason: "must contain unique 1..=20 character lowercase vendor names",
+            });
+        }
+        if cc.redirect_uris.is_empty() || cc.redirect_uris.len() > MAX_MCP_CLOUD_REDIRECT_URIS {
+            return Err(IdentityError::InvalidConfig {
+                field: "mcp.cloudConnectors.redirectUris",
+                reason: "must contain 1..=8 https:// redirect URIs",
+            });
+        }
+        let mut seen_uris = BTreeSet::new();
+        for uri in &cc.redirect_uris {
+            if !is_https_redirect_uri(uri) || !seen_uris.insert(uri.as_str()) {
+                return Err(IdentityError::InvalidConfig {
+                    field: "mcp.cloudConnectors.redirectUris",
+                    reason: "cloud connector redirect URIs must be unique strictly https:// URLs without wildcards",
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_optional_kernel_audience(value: Option<&str>) -> Result<(), IdentityError> {

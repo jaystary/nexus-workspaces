@@ -2778,6 +2778,83 @@ class InstallationControllerChartTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError, msg=f"expected fail-closed for {label}"):
                     render_mutated(mutated)
 
+    def test_ux1a_mcp_exchange_subject_and_clearance_envs(self) -> None:
+        # 1. Default fixtures without entry.appDomain omit clearance envs and mcpExchangeSubject.
+        for label, docs in (("standalone", self.standalone_docs), ("nordwerk", self.nordwerk_docs)):
+            with self.subTest(fixture_zero_drift=label):
+                dep = one_by_kind(docs, "Deployment")
+                ctrl_c = next(c for c in dep["spec"]["template"]["spec"]["containers"] if c["name"] == "workspace-controller")
+                envs = env_map(ctrl_c)
+                self.assertNotIn("WORKSPACE_CONTROLLER_IDENTITY_MCP_EXCHANGE_SUBJECT", envs)
+                self.assertNotIn("WORKSPACE_CONTROLLER_LOWEST_DATA_CLASS", envs)
+                self.assertNotIn("WORKSPACE_CONTROLLER_HOSTED_MODEL_CLEARANCE", envs)
+
+        # 2. Setting entry.appDomain + identity.mcpExchangeSubject emits all three Rust-paired envs.
+        nw = copy.deepcopy(self.nordwerk_doc)
+        nw["installation"]["entry"]["appDomain"] = "apps.nordwerk.example.org"
+        nw["installation"]["identity"]["mcpExchangeSubject"] = "system:serviceaccount:mcp-gw:mcp-exchange"
+        nw_docs = render_mutated(nw)
+        dep = one_by_kind(nw_docs, "Deployment")
+        ctrl_c = next(c for c in dep["spec"]["template"]["spec"]["containers"] if c["name"] == "workspace-controller")
+        envs = env_map(ctrl_c)
+        self.assertEqual(sorted(set(envs.keys()) - self.rust_env_vars), [])
+        self.assertEqual(
+            envs["WORKSPACE_CONTROLLER_IDENTITY_MCP_EXCHANGE_SUBJECT"]["value"],
+            "system:serviceaccount:mcp-gw:mcp-exchange",
+        )
+        self.assertEqual(
+            envs["WORKSPACE_CONTROLLER_LOWEST_DATA_CLASS"]["value"],
+            nw["installation"]["dataClasses"][0],
+        )
+        self.assertEqual(
+            envs["WORKSPACE_CONTROLLER_HOSTED_MODEL_CLEARANCE"]["value"],
+            nw["installation"]["hostedModelClearance"],
+        )
+
+        # 3. Fail-closed invalid mcpExchangeSubject cases.
+        for bad_label, base_doc, mut in (
+            (
+                "without-core",
+                self.standalone_doc,
+                lambda d: d["installation"]["identity"].__setitem__(
+                    "mcpExchangeSubject", "system:serviceaccount:mcp-gw:mcp-exchange"
+                ),
+            ),
+            (
+                "kube-system-sa",
+                self.nordwerk_doc,
+                lambda d: d["installation"]["identity"].__setitem__(
+                    "mcpExchangeSubject", "system:serviceaccount:kube-system:mcp-exchange"
+                ),
+            ),
+            (
+                "collides-with-workload-subject",
+                self.nordwerk_doc,
+                lambda d: d["installation"]["identity"].__setitem__(
+                    "mcpExchangeSubject", "system:serviceaccount:default:workload"
+                ),
+            ),
+            (
+                "collides-with-kernel-exchange-subject",
+                self.nordwerk_doc,
+                lambda d: d["installation"]["identity"].__setitem__(
+                    "mcpExchangeSubject", "system:serviceaccount:default:kernel-exchange"
+                ),
+            ),
+            (
+                "invalid-sa-format",
+                self.nordwerk_doc,
+                lambda d: d["installation"]["identity"].__setitem__(
+                    "mcpExchangeSubject", "not-a-serviceaccount"
+                ),
+            ),
+        ):
+            with self.subTest(bad_mcp_exchange_subject=bad_label):
+                bad = copy.deepcopy(base_doc)
+                mut(bad)
+                with self.assertRaises(RuntimeError, msg=f"expected fail-closed for {bad_label}"):
+                    render_mutated(bad)
+
 
 if __name__ == "__main__":
     unittest.main()

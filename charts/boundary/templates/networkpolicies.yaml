@@ -57,6 +57,7 @@
 {{- $pbCallerSel := dict -}}
 {{- $pbIngressPort := int64 0 -}}
 {{- $pbSpiffeIds := list -}}
+{{- $excludedIntraNs := list -}}
 {{- if $isZeroEgressPushBroker -}}
   {{- $rawPb := index $stream "pushBroker" -}}
   {{- $pbIngressPort = int64 (index $rawPb "ingressPort") -}}
@@ -149,8 +150,55 @@ data:
   allowed-caller-spiffe-ids.json: {{ $pbSpiffeIds | toJson | quote }}
   profile.json: {{ dict "zeroEgress" true "ingressPort" $pbIngressPort "allowedCallerNamespace" $pbCallerNs "allowedCallerSpiffeIds" $pbSpiffeIds | toJson | quote }}
 {{- else }}
+{{- $isolatedConfirmationOrigin := false -}}
+{{- $isolatedAppNs := "" -}}
+{{- $hasMcpNp := false -}}
+{{- $mcpNs := "" -}}
+{{- if and (not $isZeroEgressPushBroker) (hasKey $stream "isolatedConfirmationOrigin") (eq (index $stream "isolatedConfirmationOrigin") true) -}}
+  {{- $isoApps := index $stream "applications" | default list -}}
+  {{- if ne (len $isoApps) 1 -}}
+    {{- fail "stream.isolatedConfirmationOrigin: true requires exactly one application in stream.applications (W5, UX-1a)" -}}
+  {{- end -}}
+  {{- $isoApp := index $isoApps 0 -}}
+  {{- if ne (toString $isoApp.path) "/" -}}
+    {{- fail (printf "stream.isolatedConfirmationOrigin: true requires the single application to mount at path \"/\", got %q (W5, UX-1a)" $isoApp.path) -}}
+  {{- end -}}
+  {{- include "boundary.validateDnsLabel" (dict "name" "stream.applications[0].namespace" "value" $isoApp.namespace) -}}
+  {{- $isolatedConfirmationOrigin = true -}}
+  {{- $isolatedAppNs = toString $isoApp.namespace -}}
+  {{- $excludedIntraNs = append $excludedIntraNs $isolatedAppNs -}}
+{{- end }}
+{{- if and (not $isZeroEgressPushBroker) (hasKey $stream "mcp") (not (kindIs "invalid" (index $stream "mcp"))) -}}
+  {{- $mcpObj := index $stream "mcp" -}}
+  {{- if or (not (kindIs "map" $mcpObj)) (empty $mcpObj) -}}
+    {{- fail "stream.mcp must be a non-empty mapping when present (UX-1a)" -}}
+  {{- end -}}
+  {{- include "boundary.validateDnsLabel" (dict "name" "stream.mcp.namespace" "value" (required "stream.mcp.namespace is required" (index $mcpObj "namespace"))) -}}
+  {{- $mcpNs = toString (index $mcpObj "namespace") -}}
+  {{- if eq $mcpNs "kube-system" -}}
+    {{- fail "stream.mcp.namespace must not be \"kube-system\" (UX-1a)" -}}
+  {{- end -}}
+  {{- if and $isolatedConfirmationOrigin (eq $mcpNs $isolatedAppNs) -}}
+    {{- fail (printf "stream.mcp.namespace %q must differ from isolated confirmation application namespace %q when isolatedConfirmationOrigin is true (W5, UX-1a)" $mcpNs $isolatedAppNs) -}}
+  {{- end -}}
+  {{- $hasMcpNp = true -}}
+  {{- $excludedIntraNs = append $excludedIntraNs $mcpNs -}}
+{{- end }}
+{{- $excludedIntraNs = uniq $excludedIntraNs -}}
+{{- range $offer := ($stream.offers | default list) -}}
+  {{- if and $isolatedConfirmationOrigin (eq (toString $offer.namespace) $isolatedAppNs) -}}
+    {{- fail (printf "stream.offers[].namespace %q must not target isolated confirmation application namespace %q (W5, UX-1a)" $offer.namespace $isolatedAppNs) -}}
+  {{- end -}}
+  {{- if and $hasMcpNp (eq (toString $offer.namespace) $mcpNs) -}}
+    {{- fail (printf "stream.offers[].namespace %q must not target isolated MCP backend namespace %q (W5, UX-1a)" $offer.namespace $mcpNs) -}}
+  {{- end -}}
+{{- end }}
 ---
 # 1. Workload pods <-> workload pods within the same Stream.
+{{- if gt (len $excludedIntraNs) 0 }}
+# Isolated origins (W5, UX-1a): excludes {{ join ", " $excludedIntraNs }} so sibling workload pods
+# cannot bypass apps-login or Gateway/entry JWT validation to reach isolated application/MCP ports.
+{{- end }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -162,6 +210,15 @@ spec:
   podSelector:
     matchLabels:
       vcluster.loft.sh/managed-by: {{ $release | quote }}
+    {{- if gt (len $excludedIntraNs) 0 }}
+    matchExpressions:
+      - key: vcluster.loft.sh/namespace
+        operator: NotIn
+        values:
+          {{- range $exNs := $excludedIntraNs }}
+          - {{ $exNs | quote }}
+          {{- end }}
+    {{- end }}
   policyTypes:
     - Ingress
     - Egress
@@ -170,11 +227,29 @@ spec:
         - podSelector:
             matchLabels:
               vcluster.loft.sh/managed-by: {{ $release | quote }}
+            {{- if gt (len $excludedIntraNs) 0 }}
+            matchExpressions:
+              - key: vcluster.loft.sh/namespace
+                operator: NotIn
+                values:
+                  {{- range $exNs := $excludedIntraNs }}
+                  - {{ $exNs | quote }}
+                  {{- end }}
+            {{- end }}
   egress:
     - to:
         - podSelector:
             matchLabels:
               vcluster.loft.sh/managed-by: {{ $release | quote }}
+            {{- if gt (len $excludedIntraNs) 0 }}
+            matchExpressions:
+              - key: vcluster.loft.sh/namespace
+                operator: NotIn
+                values:
+                  {{- range $exNs := $excludedIntraNs }}
+                  - {{ $exNs | quote }}
+                  {{- end }}
+            {{- end }}
 ---
 # 2. Workload pods -> own control plane (API port 8443 TCP only, U19).
 apiVersion: networking.k8s.io/v1
@@ -241,6 +316,15 @@ spec:
   podSelector:
     matchLabels:
       vcluster.loft.sh/managed-by: {{ $release | quote }}
+    {{- if gt (len $excludedIntraNs) 0 }}
+    matchExpressions:
+      - key: vcluster.loft.sh/namespace
+        operator: NotIn
+        values:
+          {{- range $exNs := $excludedIntraNs }}
+          - {{ $exNs | quote }}
+          {{- end }}
+    {{- end }}
   policyTypes:
     - Ingress
   ingress:

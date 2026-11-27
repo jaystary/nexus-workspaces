@@ -6,7 +6,14 @@
 {{- $stream := .Values.stream -}}
 {{- $apps := index $stream "applications" | default list -}}
 {{- $lifecycle := include "boundary.lifecycle" . -}}
+{{- $isolatedOrigin := and (hasKey $stream "isolatedConfirmationOrigin") (eq (index $stream "isolatedConfirmationOrigin") true) -}}
+{{- if and $isolatedOrigin (ne (len $apps) 1) -}}
+{{- fail "stream.isolatedConfirmationOrigin: true requires exactly one application in stream.applications (W5, UX-1a)" -}}
+{{- end -}}
 {{- if and (gt (len $apps) 0) (ne $lifecycle "detached") -}}
+{{- if and $isolatedOrigin (ne (toString (index $apps 0).path) "/") -}}
+{{- fail (printf "stream.isolatedConfirmationOrigin: true requires the single application to mount at path \"/\", got %q (W5, UX-1a)" (index $apps 0).path) -}}
+{{- end -}}
 {{- $ns := include "boundary.namespace" . -}}
 {{- $release := include "boundary.releaseName" . -}}
 {{- $prefix := include "boundary.labelPrefix" . -}}
@@ -68,6 +75,9 @@
   {{- include "boundary.validateDnsLabel" (dict "name" "stream.applications[].namespace" "value" $app.namespace) -}}
   {{- if not (regexMatch "^[a-z]([a-z0-9-]{0,57}[a-z0-9])?$" (toString $app.service)) -}}
     {{- fail (printf "stream.applications[].service %q must be an RFC 1035 label of 1..=59 characters" $app.service) -}}
+  {{- end -}}
+  {{- if eq (toString $app.service) "mcp-ingress" -}}
+    {{- fail "stream.applications[].service \"mcp-ingress\" is reserved (collides with NetworkPolicy/allow-app-mcp-ingress, UX-1a)" -}}
   {{- end -}}
   {{- if not (regexMatch "^/([A-Za-z0-9_~-][A-Za-z0-9._~-]*/)*$" (toString $app.path)) -}}
     {{- fail (printf "stream.applications[].path %q must start and end with / and hold only URL-safe segments" $app.path) -}}
@@ -484,5 +494,106 @@ spec:
         - protocol: TCP
           port: {{ $app.port }}
 {{- end }}
+{{- end }}
+{{- /* Feature: WS-UX-4 (UX-1a, #161): receiving-side MCP/CLI ingress NetworkPolicy and ReferenceGrant. */ -}}
+{{- if and (hasKey $stream "mcp") (not (kindIs "invalid" (index $stream "mcp"))) -}}
+  {{- $mcp := index $stream "mcp" -}}
+  {{- if or (not (kindIs "map" $mcp)) (empty $mcp) -}}
+    {{- fail "stream.mcp must be a non-empty mapping when present (UX-1a)" -}}
+  {{- end -}}
+  {{- if and (hasKey $stream "pushBroker") (not (kindIs "invalid" (index $stream "pushBroker"))) -}}
+    {{- fail "stream.pushBroker zero-egress profile forbids stream.mcp (SPEC.md section 8.7)" -}}
+  {{- end -}}
+  {{- $mcpAppDomain := required "installation.entry.appDomain is required when stream.mcp is declared" (index $inst.entry "appDomain") -}}
+  {{- $mcpHost := printf "%s-mcp.%s" $stream.name $mcpAppDomain -}}
+  {{- if gt (len $mcpHost) 253 -}}
+    {{- fail (printf "derived MCP hostname %q (%d chars) exceeds 253-character DNS limit (UX-1a)" $mcpHost (len $mcpHost)) -}}
+  {{- end -}}
+  {{- $mcpRoles := index $stream "applicationRoles" | default list -}}
+  {{- if empty $mcpRoles -}}
+    {{- fail "stream.applicationRoles must be non-empty when stream.mcp is declared (UX-1a)" -}}
+  {{- end -}}
+  {{- include "boundary.validateDnsLabel" (dict "name" "stream.mcp.namespace" "value" (required "stream.mcp.namespace is required" (index $mcp "namespace"))) -}}
+  {{- if eq (toString (index $mcp "namespace")) "kube-system" -}}
+    {{- fail "stream.mcp.namespace must not be \"kube-system\" (UX-1a)" -}}
+  {{- end -}}
+  {{- $mcpSvc := toString (required "stream.mcp.service is required" (index $mcp "service")) -}}
+  {{- if not (regexMatch "^[a-z]([a-z0-9-]{0,57}[a-z0-9])?$" $mcpSvc) -}}
+    {{- fail (printf "stream.mcp.service %q must be an RFC 1035 label of 1..=59 characters" $mcpSvc) -}}
+  {{- end -}}
+  {{- if eq $mcpSvc "mcp-ingress" -}}
+    {{- fail "stream.mcp.service \"mcp-ingress\" is reserved (UX-1a)" -}}
+  {{- end -}}
+  {{- $rawMcpPort := required "stream.mcp.port is required" (index $mcp "port") -}}
+  {{- if or (kindIs "bool" $rawMcpPort) (kindIs "string" $rawMcpPort) (kindIs "map" $rawMcpPort) (kindIs "slice" $rawMcpPort) -}}
+    {{- fail (printf "stream.mcp.port must be an integer in 1..65535, got %v" $rawMcpPort) -}}
+  {{- end -}}
+  {{- $mcpPort := int64 $rawMcpPort -}}
+  {{- if or (ne (float64 $mcpPort) (float64 $rawMcpPort)) (lt $mcpPort 1) (gt $mcpPort 65535) -}}
+    {{- fail (printf "stream.mcp.port must be in 1..65535, got %v" $rawMcpPort) -}}
+  {{- end -}}
+  {{- range $app := $apps -}}
+    {{- if eq (toString $app.service) $mcpSvc -}}
+      {{- fail (printf "stream.mcp.service %q must be distinct from stream.applications[].service (collides on host Service app-%s)" $mcpSvc $mcpSvc) -}}
+    {{- end -}}
+    {{- if and $isolatedOrigin (eq (toString $app.namespace) (toString $mcp.namespace)) -}}
+      {{- fail (printf "stream.mcp.namespace %q must differ from isolated confirmation application namespace %q when isolatedConfirmationOrigin is true (W5, UX-1a)" $mcp.namespace $app.namespace) -}}
+    {{- end -}}
+    {{- if and (eq (toString $app.namespace) (toString $mcp.namespace)) (eq (int64 $app.port) $mcpPort) -}}
+      {{- fail (printf "stream.mcp.port (%d) must differ from stream.applications[].port when sharing virtual namespace %q (W5)" $mcpPort $mcp.namespace) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if and (gt (len $apps) 0) $stream.usesKernel (not $isolatedOrigin) -}}
+    {{- fail "stream.isolatedConfirmationOrigin: true is required when stream.mcp, stream.applications, and stream.usesKernel: true are declared together (W5, UX-1a)" -}}
+  {{- end -}}
+  {{- if ne $lifecycle "detached" }}
+  {{- $ns := include "boundary.namespace" . -}}
+  {{- $release := include "boundary.releaseName" . }}
+---
+# Receiving-side MCP/CLI ingress: entry data plane -> MCP backend pods on stream.mcp.port only (UX-1a, SPEC.md sections 5.2, 5.9).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-app-mcp-ingress
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      vcluster.loft.sh/managed-by: {{ $release | quote }}
+      vcluster.loft.sh/namespace: {{ $mcp.namespace | quote }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $inst.entry.dataPlaneNamespace | quote }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $inst.entry.podSelector | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ $mcpPort }}
+---
+# Gateway API ReferenceGrant admitting entry.dataPlaneNamespace HTTPRoutes strictly to host Service app-{{ $mcpSvc }} (UX-1a, SPEC.md section 5.9).
+apiVersion: gateway.networking.k8s.io/v1beta1
+kind: ReferenceGrant
+metadata:
+  name: allow-entry-mcp-backend
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" . | nindent 4 }}
+spec:
+  from:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      namespace: {{ $inst.entry.dataPlaneNamespace | quote }}
+  to:
+    - group: ""
+      kind: Service
+      name: {{ printf "app-%s" $mcpSvc | quote }}
+  {{- end -}}
 {{- end -}}
 {{- end }}

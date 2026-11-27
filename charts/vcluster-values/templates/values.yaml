@@ -293,6 +293,9 @@ sync:
   {{- if hasKey $stream "applications" }}
     {{- fail "stream.pushBroker zero-egress profile forbids stream.applications (SPEC.md section 8.7)" }}
   {{- end }}
+  {{- if and (hasKey $stream "mcp") (not (kindIs "invalid" (index $stream "mcp"))) }}
+    {{- fail "stream.pushBroker zero-egress profile forbids stream.mcp (SPEC.md section 8.7)" }}
+  {{- end }}
   {{- if not (hasKey $pb "ingressPort") }}
     {{- fail "stream.pushBroker.ingressPort is required (SPEC.md section 8.7)" }}
   {{- end }}
@@ -411,7 +414,26 @@ networking:
       {{- end }}
       {{- end }}
     {{- $apps := index $stream "applications" | default list }}
-    {{- if and (not $isPushBroker) (or ($stream.offers | default list) $apps) }}
+    {{- $hasMcp := and (hasKey $stream "mcp") (not (kindIs "invalid" (index $stream "mcp"))) }}
+    {{- $mcpMap := dict }}
+    {{- if $hasMcp }}
+      {{- $mcpVal := index $stream "mcp" }}
+      {{- if or (not (kindIs "map" $mcpVal)) (empty $mcpVal) }}
+        {{- fail "stream.mcp must be a non-empty mapping when present (UX-1a)" }}
+      {{- end }}
+      {{- if or (not (hasKey $mcpVal "namespace")) (not (hasKey $mcpVal "service")) (not (kindIs "string" (index $mcpVal "namespace"))) (not (kindIs "string" (index $mcpVal "service"))) (empty (index $mcpVal "namespace")) (empty (index $mcpVal "service")) }}
+        {{- fail "stream.mcp requires non-empty string namespace and service (UX-1a)" }}
+      {{- end }}
+      {{- if eq (index $mcpVal "namespace") "kube-system" }}
+        {{- fail "stream.mcp.namespace must not be \"kube-system\" (UX-1a)" }}
+      {{- end }}
+      {{- if eq (index $mcpVal "service") "mcp-ingress" }}
+        {{- fail "stream.mcp.service must not be \"mcp-ingress\" (reserved for host MCP ingress service, UX-1a)" }}
+      {{- end }}
+      {{- $mcpMap = $mcpVal }}
+    {{- end }}
+    {{- $replicateMcp := and $hasMcp (ne $stream.lifecycle "detached") }}
+    {{- if and (not $isPushBroker) (or ($stream.offers | default list) $apps $replicateMcp) }}
     toHost:
       {{- range $offer := ($stream.offers | default list) }}
       - from: {{ printf "%s/%s" $offer.namespace $offer.service | quote }}
@@ -420,6 +442,10 @@ networking:
       {{- range $app := $apps }}
       - from: {{ printf "%s/%s" $app.namespace $app.service | quote }}
         to: {{ printf "app-%s" $app.service | quote }}
+      {{- end }}
+      {{- if $replicateMcp }}
+      - from: {{ printf "%s/%s" (index $mcpMap "namespace") (index $mcpMap "service") | quote }}
+        to: {{ printf "app-%s" (index $mcpMap "service") | quote }}
       {{- end }}
     {{- else }}
     toHost: []

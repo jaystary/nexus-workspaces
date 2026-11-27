@@ -127,10 +127,12 @@ spec:
       kind: VolumeSnapshot
     - group: gateway.networking.k8s.io
       kind: TLSRoute
-    {{- /* HTTPRoute in stream-* for Stream browser applications (SPEC.md section 5.9); core-gateway routes live in AppProject/workspace-gateway. */ -}}
+    {{- /* HTTPRoute and ReferenceGrant in stream-* for Stream browser applications and optional MCP/CLI backends (SPEC.md section 5.9, UX-1a); core-gateway routes live in AppProject/workspace-gateway. */ -}}
     {{- if index .Values.installation.entry "appDomain" }}
     - group: gateway.networking.k8s.io
       kind: HTTPRoute
+    - group: gateway.networking.k8s.io
+      kind: ReferenceGrant
     {{- end }}
     - group: argoproj.io
       kind: AppProject

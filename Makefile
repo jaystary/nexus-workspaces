@@ -25,7 +25,7 @@ KANI_TIMEOUT ?= 300
 CONTROLLER_IMAGE_OUT ?= controller/target/workspace-controller.oci.tar
 export CONTROLLER_IMAGE_OUT
 KERNEL_LIVE_TEST = live_kernel_node_gate_end_to_end
-IDENTITY_LIVE_TEST = keycloak_live_registers_rotates_removes_and_refuses_foreign_assertions
+IDENTITY_LIVE_TESTS = keycloak_live_registers_rotates_removes_and_refuses_foreign_assertions keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isolation
 
 pre-ci: check-rules check-tests check-ontology check-helm check-rust deny
 
@@ -206,10 +206,12 @@ verify-identity-live:
 		quay.io/keycloak/keycloak:*@sha256:????????????????????????????????????????????????????????????????) ;; \
 		*) printf 'error: deps.txt has no digest-pinned quay.io/keycloak/keycloak entry\n' >&2; exit 1 ;; \
 	esac; \
-	if ! cargo test --manifest-path controller/Cargo.toml --locked -p workspace-controller --test identity_tests -- --ignored --exact --list $(IDENTITY_LIVE_TEST) | grep -qx '$(IDENTITY_LIVE_TEST): test'; then \
-		printf 'error: live test %s not found\n' '$(IDENTITY_LIVE_TEST)' >&2; \
-		exit 1; \
-	fi; \
+	for live_test in $(IDENTITY_LIVE_TESTS); do \
+		if ! cargo test --manifest-path controller/Cargo.toml --locked -p workspace-controller --test identity_tests -- --ignored --exact --list "$$live_test" | grep -qx "$$live_test: test"; then \
+			printf 'error: live test %s not found\n' "$$live_test" >&2; \
+			exit 1; \
+		fi; \
+	done; \
 	name="ws-identity-kc-$$$$"; \
 	trap 'docker rm -f "$$name" >/dev/null 2>&1 || true' EXIT; \
 	trap 'docker rm -f "$$name" >/dev/null 2>&1 || true; exit 130' INT; \
@@ -218,7 +220,8 @@ verify-identity-live:
 	KC_BOOTSTRAP_ADMIN_PASSWORD=$$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))'); \
 	export KC_BOOTSTRAP_ADMIN_USERNAME KC_BOOTSTRAP_ADMIN_PASSWORD; \
 	docker run -d --name "$$name" -p 127.0.0.1::8080 \
-		-e KC_BOOTSTRAP_ADMIN_USERNAME -e KC_BOOTSTRAP_ADMIN_PASSWORD "$$image" start-dev >/dev/null; \
+		-e KC_BOOTSTRAP_ADMIN_USERNAME -e KC_BOOTSTRAP_ADMIN_PASSWORD "$$image" \
+		start-dev --spi-x509cert-lookup-provider=haproxy --spi-x509cert-lookup-haproxy-ssl-client-cert=x-ssl-client-cert >/dev/null; \
 	url="http://$$(docker port "$$name" 8080/tcp | head -n 1)"; \
 	tries=0; \
 	until python3 -c 'import sys, urllib.request; urllib.request.urlopen(sys.argv[1], timeout=2)' "$$url/realms/master" 2>/dev/null; do \
@@ -231,10 +234,12 @@ verify-identity-live:
 		sleep 2; \
 	done; \
 	printf 'Keycloak %s ready at %s\n' "$$image" "$$url"; \
-	WS_IDENTITY_KEYCLOAK_URL="$$url" \
-	WS_IDENTITY_KEYCLOAK_ADMIN_USER="$$KC_BOOTSTRAP_ADMIN_USERNAME" \
-	WS_IDENTITY_KEYCLOAK_ADMIN_PASSWORD="$$KC_BOOTSTRAP_ADMIN_PASSWORD" \
-	cargo test --manifest-path controller/Cargo.toml --locked -p workspace-controller --test identity_tests -- --ignored --nocapture --exact $(IDENTITY_LIVE_TEST)
+	for live_test in $(IDENTITY_LIVE_TESTS); do \
+		WS_IDENTITY_KEYCLOAK_URL="$$url" \
+		WS_IDENTITY_KEYCLOAK_ADMIN_USER="$$KC_BOOTSTRAP_ADMIN_USERNAME" \
+		WS_IDENTITY_KEYCLOAK_ADMIN_PASSWORD="$$KC_BOOTSTRAP_ADMIN_PASSWORD" \
+		cargo test --manifest-path controller/Cargo.toml --locked -p workspace-controller --test identity_tests -- --ignored --nocapture --exact "$$live_test"; \
+	done
 
 # Live Git OIDC Bearer JWT proof (Issue #92, U24): runs digest-pinned Keycloak + Forgejo over strict
 # HTTPS with native AuthorizedIntegration and exercises workspace-controller's real RFC 7523 token
