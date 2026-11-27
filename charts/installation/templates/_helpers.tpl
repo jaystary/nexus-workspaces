@@ -1914,6 +1914,12 @@ Returns "false" with zero drift when omitted.
 false
 {{- else -}}
   {{- $gw := .Values.installation.core.gateway -}}
+  {{- if and (kindIs "map" $gw) (hasKey $gw "internalAccessLogCollector") -}}
+    {{- $rawUrl := index $gw "internalAccessLogCollector" -}}
+    {{- if or (not (kindIs "string" $rawUrl)) (gt (len $rawUrl) 2048) (not (regexMatch "^https?://[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*(:([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(/[A-Za-z0-9._~:@!$&'()*+,;=%/-]*)?$" $rawUrl)) -}}
+      {{- fail (printf "installation.core.gateway.internalAccessLogCollector must be a valid http:// or https:// URL (<= 2048 chars, port in 1..65535), got %v" $rawUrl) -}}
+    {{- end -}}
+  {{- end -}}
   {{- if or (not (kindIs "map" $gw)) (not (hasKey $gw "internalGatewayName")) (empty (index $gw "internalGatewayName")) -}}
 false
   {{- else -}}
@@ -1933,12 +1939,6 @@ false
       {{- $maxBytes := int64 $rawMax -}}
       {{- if or (ne (float64 $maxBytes) (float64 $rawMax)) (lt $maxBytes 1) (gt $maxBytes 8388608) -}}
         {{- fail (printf "installation.core.gateway.internalMaxRequestBytes must be in 1..=8388608 (<= 8 MiB), got %v" $rawMax) -}}
-      {{- end -}}
-    {{- end -}}
-    {{- if hasKey $gw "internalAccessLogCollector" -}}
-      {{- $url := toString (index $gw "internalAccessLogCollector") -}}
-      {{- if not (regexMatch "^https?://[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*(:([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(/[A-Za-z0-9._~:@!$&'()*+,;=%/-]*)?$" $url) -}}
-        {{- fail (printf "installation.core.gateway.internalAccessLogCollector must be a valid http:// or https:// URL with port in 1..65535, got %q" $url) -}}
       {{- end -}}
     {{- end -}}
 true

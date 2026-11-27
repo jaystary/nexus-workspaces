@@ -459,17 +459,19 @@ false
   {{- if or (ne (float64 $pbTok) (float64 $rawPbTok)) (ne $pbTok 0) -}}
     {{- fail (printf "stream.pushBroker zero-egress profile requires whole integer stream.modelTokensPerDay: 0, got %v" $rawPbTok) -}}
   {{- end -}}
-  {{- if hasKey $stream "offers" -}}
-    {{- $rawOffers := index $stream "offers" -}}
-    {{- if or (not (kindIs "slice" $rawOffers)) (gt (len $rawOffers) 0) -}}
-      {{- fail "stream.pushBroker zero-egress profile forbids stream.offers (must be omitted or empty list; SPEC.md section 8.7)" -}}
-    {{- end -}}
+  {{- if not (hasKey $stream "offers") -}}
+    {{- fail "stream.pushBroker zero-egress profile requires stream.offers: [] (SPEC.md section 8.7)" -}}
   {{- end -}}
-  {{- if hasKey $stream "reaches" -}}
-    {{- $rawReaches := index $stream "reaches" -}}
-    {{- if or (not (kindIs "slice" $rawReaches)) (gt (len $rawReaches) 0) -}}
-      {{- fail "stream.pushBroker zero-egress profile forbids stream.reaches (must be omitted or empty list; SPEC.md section 8.7)" -}}
-    {{- end -}}
+  {{- $rawOffers := index $stream "offers" -}}
+  {{- if or (not (kindIs "slice" $rawOffers)) (gt (len $rawOffers) 0) -}}
+    {{- fail "stream.pushBroker zero-egress profile forbids stream.offers (must be empty list []; SPEC.md section 8.7)" -}}
+  {{- end -}}
+  {{- if not (hasKey $stream "reaches") -}}
+    {{- fail "stream.pushBroker zero-egress profile requires stream.reaches: [] (SPEC.md section 8.7)" -}}
+  {{- end -}}
+  {{- $rawReaches := index $stream "reaches" -}}
+  {{- if or (not (kindIs "slice" $rawReaches)) (gt (len $rawReaches) 0) -}}
+    {{- fail "stream.pushBroker zero-egress profile forbids stream.reaches (must be empty list []; SPEC.md section 8.7)" -}}
   {{- end -}}
   {{- if hasKey $stream "applications" -}}
     {{- fail "stream.pushBroker zero-egress profile forbids stream.applications (SPEC.md section 8.7)" -}}

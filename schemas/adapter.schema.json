@@ -466,6 +466,7 @@
               { "const": "default" },
               { "pattern": "^stream-" },
               { "pattern": "^adapter-" },
+              { "pattern": "^scheduler-" },
               { "pattern": "^kube-" }
             ]
           }

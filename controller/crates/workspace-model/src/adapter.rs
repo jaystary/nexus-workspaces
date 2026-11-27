@@ -1229,13 +1229,14 @@ fn validate_extra_callers(ctx: &mut AdapterCtx<'_>, val: &Value) -> Option<Vec<E
             if s == "default"
                 || s.starts_with(STREAM_NAMESPACE_PREFIX)
                 || s.starts_with(ADAPTER_NAMESPACE_PREFIX)
+                || s.starts_with(crate::SCHEDULER_NAMESPACE_PREFIX)
                 || s.starts_with("kube-")
             {
                 ctx.err_val(
                     &np,
                     "adapter-extra-caller-forbidden-namespace",
                     "W9",
-                    format!("`{np}` (`{s}`) targets a forbidden stream/adapter/system namespace (`SPEC.md` §8.5)"),
+                    format!("`{np}` (`{s}`) targets a forbidden stream/adapter/scheduler/system namespace (`SPEC.md` §8.5)"),
                 );
                 return None;
             }

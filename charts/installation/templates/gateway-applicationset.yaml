@@ -69,6 +69,12 @@ spec:
     {{- if and (ne .stream.lifecycle "active") (ne .stream.lifecycle "draining") (ne .stream.lifecycle "sleeping") (ne .stream.lifecycle "detached") -}}
       {{- fail (printf "invalid stream.lifecycle %q (expected active, draining, sleeping, or detached)" .stream.lifecycle) -}}
     {{- end -}}
+    {{- if hasKey .stream "pushBroker" -}}
+      {{- $pb := index .stream "pushBroker" -}}
+      {{- if or (eq $pb nil) (not (regexMatch "^map\\[" (printf "%T" $pb))) (eq (len $pb) 0) -}}
+        {{- fail "stream.pushBroker must be a non-empty mapping when present (SPEC.md section 8.7)" -}}
+      {{- end -}}
+    {{- end -}}
     {{- $ringKey := printf "%d" (int .stream.ring) -}}
     {{- $ring := index .installation.rings $ringKey -}}
     {{- if not (regexMatch "^oci://.+:[^:/]+@sha256:[0-9a-f]{64}$" $ring.boundaryChart) -}}

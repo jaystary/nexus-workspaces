@@ -4254,6 +4254,9 @@ fn check_binding_adapters_for_side(
                 let cp = join_index("/adapter/extraCallers", c_idx);
                 if caller.namespace.starts_with(STREAM_NAMESPACE_PREFIX)
                     || caller.namespace.starts_with(ADAPTER_NAMESPACE_PREFIX)
+                    || caller
+                        .namespace
+                        .starts_with(crate::SCHEDULER_NAMESPACE_PREFIX)
                     || caller.namespace.starts_with("kube-")
                     || forbidden_caller_ns.contains(caller.namespace.as_str())
                 {
@@ -4265,7 +4268,7 @@ fn check_binding_adapters_for_side(
                         "adapter-extra-caller-forbidden-namespace",
                         "W9",
                         format!(
-                            "`adapters/{name}/adapter.yaml` `extraCallers[{c_idx}].namespace` (`{}`) targets a forbidden stream/adapter/system namespace (`SPEC.md` §8.5)",
+                            "`adapters/{name}/adapter.yaml` `extraCallers[{c_idx}].namespace` (`{}`) targets a forbidden stream/adapter/scheduler/system namespace (`SPEC.md` §8.5)",
                             caller.namespace
                         ),
                     );
@@ -4287,10 +4290,13 @@ fn check_binding_adapters_for_side(
                         );
                     }
                     if spiffe_path(sid).is_some_and(|p| {
-                        p == "/stream"
-                            || p.starts_with("/stream/")
-                            || p == "/adapter"
-                            || p.starts_with("/adapter/")
+                        let pl = p.to_ascii_lowercase();
+                        pl == "/stream"
+                            || pl.starts_with("/stream/")
+                            || pl == "/adapter"
+                            || pl.starts_with("/adapter/")
+                            || pl == "/scheduler"
+                            || pl.starts_with("/scheduler/")
                     }) || sid == &core.kernel_spiffe_id
                         || sid == &core.controller_spiffe_id
                     {
@@ -4302,7 +4308,7 @@ fn check_binding_adapters_for_side(
                             "adapter-extra-caller-reserved-spiffe-id",
                             "W31",
                             format!(
-                                "`adapters/{name}/adapter.yaml` `extraCallers[{c_idx}].spiffeId` must not use `/stream`, `/adapter`, `kernelSpiffeId`, or `controllerSpiffeId` (`SPEC.md` §8.5)"
+                                "`adapters/{name}/adapter.yaml` `extraCallers[{c_idx}].spiffeId` must not use `/stream`, `/adapter`, `/scheduler`, `kernelSpiffeId`, or `controllerSpiffeId` (`SPEC.md` §8.5)"
                             ),
                         );
                     }

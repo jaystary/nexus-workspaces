@@ -448,7 +448,11 @@ spec:
                   {{- if ne .stream.runtime "sandboxed" }}
                     {{- fail "stream.pushBroker zero-egress profile requires stream.runtime == \"sandboxed\" (SPEC.md section 8.7)" }}
                   {{- end }}
-                  {{- if .stream.usesKernel }}
+                  {{- if not (hasKey .stream "usesKernel") }}
+                    {{- fail "stream.pushBroker zero-egress profile requires stream.usesKernel == false (SPEC.md section 8.7)" }}
+                  {{- end }}
+                  {{- $rawUk := index .stream "usesKernel" }}
+                  {{- if or (ne (printf "%T" $rawUk) "bool") (ne $rawUk false) }}
                     {{- fail "stream.pushBroker zero-egress profile requires stream.usesKernel == false (SPEC.md section 8.7)" }}
                   {{- end }}
                   {{- if not (hasKey $pb "zeroEgress") }}
@@ -469,17 +473,19 @@ spec:
                   {{- if or (ne (int $rawPbTok) 0) (ne (printf "%v" $rawPbTok) "0") }}
                     {{- fail "stream.pushBroker zero-egress profile requires stream.modelTokensPerDay == 0 (SPEC.md section 8.7)" }}
                   {{- end }}
-                  {{- if hasKey .stream "offers" }}
-                    {{- $rawOffers := index .stream "offers" }}
-                    {{- if or (eq $rawOffers nil) (ne (printf "%T" $rawOffers) "[]interface {}") (gt (len $rawOffers) 0) }}
-                      {{- fail "stream.pushBroker zero-egress profile forbids stream.offers (SPEC.md section 8.7)" }}
-                    {{- end }}
+                  {{- if not (hasKey .stream "offers") }}
+                    {{- fail "stream.pushBroker zero-egress profile requires stream.offers: [] (SPEC.md section 8.7)" }}
                   {{- end }}
-                  {{- if hasKey .stream "reaches" }}
-                    {{- $rawReaches := index .stream "reaches" }}
-                    {{- if or (eq $rawReaches nil) (ne (printf "%T" $rawReaches) "[]interface {}") (gt (len $rawReaches) 0) }}
-                      {{- fail "stream.pushBroker zero-egress profile forbids stream.reaches (SPEC.md section 8.7)" }}
-                    {{- end }}
+                  {{- $rawOffers := index .stream "offers" }}
+                  {{- if or (eq $rawOffers nil) (ne (printf "%T" $rawOffers) "[]interface {}") (gt (len $rawOffers) 0) }}
+                    {{- fail "stream.pushBroker zero-egress profile forbids stream.offers (SPEC.md section 8.7)" }}
+                  {{- end }}
+                  {{- if not (hasKey .stream "reaches") }}
+                    {{- fail "stream.pushBroker zero-egress profile requires stream.reaches: [] (SPEC.md section 8.7)" }}
+                  {{- end }}
+                  {{- $rawReaches := index .stream "reaches" }}
+                  {{- if or (eq $rawReaches nil) (ne (printf "%T" $rawReaches) "[]interface {}") (gt (len $rawReaches) 0) }}
+                    {{- fail "stream.pushBroker zero-egress profile forbids stream.reaches (SPEC.md section 8.7)" }}
                   {{- end }}
                   {{- if hasKey .stream "applications" }}
                     {{- fail "stream.pushBroker zero-egress profile forbids stream.applications (SPEC.md section 8.7)" }}

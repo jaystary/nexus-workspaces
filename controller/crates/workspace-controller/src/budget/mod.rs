@@ -1544,7 +1544,10 @@ where
         }
         let mut deleted_any = false;
         let mut first_err: Option<BudgetError> = None;
-        if include_external_when_sleeping || stream.lifecycle != Lifecycle::Sleeping {
+        if include_external_when_sleeping
+            || stream.lifecycle != Lifecycle::Sleeping
+            || stream.is_push_broker
+        {
             match self
                 .cluster
                 .delete_gateway_budget_policy(&stream.name)

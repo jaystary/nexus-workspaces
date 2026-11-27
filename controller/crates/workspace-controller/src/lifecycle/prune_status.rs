@@ -917,7 +917,8 @@ impl DetachedPruneInspector for KubeDetachedPruneInspector {
                     }
                 }
             }
-            Err(kube::Error::Api(status)) if status.is_not_found() => {}
+            Err(kube::Error::Api(status))
+                if status.is_not_found() && self.config.allow_missing_crds() => {}
             Err(err) => {
                 return Err(classify_lifecycle_kube_error(
                     "list_scheduler_applications",
@@ -945,7 +946,8 @@ impl DetachedPruneInspector for KubeDetachedPruneInspector {
                     }
                 }
             }
-            Err(kube::Error::Api(status)) if status.is_not_found() => {}
+            Err(kube::Error::Api(status))
+                if status.is_not_found() && self.config.allow_missing_crds() => {}
             Err(err) => {
                 return Err(classify_lifecycle_kube_error(
                     "list_scheduler_clusterspiffeids",

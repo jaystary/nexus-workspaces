@@ -363,7 +363,7 @@ include_federated_domains = false
 {{- $regHostPath := include "scheduler.registryHostPath" . -}}
 {{- include "scheduler.validatePinnedImage" (dict "field" "scheduler.image" "value" $sc.image "registryHostPath" $regHostPath) -}}
 {{- include "scheduler.validatePinnedImage" (dict "field" "scheduler.spiffeHelperImage" "value" $sc.spiffeHelperImage "registryHostPath" $regHostPath) -}}
-{{- $_ := include "scheduler.validateIntRange" (dict "field" "scheduler.replicas" "value" $sc.replicas "min" 1 "max" 4) -}}
+{{- $_ := include "scheduler.validateIntRange" (dict "field" "scheduler.replicas" "value" $sc.replicas "min" 1 "max" 2) -}}
 {{- $_ := include "scheduler.runAsUser" . -}}
 {{- if hasKey $sc "intervalSeconds" -}}
   {{- $_ := include "scheduler.validateIntRange" (dict "field" "scheduler.intervalSeconds" "value" (index $sc "intervalSeconds") "min" 5 "max" 86400) -}}

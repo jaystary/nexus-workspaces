@@ -432,11 +432,21 @@ spec:
                     {{- end }}
                     nodeSelector: {{- $coreAdapters.nodeSelector | toYaml | nindent 18 }}
                     tolerations: {{- $adapterTols | toYaml | nindent 18 }}
-                  {{- if hasKey .installation.core "schedulers" }}
-                  {{- $coreScheds := index .installation.core "schedulers" }}
-                  {{- if and (ne $coreScheds nil) (gt (len $coreScheds) 0) }}
-                  schedulers: {{- $coreScheds | toYaml | nindent 16 }}
-                  {{- end }}
+                  {{- $hasCoreSchedulers := false }}
+                  {{- $coreSchedCount := 0 }}
+                  {{- if hasKey $coreVal "schedulers" }}
+                    {{- $coreScheds := index $coreVal "schedulers" }}
+                    {{- if eq $coreScheds nil }}
+                      {{- fail "installation.core.schedulers must not be null" }}
+                    {{- end }}
+                    {{- if not (regexMatch "^\\[\\]" (printf "%T" $coreScheds)) }}
+                      {{- fail "installation.core.schedulers must be a list" }}
+                    {{- end }}
+                    {{- $coreSchedCount = len $coreScheds }}
+                    {{- if gt $coreSchedCount 0 }}
+                      {{- $hasCoreSchedulers = true }}
+                  schedulers: {{- $coreScheds | toYaml | nindent 20 }}
+                    {{- end }}
                   {{- end }}
               adapter:
                 name: {{ .adapter.name | quote }}
@@ -697,6 +707,8 @@ spec:
                   coreGateway: {{ if $hasCoreGw }}true{{ else }}false{{ end }}
                   coreTelemetry: {{ if $hasCoreTel }}true{{ else }}false{{ end }}
                   spiffeTrustBundleConfigMap: {{ if $hasCoreSpiffeCm }}true{{ else }}false{{ end }}
+                  coreSchedulers: {{ if $hasCoreSchedulers }}true{{ else }}false{{ end }}
+                  coreSchedulersCount: {{ $coreSchedCount }}
                   credentialGateway: {{ if $hasCgw }}true{{ else }}false{{ end }}
                   credentialGatewaySpiffeId: {{ if $hasCgwSpiffe }}true{{ else }}false{{ end }}
                   dnsPodSelectorKeys:

@@ -302,6 +302,7 @@
                     { "const": "default" },
                     { "pattern": "^stream-" },
                     { "pattern": "^adapter-" },
+                    { "pattern": "^scheduler-" },
                     { "pattern": "^kube-" }
                   ]
                 }
@@ -841,6 +842,8 @@
             "coreGateway",
             "coreTelemetry",
             "spiffeTrustBundleConfigMap",
+            "coreSchedulers",
+            "coreSchedulersCount",
             "credentialGateway",
             "credentialGatewaySpiffeId",
             "dnsPodSelectorKeys",
@@ -859,6 +862,8 @@
             "coreGateway": { "type": "boolean" },
             "coreTelemetry": { "type": "boolean" },
             "spiffeTrustBundleConfigMap": { "type": "boolean" },
+            "coreSchedulers": { "type": "boolean" },
+            "coreSchedulersCount": { "type": "integer", "minimum": 0, "maximum": 32 },
             "credentialGateway": { "type": "boolean" },
             "credentialGatewaySpiffeId": { "type": "boolean" },
             "dnsPodSelectorKeys": { "type": "array", "items": { "type": "string" } },

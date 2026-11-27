@@ -1592,7 +1592,7 @@ budgets:
         st.fail_apply_internal_gateway = false;
     }
 
-    // MF3a: Stale/missing spend snapshot with pre-existing suspend quotas MUST repair drifted/missing
+    // Stale/missing spend snapshot with pre-existing suspend quotas MUST repair drifted/missing
     // internal `429` policies on BOTH active and sleeping `usesKernel` Streams!
     {
         let mut st = cluster.0.lock().unwrap();
@@ -1616,16 +1616,16 @@ budgets:
         assert_eq!(
             st.int_policies.get(&s_active_k),
             Some(&GatewayBudgetMode::Suspended429),
-            "MF3a: stale snapshot must repair internal 429 on suspended active usesKernel Stream"
+            "stale snapshot must repair internal 429 on suspended active usesKernel Stream"
         );
         assert_eq!(
             st.int_policies.get(&s_sleep_k),
             Some(&GatewayBudgetMode::Suspended429),
-            "MF3a: stale snapshot must repair internal 429 on suspended sleeping usesKernel Stream"
+            "stale snapshot must repair internal 429 on suspended sleeping usesKernel Stream"
         );
     }
 
-    // MF3b: Unliftable quota in `Ok` state MUST repair internal `429` on an ACTIVE `usesKernel`
+    // Unliftable quota in `Ok` state MUST repair internal `429` on an ACTIVE `usesKernel`
     // Stream (e.g., after policy drift or post-suspension `internalGatewayName` enablement)!
     {
         let mut st = cluster.0.lock().unwrap();
@@ -1665,7 +1665,7 @@ budgets:
     assert_eq!(
         cluster.0.lock().unwrap().int_policies.get(&s_active_k),
         Some(&GatewayBudgetMode::Suspended429),
-        "MF3b: unliftable quota in Ok state must repair internal 429 on active usesKernel Stream"
+        "unliftable quota in Ok state must repair internal 429 on active usesKernel Stream"
     );
 
     // Failed `apply_suspend_quota` during `suspend_stream` MUST NOT call `stream_quiesce` or
@@ -1805,6 +1805,30 @@ budgets:
         cluster.0.lock().unwrap().int_policies.is_empty(),
         "stale spend snapshot must still clean up disabled internal gateway budget policies"
     );
+
+    // Absent `budgets.yaml` (when `required == false`) MUST still clean up stale external
+    // `workspace-budget-stream-*` on a `Sleeping` `pushBroker` Stream!
+    {
+        let mut st = cluster.0.lock().unwrap();
+        st.streams[3].lifecycle = Lifecycle::Sleeping;
+        st.ext_policies
+            .insert(s_pb.clone(), GatewayBudgetMode::Suspended429);
+    }
+    let absent_git = Phase3FakeGit(Arc::new(Mutex::new(None)));
+    let absent_reconciler = BudgetReconciler::new(
+        make_cfg(true, false),
+        cluster.clone(),
+        absent_git,
+        quiesce_mock.clone(),
+        BudgetStatusCache::default(),
+    );
+    absent_reconciler.reconcile_once(now_secs).await.unwrap();
+    assert_eq!(
+        cluster.0.lock().unwrap().ext_policies.get(&s_pb),
+        None,
+        "absent budgets.yaml must still clean up stale external gateway budget policy on Sleeping pushBroker Stream"
+    );
+    cluster.0.lock().unwrap().streams[3].lifecycle = Lifecycle::Active;
 
     // Sleeping `usesKernel` non-pushBroker Streams MUST be counted in epic/allocation
     // token-share divisors so remaining budget is never double-allocated across active + sleeping!
@@ -2548,4 +2572,222 @@ async fn scheduler_runtime_removal_triggers_live_prune_pre_gate_hook_and_reporte
     assert!(out_ok.scheduler_prune_ready);
     assert!(out_ok.gate_open);
     assert_eq!(*k_ok.0.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn kube_scheduler_prune_inspector_fails_closed_on_404_unless_allow_missing_crds() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use workspace_controller::lifecycle::{
+        DetachedPruneInspector, KubeDetachedPruneInspector, LifecycleConfig,
+    };
+
+    // Mock Kubernetes API server whose Application and ClusterSPIFFEID routes can selectively return 404.
+    let app_404 = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let spiffe_404 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let app_404_srv = Arc::clone(&app_404);
+    let spiffe_404_srv = Arc::clone(&spiffe_404);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let a404 = Arc::clone(&app_404_srv);
+            let s404 = Arc::clone(&spiffe_404_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let (status, body) = if path.contains("/apis/argoproj.io/v1alpha1/")
+                    && path.contains("/applications")
+                {
+                    if a404.load(std::sync::atomic::Ordering::Relaxed) {
+                        (
+                            "404 Not Found",
+                            r#"{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404,"message":"applications not found"}"#,
+                        )
+                    } else {
+                        (
+                            "200 OK",
+                            r#"{"apiVersion":"argoproj.io/v1alpha1","kind":"ApplicationList","items":[]}"#,
+                        )
+                    }
+                } else if path.contains("/apis/spire.spiffe.io/v1alpha1/clusterspiffeids") {
+                    if s404.load(std::sync::atomic::Ordering::Relaxed) {
+                        (
+                            "404 Not Found",
+                            r#"{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404,"message":"clusterspiffeids not found"}"#,
+                        )
+                    } else {
+                        (
+                            "200 OK",
+                            r#"{"apiVersion":"spire.spiffe.io/v1alpha1","kind":"ClusterSPIFFEIDList","items":[]}"#,
+                        )
+                    }
+                } else if path.starts_with("/api/v1/namespaces") {
+                    (
+                        "200 OK",
+                        r#"{"apiVersion":"v1","kind":"NamespaceList","items":[]}"#,
+                    )
+                } else {
+                    (
+                        "404 Not Found",
+                        r#"{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404,"message":"unknown"}"#,
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let uri: http::Uri = format!("http://127.0.0.1:{port}").parse().unwrap();
+    let client = kube::Client::try_from(kube::Config::new(uri)).unwrap();
+    let strict_cfg = LifecycleConfig::new(
+        DnsLabel::parse("nordwerk-eu", "installationName").unwrap(),
+        "ws.nordwerk.example.org",
+        DnsLabel::parse("argocd-sys", "deliveryNamespace").unwrap(),
+        10,
+        Duration::from_secs(5),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    assert!(!strict_cfg.allow_missing_crds());
+    let strict_inspector = KubeDetachedPruneInspector::new(client.clone(), strict_cfg.clone());
+
+    // 1. Default production config (`allow_missing_crds == false`) MUST fail closed (Err) on Application 404.
+    let err_app = strict_inspector
+        .inspect_scheduler_runtime()
+        .await
+        .expect_err("Application 404 must fail closed when allow_missing_crds is false");
+    assert!(!err_app.code().is_empty());
+
+    // 2. Default production config MUST also fail closed (Err) on ClusterSPIFFEID 404.
+    app_404.store(false, std::sync::atomic::Ordering::Relaxed);
+    spiffe_404.store(true, std::sync::atomic::Ordering::Relaxed);
+    let err_spiffe = strict_inspector
+        .inspect_scheduler_runtime()
+        .await
+        .expect_err("ClusterSPIFFEID 404 must fail closed when allow_missing_crds is false");
+    assert!(!err_spiffe.code().is_empty());
+
+    // 3. Explicit `allow_missing_crds == true` tolerates missing CRDs and returns ready when no scheduler pods exist.
+    app_404.store(true, std::sync::atomic::Ordering::Relaxed);
+    let permissive_cfg = strict_cfg.with_allow_missing_crds(true);
+    let permissive_inspector = KubeDetachedPruneInspector::new(client, permissive_cfg);
+    let ok_rep = permissive_inspector
+        .inspect_scheduler_runtime()
+        .await
+        .expect("allow_missing_crds == true should tolerate missing CRDs");
+    assert!(ok_rep.ready_for_deletion);
+    assert!(ok_rep.remaining_objects.is_empty());
+
+    srv.abort();
+}
+
+#[test]
+fn adapter_extra_callers_forbid_scheduler_namespace_and_spiffe_path() {
+    let (mut inst, tomb, stream) = load_nordwerk_base();
+    attach_scheduler_prereqs(&mut inst);
+    let td = inst["installation"]["core"]["trustDomain"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 1. `adapter.extraCallers[].namespace` starting with `scheduler-` is rejected by both adapter-doc and cross-file validation.
+    let mut bad_ns_ad = sample_adapter_yaml(&inst, "schema-pg-adapter", 8443);
+    bad_ns_ad["adapter"]["extraCallers"] = json!([{
+        "namespace": "scheduler-schedule-ticker",
+        "podSelector": {"app.kubernetes.io/name": "scheduler"}
+    }]);
+    let sy = serde_json::to_string_pretty(&bad_ns_ad).unwrap();
+    let (sv, sspans) = parse_strict_yaml_with_spans(&sy).unwrap();
+    let (_doc, ad_findings) = validate_adapter_yaml_value(
+        "schema-pg-adapter",
+        &sv,
+        &sspans,
+        "adapters/schema-pg-adapter/adapter.yaml",
+        TreeSide::Head,
+    );
+    assert!(
+        ad_findings
+            .iter()
+            .any(|f| f.code == "adapter-extra-caller-forbidden-namespace"),
+        "expected adapter-extra-caller-forbidden-namespace for scheduler-* namespace, got {ad_findings:?}"
+    );
+
+    // 2. `adapter.extraCallers[].spiffeId` under `/scheduler` or `/scheduler/*` (case-insensitive) is rejected in cross-file validation.
+    for bad_sid in [
+        format!("spiffe://{td}/scheduler"),
+        format!("spiffe://{td}/scheduler/schedule-ticker"),
+        format!("spiffe://{td}/Scheduler/schedule-ticker"),
+    ] {
+        let mut bad_sid_ad = sample_adapter_yaml(&inst, "schema-pg-adapter", 8443);
+        bad_sid_ad["adapter"]["extraCallers"] = json!([{
+            "namespace": "host-ops",
+            "podSelector": {"app": "runner"},
+            "spiffeId": bad_sid
+        }]);
+        let (mut head, hf) = validate_set(
+            &inst,
+            &tomb,
+            &[("lagerplanung", stream.clone())],
+            None,
+            None,
+        );
+        assert!(hf.is_empty(), "{hf:?}");
+        let ay = serde_json::to_string_pretty(&bad_sid_ad).unwrap();
+        let (av, aspans) = parse_strict_yaml_with_spans(&ay).unwrap();
+        let (adoc, af) = validate_adapter_yaml_value(
+            "schema-pg-adapter",
+            &av,
+            &aspans,
+            "adapters/schema-pg-adapter/adapter.yaml",
+            TreeSide::Head,
+        );
+        assert!(
+            af.is_empty(),
+            "single-doc parse expected ok for {bad_sid}: {af:?}"
+        );
+        head.has_adapters_entries = true;
+        head.present_adapter_dirs
+            .insert("schema-pg-adapter".to_owned());
+        head.adapters.insert(
+            "schema-pg-adapter".to_owned(),
+            LoadedAdapterSlot {
+                has_adapter_yaml: true,
+                adapter_yaml: adoc.map(|doc| LoadedDoc {
+                    path: "adapters/schema-pg-adapter/adapter.yaml".to_owned(),
+                    doc,
+                    spans: aspans,
+                }),
+                has_binding_json: false,
+                binding_json: None,
+                has_keys_json: false,
+                keys_json: None,
+            },
+        );
+        let findings = validate_declaration_pr(&head, &head, &ValidationOptions::default());
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.code == "adapter-extra-caller-reserved-spiffe-id"),
+            "expected adapter-extra-caller-reserved-spiffe-id for {bad_sid}, got {findings:?}"
+        );
+    }
 }

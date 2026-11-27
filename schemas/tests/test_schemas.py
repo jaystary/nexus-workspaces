@@ -2394,9 +2394,9 @@ class SchemaSuiteTest(unittest.TestCase):
                     },
                     "extraCallers": [
                         {
-                            "namespace": "scheduler-core",
-                            "podSelector": {"app.kubernetes.io/name": "schedule-ticker"},
-                            "spiffeId": "spiffe://trust.nordwerk.example.org/core/schedule-ticker",
+                            "namespace": "ops-bridge",
+                            "podSelector": {"app.kubernetes.io/name": "ops-bridge"},
+                            "spiffeId": "spiffe://trust.nordwerk.example.org/core/ops-bridge",
                         }
                     ],
                     "databaseImage": "registry.nordwerk.example.org/mirror/library/postgres:18.0-alpine@sha256:6666666666666666666666666666666666666666666666666666666666666666",
@@ -2951,17 +2951,106 @@ class SchemaSuiteTest(unittest.TestCase):
             },
         }
         self.assertEqual(list(sched_validator.iter_errors(sched_ok)), [])
+        # Exact upper boundaries (1000000000m / 1000000 / 1000000.000 CPU; 1024Gi / 1048576Mi / 1073741824Ki) are admitted.
+        for ok_label, mutate in (
+            ("cpu-max-milli", lambda d: d["scheduler"]["resources"]["limits"].__setitem__("cpu", "1000000000m")),
+            ("cpu-max-whole", lambda d: d["scheduler"]["resources"]["limits"].__setitem__("cpu", "1000000")),
+            ("cpu-max-dec", lambda d: d["scheduler"]["resources"]["limits"].__setitem__("cpu", "1000000.000")),
+            ("mem-1024Gi", lambda d: d["scheduler"]["resources"]["limits"].__setitem__("memory", "1024Gi")),
+            ("mem-1048576Mi", lambda d: d["scheduler"]["resources"]["limits"].__setitem__("memory", "1048576Mi")),
+            ("mem-1073741824Ki", lambda d: d["scheduler"]["resources"]["limits"].__setitem__("memory", "1073741824Ki")),
+        ):
+            with self.subTest(ok_sched_qty=ok_label):
+                ok_doc = copy.deepcopy(sched_ok)
+                mutate(ok_doc)
+                self.assertEqual(list(sched_validator.iter_errors(ok_doc)), [], f"rejected valid boundary {ok_label}")
+
         for label, mutate in (
             ("unpinned-image", lambda d: d["scheduler"].__setitem__("image", f"{reg_host_path}/scheduler-runner:1.0.0")),
             ("replicas-3", lambda d: d["scheduler"].__setitem__("replicas", 3)),
             ("uid-0", lambda d: d["scheduler"].__setitem__("runAsUser", 0)),
             ("interval-1", lambda d: d["scheduler"].__setitem__("intervalSeconds", 1)),
             ("unknown-key", lambda d: d["scheduler"].__setitem__("extra", 1)),
+            ("cpu-1000000001m", lambda d: d["scheduler"]["resources"]["limits"].__setitem__("cpu", "1000000001m")),
+            ("cpu-1000000.001", lambda d: d["scheduler"]["resources"]["limits"].__setitem__("cpu", "1000000.001")),
+            ("mem-1025Gi", lambda d: d["scheduler"]["resources"]["limits"].__setitem__("memory", "1025Gi")),
+            ("mem-2000Gi", lambda d: d["scheduler"]["resources"]["limits"].__setitem__("memory", "2000Gi")),
+            ("mem-huge-Gi", lambda d: d["scheduler"]["resources"]["limits"].__setitem__("memory", "99999999999999999999Gi")),
+            ("mem-1048577Mi", lambda d: d["scheduler"]["resources"]["limits"].__setitem__("memory", "1048577Mi")),
+            ("mem-1073741825Ki", lambda d: d["scheduler"]["resources"]["limits"].__setitem__("memory", "1073741825Ki")),
+            ("mem-4Ei", lambda d: d["scheduler"]["resources"]["limits"].__setitem__("memory", "4Ei")),
+            ("eph-2000Gi", lambda d: d["scheduler"]["resources"]["limits"].__setitem__("ephemeralStorage", "2000Gi")),
         ):
             with self.subTest(bad_sched_file=label):
                 bad = copy.deepcopy(sched_ok)
                 mutate(bad)
                 self.assertTrue(list(sched_validator.iter_errors(bad)), f"accepted invalid scheduler.yaml case {label}")
+
+        # charts/scheduler/values.schema.json parity: replicas <= 2 and exact CPU/byte ceilings.
+        sched_chart_validator = Ecma262Draft202012Validator(
+            load_json(REPO_ROOT / "charts" / "scheduler" / "values.schema.json")
+        )
+        chart_ok = {
+            "installation": {},
+            "scheduler": {
+                "name": "schedule-ticker",
+                "lifecycle": "active",
+                "image": f"{reg_host_path}/scheduler-runner:1.0.0@sha256:" + "a" * 64,
+                "spiffeHelperImage": f"{reg_host_path}/spiffe-helper:0.10.2@sha256:" + "b" * 64,
+                "podSecurityVersion": "v1.35",
+                "replicas": 2,
+                "resources": {
+                    "requests": {"cpu": "25m", "memory": "64Mi", "ephemeralStorage": "32Mi"},
+                    "limits": {"cpu": "1000000000m", "memory": "1024Gi", "ephemeralStorage": "1048576Mi"},
+                },
+            },
+        }
+        self.assertEqual(list(sched_chart_validator.iter_errors(chart_ok)), [])
+        for label, mutate in (
+            ("chart-replicas-3", lambda d: d["scheduler"].__setitem__("replicas", 3)),
+            ("chart-cpu-1000000001m", lambda d: d["scheduler"]["resources"]["limits"].__setitem__("cpu", "1000000001m")),
+            ("chart-mem-2000Gi", lambda d: d["scheduler"]["resources"]["limits"].__setitem__("memory", "2000Gi")),
+            ("chart-mem-huge-Gi", lambda d: d["scheduler"]["resources"]["limits"].__setitem__("memory", "99999999999999999999Gi")),
+            ("chart-eph-1073741825Ki", lambda d: d["scheduler"]["resources"]["limits"].__setitem__("ephemeralStorage", "1073741825Ki")),
+        ):
+            with self.subTest(bad_sched_chart_schema=label):
+                bad = copy.deepcopy(chart_ok)
+                mutate(bad)
+                self.assertTrue(list(sched_chart_validator.iter_errors(bad)), f"charts/scheduler schema accepted {label}")
+
+        # schemas/adapter.schema.json forbids scheduler-* namespaces in extraCallers.
+        adapter_validator = Ecma262Draft202012Validator(load_json(SCHEMAS_DIR / "adapter.schema.json"))
+        bad_ad_extra = {
+            "schema": "workspaces/v1",
+            "adapter": {
+                "name": "schema-pg-adapter",
+                "lifecycle": "disabled",
+                "kind": "reference-pg",
+                "image": f"{reg_host_path}/adapter:1.0.0@sha256:" + "a" * 64,
+                "port": 8443,
+                "replicas": 1,
+                "resources": {
+                    "requests": {"cpu": "50m", "memory": "64Mi", "ephemeralStorage": "64Mi"},
+                    "limits": {"cpu": "250m", "memory": "256Mi", "ephemeralStorage": "256Mi"},
+                },
+                "schema": "state_schema",
+                "databaseImage": f"{reg_host_path}/postgres:17.11@sha256:" + "b" * 64,
+                "databaseTarget": {"service": "adapter-schema-pg-adapter/postgres", "port": 5432},
+                "databaseSecret": {"name": "adapter-db", "key": "dsn", "passwordKey": "password"},
+                "databaseTlsSecret": {"name": "adapter-db-tls"},
+                "databaseCaConfigMap": {"name": "adapter-db-ca", "key": "ca.pem"},
+                "extraCallers": [
+                    {
+                        "namespace": "scheduler-schedule-ticker",
+                        "podSelector": {"app.kubernetes.io/name": "scheduler"},
+                    }
+                ],
+            },
+        }
+        self.assertTrue(
+            list(adapter_validator.iter_errors(bad_ad_extra)),
+            "schemas/adapter.schema.json must reject scheduler-* namespace in extraCallers",
+        )
 
 
 if __name__ == "__main__":

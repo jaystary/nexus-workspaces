@@ -260,7 +260,7 @@ sync:
   {{- if ne $runtime "sandboxed" }}
     {{- fail "stream.pushBroker zero-egress profile requires stream.runtime == \"sandboxed\" (SPEC.md section 8.7)" }}
   {{- end }}
-  {{- if $stream.usesKernel }}
+  {{- if or (not (hasKey $stream "usesKernel")) (not (kindIs "bool" (index $stream "usesKernel"))) (eq (index $stream "usesKernel") true) }}
     {{- fail "stream.pushBroker zero-egress profile requires stream.usesKernel == false (SPEC.md section 8.7)" }}
   {{- end }}
   {{- if not (and (hasKey $pb "zeroEgress") (kindIs "bool" (index $pb "zeroEgress")) (eq (index $pb "zeroEgress") true)) }}
@@ -276,17 +276,19 @@ sync:
   {{- if ne (float64 $rawPbTok) 0.0 }}
     {{- fail "stream.pushBroker zero-egress profile requires stream.modelTokensPerDay == 0 (SPEC.md section 8.7)" }}
   {{- end }}
-  {{- if hasKey $stream "offers" }}
-    {{- $rawOffers := index $stream "offers" }}
-    {{- if or (not (kindIs "slice" $rawOffers)) (gt (len $rawOffers) 0) }}
-      {{- fail "stream.pushBroker zero-egress profile forbids stream.offers (SPEC.md section 8.7)" }}
-    {{- end }}
+  {{- if not (hasKey $stream "offers") }}
+    {{- fail "stream.pushBroker zero-egress profile requires stream.offers: [] (SPEC.md section 8.7)" }}
   {{- end }}
-  {{- if hasKey $stream "reaches" }}
-    {{- $rawReaches := index $stream "reaches" }}
-    {{- if or (not (kindIs "slice" $rawReaches)) (gt (len $rawReaches) 0) }}
-      {{- fail "stream.pushBroker zero-egress profile forbids stream.reaches (SPEC.md section 8.7)" }}
-    {{- end }}
+  {{- $rawOffers := index $stream "offers" }}
+  {{- if or (not (kindIs "slice" $rawOffers)) (gt (len $rawOffers) 0) }}
+    {{- fail "stream.pushBroker zero-egress profile forbids stream.offers (SPEC.md section 8.7)" }}
+  {{- end }}
+  {{- if not (hasKey $stream "reaches") }}
+    {{- fail "stream.pushBroker zero-egress profile requires stream.reaches: [] (SPEC.md section 8.7)" }}
+  {{- end }}
+  {{- $rawReaches := index $stream "reaches" }}
+  {{- if or (not (kindIs "slice" $rawReaches)) (gt (len $rawReaches) 0) }}
+    {{- fail "stream.pushBroker zero-egress profile forbids stream.reaches (SPEC.md section 8.7)" }}
   {{- end }}
   {{- if hasKey $stream "applications" }}
     {{- fail "stream.pushBroker zero-egress profile forbids stream.applications (SPEC.md section 8.7)" }}

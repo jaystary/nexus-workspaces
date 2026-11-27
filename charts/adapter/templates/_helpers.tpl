@@ -791,7 +791,7 @@ EOF
     {{- fail "_pinned.installation and _pinned.adapter must be objects" -}}
   {{- end -}}
   {{- range $pik, $_ := $pinInst -}}
-    {{- if not (has $pik (list "controller" "delivery" "entryGateway" "entryDataPlane" "identity" "coreGateway" "coreTelemetry" "spiffeTrustBundleConfigMap" "credentialGateway" "credentialGatewaySpiffeId" "dnsPodSelectorKeys" "controlPlaneNodeSelectorKeys" "sharedNodeSelectorKeys" "kernelPodSelectorKeys" "adapterNodeSelectorKeys" "credentialGatewayPodSelectorKeys")) -}}
+    {{- if not (has $pik (list "controller" "delivery" "entryGateway" "entryDataPlane" "identity" "coreGateway" "coreTelemetry" "spiffeTrustBundleConfigMap" "coreSchedulers" "coreSchedulersCount" "credentialGateway" "credentialGatewaySpiffeId" "dnsPodSelectorKeys" "controlPlaneNodeSelectorKeys" "sharedNodeSelectorKeys" "kernelPodSelectorKeys" "adapterNodeSelectorKeys" "credentialGatewayPodSelectorKeys")) -}}
       {{- fail (printf "unexpected key _pinned.installation.%s" $pik) -}}
     {{- end -}}
   {{- end -}}
@@ -825,10 +825,25 @@ EOF
   {{- if index $pinInst "coreGateway" -}}{{- $allowedCoreKeys = append $allowedCoreKeys "gateway" -}}{{- end -}}
   {{- if index $pinInst "coreTelemetry" -}}{{- $allowedCoreKeys = append $allowedCoreKeys "telemetry" -}}{{- end -}}
   {{- if index $pinInst "spiffeTrustBundleConfigMap" -}}{{- $allowedCoreKeys = append $allowedCoreKeys "spiffeTrustBundleConfigMap" -}}{{- end -}}
+  {{- if index $pinInst "coreSchedulers" -}}{{- $allowedCoreKeys = append $allowedCoreKeys "schedulers" -}}{{- end -}}
   {{- range $ck, $_ := $core -}}
     {{- if not (has $ck $allowedCoreKeys) -}}
       {{- fail (printf "unpinned installation.core.%s detected (valueFile smuggling forbidden)" $ck) -}}
     {{- end -}}
+  {{- end -}}
+  {{- if not (hasKey $pinInst "coreSchedulersCount") -}}
+    {{- fail "_pinned.installation.coreSchedulersCount is required when _pinned is present" -}}
+  {{- end -}}
+  {{- $pinSchedCount := int64 (index $pinInst "coreSchedulersCount") -}}
+  {{- $actualSchedCount := int64 0 -}}
+  {{- if hasKey $core "schedulers" -}}
+    {{- if not (kindIs "slice" (index $core "schedulers")) -}}
+      {{- fail "installation.core.schedulers must be a list when present" -}}
+    {{- end -}}
+    {{- $actualSchedCount = int64 (len (index $core "schedulers")) -}}
+  {{- end -}}
+  {{- if ne $actualSchedCount $pinSchedCount -}}
+    {{- fail "unpinned installation.core.schedulers length mismatch (valueFile smuggling forbidden)" -}}
   {{- end -}}
   {{- $allowedCoreAdKeys := list "adapterChart" "spiffeHelperImage" "podSecurityVersion" "declared" "nodeSelector" "tolerations" -}}
   {{- if index $pinInst "credentialGateway" -}}{{- $allowedCoreAdKeys = append $allowedCoreAdKeys "credentialGateway" -}}{{- end -}}
@@ -969,8 +984,8 @@ EOF
     {{- if or (not (kindIs "string" $cNs)) (not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" $cNs)) -}}
       {{- fail (printf "adapter.extraCallers[%d].namespace must be an RFC 1123 DNS label, got %q" $cIdx $cNs) -}}
     {{- end -}}
-    {{- if or (hasPrefix "stream-" $cNs) (hasPrefix "adapter-" $cNs) (hasPrefix "kube-" $cNs) (hasKey $forbiddenCallerNs $cNs) -}}
-      {{- fail (printf "adapter.extraCallers[%d].namespace %q targets a forbidden stream/adapter/system namespace" $cIdx $cNs) -}}
+    {{- if or (hasPrefix "stream-" $cNs) (hasPrefix "adapter-" $cNs) (hasPrefix "scheduler-" $cNs) (hasPrefix "kube-" $cNs) (hasKey $forbiddenCallerNs $cNs) -}}
+      {{- fail (printf "adapter.extraCallers[%d].namespace %q targets a forbidden stream/adapter/scheduler/system namespace" $cIdx $cNs) -}}
     {{- end -}}
     {{- include "adapter.validateLabelMap" (dict "field" (printf "adapter.extraCallers[%d].podSelector" $cIdx) "value" $caller.podSelector) -}}
     {{- if hasKey $caller "spiffeId" -}}
@@ -979,8 +994,9 @@ EOF
         {{- fail (printf "adapter.extraCallers[%d].spiffeId %q must be a valid SPIFFE ID under %s and must not equal kernel/controller SPIFFE IDs" $cIdx $cSid $tdPrefix) -}}
       {{- end -}}
       {{- $cSidPath := trimPrefix $tdPrefix $cSid -}}
-      {{- if or (eq $cSidPath "") (hasPrefix "/" $cSidPath) (hasSuffix "/" $cSidPath) (contains "//" $cSidPath) (eq $cSidPath "stream") (hasPrefix "stream/" $cSidPath) (eq $cSidPath "adapter") (hasPrefix "adapter/" $cSidPath) -}}
-        {{- fail (printf "adapter.extraCallers[%d].spiffeId %q must not use reserved /stream or /adapter paths" $cIdx $cSid) -}}
+      {{- $cSidPathLower := lower $cSidPath -}}
+      {{- if or (eq $cSidPath "") (hasPrefix "/" $cSidPath) (hasSuffix "/" $cSidPath) (contains "//" $cSidPath) (eq $cSidPathLower "stream") (hasPrefix "stream/" $cSidPathLower) (eq $cSidPathLower "adapter") (hasPrefix "adapter/" $cSidPathLower) (eq $cSidPathLower "scheduler") (hasPrefix "scheduler/" $cSidPathLower) -}}
+        {{- fail (printf "adapter.extraCallers[%d].spiffeId %q must not use reserved /stream, /adapter, or /scheduler paths" $cIdx $cSid) -}}
       {{- end -}}
     {{- end -}}
     {{- range $prevIdx, $prevCaller := $callers -}}
