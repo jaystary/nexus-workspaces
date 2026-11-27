@@ -33,14 +33,14 @@ jobs:
         run: |
           set -eu
           export PATH="$HOME/.cargo/bin:$PATH"
-          for base_tool in curl python3; do
+          for base_tool in curl python3 rustup; do
             if ! command -v "$base_tool" >/dev/null 2>&1; then
               echo "error: required base host tool '$base_tool' is missing on runner" >&2
               exit 1
             fi
           done
           missing=""
-          for tool in cc make rustup; do
+          for tool in cc make; do
             if ! command -v "$tool" >/dev/null 2>&1; then
               missing="$missing $tool"
             fi
@@ -71,8 +71,7 @@ jobs:
               build-essential=12.10ubuntu1 \
               make=4.3-4.1build2 \
               python3-jsonschema=4.10.3-2ubuntu1 \
-              python3-yaml=6.0.1-2build2 \
-              rustup=1.26.0-5ubuntu0.1
+              python3-yaml=6.0.1-2build2
           fi
           for tool in cc curl make python3 rustup; do
             if ! command -v "$tool" >/dev/null 2>&1; then

@@ -17,11 +17,11 @@
 toolchain | rust | 1.99.1 | 2026-10-16 | 122310 | rust-lang (org) | Apache-2.0 OR MIT | pass | https://github.com/rust-lang/rust/releases/tag/1.99.1
 tool | cargo-deny | 0.20.2 | 2026-07-09 | 2505 | EmbarkStudios (org) | Apache-2.0 OR MIT | pass | https://github.com/EmbarkStudios/cargo-deny/releases/tag/0.20.2
 tool | helm | 3.22.1 | 2026-10-15 | 30468 | helm (org) | Apache-2.0 | pass | https://github.com/helm/helm/releases/tag/v3.22.1
-# Guard Python libraries and CI toolchain bootstrapper (Ubuntu 24.04 noble exact packages:
-# python3-yaml=6.0.1-2build2, python3-jsonschema=4.10.3-2ubuntu1, rustup=1.26.0-5ubuntu0.1).
+# Guard Python libraries (Ubuntu 24.04 noble exact packages: python3-yaml=6.0.1-2build2,
+# python3-jsonschema=4.10.3-2ubuntu1) and pre-installed upstream rustup toolchain manager.
 tool | pyyaml | 6.0.1 | 2023-07-17 | 2985 | yaml (org) | MIT | pass | https://github.com/yaml/pyyaml/releases/tag/6.0.1
 tool | jsonschema | 4.10.3 | 2022-08-18 | 4998 | python-jsonschema (org) | MIT | pass | https://github.com/python-jsonschema/jsonschema/releases/tag/v4.10.3
-tool | rustup | 1.26.0 | 2023-04-25 | 7137 | rust-lang (org) | Apache-2.0 OR MIT | pass | https://github.com/rust-lang/rustup/releases/tag/1.26.0
+tool | rustup | 1.29.3 | 2026-11-02 | 7143 | rust-lang (org) | Apache-2.0 OR MIT | pass | https://github.com/rust-lang/rustup/releases/tag/1.29.3
 # Build-host OS utilities installed on Ubuntu 24.04 (noble) CI runners (never bundled into product artifacts;
 # GPL build-host packages require `host-pkg` kind + `exception:build-host` status and exact Debian version pin).
 host-pkg | build-essential | 12.10ubuntu1 | 2023-06-30 | 0 | Ubuntu Developers (org) | GPL-2.0-or-later | exception:build-host | https://packages.ubuntu.com/noble/build-essential
