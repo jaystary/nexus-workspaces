@@ -1,5 +1,5 @@
 {{- /* Feature: WS-ENT-3 */ -}}
-{{- /* Fail-closed NetworkPolicies and CiliumNetworkPolicy locked strictly to declared target adapters, core.kernel, and exact DNS (zero model-gateway egress, zero Stream egress, zero ingress; SPEC.md section 8.6). */ -}}
+{{- /* Fail-closed NetworkPolicies and CiliumNetworkPolicy locked strictly to declared target adapters, core.kernel, optional declared PostgreSQL target, and exact DNS (zero model-gateway egress, zero Stream egress, zero ingress; SPEC.md section 8.6). */ -}}
 {{- include "scheduler.requireInputs" . -}}
 {{- $ns := include "scheduler.namespace" . -}}
 {{- $inst := .Values.installation -}}
@@ -10,6 +10,11 @@
 {{- $kernelSvc := index $kernelParts 1 -}}
 {{- $kernelFqdn := printf "%s.%s.svc.cluster.local" $kernelSvc $kernelNs -}}
 {{- $kernelShort := printf "%s.%s.svc" $kernelSvc $kernelNs -}}
+{{- $adaptersByName := dict -}}
+{{- range $ad := $sc.adapters -}}
+  {{- $_ := set $adaptersByName (toString $ad.name) $ad -}}
+{{- end -}}
+{{- $sortedAdapterNames := keys $adaptersByName | sortAlpha -}}
 {{- $rawDnsNames := list
   $kernelFqdn
   (printf "%s.%s.svc.cluster.local" $kernelFqdn $ns)
@@ -18,7 +23,8 @@
   (printf "%s.%s.svc.cluster.local" $kernelShort $ns)
   (printf "%s.svc.cluster.local" $kernelShort)
 -}}
-{{- range $ad := $sc.adapters -}}
+{{- range $an := $sortedAdapterNames -}}
+  {{- $ad := index $adaptersByName $an -}}
   {{- $adNs := printf "adapter-%s" $ad.name -}}
   {{- $adFqdn := printf "adapter.%s.svc.cluster.local" $adNs -}}
   {{- $adShort := printf "adapter.%s.svc" $adNs -}}
@@ -28,6 +34,39 @@
   {{- $rawDnsNames = append $rawDnsNames (printf "%s.cluster.local" $adFqdn) -}}
   {{- $rawDnsNames = append $rawDnsNames (printf "%s.%s.svc.cluster.local" $adShort $ns) -}}
   {{- $rawDnsNames = append $rawDnsNames (printf "%s.svc.cluster.local" $adShort) -}}
+{{- end -}}
+{{- $hasDb := eq (include "scheduler.hasDatabase" .) "true" -}}
+{{- $dbIsExternal := false -}}
+{{- $pgNs := "" -}}
+{{- $pgSvc := "" -}}
+{{- $pgPort := int64 0 -}}
+{{- $pgCidrs := list -}}
+{{- $pgPodSelector := dict -}}
+{{- if $hasDb -}}
+  {{- $tgt := $sc.database.target -}}
+  {{- $pgPort = int64 $tgt.port -}}
+  {{- if hasKey $tgt "host" -}}
+    {{- $dbIsExternal = true -}}
+    {{- $pgHost := toString $tgt.host -}}
+    {{- $pgCidrs = $tgt.cidrs | sortAlpha | uniq -}}
+    {{- $rawDnsNames = append $rawDnsNames $pgHost -}}
+    {{- $rawDnsNames = append $rawDnsNames (printf "%s.%s.svc.cluster.local" $pgHost $ns) -}}
+    {{- $rawDnsNames = append $rawDnsNames (printf "%s.svc.cluster.local" $pgHost) -}}
+    {{- $rawDnsNames = append $rawDnsNames (printf "%s.cluster.local" $pgHost) -}}
+  {{- else -}}
+    {{- $pgParts := splitList "/" $tgt.service -}}
+    {{- $pgNs = index $pgParts 0 -}}
+    {{- $pgSvc = index $pgParts 1 -}}
+    {{- $pgPodSelector = $tgt.podSelector -}}
+    {{- $pgFqdn := printf "%s.%s.svc.cluster.local" $pgSvc $pgNs -}}
+    {{- $pgShort := printf "%s.%s.svc" $pgSvc $pgNs -}}
+    {{- $rawDnsNames = append $rawDnsNames $pgFqdn -}}
+    {{- $rawDnsNames = append $rawDnsNames (printf "%s.%s.svc.cluster.local" $pgFqdn $ns) -}}
+    {{- $rawDnsNames = append $rawDnsNames (printf "%s.svc.cluster.local" $pgFqdn) -}}
+    {{- $rawDnsNames = append $rawDnsNames (printf "%s.cluster.local" $pgFqdn) -}}
+    {{- $rawDnsNames = append $rawDnsNames (printf "%s.%s.svc.cluster.local" $pgShort $ns) -}}
+    {{- $rawDnsNames = append $rawDnsNames (printf "%s.svc.cluster.local" $pgShort) -}}
+  {{- end -}}
 {{- end -}}
 {{- $dnsMatchNames := list -}}
 {{- range $cand := $rawDnsNames -}}
@@ -51,7 +90,7 @@ spec:
     - Egress
 {{- if eq $sc.lifecycle "active" }}
 ---
-# 1. Scheduler TCP egress strictly to core.kernel and declared target binding adapters (zero model-gateway egress, zero Stream egress, zero L4 DNS).
+# 1. Scheduler TCP egress strictly to core.kernel, declared target binding adapters, and optional declared PostgreSQL target (zero model-gateway egress, zero Stream egress, zero L4 DNS).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -81,7 +120,8 @@ spec:
       ports:
         - protocol: TCP
           port: {{ int64 $inst.core.kernel.port }}
-    {{- range $ad := $sc.adapters }}
+    {{- range $an := $sortedAdapterNames }}
+    {{- $ad := index $adaptersByName $an }}
     - to:
         - namespaceSelector:
             matchLabels:
@@ -95,8 +135,33 @@ spec:
         - protocol: TCP
           port: {{ int64 $ad.port }}
     {{- end }}
+    {{- if $hasDb }}
+    {{- if $dbIsExternal }}
+    - to:
+        {{- range $cidr := $pgCidrs }}
+        - ipBlock:
+            cidr: {{ $cidr | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ $pgPort }}
+    {{- else }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $pgNs | quote }}
+          podSelector:
+            matchLabels:
+              {{- range $k := keys $pgPodSelector | sortAlpha }}
+              {{ $k | quote }}: {{ index $pgPodSelector $k | quote }}
+              {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ $pgPort }}
+    {{- end }}
+    {{- end }}
 ---
-# 2. CiliumNetworkPolicy locking scheduler egress strictly to core.kernel, declared target adapters, and exact L7 DNS matchName rules (zero model-gateway egress, zero wildcards).
+# 2. CiliumNetworkPolicy locking scheduler egress strictly to core.kernel, declared target adapters, optional declared PostgreSQL target, and exact L7 DNS matchName rules (zero model-gateway egress, zero wildcards).
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
 metadata:
@@ -122,7 +187,8 @@ spec:
         - ports:
             - port: {{ printf "%d" (int64 $inst.core.kernel.port) | quote }}
               protocol: TCP
-    {{- range $ad := $sc.adapters }}
+    {{- range $an := $sortedAdapterNames }}
+    {{- $ad := index $adaptersByName $an }}
     - toEndpoints:
         - matchLabels:
             "k8s:io.kubernetes.pod.namespace": {{ printf "adapter-%s" $ad.name | quote }}
@@ -133,6 +199,29 @@ spec:
         - ports:
             - port: {{ printf "%d" (int64 $ad.port) | quote }}
               protocol: TCP
+    {{- end }}
+    {{- if $hasDb }}
+    {{- if $dbIsExternal }}
+    - toCIDR:
+        {{- range $cidr := $pgCidrs }}
+        - {{ $cidr | quote }}
+        {{- end }}
+      toPorts:
+        - ports:
+            - port: {{ printf "%d" $pgPort | quote }}
+              protocol: TCP
+    {{- else }}
+    - toEndpoints:
+        - matchLabels:
+            "k8s:io.kubernetes.pod.namespace": {{ $pgNs | quote }}
+            {{- range $k := keys $pgPodSelector | sortAlpha }}
+            {{ printf "k8s:%s" $k | quote }}: {{ index $pgPodSelector $k | quote }}
+            {{- end }}
+      toPorts:
+        - ports:
+            - port: {{ printf "%d" $pgPort | quote }}
+              protocol: TCP
+    {{- end }}
     {{- end }}
     - toEndpoints:
         - matchLabels:

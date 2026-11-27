@@ -35,8 +35,9 @@ use workspace_model::enterprise::{
     KERNEL_GENERATED_REPO_PATH, validate_enterprise_binding_value, validate_kernel_generated_value,
 };
 use workspace_model::scheduler::{
-    InboundPolicyDenial, evaluate_inbound_caller_policy, render_scheduler_layer2_overlay,
-    scheduler_namespace, scheduler_spiffe_id, validate_scheduler_yaml_value,
+    InboundPolicyDenial, SchedulerDatabaseTarget, evaluate_inbound_caller_policy,
+    evaluate_project_caller_policy, render_scheduler_layer2_overlay, scheduler_namespace,
+    scheduler_spiffe_id, validate_scheduler_yaml_value,
 };
 use workspace_model::strict_yaml::parse_strict_yaml_with_spans;
 use workspace_model::validate::{
@@ -2127,9 +2128,11 @@ fn scheduler_overlay_enforces_512kib_configmap_safety_ceiling() {
             bindings: (0..48)
                 .map(|j| format!("b{j:02}-{}", "b".repeat(59)))
                 .collect(),
+            read_bindings: vec![],
             start_capabilities: (0..48)
                 .map(|j| format!("c{j:02}-{}", "c".repeat(59)))
                 .collect(),
+            project_capabilities: vec![],
             adapters: vec![workspace_model::scheduler::SchedulerAdapterTarget {
                 name: "schema-pg-adapter".to_owned(),
                 port: 8443,
@@ -2832,4 +2835,480 @@ fn adapter_extra_callers_forbid_scheduler_namespace_and_spiffe_path() {
             .any(|f| f.code == "adapter-extra-caller-reserved-spiffe-id"),
         "expected adapter-extra-caller-reserved-spiffe-id for kernelSpiffeId, got {findings:?}"
     );
+}
+
+#[test]
+fn scheduler_runtime_wiring_read_bindings_project_calls_schedules_cm_and_pg_database() {
+    let (mut inst, tomb, stream) = load_nordwerk_base();
+    attach_scheduler_prereqs(&mut inst);
+    let td = inst["installation"]["core"]["trustDomain"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let adapter_val = sample_adapter_yaml(&inst, "schema-pg-adapter", 8443);
+
+    inst["installation"]["core"]["schedulers"] = json!([
+        {
+            "name": "ci-ticker",
+            "lifecycle": "active",
+            "bindings": ["z-inbound", "a-inbound"],
+            "readBindings": ["z-read", "a-read"],
+            "startCapabilities": ["cap-z", "cap-a"],
+            "projectCapabilities": ["proj-z", "proj-a"],
+            "adapters": [
+                {"name": "schema-pg-adapter", "port": 8443}
+            ]
+        },
+        {
+            "name": "dormant-ticker",
+            "lifecycle": "disabled",
+            "bindings": ["dormant-b"],
+            "readBindings": ["dormant-r"],
+            "startCapabilities": ["cap-a"],
+            "projectCapabilities": ["proj-a"],
+            "adapters": [
+                {"name": "schema-pg-adapter", "port": 8443}
+            ]
+        }
+    ]);
+
+    let enterprise = json!({
+        "schema": "enterprise/v1",
+        "enterprise": {
+            "capabilities": {
+                "cap-a": {"stream": "lagerplanung"},
+                "cap-z": {"stream": "lagerplanung"},
+                "proj-a": {"stream": "lagerplanung"},
+                "proj-z": {"stream": "lagerplanung"}
+            },
+            "roles": {
+                "operator": {"stream": "lagerplanung"}
+            },
+            "accounts": [],
+            "adapters": {}
+        }
+    });
+
+    let (mut head, parse_findings) = validate_set(
+        &inst,
+        &tomb,
+        &[("lagerplanung", stream.clone())],
+        Some(("enterprise/nordwerk.yaml", enterprise.clone())),
+        None,
+    );
+    assert!(
+        parse_findings.is_empty(),
+        "parse findings: {parse_findings:?}"
+    );
+
+    let ay = serde_json::to_string_pretty(&adapter_val).unwrap();
+    let (av, aspans) = parse_strict_yaml_with_spans(&ay).unwrap();
+    let (adoc, af) = validate_adapter_yaml_value(
+        "schema-pg-adapter",
+        &av,
+        &aspans,
+        "adapters/schema-pg-adapter/adapter.yaml",
+        TreeSide::Head,
+    );
+    assert!(af.is_empty(), "{af:?}");
+    head.has_adapters_entries = true;
+    head.present_adapter_dirs
+        .insert("schema-pg-adapter".to_owned());
+    head.adapters.insert(
+        "schema-pg-adapter".to_owned(),
+        LoadedAdapterSlot {
+            has_adapter_yaml: true,
+            adapter_yaml: adoc.map(|doc| LoadedDoc {
+                path: "adapters/schema-pg-adapter/adapter.yaml".to_owned(),
+                doc,
+                spans: aspans,
+            }),
+            has_binding_json: false,
+            binding_json: None,
+            has_keys_json: false,
+            keys_json: None,
+        },
+    );
+
+    // Attach ci-ticker with schedulesBundleConfigMap + external VPC PG + caConfigMap,
+    // and dormant-ticker with in-cluster K8s Service PG target.
+    let mut ci_sched_val = sample_scheduler_yaml(&inst, "ci-ticker");
+    ci_sched_val["scheduler"]["replicas"] = json!(2);
+    ci_sched_val["scheduler"]["schedulesBundleConfigMap"] = json!({
+        "name": "ci-schedules-bundle",
+        "key": "schedules.json"
+    });
+    ci_sched_val["scheduler"]["database"] = json!({
+        "secret": {"name": "ci-ticker-pg-db", "key": "dsn"},
+        "caConfigMap": {"name": "ci-ticker-pg-ca", "key": "ca.crt"},
+        "target": {
+            "host": "scheduler-pg.internal.example.invalid",
+            "port": 5432,
+            "cidrs": ["10.42.0.0/24", "fd00:1234::/48"]
+        }
+    });
+    let mut dormant_sched_val = sample_scheduler_yaml(&inst, "dormant-ticker");
+    dormant_sched_val["scheduler"]["database"] = json!({
+        "secret": {"name": "dormant-ticker-pg-db", "key": "dsn"},
+        "target": {
+            "service": "ops-db/scheduler-pg",
+            "port": 5432,
+            "podSelector": {"app.kubernetes.io/name": "scheduler-pg"}
+        }
+    });
+
+    for (sname, sval) in [
+        ("ci-ticker", &ci_sched_val),
+        ("dormant-ticker", &dormant_sched_val),
+    ] {
+        let sy = serde_json::to_string_pretty(sval).unwrap();
+        let (sv, sspans) = parse_strict_yaml_with_spans(&sy).unwrap();
+        let path = format!("schedulers/{sname}/scheduler.yaml");
+        let (sdoc, sf) = validate_scheduler_yaml_value(sname, &sv, &sspans, &path, TreeSide::Head);
+        assert!(sf.is_empty(), "scheduler {sname} parse findings: {sf:?}");
+        head.has_schedulers_entries = true;
+        head.present_scheduler_dirs.insert(sname.to_owned());
+        head.schedulers.insert(
+            sname.to_owned(),
+            LoadedSchedulerSlot {
+                has_scheduler_yaml: true,
+                scheduler_yaml: sdoc.map(|doc| LoadedDoc {
+                    path,
+                    doc,
+                    spans: sspans,
+                }),
+            },
+        );
+    }
+
+    let ci_parsed = &head.schedulers["ci-ticker"]
+        .scheduler_yaml
+        .as_ref()
+        .unwrap()
+        .doc
+        .scheduler;
+    assert_eq!(
+        ci_parsed
+            .schedules_bundle_config_map
+            .as_ref()
+            .map(|c| (c.name.as_str(), c.key.as_str())),
+        Some(("ci-schedules-bundle", "schedules.json"))
+    );
+    assert!(matches!(
+        ci_parsed.database.as_ref().map(|d| &d.target),
+        Some(SchedulerDatabaseTarget::External { port: 5432, .. })
+    ));
+    let dormant_parsed = &head.schedulers["dormant-ticker"]
+        .scheduler_yaml
+        .as_ref()
+        .unwrap()
+        .doc
+        .scheduler;
+    assert!(matches!(
+        dormant_parsed.database.as_ref().map(|d| &d.target),
+        Some(SchedulerDatabaseTarget::InCluster { port: 5432, .. })
+    ));
+
+    let findings = validate_declaration_pr(&head, &head, &ValidationOptions::default());
+    assert!(
+        findings.is_empty(),
+        "expected clean check, got {findings:?}"
+    );
+
+    // Deterministic sorted Layer-2 overlay emits sorted call:"inbound" + call:"project" for active only!
+    let core = head
+        .installation
+        .as_ref()
+        .unwrap()
+        .doc
+        .installation
+        .core
+        .as_ref()
+        .unwrap();
+    let overlay = render_scheduler_layer2_overlay(core);
+    let ticker_spiffe = scheduler_spiffe_id(&td, "ci-ticker");
+    let expected_calls = json!([
+        {"subject": ticker_spiffe, "call": "inbound", "capability": "", "object_type": "a-inbound"},
+        {"subject": ticker_spiffe, "call": "inbound", "capability": "", "object_type": "z-inbound"},
+        {"subject": ticker_spiffe, "call": "project", "capability": "proj-a", "object_type": ""},
+        {"subject": ticker_spiffe, "call": "project", "capability": "proj-z", "object_type": ""},
+    ]);
+    assert_eq!(
+        serde_json::to_value(&overlay.installation_calls).unwrap(),
+        expected_calls
+    );
+
+    // Least-privilege call: "project" policy evaluation: active passes for declared projectCapabilities,
+    // fails closed for undeclared capability (even if in startCapabilities), disabled/foreign fail closed,
+    // and Stream SVID fails closed with 403 stream-denied!
+    assert_eq!(
+        evaluate_project_caller_policy(core, &ticker_spiffe, "proj-a"),
+        Ok(())
+    );
+    assert_eq!(
+        evaluate_project_caller_policy(core, &ticker_spiffe, "cap-a"),
+        Err(InboundPolicyDenial::Forbidden)
+    );
+    assert_eq!(
+        evaluate_project_caller_policy(core, &scheduler_spiffe_id(&td, "dormant-ticker"), "proj-a"),
+        Err(InboundPolicyDenial::Forbidden)
+    );
+    assert_eq!(
+        evaluate_project_caller_policy(
+            core,
+            &format!("spiffe://{td}/stream/lagerplanung"),
+            "proj-a"
+        ),
+        Err(InboundPolicyDenial::StreamDenied)
+    );
+    assert_eq!(
+        evaluate_project_caller_policy(
+            core,
+            "spiffe://foreign.example.net/scheduler/ci-ticker",
+            "proj-a"
+        ),
+        Err(InboundPolicyDenial::Forbidden)
+    );
+
+    // Undeclared projectCapability in enterprise.capabilities MUST fail closed!
+    let mut bad_ent = enterprise.clone();
+    bad_ent["enterprise"]["capabilities"]
+        .as_object_mut()
+        .unwrap()
+        .remove("proj-z");
+    let (mut bad_head, _) = validate_set(
+        &inst,
+        &tomb,
+        &[("lagerplanung", stream.clone())],
+        Some(("enterprise/nordwerk.yaml", bad_ent)),
+        None,
+    );
+    bad_head.has_adapters_entries = true;
+    bad_head.present_adapter_dirs = head.present_adapter_dirs.clone();
+    bad_head.adapters = head.adapters.clone();
+    bad_head.has_schedulers_entries = true;
+    bad_head.present_scheduler_dirs = head.present_scheduler_dirs.clone();
+    bad_head.schedulers = head.schedulers.clone();
+    let cap_findings = validate_declaration_pr(&bad_head, &bad_head, &ValidationOptions::default());
+    assert!(
+        cap_findings
+            .iter()
+            .any(|f| f.code == "scheduler-unknown-capability" && f.message.contains("proj-z")),
+        "expected scheduler-unknown-capability for proj-z, got {cap_findings:?}"
+    );
+
+    // Cross-file forbidden namespace check: targeting ANY critical platform namespace
+    // (controller, delivery, kernel, gateway, telemetry, SPIRE, DNS, entry.gateway,
+    // entry.dataPlaneNamespace, credentialGateway, or identity) MUST fail closed!
+    let mut plat_inst = inst.clone();
+    plat_inst["installation"]["host"]["dns"]["namespace"] = json!("dns-system");
+    plat_inst["installation"]["core"]["adapters"]["credentialGateway"] = json!({
+        "service": "cred-gw/credential-gateway",
+        "port": 9443,
+        "podSelector": {"app.kubernetes.io/name": "credential-gateway"},
+        "gatewayName": "cred-gw"
+    });
+    let (mut plat_head, plat_pf) = validate_set(
+        &plat_inst,
+        &tomb,
+        &[("lagerplanung", stream.clone())],
+        Some(("enterprise/nordwerk.yaml", enterprise.clone())),
+        None,
+    );
+    assert!(plat_pf.is_empty(), "plat_inst parse findings: {plat_pf:?}");
+    plat_head.has_adapters_entries = true;
+    plat_head.present_adapter_dirs = head.present_adapter_dirs.clone();
+    plat_head.adapters = head.adapters.clone();
+    plat_head.has_schedulers_entries = true;
+    plat_head.present_scheduler_dirs = head.present_scheduler_dirs.clone();
+    plat_head.schedulers = head.schedulers.clone();
+
+    let first_seg = |v: &serde_json::Value| -> String {
+        v.as_str().unwrap().split('/').next().unwrap().to_owned()
+    };
+    let forbidden_platform_namespaces = [
+        (
+            "controller",
+            plat_inst["installation"]["controller"]["namespace"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        ),
+        (
+            "delivery",
+            plat_inst["installation"]["delivery"]["namespace"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        ),
+        (
+            "entry.gateway",
+            first_seg(&plat_inst["installation"]["entry"]["gateway"]),
+        ),
+        (
+            "entry.dataPlaneNamespace",
+            plat_inst["installation"]["entry"]["dataPlaneNamespace"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        ),
+        ("host.dns", "dns-system".to_owned()),
+        (
+            "core.kernel",
+            first_seg(&plat_inst["installation"]["core"]["kernel"]["service"]),
+        ),
+        (
+            "core.gateway",
+            first_seg(&plat_inst["installation"]["core"]["gateway"]["service"]),
+        ),
+        (
+            "core.telemetry",
+            first_seg(&plat_inst["installation"]["core"]["telemetry"]["service"]),
+        ),
+        (
+            "core.spire",
+            first_seg(&plat_inst["installation"]["core"]["spiffeTrustBundleConfigMap"]),
+        ),
+        ("core.credentialGateway", "cred-gw".to_owned()),
+    ];
+    for (ns_role, bad_ns) in &forbidden_platform_namespaces {
+        let mut bad_db_sched = dormant_sched_val.clone();
+        bad_db_sched["scheduler"]["database"]["target"]["service"] = json!(format!("{bad_ns}/pg"));
+        let sy = serde_json::to_string_pretty(&bad_db_sched).unwrap();
+        let (sv, sspans) = parse_strict_yaml_with_spans(&sy).unwrap();
+        let (sdoc, sf) = validate_scheduler_yaml_value(
+            "dormant-ticker",
+            &sv,
+            &sspans,
+            "schedulers/dormant-ticker/scheduler.yaml",
+            TreeSide::Head,
+        );
+        assert!(
+            sf.is_empty(),
+            "single-file parse should pass for {ns_role} ({bad_ns}): {sf:?}"
+        );
+        let mut ns_head = plat_head.clone();
+        ns_head.schedulers.insert(
+            "dormant-ticker".to_owned(),
+            LoadedSchedulerSlot {
+                has_scheduler_yaml: true,
+                scheduler_yaml: sdoc.map(|doc| LoadedDoc {
+                    path: "schedulers/dormant-ticker/scheduler.yaml".to_owned(),
+                    doc,
+                    spans: sspans,
+                }),
+            },
+        );
+        let ns_findings =
+            validate_declaration_pr(&ns_head, &ns_head, &ValidationOptions::default());
+        assert!(
+            ns_findings
+                .iter()
+                .any(|f| f.code == "scheduler-database-forbidden-namespace"),
+            "expected scheduler-database-forbidden-namespace for {ns_role} ({bad_ns}), got {ns_findings:?}"
+        );
+    }
+
+    // Negative single-file scheduler.yaml validation checks.
+    let bad_cases: [(&str, serde_json::Value, &str); 9] = [
+        (
+            "reserved-bundle-cm",
+            {
+                let mut v = ci_sched_val.clone();
+                v["scheduler"]["schedulesBundleConfigMap"]["name"] = json!("scheduler-config");
+                v
+            },
+            "scheduler-reserved-configmap",
+        ),
+        (
+            "cm-collision",
+            {
+                let mut v = ci_sched_val.clone();
+                v["scheduler"]["database"]["caConfigMap"]["name"] = json!("ci-schedules-bundle");
+                v
+            },
+            "scheduler-configmap-collision",
+        ),
+        (
+            "secret-missing-suffix",
+            {
+                let mut v = ci_sched_val.clone();
+                v["scheduler"]["database"]["secret"]["name"] = json!("plain-secret");
+                v
+            },
+            "scheduler-database-secret-name",
+        ),
+        (
+            "plaintext-dsn-field",
+            {
+                let mut v = ci_sched_val.clone();
+                v["scheduler"]["database"]["dsn"] = json!("postgres://u:p@h/db");
+                v
+            },
+            "schema-unknown-property",
+        ),
+        (
+            "public-cidr",
+            {
+                let mut v = ci_sched_val.clone();
+                v["scheduler"]["database"]["target"]["cidrs"] = json!(["8.8.8.0/24"]);
+                v
+            },
+            "scheduler-database-invalid-cidr",
+        ),
+        (
+            "non-canonical-cidr",
+            {
+                let mut v = ci_sched_val.clone();
+                v["scheduler"]["database"]["target"]["cidrs"] = json!(["10.42.0.1/24"]);
+                v
+            },
+            "scheduler-database-invalid-cidr",
+        ),
+        (
+            "mixed-target-modes",
+            {
+                let mut v = ci_sched_val.clone();
+                v["scheduler"]["database"]["target"]["service"] = json!("ops-db/pg");
+                v
+            },
+            "scheduler-database-target-mode",
+        ),
+        (
+            "stream-namespace-target",
+            {
+                let mut v = dormant_sched_val.clone();
+                v["scheduler"]["database"]["target"]["service"] = json!("stream-alpha/pg");
+                v
+            },
+            "scheduler-database-forbidden-namespace",
+        ),
+        (
+            "reserved-selector-key",
+            {
+                let mut v = dormant_sched_val.clone();
+                v["scheduler"]["database"]["target"]["podSelector"] =
+                    json!({"io.cilium.k8s.policy.cluster": "default"});
+                v
+            },
+            "scheduler-database-reserved-selector-key",
+        ),
+    ];
+    for (label, bad_val, expected_code) in bad_cases {
+        let sname = bad_val["scheduler"]["name"].as_str().unwrap().to_owned();
+        let sy = serde_json::to_string_pretty(&bad_val).unwrap();
+        let (sv, sspans) = parse_strict_yaml_with_spans(&sy).unwrap();
+        let (doc, f) = validate_scheduler_yaml_value(
+            &sname,
+            &sv,
+            &sspans,
+            &format!("schedulers/{sname}/scheduler.yaml"),
+            TreeSide::Head,
+        );
+        assert!(doc.is_none(), "case {label} should fail closed");
+        assert!(
+            f.iter().any(|x| x.code == expected_code),
+            "case {label}: expected {expected_code}, got {f:?}"
+        );
+    }
 }

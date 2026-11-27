@@ -3018,6 +3018,107 @@ class SchemaSuiteTest(unittest.TestCase):
                 mutate(bad)
                 self.assertTrue(list(sched_chart_validator.iter_errors(bad)), f"charts/scheduler schema accepted {label}")
 
+        # Scheduler runtime wiring extensions (readBindings, projectCapabilities, schedulesBundleConfigMap,
+        # schedulesBundleJson, and durable PostgreSQL database wiring) across all three schemas.
+        inst_rw = copy.deepcopy(inst_ok)
+        inst_rw["installation"]["core"]["schedulers"][0]["readBindings"] = ["state-read-a", "state-read-b"]
+        inst_rw["installation"]["core"]["schedulers"][0]["projectCapabilities"] = ["cap-alpha", "cap-beta"]
+        self.assertEqual(list(inst_validator.iter_errors(inst_rw)), [])
+        inst_rw_empty = copy.deepcopy(inst_ok)
+        inst_rw_empty["installation"]["core"]["schedulers"][0]["readBindings"] = []
+        inst_rw_empty["installation"]["core"]["schedulers"][0]["projectCapabilities"] = []
+        self.assertEqual(list(inst_validator.iter_errors(inst_rw_empty)), [])
+        for label, mutate in (
+            ("read-bindings-null", lambda d: d["installation"]["core"]["schedulers"][0].__setitem__("readBindings", None)),
+            ("read-bindings-dup", lambda d: d["installation"]["core"]["schedulers"][0].__setitem__("readBindings", ["b1", "b1"])),
+            ("read-bindings-upper", lambda d: d["installation"]["core"]["schedulers"][0].__setitem__("readBindings", ["Bad"])),
+            ("read-bindings-17", lambda d: d["installation"]["core"]["schedulers"][0].__setitem__("readBindings", [f"r-{i}" for i in range(17)])),
+            ("project-caps-null", lambda d: d["installation"]["core"]["schedulers"][0].__setitem__("projectCapabilities", None)),
+            ("project-caps-dup", lambda d: d["installation"]["core"]["schedulers"][0].__setitem__("projectCapabilities", ["c1", "c1"])),
+            ("project-caps-invalid", lambda d: d["installation"]["core"]["schedulers"][0].__setitem__("projectCapabilities", ["bad_cap"])),
+            ("project-caps-17", lambda d: d["installation"]["core"]["schedulers"][0].__setitem__("projectCapabilities", [f"p-{i}" for i in range(17)])),
+        ):
+            with self.subTest(bad_inst_sched_wiring=label):
+                bad = copy.deepcopy(inst_rw)
+                mutate(bad)
+                self.assertTrue(list(inst_validator.iter_errors(bad)), f"installation schema accepted {label}")
+
+        sched_ext_ok = copy.deepcopy(sched_ok)
+        sched_ext_ok["scheduler"]["schedulesBundleConfigMap"] = {
+            "name": "ticker-schedules-bundle",
+            "key": "schedules.json",
+        }
+        sched_ext_ok["scheduler"]["database"] = {
+            "secret": {"name": "ticker-state-pg-db", "key": "dsn"},
+            "caConfigMap": {"name": "ticker-pg-ca", "key": "ca.crt"},
+            "target": {
+                "host": "scheduler-pg.internal.example.invalid",
+                "port": 5432,
+                "cidrs": ["10.42.0.0/24", "fd00:1234::/48"],
+            },
+        }
+        self.assertEqual(list(sched_validator.iter_errors(sched_ext_ok)), [])
+
+        sched_incl_ok = copy.deepcopy(sched_ok)
+        sched_incl_ok["scheduler"]["database"] = {
+            "secret": {"name": "ticker-state-pg-db", "key": "dsn"},
+            "target": {
+                "service": "ops-db/scheduler-pg",
+                "port": 5432,
+                "podSelector": {"app.kubernetes.io/name": "scheduler-pg"},
+            },
+        }
+        self.assertEqual(list(sched_validator.iter_errors(sched_incl_ok)), [])
+
+        for label, base_doc, mutate in (
+            ("bundle-cm-reserved-config", sched_ext_ok, lambda d: d["scheduler"]["schedulesBundleConfigMap"].__setitem__("name", "scheduler-config")),
+            ("bundle-cm-reserved-helper", sched_ext_ok, lambda d: d["scheduler"]["schedulesBundleConfigMap"].__setitem__("name", "scheduler-spiffe-helper")),
+            ("bundle-cm-reserved-kube-ca", sched_ext_ok, lambda d: d["scheduler"]["schedulesBundleConfigMap"].__setitem__("name", "kube-root-ca.crt")),
+            ("bundle-cm-dot-key", sched_ext_ok, lambda d: d["scheduler"]["schedulesBundleConfigMap"].__setitem__("key", ".")),
+            ("bundle-cm-dotdot-key", sched_ext_ok, lambda d: d["scheduler"]["schedulesBundleConfigMap"].__setitem__("key", "..data")),
+            ("bundle-cm-slash-key", sched_ext_ok, lambda d: d["scheduler"]["schedulesBundleConfigMap"].__setitem__("key", "a/b")),
+            ("db-plaintext-dsn", sched_ext_ok, lambda d: d["scheduler"]["database"].__setitem__("dsn", "postgres://u:p@h/db")),
+            ("db-secret-missing-suffix", sched_ext_ok, lambda d: d["scheduler"]["database"]["secret"].__setitem__("name", "ticker-secret")),
+            ("db-secret-bare-suffix", sched_ext_ok, lambda d: d["scheduler"]["database"]["secret"].__setitem__("name", "-pg-db")),
+            ("db-ca-reserved", sched_ext_ok, lambda d: d["scheduler"]["database"]["caConfigMap"].__setitem__("name", "scheduler-config")),
+            ("db-ext-public-cidr", sched_ext_ok, lambda d: d["scheduler"]["database"]["target"].__setitem__("cidrs", ["8.8.8.0/24"])),
+            ("db-ext-catchall-cidr", sched_ext_ok, lambda d: d["scheduler"]["database"]["target"].__setitem__("cidrs", ["0.0.0.0/0"])),
+            ("db-ext-ip-host", sched_ext_ok, lambda d: d["scheduler"]["database"]["target"].__setitem__("host", "10.42.0.5")),
+            ("db-ext-wildcard-host", sched_ext_ok, lambda d: d["scheduler"]["database"]["target"].__setitem__("host", "*.internal.example.invalid")),
+            ("db-ext-priv-port", sched_ext_ok, lambda d: d["scheduler"]["database"]["target"].__setitem__("port", 543)),
+            ("db-ext-too-many-cidrs", sched_ext_ok, lambda d: d["scheduler"]["database"]["target"].__setitem__("cidrs", [f"10.42.{i}.0/24" for i in range(9)])),
+            ("db-target-mixed", sched_ext_ok, lambda d: d["scheduler"]["database"]["target"].__setitem__("service", "ops-db/pg")),
+            ("db-target-empty", sched_ext_ok, lambda d: d["scheduler"]["database"].__setitem__("target", {})),
+            ("db-incl-stream-ns", sched_incl_ok, lambda d: d["scheduler"]["database"]["target"].__setitem__("service", "stream-alpha/pg")),
+            ("db-incl-adapter-ns", sched_incl_ok, lambda d: d["scheduler"]["database"]["target"].__setitem__("service", "adapter-pg/pg")),
+            ("db-incl-scheduler-ns", sched_incl_ok, lambda d: d["scheduler"]["database"]["target"].__setitem__("service", "scheduler-a/pg")),
+            ("db-incl-kube-ns", sched_incl_ok, lambda d: d["scheduler"]["database"]["target"].__setitem__("service", "kube-system/pg")),
+            ("db-incl-default-ns", sched_incl_ok, lambda d: d["scheduler"]["database"]["target"].__setitem__("service", "default/pg")),
+            ("db-incl-reserved-k8s-sel", sched_incl_ok, lambda d: d["scheduler"]["database"]["target"].__setitem__("podSelector", {"io.kubernetes.pod.namespace": "ops-db"})),
+            ("db-incl-reserved-cilium-sel", sched_incl_ok, lambda d: d["scheduler"]["database"]["target"].__setitem__("podSelector", {"io.cilium.k8s.policy.cluster": "default"})),
+            ("db-incl-empty-sel", sched_incl_ok, lambda d: d["scheduler"]["database"]["target"].__setitem__("podSelector", {})),
+        ):
+            with self.subTest(bad_sched_db_schema=label):
+                bad = copy.deepcopy(base_doc)
+                mutate(bad)
+                self.assertTrue(list(sched_validator.iter_errors(bad)), f"scheduler.schema.json accepted {label}")
+
+        chart_rw_ok = copy.deepcopy(chart_ok)
+        chart_rw_ok["scheduler"]["readBindings"] = ["rb-a"]
+        chart_rw_ok["scheduler"]["projectCapabilities"] = ["pc-a"]
+        chart_rw_ok["scheduler"]["schedulesBundleConfigMap"] = {"name": "bundle-cm", "key": "schedules.json"}
+        chart_rw_ok["scheduler"]["database"] = copy.deepcopy(sched_ext_ok["scheduler"]["database"])
+        self.assertEqual(list(sched_chart_validator.iter_errors(chart_rw_ok)), [])
+        chart_inline_ok = copy.deepcopy(chart_ok)
+        chart_inline_ok["scheduler"]["schedulesBundleJson"] = '{"schedules":[]}'
+        self.assertEqual(list(sched_chart_validator.iter_errors(chart_inline_ok)), [])
+        chart_both_bad = copy.deepcopy(chart_rw_ok)
+        chart_both_bad["scheduler"]["schedulesBundleJson"] = '{"schedules":[]}'
+        self.assertTrue(
+            list(sched_chart_validator.iter_errors(chart_both_bad)),
+            "charts/scheduler schema must reject simultaneous schedulesBundleConfigMap and schedulesBundleJson",
+        )
+
         # schemas/adapter.schema.json & charts/adapter/values.schema.json forbid scheduler-* namespaces and
         # case-insensitive /stream, /adapter, /scheduler SPIFFE paths in extraCallers while admitting /scheduler-ops!
         adapter_validator = Ecma262Draft202012Validator(load_json(SCHEMAS_DIR / "adapter.schema.json"))

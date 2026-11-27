@@ -43,6 +43,125 @@
 {{- printf "%d" $n -}}
 {{- end -}}
 
+{{- define "scheduler.validateDnsSubdomain" -}}
+{{- $field := .field -}}
+{{- $val := .value -}}
+{{- if or (not (kindIs "string" $val)) (lt (len $val) 1) (gt (len $val) 253) (not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$" $val)) -}}
+  {{- fail (printf "%s must be a valid RFC 1123 DNS subdomain, got %q" $field $val) -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "scheduler.validateQualifiedDnsName" -}}
+{{- $field := .field -}}
+{{- $val := .value -}}
+{{- if or (not (kindIs "string" $val)) (lt (len $val) 3) (gt (len $val) 253) (not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$" $val)) (regexMatch "^([0-9]{1,3}\\.){3}[0-9]{1,3}$" $val) -}}
+  {{- fail (printf "%s must be a valid qualified DNS name (no wildcards or IP literals), got %q" $field $val) -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "scheduler.validateSecretKey" -}}
+{{- $field := .field -}}
+{{- $val := .value -}}
+{{- if or (not (kindIs "string" $val)) (lt (len $val) 1) (gt (len $val) 253) (not (regexMatch "^[A-Za-z0-9._-]+$" $val)) (eq $val ".") (hasPrefix ".." $val) -}}
+  {{- fail (printf "%s must be a valid Kubernetes key (1..=253 chars ^[A-Za-z0-9._-]+$, not . or starting with ..), got %q" $field $val) -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "scheduler.validateConfigMapKeyRefObj" -}}
+{{- $field := .field -}}
+{{- $obj := .value -}}
+{{- if or (not (kindIs "map" $obj)) (empty $obj) -}}
+  {{- fail (printf "%s must be an object with name and key" $field) -}}
+{{- end -}}
+{{- range $k, $_ := $obj -}}
+  {{- if not (has $k (list "name" "key")) -}}
+    {{- fail (printf "unexpected key %s.%s" $field $k) -}}
+  {{- end -}}
+{{- end -}}
+{{- include "scheduler.validateDnsSubdomain" (dict "field" (printf "%s.name" $field) "value" $obj.name) -}}
+{{- if has $obj.name (list "scheduler-config" "scheduler-spiffe-helper" "kube-root-ca.crt") -}}
+  {{- fail (printf "%s.name %q collides with a chart-owned or system ConfigMap (SPEC.md section 8.6)" $field $obj.name) -}}
+{{- end -}}
+{{- include "scheduler.validateSecretKey" (dict "field" (printf "%s.key" $field) "value" $obj.key) -}}
+{{- end -}}
+
+{{- define "scheduler.validatePrivateVpcCidr" -}}
+{{- $field := .field -}}
+{{- $val := .value -}}
+{{- $p10 := "^10\\.((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){2}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/(3[0-2]|[12][0-9]|[89])$" -}}
+{{- $p172 := "^172\\.(1[6-9]|2[0-9]|3[01])\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/(3[0-2]|2[0-9]|1[2-9])$" -}}
+{{- $p192 := "^192\\.168\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/(3[0-2]|2[0-9]|1[6-9])$" -}}
+{{- $p100 := "^100\\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/(3[0-2]|[12][0-9])$" -}}
+{{- $pUla := "^[fF][cCdD][0-9a-fA-F]{2}:(([0-9a-fA-F]{1,4}:){6}[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){0,6}:|([0-9a-fA-F]{1,4}:){0,5}:[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){0,4}:([0-9a-fA-F]{1,4}:)[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){0,3}:([0-9a-fA-F]{1,4}:){2}[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){0,2}:([0-9a-fA-F]{1,4}:){3}[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){0,1}:([0-9a-fA-F]{1,4}:){4}[0-9a-fA-F]{1,4}|:([0-9a-fA-F]{1,4}:){5}[0-9a-fA-F]{1,4})/(12[0-8]|1[01][0-9]|[1-9][0-9]|[7-9])$" -}}
+{{- if or (not (kindIs "string" $val)) (not (or (regexMatch $p10 $val) (regexMatch $p172 $val) (regexMatch $p192 $val) (regexMatch $p100 $val) (regexMatch $pUla $val))) -}}
+  {{- fail (printf "%s must be a private VPC CIDR strictly within 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, or fc00::/7, got %q" $field $val) -}}
+{{- end -}}
+{{- /* Enforce canonical zero host bits (Kubernetes StrictIPCIDRValidation parity). */ -}}
+{{- $cidrParts := splitList "/" $val -}}
+{{- $ipStr := index $cidrParts 0 -}}
+{{- $pfx := int64 (index $cidrParts 1) -}}
+{{- if contains "." $ipStr -}}
+  {{- $octs := splitList "." $ipStr -}}
+  {{- $ipVal := add (mul (int64 (index $octs 0)) 16777216) (add (mul (int64 (index $octs 1)) 65536) (add (mul (int64 (index $octs 2)) 256) (int64 (index $octs 3)))) -}}
+  {{- $hostBits := sub (int64 32) $pfx -}}
+  {{- if gt $hostBits 0 -}}
+    {{- $maskMod := int64 1 -}}
+    {{- range $_ := until (int $hostBits) -}}
+      {{- $maskMod = mul $maskMod 2 -}}
+    {{- end -}}
+    {{- if ne (mod $ipVal $maskMod) 0 -}}
+      {{- fail (printf "%s %q has non-zero host bits (must be a canonical network CIDR for StrictIPCIDRValidation)" $field $val) -}}
+    {{- end -}}
+  {{- end -}}
+{{- else -}}
+  {{- $groups := list -}}
+  {{- if contains "::" $ipStr -}}
+    {{- $halves := splitList "::" $ipStr -}}
+    {{- $left := list -}}
+    {{- if ne (index $halves 0) "" -}}{{- $left = splitList ":" (index $halves 0) -}}{{- end -}}
+    {{- $right := list -}}
+    {{- if ne (index $halves 1) "" -}}{{- $right = splitList ":" (index $halves 1) -}}{{- end -}}
+    {{- $missing := sub 8 (add (len $left) (len $right)) -}}
+    {{- if lt $missing 1 -}}
+      {{- fail (printf "%s %q is not a valid IPv6 CIDR" $field $val) -}}
+    {{- end -}}
+    {{- range $g := $left -}}{{- $groups = append $groups $g -}}{{- end -}}
+    {{- range $_ := until (int $missing) -}}{{- $groups = append $groups "0" -}}{{- end -}}
+    {{- range $g := $right -}}{{- $groups = append $groups $g -}}{{- end -}}
+  {{- else -}}
+    {{- $groups = splitList ":" $ipStr -}}
+  {{- end -}}
+  {{- if ne (len $groups) 8 -}}
+    {{- fail (printf "%s %q is not a valid IPv6 CIDR" $field $val) -}}
+  {{- end -}}
+  {{- $hexDigits := dict "0" 0 "1" 1 "2" 2 "3" 3 "4" 4 "5" 5 "6" 6 "7" 7 "8" 8 "9" 9 "a" 10 "b" 11 "c" 12 "d" 13 "e" 14 "f" 15 -}}
+  {{- range $gi, $gStr := $groups -}}
+    {{- $gLow := lower $gStr -}}
+    {{- $gVal := int64 0 -}}
+    {{- range $ci := until (len $gLow) -}}
+      {{- $ch := substr (int $ci) (int (add $ci 1)) $gLow -}}
+      {{- $gVal = add (mul $gVal 16) (int64 (index $hexDigits $ch)) -}}
+    {{- end -}}
+    {{- $bitStart := mul (int64 $gi) 16 -}}
+    {{- $bitEnd := add $bitStart 16 -}}
+    {{- if le $pfx $bitStart -}}
+      {{- if ne $gVal 0 -}}
+        {{- fail (printf "%s %q has non-zero host bits (must be a canonical network CIDR for StrictIPCIDRValidation)" $field $val) -}}
+      {{- end -}}
+    {{- else if lt $pfx $bitEnd -}}
+      {{- $hb := sub $bitEnd $pfx -}}
+      {{- $maskMod := int64 1 -}}
+      {{- range $_ := until (int $hb) -}}
+        {{- $maskMod = mul $maskMod 2 -}}
+      {{- end -}}
+      {{- if ne (mod $gVal $maskMod) 0 -}}
+        {{- fail (printf "%s %q has non-zero host bits (must be a canonical network CIDR for StrictIPCIDRValidation)" $field $val) -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "scheduler.validateLabelMap" -}}
 {{- $field := .field -}}
 {{- $sel := .value -}}
@@ -212,6 +331,33 @@
 {{- printf "spiffe://%s/scheduler/%s" .Values.installation.core.trustDomain .Values.scheduler.name -}}
 {{- end -}}
 
+{{- define "scheduler.hasSchedulesBundle" -}}
+{{- $sc := .Values.scheduler -}}
+{{- if or (hasKey $sc "schedulesBundleConfigMap") (hasKey $sc "schedulesBundleJson") -}}
+true
+{{- else -}}
+false
+{{- end -}}
+{{- end -}}
+
+{{- define "scheduler.hasDatabase" -}}
+{{- $sc := .Values.scheduler -}}
+{{- if hasKey $sc "database" -}}
+true
+{{- else -}}
+false
+{{- end -}}
+{{- end -}}
+
+{{- define "scheduler.hasDatabaseCa" -}}
+{{- $sc := .Values.scheduler -}}
+{{- if and (hasKey $sc "database") (kindIs "map" $sc.database) (hasKey $sc.database "caConfigMap") -}}
+true
+{{- else -}}
+false
+{{- end -}}
+{{- end -}}
+
 {{- define "scheduler.runAsUser" -}}
 {{- $raw := 65532 -}}
 {{- if hasKey .Values.scheduler "runAsUser" -}}
@@ -266,8 +412,15 @@ include_federated_domains = false
 {{- $calls := list -}}
 {{- if eq $sc.lifecycle "active" -}}
   {{- $spiffeId := include "scheduler.spiffeId" . -}}
-  {{- range $b := ($sc.bindings | sortAlpha) -}}
+  {{- range $b := ($sc.bindings | sortAlpha | uniq) -}}
     {{- $calls = append $calls (dict "subject" $spiffeId "call" "inbound" "capability" "" "object_type" $b) -}}
+  {{- end -}}
+  {{- $projCaps := list -}}
+  {{- if hasKey $sc "projectCapabilities" -}}
+    {{- $projCaps = index $sc "projectCapabilities" -}}
+  {{- end -}}
+  {{- range $c := ($projCaps | sortAlpha | uniq) -}}
+    {{- $calls = append $calls (dict "subject" $spiffeId "call" "project" "capability" $c "object_type" "") -}}
   {{- end -}}
 {{- end -}}
 {{- $calls | toJson -}}
@@ -278,7 +431,7 @@ include_federated_domains = false
 {{- $starts := list -}}
 {{- if eq $sc.lifecycle "active" -}}
   {{- $spiffeId := include "scheduler.spiffeId" . -}}
-  {{- range $cap := ($sc.startCapabilities | sortAlpha) -}}
+  {{- range $cap := ($sc.startCapabilities | sortAlpha | uniq) -}}
     {{- $starts = append $starts (dict "subject" $spiffeId "capability" $cap) -}}
   {{- end -}}
 {{- end -}}
@@ -290,15 +443,34 @@ include_federated_domains = false
 {{- $sc := .Values.scheduler -}}
 {{- $kernelParts := splitList "/" $inst.core.kernel.service -}}
 {{- $kernelUrl := printf "https://%s.%s.svc.cluster.local:%d" (index $kernelParts 1) (index $kernelParts 0) (int64 $inst.core.kernel.port) -}}
-{{- $adapterEndpoints := list -}}
+{{- $adaptersByName := dict -}}
 {{- range $ad := $sc.adapters -}}
+  {{- $_ := set $adaptersByName (toString $ad.name) $ad -}}
+{{- end -}}
+{{- $adapterEndpoints := list -}}
+{{- range $an := keys $adaptersByName | sortAlpha -}}
+  {{- $ad := index $adaptersByName $an -}}
   {{- $adapterEndpoints = append $adapterEndpoints (dict "name" $ad.name "url" (printf "https://adapter.adapter-%s.svc.cluster.local:%d" $ad.name (int64 $ad.port)) "spiffeId" (printf "spiffe://%s/adapter/%s" $inst.core.trustDomain $ad.name)) -}}
 {{- end -}}
 {{- $interval := 60 -}}
 {{- if hasKey $sc "intervalSeconds" -}}
   {{- $interval = int64 (index $sc "intervalSeconds") -}}
 {{- end -}}
-{{- dict "name" $sc.name "spiffeId" (include "scheduler.spiffeId" .) "kernelUrl" $kernelUrl "kernelSpiffeId" $inst.core.kernelSpiffeId "intervalSeconds" $interval "bindings" $sc.bindings "startCapabilities" $sc.startCapabilities "adapters" $adapterEndpoints | toJson -}}
+{{- $sortedBindings := $sc.bindings | sortAlpha | uniq -}}
+{{- $sortedReadBindings := list -}}
+{{- if hasKey $sc "readBindings" -}}
+  {{- $sortedReadBindings = (index $sc "readBindings") | sortAlpha | uniq -}}
+{{- end -}}
+{{- $sortedStartCaps := $sc.startCapabilities | sortAlpha | uniq -}}
+{{- $sortedProjCaps := list -}}
+{{- if hasKey $sc "projectCapabilities" -}}
+  {{- $sortedProjCaps = (index $sc "projectCapabilities") | sortAlpha | uniq -}}
+{{- end -}}
+{{- $cfg := dict "name" $sc.name "spiffeId" (include "scheduler.spiffeId" .) "kernelUrl" $kernelUrl "kernelSpiffeId" $inst.core.kernelSpiffeId "intervalSeconds" $interval "bindings" $sortedBindings "readBindings" $sortedReadBindings "startCapabilities" $sortedStartCaps "projectCapabilities" $sortedProjCaps "adapters" $adapterEndpoints -}}
+{{- if eq (include "scheduler.hasSchedulesBundle" .) "true" -}}
+  {{- $_ := set $cfg "schedulesFile" "/etc/scheduler/schedules.json" -}}
+{{- end -}}
+{{- $cfg | toJson -}}
 {{- end -}}
 
 {{- define "scheduler.requireInputs" -}}
@@ -348,6 +520,13 @@ include_federated_domains = false
 {{- include "scheduler.validateLabelMap" (dict "field" "installation.core.kernel.podSelector" "value" $inst.core.kernel.podSelector) -}}
 {{- $_ := include "scheduler.validateIntRange" (dict "field" "installation.core.kernel.port" "value" $inst.core.kernel.port "min" 1 "max" 65535) -}}
 
+{{- $allowedSchedKeys := list "name" "lifecycle" "image" "spiffeHelperImage" "podSecurityVersion" "replicas" "runAsUser" "intervalSeconds" "nodeSelector" "tolerations" "bindings" "readBindings" "startCapabilities" "projectCapabilities" "adapters" "schedulesBundleConfigMap" "schedulesBundleJson" "database" "resources" -}}
+{{- range $sk, $_ := $sc -}}
+  {{- if not (has $sk $allowedSchedKeys) -}}
+    {{- fail (printf "unexpected scheduler key %q (SPEC.md section 8.6)" $sk) -}}
+  {{- end -}}
+{{- end -}}
+
 {{- $name := required "scheduler.name is required" $sc.name -}}
 {{- if or (not (kindIs "string" $name)) (not (regexMatch "^[a-z]([a-z0-9-]{0,43}[a-z0-9])?$" $name)) -}}
   {{- fail (printf "scheduler.name must be a 1..=45 char RFC 1035 label, got %q" $name) -}}
@@ -376,8 +555,8 @@ include_federated_domains = false
 {{- include "scheduler.assertDisjointSelectors" (dict "aName" "scheduler.nodeSelector" "a" $sc.nodeSelector "bName" "installation.pools.controlPlane.nodeSelector" "b" $inst.pools.controlPlane.nodeSelector) -}}
 
 {{- $bindings := required "scheduler.bindings is required" $sc.bindings -}}
-{{- if or (not (kindIs "slice" $bindings)) (eq (len $bindings) 0) (gt (len $bindings) 64) -}}
-  {{- fail "scheduler.bindings must be a list of 1..=64 DNS labels" -}}
+{{- if or (not (kindIs "slice" $bindings)) (eq (len $bindings) 0) (gt (len $bindings) 16) -}}
+  {{- fail "scheduler.bindings must be a list of 1..=16 DNS labels" -}}
 {{- end -}}
 {{- $seenBindings := dict -}}
 {{- range $idx, $b := $bindings -}}
@@ -390,9 +569,26 @@ include_federated_domains = false
   {{- $_ := set $seenBindings $b true -}}
 {{- end -}}
 
+{{- if hasKey $sc "readBindings" -}}
+  {{- $rbindings := index $sc "readBindings" -}}
+  {{- if or (not (kindIs "slice" $rbindings)) (gt (len $rbindings) 16) -}}
+    {{- fail "scheduler.readBindings must be a list of 0..=16 DNS labels" -}}
+  {{- end -}}
+  {{- $seenReadBindings := dict -}}
+  {{- range $idx, $rb := $rbindings -}}
+    {{- if or (not (kindIs "string" $rb)) (not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" $rb)) -}}
+      {{- fail (printf "scheduler.readBindings[%d] must be a valid DNS label, got %v" $idx $rb) -}}
+    {{- end -}}
+    {{- if hasKey $seenReadBindings $rb -}}
+      {{- fail (printf "scheduler.readBindings contains duplicate entry %q" $rb) -}}
+    {{- end -}}
+    {{- $_ := set $seenReadBindings $rb true -}}
+  {{- end -}}
+{{- end -}}
+
 {{- $caps := required "scheduler.startCapabilities is required" $sc.startCapabilities -}}
-{{- if or (not (kindIs "slice" $caps)) (eq (len $caps) 0) (gt (len $caps) 64) -}}
-  {{- fail "scheduler.startCapabilities must be a list of 1..=64 DNS labels" -}}
+{{- if or (not (kindIs "slice" $caps)) (eq (len $caps) 0) (gt (len $caps) 16) -}}
+  {{- fail "scheduler.startCapabilities must be a list of 1..=16 DNS labels" -}}
 {{- end -}}
 {{- $seenCaps := dict -}}
 {{- range $idx, $c := $caps -}}
@@ -403,6 +599,23 @@ include_federated_domains = false
     {{- fail (printf "scheduler.startCapabilities contains duplicate entry %q" $c) -}}
   {{- end -}}
   {{- $_ := set $seenCaps $c true -}}
+{{- end -}}
+
+{{- if hasKey $sc "projectCapabilities" -}}
+  {{- $pcaps := index $sc "projectCapabilities" -}}
+  {{- if or (not (kindIs "slice" $pcaps)) (gt (len $pcaps) 16) -}}
+    {{- fail "scheduler.projectCapabilities must be a list of 0..=16 DNS labels" -}}
+  {{- end -}}
+  {{- $seenProjCaps := dict -}}
+  {{- range $idx, $pc := $pcaps -}}
+    {{- if or (not (kindIs "string" $pc)) (not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" $pc)) -}}
+      {{- fail (printf "scheduler.projectCapabilities[%d] must be a valid DNS label, got %v" $idx $pc) -}}
+    {{- end -}}
+    {{- if hasKey $seenProjCaps $pc -}}
+      {{- fail (printf "scheduler.projectCapabilities contains duplicate entry %q" $pc) -}}
+    {{- end -}}
+    {{- $_ := set $seenProjCaps $pc true -}}
+  {{- end -}}
 {{- end -}}
 
 {{- $adapters := required "scheduler.adapters is required" $sc.adapters -}}
@@ -423,6 +636,162 @@ include_federated_domains = false
   {{- end -}}
   {{- $_ := set $seenAdapters $an true -}}
   {{- $_ := include "scheduler.validateIntRange" (dict "field" (printf "scheduler.adapters[%d].port" $idx) "value" $ad.port "min" 1024 "max" 65535) -}}
+{{- end -}}
+
+{{- if and (hasKey $sc "schedulesBundleConfigMap") (hasKey $sc "schedulesBundleJson") -}}
+  {{- fail "scheduler.schedulesBundleConfigMap and scheduler.schedulesBundleJson are mutually exclusive (SPEC.md section 8.6)" -}}
+{{- end -}}
+{{- if hasKey $sc "schedulesBundleConfigMap" -}}
+  {{- include "scheduler.validateConfigMapKeyRefObj" (dict "field" "scheduler.schedulesBundleConfigMap" "value" (index $sc "schedulesBundleConfigMap")) -}}
+{{- end -}}
+{{- if hasKey $sc "schedulesBundleJson" -}}
+  {{- $rawBundle := index $sc "schedulesBundleJson" -}}
+  {{- if or (not (kindIs "string" $rawBundle)) (lt (len $rawBundle) 2) (gt (len $rawBundle) 524288) -}}
+    {{- fail "scheduler.schedulesBundleJson must be a non-empty JSON object string (<= 524288 bytes)" -}}
+  {{- end -}}
+  {{- if contains "PRIVATE KEY-----" $rawBundle -}}
+    {{- fail "scheduler.schedulesBundleJson must not contain private key material" -}}
+  {{- end -}}
+  {{- $parsedBundle := mustFromJson $rawBundle -}}
+  {{- if or (not (kindIs "map" $parsedBundle)) (eq (len $parsedBundle) 0) -}}
+    {{- fail "scheduler.schedulesBundleJson must decode to a non-empty JSON object" -}}
+  {{- end -}}
+{{- end -}}
+
+{{- if hasKey $sc "database" -}}
+  {{- $db := index $sc "database" -}}
+  {{- if or (not (kindIs "map" $db)) (empty $db) -}}
+    {{- fail "scheduler.database must be a non-empty object when present (SPEC.md section 8.6)" -}}
+  {{- end -}}
+  {{- range $dk, $_ := $db -}}
+    {{- if not (has $dk (list "secret" "caConfigMap" "target")) -}}
+      {{- fail (printf "unexpected key scheduler.database.%s (plaintext credentials are forbidden; use secretKeyRef)" $dk) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if or (not (hasKey $db "secret")) (not (kindIs "map" $db.secret)) -}}
+    {{- fail "scheduler.database.secret is required when scheduler.database is present" -}}
+  {{- end -}}
+  {{- range $sk, $_ := $db.secret -}}
+    {{- if not (has $sk (list "name" "key")) -}}
+      {{- fail (printf "unexpected key scheduler.database.secret.%s" $sk) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- include "scheduler.validateDnsSubdomain" (dict "field" "scheduler.database.secret.name" "value" $db.secret.name) -}}
+  {{- if or (le (len $db.secret.name) 6) (not (hasSuffix "-pg-db" $db.secret.name)) -}}
+    {{- fail (printf "scheduler.database.secret.name %q must end with \"-pg-db\" (SPEC.md section 8.6)" $db.secret.name) -}}
+  {{- end -}}
+  {{- include "scheduler.validateSecretKey" (dict "field" "scheduler.database.secret.key" "value" $db.secret.key) -}}
+  {{- if hasKey $db "caConfigMap" -}}
+    {{- include "scheduler.validateConfigMapKeyRefObj" (dict "field" "scheduler.database.caConfigMap" "value" (index $db "caConfigMap")) -}}
+    {{- if and (hasKey $sc "schedulesBundleConfigMap") (eq (toString $db.caConfigMap.name) (toString $sc.schedulesBundleConfigMap.name)) -}}
+      {{- fail (printf "scheduler.database.caConfigMap.name %q must be distinct from scheduler.schedulesBundleConfigMap.name" $db.caConfigMap.name) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if or (not (hasKey $db "target")) (not (kindIs "map" $db.target)) -}}
+    {{- fail "scheduler.database.target is required when scheduler.database is present" -}}
+  {{- end -}}
+  {{- $tgt := $db.target -}}
+  {{- $hasExt := or (hasKey $tgt "host") (hasKey $tgt "cidrs") -}}
+  {{- $hasSvc := or (hasKey $tgt "service") (hasKey $tgt "podSelector") -}}
+  {{- if eq $hasExt $hasSvc -}}
+    {{- fail "scheduler.database.target must specify either external (host, port, cidrs) or in-cluster (service, port, podSelector), never both or neither" -}}
+  {{- end -}}
+  {{- if $hasExt -}}
+    {{- range $tk, $_ := $tgt -}}
+      {{- if not (has $tk (list "host" "port" "cidrs")) -}}
+        {{- fail (printf "unexpected key scheduler.database.target.%s" $tk) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- include "scheduler.validateQualifiedDnsName" (dict "field" "scheduler.database.target.host" "value" $tgt.host) -}}
+    {{- $_ := include "scheduler.validateIntRange" (dict "field" "scheduler.database.target.port" "value" $tgt.port "min" 1024 "max" 65535) -}}
+    {{- if or (not (hasKey $tgt "cidrs")) (not (kindIs "slice" $tgt.cidrs)) (eq (len $tgt.cidrs) 0) (gt (len $tgt.cidrs) 8) -}}
+      {{- fail "scheduler.database.target.cidrs must be a list of 1..=8 canonical private VPC CIDRs" -}}
+    {{- end -}}
+    {{- $seenCidrs := dict -}}
+    {{- range $ci, $cidr := $tgt.cidrs -}}
+      {{- include "scheduler.validatePrivateVpcCidr" (dict "field" (printf "scheduler.database.target.cidrs[%d]" $ci) "value" $cidr) -}}
+      {{- if hasKey $seenCidrs $cidr -}}
+        {{- fail (printf "scheduler.database.target.cidrs[%d] duplicates CIDR %q" $ci $cidr) -}}
+      {{- end -}}
+      {{- $_ := set $seenCidrs $cidr true -}}
+    {{- end -}}
+  {{- else -}}
+    {{- range $tk, $_ := $tgt -}}
+      {{- if not (has $tk (list "service" "port" "podSelector")) -}}
+        {{- fail (printf "unexpected key scheduler.database.target.%s" $tk) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- $pgSvcRef := required "scheduler.database.target.service is required" $tgt.service -}}
+    {{- if or (not (kindIs "string" $pgSvcRef)) (not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?/[a-z]([a-z0-9-]{0,61}[a-z0-9])?$" $pgSvcRef)) -}}
+      {{- fail (printf "scheduler.database.target.service must be <namespace>/<service>, got %q" $pgSvcRef) -}}
+    {{- end -}}
+    {{- $pgNs := index (splitList "/" $pgSvcRef) 0 -}}
+    {{- if or (eq $pgNs "default") (hasPrefix "kube-" $pgNs) (hasPrefix "stream-" $pgNs) (hasPrefix "adapter-" $pgNs) (hasPrefix "scheduler-" $pgNs) -}}
+      {{- fail (printf "scheduler.database.target.service namespace %q targets a forbidden system/stream/adapter/scheduler namespace" $pgNs) -}}
+    {{- end -}}
+    {{- $kernelNs := index (splitList "/" $inst.core.kernel.service) 0 -}}
+    {{- if eq $pgNs $kernelNs -}}
+      {{- fail (printf "scheduler.database.target.service namespace %q must not target core.kernel namespace (SPEC.md section 8.6)" $pgNs) -}}
+    {{- end -}}
+    {{- if eq $pgNs (toString $inst.host.dns.namespace) -}}
+      {{- fail (printf "scheduler.database.target.service namespace %q must not target host.dns namespace (SPEC.md section 8.6)" $pgNs) -}}
+    {{- end -}}
+    {{- if and (hasKey $inst.core "gateway") (kindIs "map" $inst.core.gateway) (hasKey $inst.core.gateway "service") (kindIs "string" $inst.core.gateway.service) -}}
+      {{- $gwNs := index (splitList "/" $inst.core.gateway.service) 0 -}}
+      {{- if eq $pgNs $gwNs -}}
+        {{- fail (printf "scheduler.database.target.service namespace %q must not target model-gateway namespace (SPEC.md section 8.6)" $pgNs) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if and (hasKey $inst.core "telemetry") (kindIs "map" $inst.core.telemetry) (hasKey $inst.core.telemetry "service") (kindIs "string" $inst.core.telemetry.service) -}}
+      {{- $telNs := index (splitList "/" $inst.core.telemetry.service) 0 -}}
+      {{- if eq $pgNs $telNs -}}
+        {{- fail (printf "scheduler.database.target.service namespace %q must not target core.telemetry namespace (SPEC.md section 8.6)" $pgNs) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if and (hasKey $inst.core "spiffeTrustBundleConfigMap") (kindIs "string" $inst.core.spiffeTrustBundleConfigMap) (contains "/" $inst.core.spiffeTrustBundleConfigMap) -}}
+      {{- $spireNs := index (splitList "/" $inst.core.spiffeTrustBundleConfigMap) 0 -}}
+      {{- if eq $pgNs $spireNs -}}
+        {{- fail (printf "scheduler.database.target.service namespace %q must not target SPIRE trust-bundle namespace (SPEC.md section 8.6)" $pgNs) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if and (hasKey $inst.core "adapters") (kindIs "map" $inst.core.adapters) (hasKey $inst.core.adapters "credentialGateway") (kindIs "map" $inst.core.adapters.credentialGateway) (hasKey $inst.core.adapters.credentialGateway "service") (kindIs "string" $inst.core.adapters.credentialGateway.service) -}}
+      {{- $credGwNs := index (splitList "/" $inst.core.adapters.credentialGateway.service) 0 -}}
+      {{- if eq $pgNs $credGwNs -}}
+        {{- fail (printf "scheduler.database.target.service namespace %q must not target core.adapters.credentialGateway namespace (SPEC.md section 8.6)" $pgNs) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if and (hasKey $inst "controller") (kindIs "map" $inst.controller) (hasKey $inst.controller "namespace") (eq $pgNs (toString $inst.controller.namespace)) -}}
+      {{- fail (printf "scheduler.database.target.service namespace %q must not target controller namespace" $pgNs) -}}
+    {{- end -}}
+    {{- if and (hasKey $inst "delivery") (kindIs "map" $inst.delivery) (hasKey $inst.delivery "namespace") (eq $pgNs (toString $inst.delivery.namespace)) -}}
+      {{- fail (printf "scheduler.database.target.service namespace %q must not target delivery namespace" $pgNs) -}}
+    {{- end -}}
+    {{- if and (hasKey $inst "entry") (kindIs "map" $inst.entry) (hasKey $inst.entry "gateway") (kindIs "string" $inst.entry.gateway) (contains "/" $inst.entry.gateway) -}}
+      {{- $entryGwNs := index (splitList "/" $inst.entry.gateway) 0 -}}
+      {{- if eq $pgNs $entryGwNs -}}
+        {{- fail (printf "scheduler.database.target.service namespace %q must not target entry.gateway namespace (SPEC.md section 8.6)" $pgNs) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if and (hasKey $inst "entry") (kindIs "map" $inst.entry) (hasKey $inst.entry "dataPlaneNamespace") (eq $pgNs (toString $inst.entry.dataPlaneNamespace)) -}}
+      {{- fail (printf "scheduler.database.target.service namespace %q must not target entry dataPlaneNamespace" $pgNs) -}}
+    {{- end -}}
+    {{- if and (hasKey $inst "identity") (kindIs "map" $inst.identity) (hasKey $inst.identity "service") (kindIs "string" $inst.identity.service) -}}
+      {{- $idNs := index (splitList "/" $inst.identity.service) 0 -}}
+      {{- if eq $pgNs $idNs -}}
+        {{- fail (printf "scheduler.database.target.service namespace %q must not target identity namespace" $pgNs) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- $_ := include "scheduler.validateIntRange" (dict "field" "scheduler.database.target.port" "value" $tgt.port "min" 1024 "max" 65535) -}}
+    {{- include "scheduler.validateLabelMap" (dict "field" "scheduler.database.target.podSelector" "value" $tgt.podSelector) -}}
+    {{- if gt (len $tgt.podSelector) 16 -}}
+      {{- fail "scheduler.database.target.podSelector must contain at most 16 labels" -}}
+    {{- end -}}
+    {{- range $pk, $_ := $tgt.podSelector -}}
+      {{- if or (hasPrefix "io.kubernetes." $pk) (hasPrefix "io.cilium." $pk) -}}
+        {{- fail (printf "scheduler.database.target.podSelector[%q] must not use reserved io.kubernetes.* or io.cilium.* keys" $pk) -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
 {{- end -}}
 
 {{- $res := required "scheduler.resources is required" $sc.resources -}}

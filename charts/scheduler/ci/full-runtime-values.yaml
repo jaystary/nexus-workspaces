@@ -1,0 +1,100 @@
+# Feature: WS-ENT-3
+# Domain-neutral full runtime CI fixture covering schedulesBundleConfigMap (SCHEDULER_SCHEDULES_FILE),
+# durable PostgreSQL wiring (SCHEDULER_PG_DSN via *-pg-db secretKeyRef + TLS CA ConfigMap + scoped PG egress),
+# readBindings, and projectCapabilities (call: "project").
+schema: workspaces/v1
+installation:
+  name: ci-inst
+  factory: ci-fac
+  labelPrefix: ws.ci.example.invalid
+  registry:
+    url: oci://registry.ci.example.invalid/mirror
+  controller:
+    namespace: ws-ctrl
+  delivery:
+    namespace: argocd
+  entry:
+    gateway: envoy-gateway-system/workspace-entry
+    dataPlaneNamespace: entry-dp
+  host:
+    cniPolicyKind: CiliumNetworkPolicy
+    dns:
+      namespace: kube-system
+      podSelector:
+        k8s-app: kube-dns
+      port: 53
+  pools:
+    controlPlane:
+      nodeSelector:
+        ws.ci.example.invalid/pool: control-plane
+    shared:
+      nodeSelector:
+        ws.ci.example.invalid/pool: shared
+  core:
+    trustDomain: ci.example.invalid
+    kernelSpiffeId: spiffe://ci.example.invalid/core/nexus-kernel
+    controllerSpiffeId: spiffe://ci.example.invalid/controller/workspace-controller
+    spiffeTrustBundleConfigMap: spire-system/spire-bundle
+    kernel:
+      service: core/nexus-kernel
+      port: 8443
+      podSelector:
+        app.kubernetes.io/name: nexus-kernel
+    gateway:
+      service: core-gateway/model-gateway
+      port: 8443
+      podSelector:
+        app.kubernetes.io/name: model-gateway
+    telemetry:
+      service: observability/otel-collector
+      port: 4317
+      podSelector:
+        app.kubernetes.io/name: otel-collector
+scheduler:
+  name: ci-ha-ticker
+  lifecycle: active
+  image: registry.ci.example.invalid/mirror/scheduler-runner:1.0.0@sha256:1111111111111111111111111111111111111111111111111111111111111111
+  spiffeHelperImage: registry.ci.example.invalid/mirror/spiffe-helper:0.12.3@sha256:2222222222222222222222222222222222222222222222222222222222222222
+  podSecurityVersion: v1.35
+  replicas: 2
+  runAsUser: 65532
+  intervalSeconds: 30
+  nodeSelector:
+    ws.ci.example.invalid/pool: core
+  bindings:
+    - ci-events
+    - ci-state
+  readBindings:
+    - ci-state-read
+  startCapabilities:
+    - ci-deadline-check
+  projectCapabilities:
+    - ci-deadline-check
+    - ci-prereq-job
+  adapters:
+    - name: ci-pg-adapter
+      port: 8443
+  schedulesBundleConfigMap:
+    name: ci-schedules-bundle
+    key: schedules.json
+  database:
+    secret:
+      name: ci-ha-ticker-pg-db
+      key: dsn
+    caConfigMap:
+      name: ci-ha-ticker-pg-ca
+      key: ca.crt
+    target:
+      host: scheduler-pg.internal.example.invalid
+      port: 5432
+      cidrs:
+        - 10.42.0.0/24
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+      ephemeralStorage: 32Mi
+    limits:
+      cpu: 250m
+      memory: 128Mi
+      ephemeralStorage: 64Mi

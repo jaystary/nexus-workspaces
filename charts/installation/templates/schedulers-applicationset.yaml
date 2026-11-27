@@ -69,6 +69,14 @@ spec:
     {{- if ne .schedulerFile.path.path (printf "schedulers/%s" .scheduler.name) -}}
       {{- fail (printf "scheduler path %q must equal schedulers/%s" .schedulerFile.path.path .scheduler.name) -}}
     {{- end -}}
+    {{- $schedObj := .scheduler -}}
+    {{- $schedName := .scheduler.name -}}
+    {{- $allowedSchedFileKeys := dict "name" true "image" true "replicas" true "runAsUser" true "intervalSeconds" true "resources" true "schedulesBundleConfigMap" true "database" true -}}
+    {{- range $sk, $_ := $schedObj -}}
+      {{- if not (hasKey $allowedSchedFileKeys $sk) -}}
+        {{- fail (printf "unexpected key scheduler.%s in schedulers/%s/scheduler.yaml" $sk $schedName) -}}
+      {{- end -}}
+    {{- end -}}
     {{- if not (hasKey .installation "core") -}}
       {{- fail "installation.core is required for workspace-schedulers" -}}
     {{- end -}}
@@ -86,7 +94,6 @@ spec:
       {{- fail "installation.core.schedulerRuntime.schedulerChart digest must be non-zero" -}}
     {{- end -}}
     {{- $chartRepoURL := regexReplaceAll ":[^:/]+@sha256:[0-9a-f]{64}$" $chartRef "" -}}
-    {{- $schedName := .scheduler.name -}}
     {{- $declared := false -}}
     {{- $declEntry := dict -}}
     {{- range $entry := (index $coreVal "schedulers") -}}
@@ -104,6 +111,46 @@ spec:
     {{- end -}}
     {{- if and (ne $lifecycle "active") (ne $lifecycle "disabled") -}}
       {{- fail (printf "invalid scheduler lifecycle %q (expected active or disabled)" $lifecycle) -}}
+    {{- end -}}
+    {{- $hasReadBindings := false -}}
+    {{- $readBindings := list -}}
+    {{- if hasKey $declEntry "readBindings" -}}
+      {{- $rawRb := index $declEntry "readBindings" -}}
+      {{- if or (eq $rawRb nil) (ne (printf "%T" $rawRb) "[]interface {}") -}}
+        {{- fail "installation.core.schedulers[].readBindings must be a list when present" -}}
+      {{- end -}}
+      {{- $readBindings = $rawRb -}}
+      {{- $hasReadBindings = true -}}
+    {{- end -}}
+    {{- $hasProjectCaps := false -}}
+    {{- $projectCaps := list -}}
+    {{- if hasKey $declEntry "projectCapabilities" -}}
+      {{- $rawPc := index $declEntry "projectCapabilities" -}}
+      {{- if or (eq $rawPc nil) (ne (printf "%T" $rawPc) "[]interface {}") -}}
+        {{- fail "installation.core.schedulers[].projectCapabilities must be a list when present" -}}
+      {{- end -}}
+      {{- $projectCaps = $rawPc -}}
+      {{- $hasProjectCaps = true -}}
+    {{- end -}}
+    {{- $hasBundleCm := false -}}
+    {{- $bundleCm := dict -}}
+    {{- if hasKey .scheduler "schedulesBundleConfigMap" -}}
+      {{- $rawBcm := index .scheduler "schedulesBundleConfigMap" -}}
+      {{- if or (eq $rawBcm nil) (ne (printf "%T" $rawBcm) "map[string]interface {}") -}}
+        {{- fail "scheduler.schedulesBundleConfigMap must be a non-null mapping when present" -}}
+      {{- end -}}
+      {{- $bundleCm = $rawBcm -}}
+      {{- $hasBundleCm = true -}}
+    {{- end -}}
+    {{- $hasDb := false -}}
+    {{- $dbVal := dict -}}
+    {{- if hasKey .scheduler "database" -}}
+      {{- $rawDb := index .scheduler "database" -}}
+      {{- if or (eq $rawDb nil) (ne (printf "%T" $rawDb) "map[string]interface {}") -}}
+        {{- fail "scheduler.database must be a non-null mapping when present" -}}
+      {{- end -}}
+      {{- $dbVal = $rawDb -}}
+      {{- $hasDb = true -}}
     {{- end -}}
     {{- $runAsUser := 65532 -}}
     {{- if hasKey .scheduler "runAsUser" -}}
@@ -137,6 +184,41 @@ spec:
                 labelPrefix: {{ .installation.labelPrefix | quote }}
                 registry:
                   url: {{ .installation.registry.url | quote }}
+                {{- if hasKey .installation "controller" }}
+                {{- $instCtrl := index .installation "controller" }}
+                {{- if and (ne $instCtrl nil) (hasKey $instCtrl "namespace") }}
+                controller:
+                  namespace: {{ index $instCtrl "namespace" | quote }}
+                {{- end }}
+                {{- end }}
+                {{- if hasKey .installation "delivery" }}
+                {{- $instDeliv := index .installation "delivery" }}
+                {{- if and (ne $instDeliv nil) (hasKey $instDeliv "namespace") }}
+                delivery:
+                  namespace: {{ index $instDeliv "namespace" | quote }}
+                {{- end }}
+                {{- end }}
+                {{- if hasKey .installation "entry" }}
+                {{- $instEntry := index .installation "entry" }}
+                {{- $hasEntryGw := and (ne $instEntry nil) (hasKey $instEntry "gateway") (ne (index $instEntry "gateway") nil) }}
+                {{- $hasEntryDp := and (ne $instEntry nil) (hasKey $instEntry "dataPlaneNamespace") (ne (index $instEntry "dataPlaneNamespace") nil) }}
+                {{- if or $hasEntryGw $hasEntryDp }}
+                entry:
+                  {{- if $hasEntryGw }}
+                  gateway: {{ index $instEntry "gateway" | quote }}
+                  {{- end }}
+                  {{- if $hasEntryDp }}
+                  dataPlaneNamespace: {{ index $instEntry "dataPlaneNamespace" | quote }}
+                  {{- end }}
+                {{- end }}
+                {{- end }}
+                {{- if hasKey .installation "identity" }}
+                {{- $instIdent := index .installation "identity" }}
+                {{- if and (ne $instIdent nil) (hasKey $instIdent "service") (ne (index $instIdent "service") nil) }}
+                identity:
+                  service: {{ index $instIdent "service" | quote }}
+                {{- end }}
+                {{- end }}
                 host:
                   cniPolicyKind: {{ .installation.host.cniPolicyKind | quote }}
                   dns:
@@ -153,6 +235,37 @@ spec:
                     service: {{ .installation.core.kernel.service | quote }}
                     port: {{ int .installation.core.kernel.port }}
                     podSelector: {{- .installation.core.kernel.podSelector | toYaml | nindent 18 }}
+                  {{- if hasKey $coreVal "gateway" }}
+                  {{- $instGw := index $coreVal "gateway" }}
+                  {{- if and (ne $instGw nil) (hasKey $instGw "service") (ne (index $instGw "service") nil) }}
+                  gateway:
+                    service: {{ index $instGw "service" | quote }}
+                  {{- end }}
+                  {{- end }}
+                  {{- if hasKey $coreVal "telemetry" }}
+                  {{- $instTel := index $coreVal "telemetry" }}
+                  {{- if and (ne $instTel nil) (hasKey $instTel "service") (ne (index $instTel "service") nil) }}
+                  telemetry:
+                    service: {{ index $instTel "service" | quote }}
+                  {{- end }}
+                  {{- end }}
+                  {{- if hasKey $coreVal "spiffeTrustBundleConfigMap" }}
+                  {{- $instSpiffeCm := index $coreVal "spiffeTrustBundleConfigMap" }}
+                  {{- if ne $instSpiffeCm nil }}
+                  spiffeTrustBundleConfigMap: {{ $instSpiffeCm | quote }}
+                  {{- end }}
+                  {{- end }}
+                  {{- if hasKey $coreVal "adapters" }}
+                  {{- $instAdapters := index $coreVal "adapters" }}
+                  {{- if and (ne $instAdapters nil) (hasKey $instAdapters "credentialGateway") }}
+                  {{- $instCredGw := index $instAdapters "credentialGateway" }}
+                  {{- if and (ne $instCredGw nil) (hasKey $instCredGw "service") (ne (index $instCredGw "service") nil) }}
+                  adapters:
+                    credentialGateway:
+                      service: {{ index $instCredGw "service" | quote }}
+                  {{- end }}
+                  {{- end }}
+                  {{- end }}
                   trustDomain: {{ .installation.core.trustDomain | quote }}
                   kernelSpiffeId: {{ .installation.core.kernelSpiffeId | quote }}
               scheduler:
@@ -167,8 +280,20 @@ spec:
                 nodeSelector: {{- $rt.nodeSelector | toYaml | nindent 14 }}
                 tolerations: {{- $schedTols | toYaml | nindent 14 }}
                 bindings: {{- (index $declEntry "bindings") | toYaml | nindent 14 }}
+                {{- if $hasReadBindings }}
+                readBindings: {{- $readBindings | toYaml | nindent 14 }}
+                {{- end }}
                 startCapabilities: {{- (index $declEntry "startCapabilities") | toYaml | nindent 14 }}
+                {{- if $hasProjectCaps }}
+                projectCapabilities: {{- $projectCaps | toYaml | nindent 14 }}
+                {{- end }}
                 adapters: {{- (index $declEntry "adapters") | toYaml | nindent 14 }}
+                {{- if $hasBundleCm }}
+                schedulesBundleConfigMap: {{- $bundleCm | toYaml | nindent 14 }}
+                {{- end }}
+                {{- if $hasDb }}
+                database: {{- $dbVal | toYaml | nindent 14 }}
+                {{- end }}
                 resources:
                   requests:
                     cpu: {{ .scheduler.resources.requests.cpu | quote }}

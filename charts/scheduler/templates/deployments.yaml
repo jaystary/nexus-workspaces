@@ -8,10 +8,24 @@
 {{- $runAsUser := int64 (include "scheduler.runAsUser" .) -}}
 {{- $prefix := $inst.labelPrefix -}}
 {{- $tols := $sc.tolerations | default list -}}
+{{- $hasSchedules := eq (include "scheduler.hasSchedulesBundle" .) "true" -}}
+{{- $hasSchedulesCm := hasKey $sc "schedulesBundleConfigMap" -}}
+{{- $hasSchedulesInline := hasKey $sc "schedulesBundleJson" -}}
+{{- $hasDb := eq (include "scheduler.hasDatabase" .) "true" -}}
+{{- $hasDbCa := eq (include "scheduler.hasDatabaseCa" .) "true" -}}
 {{- $cfgChecksum := "disabled" -}}
 {{- $helperChecksum := "disabled" -}}
 {{- if $active -}}
-  {{- $cfgChecksum = include "scheduler.configJson" . | sha256sum -}}
+  {{- $cfgInput := include "scheduler.configJson" . -}}
+  {{- if $hasSchedulesInline -}}
+    {{- $cfgInput = printf "%s\n%s" $cfgInput $sc.schedulesBundleJson -}}
+  {{- else if $hasSchedulesCm -}}
+    {{- $cfgInput = printf "%s\n%s/%s" $cfgInput $sc.schedulesBundleConfigMap.name $sc.schedulesBundleConfigMap.key -}}
+  {{- end -}}
+  {{- if $hasDbCa -}}
+    {{- $cfgInput = printf "%s\n%s/%s" $cfgInput $sc.database.caConfigMap.name $sc.database.caConfigMap.key -}}
+  {{- end -}}
+  {{- $cfgChecksum = $cfgInput | sha256sum -}}
   {{- $helperChecksum = include "scheduler.spiffeHelperConf" . | sha256sum -}}
 {{- end -}}
 apiVersion: apps/v1
@@ -155,8 +169,26 @@ spec:
               value: {{ $sc.name | quote }}
             - name: SCHEDULER_CONFIG_FILE
               value: /etc/scheduler/config.json
+            {{- if $hasSchedules }}
+            - name: SCHEDULER_SCHEDULES_FILE
+              value: /etc/scheduler/schedules.json
+            {{- end }}
             - name: SCHEDULER_SVID_DIR
               value: /var/run/scheduler/svid
+            {{- if $hasDb }}
+            - name: SCHEDULER_PG_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $sc.database.secret.name | quote }}
+                  key: {{ $sc.database.secret.key | quote }}
+                  optional: false
+            - name: PGSSLMODE
+              value: verify-full
+            {{- if $hasDbCa }}
+            - name: PGSSLROOTCERT
+              value: {{ printf "/etc/scheduler-db-ca/%s" $sc.database.caConfigMap.key | quote }}
+            {{- end }}
+            {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -182,6 +214,11 @@ spec:
             - name: spiffe-svid
               mountPath: /var/run/scheduler/svid
               readOnly: true
+            {{- if $hasDbCa }}
+            - name: scheduler-db-ca
+              mountPath: /etc/scheduler-db-ca
+              readOnly: true
+            {{- end }}
       volumes:
         - name: spiffe-workload-socket
           csi:
@@ -194,6 +231,24 @@ spec:
         - name: spiffe-helper-config
           configMap:
             name: scheduler-spiffe-helper
+        {{- if $hasSchedulesCm }}
+        - name: scheduler-config
+          projected:
+            sources:
+              - configMap:
+                  name: scheduler-config
+              - configMap:
+                  name: {{ $sc.schedulesBundleConfigMap.name | quote }}
+                  items:
+                    - key: {{ $sc.schedulesBundleConfigMap.key | quote }}
+                      path: schedules.json
+        {{- else }}
         - name: scheduler-config
           configMap:
             name: scheduler-config
+        {{- end }}
+        {{- if $hasDbCa }}
+        - name: scheduler-db-ca
+          configMap:
+            name: {{ $sc.database.caConfigMap.name | quote }}
+        {{- end }}

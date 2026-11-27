@@ -3,6 +3,17 @@
 {{- include "scheduler.requireInputs" . -}}
 {{- if eq .Values.scheduler.lifecycle "active" }}
 {{- $ns := include "scheduler.namespace" . -}}
+{{- $sc := .Values.scheduler -}}
+{{- $cfgJson := include "scheduler.configJson" . -}}
+{{- $callsJson := include "scheduler.installationCallsJson" . -}}
+{{- $authJson := include "scheduler.installationAuthorityJson" . -}}
+{{- $hasInlineBundle := hasKey $sc "schedulesBundleJson" -}}
+{{- if $hasInlineBundle -}}
+  {{- $totalBytes := add (add (len $cfgJson) (len $callsJson)) (add (len $authJson) (len $sc.schedulesBundleJson)) -}}
+  {{- if gt $totalBytes 786432 -}}
+    {{- fail (printf "ConfigMap/scheduler-config aggregate payload (%d bytes) exceeds 786432-byte ConfigMap safety ceiling (SPEC.md section 8.6)" $totalBytes) -}}
+  {{- end -}}
+{{- end -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -24,7 +35,10 @@ metadata:
     {{- include "scheduler.commonLabels" . | nindent 4 }}
     app.kubernetes.io/component: scheduler
 data:
-  config.json: {{ include "scheduler.configJson" . | quote }}
-  installation-calls.json: {{ include "scheduler.installationCallsJson" . | quote }}
-  installation-authority.json: {{ include "scheduler.installationAuthorityJson" . | quote }}
+  config.json: {{ $cfgJson | quote }}
+  installation-calls.json: {{ $callsJson | quote }}
+  installation-authority.json: {{ $authJson | quote }}
+  {{- if $hasInlineBundle }}
+  schedules.json: {{ $sc.schedulesBundleJson | quote }}
+  {{- end }}
 {{- end }}

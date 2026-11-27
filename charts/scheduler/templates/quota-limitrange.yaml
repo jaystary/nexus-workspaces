@@ -31,6 +31,17 @@
 {{- $totalLimMem := mul $surgePods $podLimMem -}}
 {{- $podMaxEph := max $helperLimEph (add $scLimEph $helperLimEph) -}}
 {{- $ctrMaxEph := max $scLimEph $helperLimEph -}}
+{{- $cmQuota := int64 4 -}}
+{{- if hasKey $sc "schedulesBundleConfigMap" -}}
+  {{- $cmQuota = add $cmQuota 1 -}}
+{{- end -}}
+{{- if eq (include "scheduler.hasDatabaseCa" .) "true" -}}
+  {{- $cmQuota = add $cmQuota 1 -}}
+{{- end -}}
+{{- $secQuota := "0" -}}
+{{- if eq (include "scheduler.hasDatabase" .) "true" -}}
+  {{- $secQuota = "1" -}}
+{{- end -}}
 apiVersion: v1
 kind: ResourceQuota
 metadata:
@@ -57,8 +68,8 @@ spec:
     services: "0"
     services.loadbalancers: "0"
     services.nodeports: "0"
-    configmaps: "4"
-    secrets: "0"
+    configmaps: {{ printf "%d" $cmQuota | quote }}
+    secrets: {{ $secQuota | quote }}
 ---
 apiVersion: v1
 kind: LimitRange
