@@ -3097,23 +3097,81 @@ fn scheduler_runtime_wiring_read_bindings_project_calls_schedules_cm_and_pg_data
         "expected scheduler-unknown-capability for proj-z, got {cap_findings:?}"
     );
 
-    // Cross-file forbidden namespace check: targeting controller/delivery/gateway/entry/identity namespaces MUST fail closed!
-    let gw_ns = inst["installation"]["core"]["gateway"]["service"]
-        .as_str()
-        .unwrap()
-        .split('/')
-        .next()
-        .unwrap()
-        .to_owned();
-    let ctrl_ns = inst["installation"]["controller"]["namespace"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let deliv_ns = inst["installation"]["delivery"]["namespace"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    for bad_ns in [&gw_ns, &ctrl_ns, &deliv_ns] {
+    // Cross-file forbidden namespace check: targeting ANY critical platform namespace
+    // (controller, delivery, kernel, gateway, telemetry, SPIRE, DNS, entry.gateway,
+    // entry.dataPlaneNamespace, credentialGateway, or identity) MUST fail closed!
+    let mut plat_inst = inst.clone();
+    plat_inst["installation"]["host"]["dns"]["namespace"] = json!("dns-system");
+    plat_inst["installation"]["core"]["adapters"]["credentialGateway"] = json!({
+        "service": "cred-gw/credential-gateway",
+        "port": 9443,
+        "podSelector": {"app.kubernetes.io/name": "credential-gateway"},
+        "gatewayName": "cred-gw"
+    });
+    let (mut plat_head, plat_pf) = validate_set(
+        &plat_inst,
+        &tomb,
+        &[("lagerplanung", stream.clone())],
+        Some(("enterprise/nordwerk.yaml", enterprise.clone())),
+        None,
+    );
+    assert!(plat_pf.is_empty(), "plat_inst parse findings: {plat_pf:?}");
+    plat_head.has_adapters_entries = true;
+    plat_head.present_adapter_dirs = head.present_adapter_dirs.clone();
+    plat_head.adapters = head.adapters.clone();
+    plat_head.has_schedulers_entries = true;
+    plat_head.present_scheduler_dirs = head.present_scheduler_dirs.clone();
+    plat_head.schedulers = head.schedulers.clone();
+
+    let first_seg = |v: &serde_json::Value| -> String {
+        v.as_str().unwrap().split('/').next().unwrap().to_owned()
+    };
+    let forbidden_platform_namespaces = [
+        (
+            "controller",
+            plat_inst["installation"]["controller"]["namespace"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        ),
+        (
+            "delivery",
+            plat_inst["installation"]["delivery"]["namespace"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        ),
+        (
+            "entry.gateway",
+            first_seg(&plat_inst["installation"]["entry"]["gateway"]),
+        ),
+        (
+            "entry.dataPlaneNamespace",
+            plat_inst["installation"]["entry"]["dataPlaneNamespace"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        ),
+        ("host.dns", "dns-system".to_owned()),
+        (
+            "core.kernel",
+            first_seg(&plat_inst["installation"]["core"]["kernel"]["service"]),
+        ),
+        (
+            "core.gateway",
+            first_seg(&plat_inst["installation"]["core"]["gateway"]["service"]),
+        ),
+        (
+            "core.telemetry",
+            first_seg(&plat_inst["installation"]["core"]["telemetry"]["service"]),
+        ),
+        (
+            "core.spire",
+            first_seg(&plat_inst["installation"]["core"]["spiffeTrustBundleConfigMap"]),
+        ),
+        ("core.credentialGateway", "cred-gw".to_owned()),
+    ];
+    for (ns_role, bad_ns) in &forbidden_platform_namespaces {
         let mut bad_db_sched = dormant_sched_val.clone();
         bad_db_sched["scheduler"]["database"]["target"]["service"] = json!(format!("{bad_ns}/pg"));
         let sy = serde_json::to_string_pretty(&bad_db_sched).unwrap();
@@ -3127,9 +3185,9 @@ fn scheduler_runtime_wiring_read_bindings_project_calls_schedules_cm_and_pg_data
         );
         assert!(
             sf.is_empty(),
-            "single-file parse should pass for {bad_ns}: {sf:?}"
+            "single-file parse should pass for {ns_role} ({bad_ns}): {sf:?}"
         );
-        let mut ns_head = head.clone();
+        let mut ns_head = plat_head.clone();
         ns_head.schedulers.insert(
             "dormant-ticker".to_owned(),
             LoadedSchedulerSlot {
@@ -3147,7 +3205,7 @@ fn scheduler_runtime_wiring_read_bindings_project_calls_schedules_cm_and_pg_data
             ns_findings
                 .iter()
                 .any(|f| f.code == "scheduler-database-forbidden-namespace"),
-            "expected scheduler-database-forbidden-namespace for {bad_ns}, got {ns_findings:?}"
+            "expected scheduler-database-forbidden-namespace for {ns_role} ({bad_ns}), got {ns_findings:?}"
         );
     }
 

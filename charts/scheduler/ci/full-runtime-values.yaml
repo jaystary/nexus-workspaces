@@ -14,6 +14,7 @@ installation:
   delivery:
     namespace: argocd
   entry:
+    gateway: envoy-gateway-system/workspace-entry
     dataPlaneNamespace: entry-dp
   host:
     cniPolicyKind: CiliumNetworkPolicy
@@ -33,6 +34,7 @@ installation:
     trustDomain: ci.example.invalid
     kernelSpiffeId: spiffe://ci.example.invalid/core/nexus-kernel
     controllerSpiffeId: spiffe://ci.example.invalid/controller/workspace-controller
+    spiffeTrustBundleConfigMap: spire-system/spire-bundle
     kernel:
       service: core/nexus-kernel
       port: 8443
@@ -43,6 +45,11 @@ installation:
       port: 8443
       podSelector:
         app.kubernetes.io/name: model-gateway
+    telemetry:
+      service: observability/otel-collector
+      port: 4317
+      podSelector:
+        app.kubernetes.io/name: otel-collector
 scheduler:
   name: ci-ha-ticker
   lifecycle: active

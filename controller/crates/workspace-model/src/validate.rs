@@ -3204,19 +3204,30 @@ fn check_core_schedulers(
                         } = db.target
                         && let Some(pg_ns) = service.split('/').next()
                     {
-                        let gw_ns = core.gateway.service.split('/').next();
-                        let id_ns = match &inst.identity.target {
-                            crate::declarations::IdentityTarget::InCluster { service, .. } => {
-                                service.split('/').next()
-                            }
-                            crate::declarations::IdentityTarget::ExternalCidrs(_) => None,
-                        };
-                        let forbidden = pg_ns == inst.controller.namespace
-                            || pg_ns == inst.delivery.namespace
-                            || pg_ns == inst.entry.data_plane_namespace
-                            || gw_ns == Some(pg_ns)
-                            || id_ns == Some(pg_ns);
-                        if forbidden {
+                        let mut forbidden_pg_ns: BTreeSet<&str> = BTreeSet::from([
+                            "default",
+                            inst.controller.namespace.as_str(),
+                            inst.delivery.namespace.as_str(),
+                            namespace_prefix(&inst.entry.gateway),
+                            inst.entry.data_plane_namespace.as_str(),
+                            inst.host.dns.namespace.as_str(),
+                            namespace_prefix(&core.kernel.service),
+                            namespace_prefix(&core.gateway.service),
+                            namespace_prefix(&core.telemetry.service),
+                            namespace_prefix(&core.spiffe_trust_bundle_config_map),
+                        ]);
+                        if let crate::declarations::IdentityTarget::InCluster {
+                            ref service, ..
+                        } = inst.identity.target
+                        {
+                            forbidden_pg_ns.insert(namespace_prefix(service));
+                        }
+                        if let Some(ref adapters) = core.adapters
+                            && let Some(ref cred_gw) = adapters.credential_gateway
+                        {
+                            forbidden_pg_ns.insert(namespace_prefix(&cred_gw.service));
+                        }
+                        if forbidden_pg_ns.contains(pg_ns) {
                             push_head(
                                 findings,
                                 sdoc,
@@ -3224,7 +3235,7 @@ fn check_core_schedulers(
                                 "scheduler-database-forbidden-namespace",
                                 "W6",
                                 format!(
-                                    "`schedulers/{}/scheduler.yaml` database target `{service}` must not target controller, delivery, gateway, entry, or identity namespaces (`SPEC.md` §8.6)",
+                                    "`schedulers/{}/scheduler.yaml` database target `{service}` must not target controller, delivery, kernel, gateway, telemetry, SPIRE, DNS, entry, credential-gateway, or identity namespaces (`SPEC.md` §8.6)",
                                     sched.name
                                 ),
                             );

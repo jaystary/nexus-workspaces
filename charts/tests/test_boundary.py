@@ -4433,8 +4433,18 @@ class Phase3SchedulerGatewayAndPushBrokerTests(unittest.TestCase):
 
         # 5. Fail-closed negative cases in charts/scheduler (even under --skip-schema-validation).
         gw_ns = inst["core"]["gateway"]["service"].split("/")[0]
+        kernel_ns = inst["core"]["kernel"]["service"].split("/")[0]
+        tel_ns = inst["core"]["telemetry"]["service"].split("/")[0]
+        spire_ns = inst["core"]["spiffeTrustBundleConfigMap"].split("/")[0]
+        entry_gw_ns = inst["entry"]["gateway"].split("/")[0]
+        entry_dp_ns = inst["entry"]["dataPlaneNamespace"]
         ctrl_ns = inst["controller"]["namespace"]
         deliv_ns = inst["delivery"]["namespace"]
+        inline_with_platform = copy.deepcopy(inline_vals)
+        inline_with_platform["installation"]["host"]["dns"]["namespace"] = "dns-system"
+        inline_with_platform["installation"]["core"]["adapters"] = {
+            "credentialGateway": {"service": "cred-gw/credential-gateway"}
+        }
         for neg_label, base_src, mut in (
             ("both-bundle-sources", full_vals, lambda d: d["scheduler"].__setitem__("schedulesBundleJson", '{"schedules":[]}')),
             ("invalid-bundle-json", inline_vals, lambda d: d["scheduler"].__setitem__("schedulesBundleJson", "{not-json")),
@@ -4447,7 +4457,14 @@ class Phase3SchedulerGatewayAndPushBrokerTests(unittest.TestCase):
             ("db-non-canonical-cidr", full_vals, lambda d: d["scheduler"]["database"]["target"].__setitem__("cidrs", ["10.42.0.1/24"])),
             ("db-public-cidr", full_vals, lambda d: d["scheduler"]["database"]["target"].__setitem__("cidrs", ["8.8.8.0/24"])),
             ("db-stream-ns", inline_vals, lambda d: d["scheduler"]["database"]["target"].__setitem__("service", "stream-alpha/pg")),
+            ("db-kernel-ns", inline_vals, lambda d: d["scheduler"]["database"]["target"].__setitem__("service", f"{kernel_ns}/pg")),
             ("db-gateway-ns", inline_vals, lambda d: d["scheduler"]["database"]["target"].__setitem__("service", f"{gw_ns}/pg")),
+            ("db-telemetry-ns", inline_vals, lambda d: d["scheduler"]["database"]["target"].__setitem__("service", f"{tel_ns}/pg")),
+            ("db-spire-ns", inline_vals, lambda d: d["scheduler"]["database"]["target"].__setitem__("service", f"{spire_ns}/spire-server")),
+            ("db-entry-gw-ns", inline_vals, lambda d: d["scheduler"]["database"]["target"].__setitem__("service", f"{entry_gw_ns}/pg")),
+            ("db-entry-dp-ns", inline_vals, lambda d: d["scheduler"]["database"]["target"].__setitem__("service", f"{entry_dp_ns}/pg")),
+            ("db-dns-ns", inline_with_platform, lambda d: d["scheduler"]["database"]["target"].__setitem__("service", "dns-system/coredns")),
+            ("db-cred-gw-ns", inline_with_platform, lambda d: d["scheduler"]["database"]["target"].__setitem__("service", "cred-gw/credential-gateway")),
             ("db-controller-ns", inline_vals, lambda d: d["scheduler"]["database"]["target"].__setitem__("service", f"{ctrl_ns}/pg")),
             ("db-delivery-ns", inline_vals, lambda d: d["scheduler"]["database"]["target"].__setitem__("service", f"{deliv_ns}/pg")),
             ("db-reserved-sel-key", inline_vals, lambda d: d["scheduler"]["database"]["target"].__setitem__("podSelector", {"io.kubernetes.pod.namespace": "ops-db"})),
@@ -4556,10 +4573,26 @@ class Phase3SchedulerGatewayAndPushBrokerTests(unittest.TestCase):
             },
         }
         rendered_patch = yaml.safe_load(_argocd_mod.evaluate_go_template_via_helm(sched_patch, patch_ctx))
+        rendered_vals_obj = rendered_patch["spec"]["sources"][0]["helm"]["valuesObject"]
+        self.assertEqual(rendered_vals_obj["installation"]["entry"]["gateway"], inst["entry"]["gateway"])
+        self.assertEqual(rendered_vals_obj["installation"]["core"]["telemetry"]["service"], inst["core"]["telemetry"]["service"])
+        self.assertEqual(
+            rendered_vals_obj["installation"]["core"]["spiffeTrustBundleConfigMap"],
+            inst["core"]["spiffeTrustBundleConfigMap"],
+        )
+        # End-to-end ApplicationSet -> charts/scheduler MUST reject targeting SPIRE/telemetry/entry.gateway namespaces!
+        bad_spire_vals_obj = copy.deepcopy(rendered_vals_obj)
+        bad_spire_vals_obj["scheduler"]["database"]["target"] = {
+            "service": f"{spire_ns}/spire-server",
+            "port": 8081,
+            "podSelector": {"app": "spire-server"},
+        }
+        with self.assertRaises(AssertionError, msg="ApplicationSet -> charts/scheduler unexpectedly admitted SPIRE namespace PG target"):
+            self._helm_render(scheduler_chart, "ci-ticker-bad-spire", [bad_spire_vals_obj], ["--skip-schema-validation"])
         e2e_docs = self._helm_render(
             scheduler_chart,
             "ci-ticker",
-            [rendered_patch["spec"]["sources"][0]["helm"]["valuesObject"]],
+            [rendered_vals_obj],
         )
         e2e_keys = {(d["kind"], d["metadata"]["name"]): d for d in e2e_docs}
         self.assertEqual(

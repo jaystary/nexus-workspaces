@@ -729,10 +729,35 @@ include_federated_domains = false
     {{- if or (eq $pgNs "default") (hasPrefix "kube-" $pgNs) (hasPrefix "stream-" $pgNs) (hasPrefix "adapter-" $pgNs) (hasPrefix "scheduler-" $pgNs) -}}
       {{- fail (printf "scheduler.database.target.service namespace %q targets a forbidden system/stream/adapter/scheduler namespace" $pgNs) -}}
     {{- end -}}
+    {{- $kernelNs := index (splitList "/" $inst.core.kernel.service) 0 -}}
+    {{- if eq $pgNs $kernelNs -}}
+      {{- fail (printf "scheduler.database.target.service namespace %q must not target core.kernel namespace (SPEC.md section 8.6)" $pgNs) -}}
+    {{- end -}}
+    {{- if eq $pgNs (toString $inst.host.dns.namespace) -}}
+      {{- fail (printf "scheduler.database.target.service namespace %q must not target host.dns namespace (SPEC.md section 8.6)" $pgNs) -}}
+    {{- end -}}
     {{- if and (hasKey $inst.core "gateway") (kindIs "map" $inst.core.gateway) (hasKey $inst.core.gateway "service") (kindIs "string" $inst.core.gateway.service) -}}
       {{- $gwNs := index (splitList "/" $inst.core.gateway.service) 0 -}}
       {{- if eq $pgNs $gwNs -}}
         {{- fail (printf "scheduler.database.target.service namespace %q must not target model-gateway namespace (SPEC.md section 8.6)" $pgNs) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if and (hasKey $inst.core "telemetry") (kindIs "map" $inst.core.telemetry) (hasKey $inst.core.telemetry "service") (kindIs "string" $inst.core.telemetry.service) -}}
+      {{- $telNs := index (splitList "/" $inst.core.telemetry.service) 0 -}}
+      {{- if eq $pgNs $telNs -}}
+        {{- fail (printf "scheduler.database.target.service namespace %q must not target core.telemetry namespace (SPEC.md section 8.6)" $pgNs) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if and (hasKey $inst.core "spiffeTrustBundleConfigMap") (kindIs "string" $inst.core.spiffeTrustBundleConfigMap) (contains "/" $inst.core.spiffeTrustBundleConfigMap) -}}
+      {{- $spireNs := index (splitList "/" $inst.core.spiffeTrustBundleConfigMap) 0 -}}
+      {{- if eq $pgNs $spireNs -}}
+        {{- fail (printf "scheduler.database.target.service namespace %q must not target SPIRE trust-bundle namespace (SPEC.md section 8.6)" $pgNs) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if and (hasKey $inst.core "adapters") (kindIs "map" $inst.core.adapters) (hasKey $inst.core.adapters "credentialGateway") (kindIs "map" $inst.core.adapters.credentialGateway) (hasKey $inst.core.adapters.credentialGateway "service") (kindIs "string" $inst.core.adapters.credentialGateway.service) -}}
+      {{- $credGwNs := index (splitList "/" $inst.core.adapters.credentialGateway.service) 0 -}}
+      {{- if eq $pgNs $credGwNs -}}
+        {{- fail (printf "scheduler.database.target.service namespace %q must not target core.adapters.credentialGateway namespace (SPEC.md section 8.6)" $pgNs) -}}
       {{- end -}}
     {{- end -}}
     {{- if and (hasKey $inst "controller") (kindIs "map" $inst.controller) (hasKey $inst.controller "namespace") (eq $pgNs (toString $inst.controller.namespace)) -}}
@@ -740,6 +765,12 @@ include_federated_domains = false
     {{- end -}}
     {{- if and (hasKey $inst "delivery") (kindIs "map" $inst.delivery) (hasKey $inst.delivery "namespace") (eq $pgNs (toString $inst.delivery.namespace)) -}}
       {{- fail (printf "scheduler.database.target.service namespace %q must not target delivery namespace" $pgNs) -}}
+    {{- end -}}
+    {{- if and (hasKey $inst "entry") (kindIs "map" $inst.entry) (hasKey $inst.entry "gateway") (kindIs "string" $inst.entry.gateway) (contains "/" $inst.entry.gateway) -}}
+      {{- $entryGwNs := index (splitList "/" $inst.entry.gateway) 0 -}}
+      {{- if eq $pgNs $entryGwNs -}}
+        {{- fail (printf "scheduler.database.target.service namespace %q must not target entry.gateway namespace (SPEC.md section 8.6)" $pgNs) -}}
+      {{- end -}}
     {{- end -}}
     {{- if and (hasKey $inst "entry") (kindIs "map" $inst.entry) (hasKey $inst.entry "dataPlaneNamespace") (eq $pgNs (toString $inst.entry.dataPlaneNamespace)) -}}
       {{- fail (printf "scheduler.database.target.service namespace %q must not target entry dataPlaneNamespace" $pgNs) -}}

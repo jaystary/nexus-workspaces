@@ -200,14 +200,21 @@ spec:
                 {{- end }}
                 {{- if hasKey .installation "entry" }}
                 {{- $instEntry := index .installation "entry" }}
-                {{- if and (ne $instEntry nil) (hasKey $instEntry "dataPlaneNamespace") }}
+                {{- $hasEntryGw := and (ne $instEntry nil) (hasKey $instEntry "gateway") (ne (index $instEntry "gateway") nil) }}
+                {{- $hasEntryDp := and (ne $instEntry nil) (hasKey $instEntry "dataPlaneNamespace") (ne (index $instEntry "dataPlaneNamespace") nil) }}
+                {{- if or $hasEntryGw $hasEntryDp }}
                 entry:
+                  {{- if $hasEntryGw }}
+                  gateway: {{ index $instEntry "gateway" | quote }}
+                  {{- end }}
+                  {{- if $hasEntryDp }}
                   dataPlaneNamespace: {{ index $instEntry "dataPlaneNamespace" | quote }}
+                  {{- end }}
                 {{- end }}
                 {{- end }}
                 {{- if hasKey .installation "identity" }}
                 {{- $instIdent := index .installation "identity" }}
-                {{- if and (ne $instIdent nil) (hasKey $instIdent "service") }}
+                {{- if and (ne $instIdent nil) (hasKey $instIdent "service") (ne (index $instIdent "service") nil) }}
                 identity:
                   service: {{ index $instIdent "service" | quote }}
                 {{- end }}
@@ -230,9 +237,33 @@ spec:
                     podSelector: {{- .installation.core.kernel.podSelector | toYaml | nindent 18 }}
                   {{- if hasKey $coreVal "gateway" }}
                   {{- $instGw := index $coreVal "gateway" }}
-                  {{- if and (ne $instGw nil) (hasKey $instGw "service") }}
+                  {{- if and (ne $instGw nil) (hasKey $instGw "service") (ne (index $instGw "service") nil) }}
                   gateway:
                     service: {{ index $instGw "service" | quote }}
+                  {{- end }}
+                  {{- end }}
+                  {{- if hasKey $coreVal "telemetry" }}
+                  {{- $instTel := index $coreVal "telemetry" }}
+                  {{- if and (ne $instTel nil) (hasKey $instTel "service") (ne (index $instTel "service") nil) }}
+                  telemetry:
+                    service: {{ index $instTel "service" | quote }}
+                  {{- end }}
+                  {{- end }}
+                  {{- if hasKey $coreVal "spiffeTrustBundleConfigMap" }}
+                  {{- $instSpiffeCm := index $coreVal "spiffeTrustBundleConfigMap" }}
+                  {{- if ne $instSpiffeCm nil }}
+                  spiffeTrustBundleConfigMap: {{ $instSpiffeCm | quote }}
+                  {{- end }}
+                  {{- end }}
+                  {{- if hasKey $coreVal "adapters" }}
+                  {{- $instAdapters := index $coreVal "adapters" }}
+                  {{- if and (ne $instAdapters nil) (hasKey $instAdapters "credentialGateway") }}
+                  {{- $instCredGw := index $instAdapters "credentialGateway" }}
+                  {{- if and (ne $instCredGw nil) (hasKey $instCredGw "service") (ne (index $instCredGw "service") nil) }}
+                  adapters:
+                    credentialGateway:
+                      service: {{ index $instCredGw "service" | quote }}
+                  {{- end }}
                   {{- end }}
                   {{- end }}
                   trustDomain: {{ .installation.core.trustDomain | quote }}
