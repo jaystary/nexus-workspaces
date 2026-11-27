@@ -3,8 +3,10 @@
 #
 # Builds the non-root distroless `workspace-controller` OCI archive twice with Docker BuildKit
 # (`--no-cache`, `--provenance=false`, `--sbom=false`, `SOURCE_DATE_EPOCH`, `rewrite-timestamp=true`)
-# from the committed files (`git archive HEAD controller`) in an isolated per-run BuildKit container,
-# and compares every OCI index, manifest, config, and layer digest fail-closed via `oci_digests.py`.
+# from the committed files (`git archive HEAD controller`), using a fresh isolated BuildKit
+# container and state volume per build (tearing down build 1 before creating build 2 so no cache
+# or state is shared), and compares every OCI layout, index, manifest, config, and layer digest
+# fail-closed via `oci_digests.py`.
 #
 # Pass `--plant-nondeterministic` (or `CONTROLLER_IMAGE_PLANT_NONDETERMINISTIC=1`) to inject a
 # per-build non-deterministic file layer into build 2 inside the temporary build context and prove
@@ -32,6 +34,7 @@ done
 
 : "${BUILDX_VERSION:?run through make, which holds the pin}"
 : "${BUILDX_DIR:?run through make, which sets BUILDX_DIR}"
+: "${BUILDKIT_IMAGE:?run through make, which holds the pin}"
 OUT_PATH="${CONTROLLER_IMAGE_OUT:-controller/target/workspace-controller.oci.tar}"
 case "$OUT_PATH" in
     /*) ;;
@@ -51,18 +54,52 @@ case "$(docker buildx version 2>/dev/null || true)" in
         ;;
 esac
 
-# moby/buildkit v0.35.0, pushed 2026-11-11 (moby/buildkit, 10,443 stars, Apache-2.0, pinned in deps.txt).
-BUILDKIT_IMAGE="docker.io/moby/buildkit:v0.35.0@sha256:aa632b921ef07411d2cb77292cd34213d4f7b384001d6fceef1e1f25bf9752bb"
-
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct 2>/dev/null || printf '0')}"
 export SOURCE_DATE_EPOCH
 
 tmp_dir="$(mktemp -d)"
-builder="ws-controller-image-$$"
+run_id="ws-controller-image-$$-$(date +%s 2>/dev/null || printf '0')"
+builder_1="${run_id}-1"
+builder_2="${run_id}-2"
+created_1=0
+created_2=0
+
+remove_builder() {
+    b="$1"
+    cname="buildx_buildkit_${b}0"
+    vname="${cname}_state"
+    rm_err=0
+    if ! err="$(docker buildx rm -f "$b" 2>&1)"; then
+        case "$err" in
+            *"no builder"*|*"not found"*|*"No such"*) ;;
+            *) printf 'warning: docker buildx rm -f %s failed: %s\n' "$b" "$err" >&2; rm_err=1 ;;
+        esac
+    fi
+    if ! err="$(docker rm -fv "$cname" 2>&1)"; then
+        case "$err" in
+            *"No such container"*|*"not found"*) ;;
+            *) printf 'warning: docker rm -fv %s failed: %s\n' "$cname" "$err" >&2; rm_err=1 ;;
+        esac
+    fi
+    if ! err="$(docker volume rm -f "$vname" 2>&1)"; then
+        case "$err" in
+            *"No such volume"*|*"not found"*) ;;
+            *) printf 'warning: docker volume rm -f %s failed: %s\n' "$vname" "$err" >&2; rm_err=1 ;;
+        esac
+    fi
+    return "$rm_err"
+}
+
 cleanup() {
-    docker buildx rm -f "$builder" >/dev/null 2>&1 || true
-    docker rm -f "buildx_buildkit_${builder}0" >/dev/null 2>&1 || true
+    rc=$?
+    if [ "$created_1" = "1" ]; then
+        remove_builder "$builder_1" || true
+    fi
+    if [ "$created_2" = "1" ]; then
+        remove_builder "$builder_2" || true
+    fi
     rm -rf "$tmp_dir"
+    exit "$rc"
 }
 trap cleanup EXIT
 trap 'exit 130' HUP INT TERM
@@ -71,14 +108,15 @@ mkdir -p "$tmp_dir/context" "$tmp_dir/out"
 # Build strictly from committed files (with git-recorded modes) so untracked worktree files never leak in.
 git archive --format=tar HEAD controller | tar -x -p -C "$tmp_dir/context"
 
-docker buildx create \
-    --name "$builder" \
-    --driver docker-container \
-    --driver-opt "image=${BUILDKIT_IMAGE}" \
-    --bootstrap >/dev/null
-
 build_one() {
     n="$1"
+    if [ "$n" = "1" ]; then
+        b="$builder_1"
+        created_1=1
+    else
+        b="$builder_2"
+        created_2=1
+    fi
     ctx="${tmp_dir}/context/controller"
     cfile="${ctx}/Containerfile"
     if [ "$PLANT_NONDETERMINISTIC" = "1" ]; then
@@ -87,8 +125,13 @@ build_one() {
         printf 'COPY .planted-nondeterministic-layer /tmp/.planted-nondeterministic-layer\n' >> "$cfile"
         printf 'planted-build-%s-%s\n' "$n" "$(date +%s%N 2>/dev/null || printf '%s' "$$-$n")" > "${ctx}/.planted-nondeterministic-layer"
     fi
+    docker buildx create \
+        --name "$b" \
+        --driver docker-container \
+        --driver-opt "image=${BUILDKIT_IMAGE}" \
+        --bootstrap >/dev/null
     docker buildx build \
-        --builder "$builder" \
+        --builder "$b" \
         --no-cache \
         --provenance=false \
         --sbom=false \
@@ -96,6 +139,12 @@ build_one() {
         --output "type=oci,dest=${tmp_dir}/out/workspace-controller-${n}.oci.tar,rewrite-timestamp=true" \
         -f "$cfile" \
         "$ctx"
+    remove_builder "$b"
+    if [ "$n" = "1" ]; then
+        created_1=0
+    else
+        created_2=0
+    fi
 }
 
 build_one 1

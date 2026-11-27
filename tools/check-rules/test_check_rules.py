@@ -32,6 +32,9 @@ def _create_clean_repo(base: Path) -> Path:
     shutil.copy2(REPO_ROOT / "docs" / "guide" / "testing.md", base / "docs" / "guide" / "testing.md")
     deny_ver: str | None = None
     helm_ver: str | None = None
+    kani_ver: str | None = None
+    buildx_ver: str | None = None
+    buildkit_img: str | None = None
     for line in (REPO_ROOT / "Makefile").read_text(encoding="utf-8").splitlines():
         stripped = line.strip()
         m = check_rules.MAKEFILE_DENY_VERSION_RE.match(stripped)
@@ -40,14 +43,36 @@ def _create_clean_repo(base: Path) -> Path:
         mh = check_rules.MAKEFILE_HELM_VERSION_RE.match(stripped)
         if mh:
             helm_ver = mh.group(1)
-    if deny_ver is None or helm_ver is None:
-        raise AssertionError("Makefile must declare DENY_VERSION and HELM_VERSION")
+        mk = check_rules.MAKEFILE_KANI_VERSION_RE.match(stripped)
+        if mk:
+            kani_ver = mk.group(1)
+        mb = check_rules.MAKEFILE_BUILDX_VERSION_RE.match(stripped)
+        if mb:
+            buildx_ver = mb.group(1)
+        mbk = check_rules.MAKEFILE_BUILDKIT_IMAGE_RE.match(stripped)
+        if mbk:
+            buildkit_img = mbk.group(1)
+    if (
+        deny_ver is None
+        or helm_ver is None
+        or kani_ver is None
+        or buildx_ver is None
+        or buildkit_img is None
+        or not buildkit_img.startswith("docker.io/moby/buildkit:")
+    ):
+        raise AssertionError(
+            "Makefile must declare DENY_VERSION, HELM_VERSION, KANI_VERSION, BUILDX_VERSION, and BUILDKIT_IMAGE"
+        )
+    buildkit_pin = buildkit_img.removeprefix("docker.io/moby/buildkit:")
 
     (base / "deps.txt").write_text(
         "# Feature: WS0b\n"
         "toolchain | rust | 1.99.1 | 2026-10-16 | 122310 | rust-lang (org) | Apache-2.0 OR MIT | pass | https://github.com/rust-lang/rust/releases/tag/1.99.1\n"
         f"tool | cargo-deny | {deny_ver} | 2026-07-09 | 2505 | EmbarkStudios (org) | Apache-2.0 OR MIT | pass | https://github.com/EmbarkStudios/cargo-deny/releases/tag/{deny_ver}\n"
         f"tool | helm | {helm_ver} | 2026-10-15 | 30468 | helm (org) | Apache-2.0 | pass | https://github.com/helm/helm/releases/tag/v{helm_ver}\n"
+        f"tool | kani-verifier | {kani_ver} | 2026-09-16 | 3772 | model-checking (org) | Apache-2.0 OR MIT | pass | https://github.com/model-checking/kani/releases/tag/kani-{kani_ver}\n"
+        f"tool | buildx | {buildx_ver} | 2026-11-11 | 4552 | docker (org) | Apache-2.0 | pass | https://github.com/docker/buildx/releases/tag/v{buildx_ver}\n"
+        f"image | docker.io/moby/buildkit | {buildkit_pin} | 2026-11-11 | 10443 | moby (org) | Apache-2.0 | pass | https://github.com/moby/buildkit/releases/tag/v0.35.0\n"
         "tool | pyyaml | 6.0.1 | 2023-07-17 | 2985 | yaml (org) | MIT | pass | https://github.com/yaml/pyyaml/releases/tag/6.0.1\n"
         "tool | jsonschema | 4.10.3 | 2022-08-18 | 4998 | python-jsonschema (org) | MIT | pass | https://github.com/python-jsonschema/jsonschema/releases/tag/v4.10.3\n"
         "tool | rustup | 1.26.0 | 2023-04-25 | 7137 | rust-lang (org) | Apache-2.0 OR MIT | pass | https://github.com/rust-lang/rustup/releases/tag/1.26.0\n"
@@ -2255,6 +2280,28 @@ class RepositoryChecksTest(unittest.TestCase):
                 any(f.code == "HYGIENE_AWS_ACCOUNT" and "docs/.ontology-deps/leaked.txt" in f.path for f in nested_findings),
                 nested_findings,
             )
+
+    def test_makefile_kani_buildx_buildkit_pins_match_deps_txt(self) -> None:
+        for var_name, mutated in (
+            ("KANI_VERSION", "0.67.9"),
+            ("BUILDX_VERSION", "0.38.9"),
+            (
+                "BUILDKIT_IMAGE",
+                "docker.io/moby/buildkit:v0.34.0@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            ),
+        ):
+            with self.subTest(var=var_name), tempfile.TemporaryDirectory() as tmp:
+                root = _create_clean_repo(Path(tmp))
+                mk = root / "Makefile"
+                updated = re.sub(
+                    rf"^(export\s+{var_name}\s*=\s*).*$",
+                    rf"\g<1>{mutated}",
+                    mk.read_text(encoding="utf-8"),
+                    flags=re.MULTILINE,
+                )
+                mk.write_text(updated, encoding="utf-8")
+                findings = check_rules.run_all_checks(root, today=TEST_TODAY)
+                self.assertIn("DEP_PIN_MISMATCH", {f.code for f in findings})
 
 
 if __name__ == "__main__":

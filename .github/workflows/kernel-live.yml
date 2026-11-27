@@ -74,7 +74,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: kernel-live-${{ inputs.sandbox_namespace || 'wire-only' }}
+  group: kernel-live-${{ inputs.sandbox_namespace || format('wire-{0}', github.event.pull_request.number || github.sha) }}
   cancel-in-progress: false
 
 jobs:

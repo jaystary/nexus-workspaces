@@ -103,7 +103,7 @@ pull request opened
   ├──► pre-ci (check-rules, check-tests, check-ontology, check-helm, check-rust, deny)
   │      └──► review by non-author ──► coordinator merges to main
   │
-  ├──► [controller crate change]   ──► kani.yml -> kani-proofs (10 harnesses)
+  ├──► [controller crate change]   ──► kani.yml -> kani-proofs (11 harnesses)
   │
   ├──► [kernel contract / pin]     ──► kernel-contract.yml -> kernel-live.yml
   │                                      └──► verify-kernel-live (wire only)
@@ -123,7 +123,7 @@ Requirements in [`SPEC.md` section 12](../../SPEC.md#12-requirements) carry `U`,
 
 ## What this does not prove
 
-- **Standing dev-host Stream matrix (`SPEC.md` section 13):** `harness/runner` implements the 6-Stream `pr<n>-<fixture>` rollout classifier, matrix generator, `workspace-dev-host` Lease serializer, and leak auditor (unit-tested offline in `harness/tests/` inside `pre-ci`), but automatic CI runs zero cluster or cloud mutations without the owner's approval (`AGENTS.md`); live cluster/host probes (`make e2e-sandbox`, `make throwaway-acceptance-up`, `harness/probes/*`) are triggered manually on an approved throwaway host or build-server slot rather than per pull request.
+- **Standing dev-host Stream matrix (`SPEC.md` section 13):** `harness/runner` currently implements the offline diff classifier, 6-Stream `pr<n>-<fixture>` matrix generator, `workspace-dev-host` Lease serializer, and in-memory teardown/leak audit (`InMemoryTeardownBackend`, offline dry-run with `W9` = `NOT_RUN`, unit-tested in `harness/tests/` inside `pre-ci`); live per-PR cluster matrix provisioning is not wired because automatic CI runs zero cluster or cloud mutations without the owner's approval (`AGENTS.md`). Real live cluster/host probes (`make e2e-sandbox`, `make throwaway-*-up`, `harness/probes/*`) are triggered manually on an owner-approved throwaway host or build-server slot.
 - **Manual cluster/host probes and unpinned evidence:** cluster-level live runs (`kernel-live.yml` with `run_e2e_sandbox: true`, `verify-identity-live`, `probe-identity-host`, `live_host`, early/full/snapshot/admission/scale/adapter probes) are manual because they require a container runtime, k3s sandbox namespace, or owner-approved throwaway host, and probe results in `docs/probe-results/` are Markdown records tied to the commit recorded in each report rather than re-run on every pull request.
 - **Unverified specification items:** [`SPEC.md` section 15](../../SPEC.md#15-not-in-scope-and-not-checked) keeps AWS/EKS-only items, `W2` (`U25`), `W1` (`U26`) and `WS-UX-1` (`U27`) as *(unverified)*.
 - **No branch protection on `main`:** waiting on green CI checks and independent review is a coordinator rule, not enforced by GitHub.

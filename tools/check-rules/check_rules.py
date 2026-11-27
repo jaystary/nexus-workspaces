@@ -300,6 +300,15 @@ ONTOLOGY_PIP_WHEEL_VER_RE = re.compile(r"/pip-([0-9][0-9A-Za-z._+-]*)-py3-none-a
 ONTOLOGY_REQ_LINE_RE = re.compile(
     r"^([A-Za-z0-9_.-]+)==([A-Za-z0-9._+-]+)\s+--hash=sha256:([0-9a-f]{64})$"
 )
+MAKEFILE_KANI_VERSION_RE = re.compile(
+    r"^(?:export\s+)?KANI_VERSION\s*[:?]?=\s*([^\s#]+)"
+)
+MAKEFILE_BUILDX_VERSION_RE = re.compile(
+    r"^(?:export\s+)?BUILDX_VERSION\s*[:?]?=\s*([^\s#]+)"
+)
+MAKEFILE_BUILDKIT_IMAGE_RE = re.compile(
+    r"^(?:export\s+)?BUILDKIT_IMAGE\s*[:?]?=\s*([^\s#]+)"
+)
 SPEC_FEATURE_TABLE_HEADER_RE = re.compile(r"^\|\s*ID\s*\|\s*Package\s*\|")
 SPEC_FEATURE_ROW_RE = re.compile(
     r"^\|\s*`?(WS(?:[0-9]+[a-z]?|-[A-Z]+-[0-9]+[a-z]?))`?\s*\|"
@@ -1356,8 +1365,12 @@ def check_rust_workspace(
     makefile_path = root / "Makefile"
     if makefile_path.exists():
         tools_by_name = {e.name: e for e in dep_entries if e.kind == "tool"}
+        images_by_name = {e.name: e for e in dep_entries if e.kind == "image"}
         checked_deny = False
         checked_helm = False
+        checked_kani = False
+        checked_buildx = False
+        checked_buildkit = False
         for line in makefile_path.read_text(encoding="utf-8").splitlines():
             stripped = line.strip()
             if not checked_deny:
@@ -1404,7 +1417,75 @@ def check_rust_workspace(
                                 f"HELM_VERSION `{mk_helm_ver}` differs from deps.txt helm pin `{helm_entry.pin}`",
                             )
                         )
-            if checked_deny and checked_helm:
+            if not checked_kani:
+                mk = MAKEFILE_KANI_VERSION_RE.match(stripped)
+                if mk:
+                    checked_kani = True
+                    mk_kani_ver = mk.group(1)
+                    kani_entry = tools_by_name.get("kani-verifier")
+                    if kani_entry is None:
+                        findings.append(
+                            Finding(
+                                "DEP_UNLISTED",
+                                "deps.txt",
+                                "missing `tool | kani-verifier` entry in deps.txt",
+                            )
+                        )
+                    elif kani_entry.pin != mk_kani_ver:
+                        findings.append(
+                            Finding(
+                                "DEP_PIN_MISMATCH",
+                                "Makefile",
+                                f"KANI_VERSION `{mk_kani_ver}` differs from deps.txt kani-verifier pin `{kani_entry.pin}`",
+                            )
+                        )
+            if not checked_buildx:
+                mb = MAKEFILE_BUILDX_VERSION_RE.match(stripped)
+                if mb:
+                    checked_buildx = True
+                    mk_buildx_ver = mb.group(1)
+                    buildx_entry = tools_by_name.get("buildx")
+                    if buildx_entry is None:
+                        findings.append(
+                            Finding(
+                                "DEP_UNLISTED",
+                                "deps.txt",
+                                "missing `tool | buildx` entry in deps.txt",
+                            )
+                        )
+                    elif buildx_entry.pin != mk_buildx_ver:
+                        findings.append(
+                            Finding(
+                                "DEP_PIN_MISMATCH",
+                                "Makefile",
+                                f"BUILDX_VERSION `{mk_buildx_ver}` differs from deps.txt buildx pin `{buildx_entry.pin}`",
+                            )
+                        )
+            if not checked_buildkit:
+                mbk = MAKEFILE_BUILDKIT_IMAGE_RE.match(stripped)
+                if mbk:
+                    checked_buildkit = True
+                    mk_bk_img = mbk.group(1)
+                    bk_entry = images_by_name.get("docker.io/moby/buildkit")
+                    if bk_entry is None:
+                        findings.append(
+                            Finding(
+                                "DEP_UNLISTED",
+                                "deps.txt",
+                                "missing `image | docker.io/moby/buildkit` entry in deps.txt",
+                            )
+                        )
+                    else:
+                        expected_ref = f"docker.io/moby/buildkit:{bk_entry.pin}"
+                        if mk_bk_img != expected_ref:
+                            findings.append(
+                                Finding(
+                                    "DEP_PIN_MISMATCH",
+                                    "Makefile",
+                                    f"BUILDKIT_IMAGE `{mk_bk_img}` differs from deps.txt pin `{expected_ref}`",
+                                )
+                            )
+            if checked_deny and checked_helm and checked_kani and checked_buildx and checked_buildkit:
                 break
 
     crates_dir = root / "controller" / "crates"

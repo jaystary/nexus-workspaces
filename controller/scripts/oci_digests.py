@@ -13,27 +13,39 @@ import tarfile
 from typing import Any
 
 
-def _read_member(tf: tarfile.TarFile, name: str) -> bytes:
-    cleaned = name.lstrip("./")
-    for candidate in (cleaned, f"./{cleaned}"):
-        try:
-            member = tf.getmember(candidate)
-        except KeyError:
+def _index_tar_members(tf: tarfile.TarFile) -> dict[str, tarfile.TarInfo]:
+    """Builds a normalized member lookup table and rejects duplicate archive entries fail-closed."""
+    members: dict[str, tarfile.TarInfo] = {}
+    for member in tf.getmembers():
+        if member.isdir():
             continue
-        fh = tf.extractfile(member)
-        if fh is None:
-            raise ValueError(f"OCI archive entry is not a regular file: {candidate}")
-        return fh.read()
-    raise ValueError(f"OCI archive missing required entry: {cleaned}")
+        cleaned = member.name.lstrip("./")
+        if not cleaned:
+            continue
+        if cleaned in members:
+            raise ValueError(f"OCI archive contains duplicate entry: {cleaned}")
+        members[cleaned] = member
+    return members
 
 
-def _verify_blob(tf: tarfile.TarFile, digest: str) -> bytes:
+def _read_member(tf: tarfile.TarFile, members: dict[str, tarfile.TarInfo], name: str) -> bytes:
+    cleaned = name.lstrip("./")
+    member = members.get(cleaned)
+    if member is None:
+        raise ValueError(f"OCI archive missing required entry: {cleaned}")
+    fh = tf.extractfile(member)
+    if fh is None:
+        raise ValueError(f"OCI archive entry is not a regular file: {cleaned}")
+    return fh.read()
+
+
+def _verify_blob(tf: tarfile.TarFile, members: dict[str, tarfile.TarInfo], digest: Any) -> bytes:
     if not isinstance(digest, str) or not digest.startswith("sha256:"):
         raise ValueError(f"unsupported or missing sha256 digest: {digest!r}")
     hex_digest = digest[len("sha256:") :]
     if len(hex_digest) != 64 or any(c not in "0123456789abcdef" for c in hex_digest):
         raise ValueError(f"malformed sha256 digest: {digest!r}")
-    blob = _read_member(tf, f"blobs/sha256/{hex_digest}")
+    blob = _read_member(tf, members, f"blobs/sha256/{hex_digest}")
     actual = hashlib.sha256(blob).hexdigest()
     if actual != hex_digest:
         raise ValueError(
@@ -42,48 +54,65 @@ def _verify_blob(tf: tarfile.TarFile, digest: str) -> bytes:
     return blob
 
 
+def _append_unique(records: list[tuple[str, str]], seen_keys: set[str], key: str, digest: str) -> None:
+    if key in seen_keys:
+        raise ValueError(f"duplicate OCI digest record key: {key}")
+    seen_keys.add(key)
+    records.append((key, digest))
+
+
 def _extract_manifest_records(
     tf: tarfile.TarFile,
+    members: dict[str, tarfile.TarInfo],
     descriptor: dict[str, Any],
     prefix: str,
     records: list[tuple[str, str]],
-) -> None:
+    seen_keys: set[str],
+) -> int:
     digest = descriptor.get("digest")
-    blob = _verify_blob(tf, digest)
+    blob = _verify_blob(tf, members, digest)
     payload = json.loads(blob.decode("utf-8"))
     if not isinstance(payload, dict):
         raise ValueError(f"OCI JSON blob {digest} must be an object")
 
-    if isinstance(payload.get("manifests"), list):
-        records.append((f"{prefix}.index", digest))
+    if "manifests" in payload:
+        raw_children = payload.get("manifests")
+        if not isinstance(raw_children, list) or not raw_children:
+            raise ValueError(f"OCI index {digest} must contain a non-empty manifests list")
+        for idx, child in enumerate(raw_children):
+            if not isinstance(child, dict):
+                raise ValueError(f"OCI child manifest descriptor at index {idx} is not an object")
+        _append_unique(records, seen_keys, f"{prefix}.index", digest)
         child_list = sorted(
-            payload["manifests"],
+            raw_children,
             key=lambda m: (
-                str((m.get("platform") or {}).get("os", "")),
-                str((m.get("platform") or {}).get("architecture", "")),
-                str((m.get("platform") or {}).get("variant", "")),
+                str((m.get("platform") or {}).get("os", "")) if isinstance(m.get("platform"), dict) else "",
+                str((m.get("platform") or {}).get("architecture", "")) if isinstance(m.get("platform"), dict) else "",
+                str((m.get("platform") or {}).get("variant", "")) if isinstance(m.get("platform"), dict) else "",
                 str(m.get("digest", "")),
             ),
         )
+        image_manifests = 0
         for idx, child in enumerate(child_list):
-            if not isinstance(child, dict):
-                raise ValueError(f"OCI child manifest descriptor at index {idx} is not an object")
-            plat = child.get("platform") or {}
+            plat = child.get("platform")
             if isinstance(plat, dict) and plat.get("os") and plat.get("architecture"):
                 label = f"{plat['os']}/{plat['architecture']}"
                 if plat.get("variant"):
                     label = f"{label}/{plat['variant']}"
+                child_prefix = f"{prefix}.{label}[{idx}]"
             else:
-                label = f"manifest[{idx}]"
-            _extract_manifest_records(tf, child, f"{prefix}.{label}", records)
-        return
+                child_prefix = f"{prefix}.manifest[{idx}]"
+            image_manifests += _extract_manifest_records(tf, members, child, child_prefix, records, seen_keys)
+        if image_manifests < 1:
+            raise ValueError(f"OCI index {digest} contains no verified image manifests")
+        return image_manifests
 
-    records.append((f"{prefix}.manifest", digest))
+    _append_unique(records, seen_keys, f"{prefix}.manifest", digest)
     config = payload.get("config")
     if not isinstance(config, dict) or not isinstance(config.get("digest"), str):
         raise ValueError(f"OCI manifest {digest} missing config descriptor")
-    _verify_blob(tf, config["digest"])
-    records.append((f"{prefix}.config", config["digest"]))
+    _verify_blob(tf, members, config["digest"])
+    _append_unique(records, seen_keys, f"{prefix}.config", config["digest"])
 
     layers = payload.get("layers")
     if not isinstance(layers, list) or not layers:
@@ -91,17 +120,25 @@ def _extract_manifest_records(
     for idx, layer in enumerate(layers):
         if not isinstance(layer, dict) or not isinstance(layer.get("digest"), str):
             raise ValueError(f"OCI manifest {digest} layer[{idx}] missing digest")
-        _verify_blob(tf, layer["digest"])
-        records.append((f"{prefix}.layer[{idx}]", layer["digest"]))
+        _verify_blob(tf, members, layer["digest"])
+        _append_unique(records, seen_keys, f"{prefix}.layer[{idx}]", layer["digest"])
+    return 1
 
 
 def inspect_oci_archive(archive_path: Path) -> list[tuple[str, str]]:
-    """Returns canonical ordered (key, sha256:...) digest entries after verifying every blob."""
+    """Returns canonical ordered (key, sha256:...) digest entries after verifying oci-layout and every blob."""
     if not archive_path.is_file():
         raise ValueError(f"OCI archive does not exist: {archive_path}")
 
     with tarfile.open(archive_path, "r:*") as tf:
-        index_bytes = _read_member(tf, "index.json")
+        members = _index_tar_members(tf)
+
+        layout_bytes = _read_member(tf, members, "oci-layout")
+        layout_doc = json.loads(layout_bytes.decode("utf-8"))
+        if not isinstance(layout_doc, dict) or layout_doc.get("imageLayoutVersion") != "1.0.0":
+            raise ValueError("oci-layout must be a JSON object with imageLayoutVersion == '1.0.0'")
+
+        index_bytes = _read_member(tf, members, "index.json")
         index_doc = json.loads(index_bytes.decode("utf-8"))
         if not isinstance(index_doc, dict):
             raise ValueError("index.json must be a JSON object")
@@ -109,24 +146,39 @@ def inspect_oci_archive(archive_path: Path) -> list[tuple[str, str]]:
         if not isinstance(manifests, list) or not manifests:
             raise ValueError("index.json must contain a non-empty manifests list")
 
-        records: list[tuple[str, str]] = [
-            ("index.json", f"sha256:{hashlib.sha256(index_bytes).hexdigest()}")
-        ]
+        records: list[tuple[str, str]] = []
+        seen_keys: set[str] = set()
+        _append_unique(records, seen_keys, "oci-layout", f"sha256:{hashlib.sha256(layout_bytes).hexdigest()}")
+        _append_unique(records, seen_keys, "index.json", f"sha256:{hashlib.sha256(index_bytes).hexdigest()}")
+
+        image_manifests = 0
         for idx, desc in enumerate(manifests):
             if not isinstance(desc, dict):
                 raise ValueError(f"index.json manifests[{idx}] is not an object")
-            _extract_manifest_records(tf, desc, f"root[{idx}]", records)
+            image_manifests += _extract_manifest_records(tf, members, desc, f"root[{idx}]", records, seen_keys)
+        if image_manifests < 1:
+            raise ValueError("OCI archive contains no verified image manifests")
         return records
 
 
 def compare_oci_archives(first: Path, second: Path) -> tuple[bool, list[str], list[tuple[str, str]]]:
-    """Compares two OCI archives by verified index, manifest, config, and layer digests."""
+    """Compares two OCI archives by verified layout, index, manifest, config, and layer digests."""
     first_records = inspect_oci_archive(first)
     second_records = inspect_oci_archive(second)
     diffs: list[str] = []
 
-    first_map = dict(first_records)
-    second_map = dict(second_records)
+    first_map: dict[str, str] = {}
+    for key, val in first_records:
+        if key in first_map:
+            raise ValueError(f"duplicate OCI digest record key in build 1: {key}")
+        first_map[key] = val
+
+    second_map: dict[str, str] = {}
+    for key, val in second_records:
+        if key in second_map:
+            raise ValueError(f"duplicate OCI digest record key in build 2: {key}")
+        second_map[key] = val
+
     all_keys = sorted(set(first_map) | set(second_map))
     for key in all_keys:
         v1 = first_map.get(key)
@@ -140,7 +192,7 @@ def compare_oci_archives(first: Path, second: Path) -> tuple[bool, list[str], li
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Compare two OCI image archives by verified index, manifest, config, and layer digests."
+        description="Compare two OCI image archives by verified layout, index, manifest, config, and layer digests."
     )
     parser.add_argument("first", type=Path, help="First OCI archive (.tar)")
     parser.add_argument("second", type=Path, help="Second OCI archive (.tar)")
@@ -161,7 +213,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  {line}", file=sys.stderr)
         return 1
 
-    print("controller-image: reproducibility check PASSED (all OCI index, manifest, config, and layer digests match)")
+    print("controller-image: reproducibility check PASSED (all OCI layout, index, manifest, config, and layer digests match)")
     return 0
 
 

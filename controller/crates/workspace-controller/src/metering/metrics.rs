@@ -221,7 +221,7 @@ pub fn classify_pod_task(
 
     if raw_label == LOCAL_OPERATIONAL_TASK_LABEL
         || raw_label
-            .strip_prefix("betrieb/")
+            .strip_prefix(workspace_model::STANDING_TASK_PREFIX)
             .is_some_and(|rest| rest == stream.as_str())
     {
         return PodTaskDisposition::IncludedStandingTaskLabel {

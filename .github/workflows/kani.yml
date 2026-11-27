@@ -31,6 +31,7 @@ concurrency:
 
 jobs:
   kani-proofs:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: nexus-workspaces-runner
     timeout-minutes: 45
     env:
@@ -44,8 +45,5 @@ jobs:
         run: |
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
-      - name: Install pinned Kani verifier
-        run: make kani-install
-
-      - name: Run all bounded Kani harnesses
+      - name: Run all bounded Kani harnesses against pre-provisioned pinned Kani
         run: make kani-proofs

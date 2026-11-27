@@ -5,6 +5,9 @@ on:
   pull_request:
     paths:
       - 'fixtures/kernel-contract/**'
+      - 'controller/crates/workspace-model/**'
+      - 'controller/crates/workspace-controller/Cargo.toml'
+      - 'controller/crates/workspace-controller/src/lib.rs'
       - 'controller/crates/workspace-controller/src/gate/**'
       - 'controller/crates/workspace-controller/src/quiesce/**'
       - 'controller/crates/workspace-controller/src/metering/**'
@@ -20,6 +23,9 @@ on:
     branches: [main]
     paths:
       - 'fixtures/kernel-contract/**'
+      - 'controller/crates/workspace-model/**'
+      - 'controller/crates/workspace-controller/Cargo.toml'
+      - 'controller/crates/workspace-controller/src/lib.rs'
       - 'controller/crates/workspace-controller/src/gate/**'
       - 'controller/crates/workspace-controller/src/quiesce/**'
       - 'controller/crates/workspace-controller/src/metering/**'
@@ -41,6 +47,7 @@ concurrency:
 
 jobs:
   kernel-contract:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     uses: ./.github/workflows/kernel-live.yml
     with:
       run_e2e_sandbox: false
