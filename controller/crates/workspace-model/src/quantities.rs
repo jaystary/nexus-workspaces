@@ -816,6 +816,79 @@ pub fn is_login_redirect_uri(raw: &str) -> bool {
     true
 }
 
+/// Validates an HTTPS-only OAuth 2.1 redirect URI (`stream.mcp.cloudConnectors[].redirectUris`,
+/// `SPEC.md` §§4.3, 5.7, `UX-1a`): strictly `https://` with valid non-loopback, non-numeric DNS
+/// host, optional port, and clean path (zero `http://`, zero loopback/IPv4/numeric aliases such as
+/// `127.1`, `2130706433`, `0177.0.0.1`, `0.0.0.0`, `0x7f000001`, zero wildcards/userinfo/query/fragment/traversal).
+#[must_use]
+pub fn is_https_redirect_uri(raw: &str) -> bool {
+    let Some(rest) = raw.strip_prefix("https://") else {
+        return false;
+    };
+    if !is_login_redirect_uri(raw) {
+        return false;
+    }
+    let (authority, _) = split_authority_and_path(rest);
+    !is_disallowed_https_redirect_authority(authority)
+}
+
+fn is_disallowed_https_redirect_authority(authority: &str) -> bool {
+    if authority.starts_with("[::1]") {
+        return true;
+    }
+    let host = authority.split(':').next().unwrap_or(authority);
+    host == "localhost" || host.ends_with(".localhost") || host_ends_in_ipv4_number(host)
+}
+
+/// WHATWG URL standard "ends in a number" check: rejects bare/dotted decimal, octal, and `0x`
+/// hex IPv4 numeric hosts (`127.0.0.1`, `127.1`, `127.0.1`, `0177.0.0.1`, `2130706433`, `0.0.0.0`,
+/// `0`, `0x7f000001`, etc.) while preserving legitimate DNS names like `localhost.example.org`.
+fn host_ends_in_ipv4_number(host: &str) -> bool {
+    let Some(last) = host.rsplit('.').next() else {
+        return true;
+    };
+    if last.is_empty() {
+        return true;
+    }
+    if last.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if let Some(hex) = last.strip_prefix("0x").or_else(|| last.strip_prefix("0X"))
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return true;
+    }
+    false
+}
+
+/// Validates an MCP cloud-connector vendor name (`stream.mcp.cloudConnectors[].vendor`,
+/// `1..=20` lowercase RFC 1035 label starting with `[a-z]`).
+#[must_use]
+pub fn is_mcp_vendor_name(raw: &str) -> bool {
+    !raw.contains('.') && validate_rfc1035_label(raw, crate::MAX_MCP_VENDOR_NAME_LEN).is_ok()
+}
+
+/// Validates an optional MCP operation scope (`stream.mcp.allowedScopes[]`, `UX-1a`).
+#[must_use]
+pub fn is_mcp_scope(raw: &str) -> bool {
+    crate::MCP_ALLOWED_SCOPES.contains(&raw)
+}
+
+/// Validates a required non-blank X.509 client-certificate subject DN
+/// (`stream.mcp.managedClient.subjectDn`, `^[A-Za-z0-9=, ._:/@+-]+$`, `1..=256`, non-blank).
+#[must_use]
+pub fn is_mcp_subject_dn(raw: &str) -> bool {
+    (1..=256).contains(&raw.len())
+        && !raw.trim().is_empty()
+        && raw.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'=' | b',' | b' ' | b'.' | b'_' | b':' | b'/' | b'@' | b'+' | b'-'
+                )
+        })
+}
+
 /// Validates `installation.connect.rightsFile` (`^enterprise/[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?\.yaml$`,
 /// `SPEC.md` §§4.2, 5.8, 8.4).
 #[must_use]

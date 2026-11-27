@@ -32,13 +32,20 @@ metadata:
     {{- end }}
     {{- end }}
     {{- $appsList := index .Values.stream "applications" | default list }}
+    {{- $hasMcp := and (hasKey .Values.stream "mcp") (kindIs "map" (index .Values.stream "mcp")) (not (empty (index .Values.stream "mcp"))) }}
     {{- if and (gt (len $appsList) 0) (ne .Values.stream.lifecycle "detached") }}
     {{- $portalApps := list }}
     {{- range $app := $appsList }}
     {{- $portalApps = append $portalApps (dict "path" $app.path "service" $app.service) }}
     {{- end }}
     {{ $prefix }}/applications-json: {{ $portalApps | toJson | quote }}
+    {{- end }}
+    {{- if and (or (gt (len $appsList) 0) $hasMcp) (ne .Values.stream.lifecycle "detached") }}
     {{ $prefix }}/application-roles-json: {{ (index .Values.stream "applicationRoles" | default list) | toJson | quote }}
+    {{- end }}
+    {{- if and $hasMcp (ne .Values.stream.lifecycle "detached") }}
+    {{ $prefix }}/mcp-config-json: {{ (index .Values.stream "mcp") | toJson | quote }}
+    {{ $prefix }}/data-class: {{ .Values.stream.dataClass | quote }}
     {{- end }}
   labels:
     {{- include "boundary.commonLabels" . | nindent 4 }}
@@ -53,6 +60,12 @@ metadata:
     {{- end }}
     {{- if gt (len (index .Values.stream "applications" | default list)) 0 }}
     {{ $prefix }}/applications: "true"
+    {{- end }}
+    {{- if and (hasKey .Values.stream "isolatedConfirmationOrigin") (eq (index .Values.stream "isolatedConfirmationOrigin") true) (ne .Values.stream.lifecycle "detached") }}
+    {{ $prefix }}/isolated-confirmation-origin: "true"
+    {{- end }}
+    {{- if and $hasMcp (ne .Values.stream.lifecycle "detached") }}
+    {{ $prefix }}/mcp: "true"
     {{- end }}
     {{- if and (hasKey .Values.stream "pushBroker") (kindIs "map" (index .Values.stream "pushBroker")) (not (empty (index .Values.stream "pushBroker"))) }}
     {{ $prefix }}/isolation-profile: zero-egress-push-broker

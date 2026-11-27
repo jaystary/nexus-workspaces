@@ -70,6 +70,23 @@ pub const MAX_OFFER_SERVICE_NAME_LEN: usize = 57;
 /// `app-` (4 bytes) plus 59 bytes fills Kubernetes's 63-byte DNS label limit.
 pub const MAX_APPLICATION_SERVICE_NAME_LEN: usize = 59;
 
+/// Maximum length of an MCP cloud-connector vendor name (`SPEC.md` sections 4.3, 5.7, `UX-1a`).
+///
+/// `stream-<35>-mcp-cloud-<20>` stays well inside the 128-character identity client ID contract.
+pub const MAX_MCP_VENDOR_NAME_LEN: usize = 20;
+
+/// Operation-specific optional OAuth 2.1 scopes admitted for `stream.mcp.allowedScopes` (`UX-1a`).
+pub const MCP_ALLOWED_SCOPES: [&str; 3] = ["nexus:mcp:read", "nexus:mcp:draft", "nexus:upload"];
+
+/// Maximum number of entries in `stream.mcp.managedClient.redirectUris` (`stream.schema.json`).
+pub const MAX_MCP_MANAGED_REDIRECT_URIS: usize = 16;
+
+/// Maximum number of entries in `stream.mcp.cloudConnectors` (`stream.schema.json`).
+pub const MAX_MCP_CLOUD_CONNECTORS: usize = 8;
+
+/// Maximum number of entries in `stream.mcp.cloudConnectors[].redirectUris` (`stream.schema.json`).
+pub const MAX_MCP_CLOUD_REDIRECT_URIS: usize = 8;
+
 /// Maximum length of a Factory name (`SPEC.md` section 4.2).
 pub const MAX_FACTORY_NAME_LEN: usize = 30;
 

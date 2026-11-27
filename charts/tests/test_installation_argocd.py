@@ -609,10 +609,14 @@ def audit_host_appproject(
     cni_group = CNI_KIND_TO_GROUP.get(cni_kind)
     if cni_group is None:
         violations.append(f"W19_UNKNOWN_CNI_KIND: {cni_kind!r}")
-    # HTTPRoute in workspace-host is admitted strictly for Stream browser applications (`entry.appDomain`,
-    # SPEC.md section 5.9); core-gateway HTTPRoute + AgentgatewayPolicy live solely in workspace-gateway.
+    # HTTPRoute and ReferenceGrant in workspace-host are admitted strictly for Stream browser/MCP
+    # endpoints (`entry.appDomain`, SPEC.md section 5.9); core-gateway HTTPRoute + AgentgatewayPolicy
+    # live solely in workspace-gateway.
     app_route_wl: set[tuple[str, str]] = (
-        {("gateway.networking.k8s.io", "HTTPRoute")}
+        {
+            ("gateway.networking.k8s.io", "HTTPRoute"),
+            ("gateway.networking.k8s.io", "ReferenceGrant"),
+        }
         if (installation.get("entry") or {}).get("appDomain")
         else set()
     )
@@ -2025,6 +2029,7 @@ class InstallationArgoCDChartTests(unittest.TestCase):
         doc = yaml.safe_load((FIXTURES_DIR / "standalone" / "installation.yaml").read_text(encoding="utf-8"))
         self.assertNotIn("core", doc["installation"])
         route = {"group": "gateway.networking.k8s.io", "kind": "HTTPRoute"}
+        ref_grant = {"group": "gateway.networking.k8s.io", "kind": "ReferenceGrant"}
         policy = {"group": "agentgateway.dev", "kind": "AgentgatewayPolicy"}
         for app_domain, admitted in ((None, False), (f"apps.{doc['installation']['entry']['domain']}", True)):
             with self.subTest(appDomain=app_domain):
@@ -2041,6 +2046,7 @@ class InstallationArgoCDChartTests(unittest.TestCase):
                 wl = appproj["spec"]["namespaceResourceWhitelist"]
                 self.assertEqual(audit_host_appproject(appproj, inst["installation"]), [])
                 self.assertEqual(route in wl, admitted)
+                self.assertEqual(ref_grant in wl, admitted)
                 self.assertNotIn(policy, wl)
 
     def test_host_appproject_gateway_destination_negative_and_planted_faults(self) -> None:

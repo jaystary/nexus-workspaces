@@ -53,24 +53,38 @@ use workspace_controller::identity::{
     ATTR_ACCESS_TOKEN_LIFESPAN, ATTR_PKCE_CODE_CHALLENGE_METHOD,
     ATTR_STANDARD_TOKEN_EXCHANGE_ALLOW_EXPIRATION_AFTER_SUBJECT,
     ATTR_STANDARD_TOKEN_EXCHANGE_ENABLED, ATTR_STANDARD_TOKEN_EXCHANGE_REFRESH_ENABLED,
-    ATTR_USE_LIGHTWEIGHT_ACCESS_TOKEN, ATTR_USE_REFRESH_TOKENS, ATTR_WORKSPACE_CLIENT_ROLE,
-    CLIENT_ROLE_APP_LOGIN, CLIENT_ROLE_HUMAN_LOGIN, CLIENT_ROLE_KERNEL_EXCHANGE,
-    DEFAULT_GROUP_CLAIM, DEFAULT_LOGIN_REDIRECT_URIS, IdentityAdapter, IdentityError,
-    IdentityLeaderWorker, IdentityReconciler, IdentityReconcilerConfig, IdentityTrigger,
+    ATTR_TLS_CLIENT_CERT_BOUND_ACCESS_TOKENS, ATTR_USE_LIGHTWEIGHT_ACCESS_TOKEN,
+    ATTR_USE_REFRESH_TOKENS, ATTR_WORKSPACE_CLIENT_ROLE, ATTR_X509_ALLOW_REGEX,
+    ATTR_X509_SUBJECTDN, CHANNEL_FIRST_PARTY, CHANNEL_MCP, CHANNEL_MCP_CLOUD, CHANNEL_MCP_MANAGED,
+    CHANNEL_MCP_PUBLIC, CLIENT_AUTH_X509, CLIENT_ROLE_APP_LOGIN, CLIENT_ROLE_HUMAN_LOGIN,
+    CLIENT_ROLE_KERNEL_EXCHANGE, CLIENT_ROLE_MCP_CLOUD, CLIENT_ROLE_MCP_KERNEL_EXCHANGE,
+    CLIENT_ROLE_MCP_MANAGED, CLIENT_ROLE_MCP_PUBLIC, DEFAULT_GROUP_CLAIM,
+    DEFAULT_HOSTED_MODEL_CLEARANCE, DEFAULT_LOGIN_REDIRECT_URIS, DEFAULT_LOWEST_DATA_CLASS,
+    DecodedJwtClaims, IdentityAdapter, IdentityError, IdentityLeaderWorker, IdentityReconciler,
+    IdentityReconcilerConfig, IdentityRuntimeConfig, IdentityTrigger,
     KERNEL_EXCHANGE_ACCESS_TOKEN_LIFESPAN_SECS, KeycloakAdapterConfig, KeycloakIdentityAdapter,
     LOGIN_ACCESS_TOKEN_LIFESPAN_SECS, LOGIN_DEFAULT_CLIENT_SCOPE, LOGIN_PKCE_METHOD,
-    MAPPER_APP_GROUPS, MAPPER_APP_HUMAN, MAPPER_APP_KERNEL_EXCHANGE_AUDIENCE,
-    MAPPER_KERNEL_AUDIENCE, MAPPER_KERNEL_HUMAN, MAPPER_KERNEL_ROLES, MAPPER_STREAM_AUDIENCE,
-    MAPPER_STREAM_GROUPS, MAPPER_STREAM_HUMAN, PublicJwks, RFC7523_JWT_BEARER_ASSERTION_TYPE,
+    MAPPER_APP_CHANNEL, MAPPER_APP_GROUPS, MAPPER_APP_HUMAN, MAPPER_APP_KERNEL_EXCHANGE_AUDIENCE,
+    MAPPER_KERNEL_AUDIENCE, MAPPER_KERNEL_CHANNEL, MAPPER_KERNEL_HUMAN, MAPPER_KERNEL_ROLES,
+    MAPPER_MCP_APPLICATION_ROLES, MAPPER_MCP_CHANNEL, MAPPER_MCP_DESTINATION_CLEARANCE,
+    MAPPER_MCP_HUMAN, MAPPER_MCP_KERNEL_APPLICATION_ROLES, MAPPER_MCP_KERNEL_AUDIENCE,
+    MAPPER_MCP_KERNEL_CHANNEL, MAPPER_MCP_KERNEL_EXCHANGE_AUDIENCE, MAPPER_MCP_KERNEL_HUMAN,
+    MAPPER_MCP_RESOURCE_AUDIENCE, MAPPER_MCP_TRUST_TIER, MAPPER_STREAM_AUDIENCE,
+    MAPPER_STREAM_GROUPS, MAPPER_STREAM_HUMAN, MCP_LOOPBACK_REDIRECT_URI, MCP_SCOPE_DRAFT,
+    MCP_SCOPE_READ, MCP_SCOPE_UPLOAD, McpOperation, PublicJwks, RFC7523_JWT_BEARER_ASSERTION_TYPE,
     RFC8693_ACCESS_TOKEN_TYPE, RFC8693_TOKEN_EXCHANGE_GRANT_TYPE, ReconcileAction,
-    STREAM_KERNEL_EXCHANGE_SUBJECT, StreamClientIdTemplate, StreamIdentitySource,
-    StreamIdentityTarget, StreamSaIssuer, UpsertOutcome, VirtualClusterTlsPolicy,
-    VirtualJwksFetcher, fetch_jwks_from_kubeconfig_yaml, seed_access, send_access_changes,
+    STREAM_KERNEL_EXCHANGE_SUBJECT, STREAM_MCP_EXCHANGE_SUBJECT, StreamClientIdTemplate,
+    StreamIdentitySource, StreamIdentityTarget, StreamMcpRegistration, StreamSaIssuer,
+    TRUST_TIER_CLOUD_CONNECTOR, TRUST_TIER_MANAGED_MTLS, TRUST_TIER_PUBLIC_LOOPBACK, UpsertOutcome,
+    VirtualClusterTlsPolicy, VirtualJwksFetcher, check_first_party_channel_write,
+    check_managed_presenter_binding, check_mcp_admission, check_mcp_operation_scope,
+    fetch_jwks_from_kubeconfig_yaml, seed_access, send_access_changes,
 };
 use workspace_controller::leader::{LeaseStore, LeaseStoreError};
 use workspace_controller::logging::build_json_subscriber;
 use workspace_controller::serve::run_serve_with_worker;
 use workspace_model::config::{ControllerConfig, LogLevel};
+use workspace_model::declarations::{McpCloudConnectorSpec, McpManagedClientSpec};
 use workspace_model::domain::{DnsLabel, Lifecycle, StreamName};
 use workspace_model::error::{ErrorClass, Redacted};
 
@@ -569,17 +583,8 @@ impl TestRsaKeypair {
         })
     }
 
-    fn sign_rs256_jwt(&self, claims: &Value) -> String {
-        let header = json!({
-            "alg": "RS256",
-            "kid": self.kid,
-            "typ": "JWT",
-        });
-        let header_b64 = b64url_encode(serde_json::to_string(&header).unwrap().as_bytes());
-        let payload_b64 = b64url_encode(serde_json::to_string(claims).unwrap().as_bytes());
-        let signing_input = format!("{header_b64}.{payload_b64}");
-
-        let em = emsa_pkcs1_v15_sha256(signing_input.as_bytes(), self.modulus_bytes);
+    fn sign_rs256_bytes(&self, msg: &[u8]) -> Vec<u8> {
+        let em = emsa_pkcs1_v15_sha256(msg, self.modulus_bytes);
         let m = BigUint::from_be_bytes(&em);
         // CRT RSA signing: m1 = m^dp mod p, m2 = m^dq mod q, h = qinv * (m1 - m2) mod p, s = m2 + h*q
         let m1 = m.rem(&self.p).mod_pow(&self.dp, &self.p);
@@ -592,9 +597,133 @@ impl TestRsaKeypair {
         };
         let h = self.qinv.mul(&diff).rem(&self.p);
         let s = m2.add(&h.mul(&self.q));
-        let sig_b64 = b64url_encode(&s.to_be_bytes_padded(self.modulus_bytes));
+        s.to_be_bytes_padded(self.modulus_bytes)
+    }
+
+    fn sign_rs256_jwt(&self, claims: &Value) -> String {
+        let header = json!({
+            "alg": "RS256",
+            "kid": self.kid,
+            "typ": "JWT",
+        });
+        let header_b64 = b64url_encode(serde_json::to_string(&header).unwrap().as_bytes());
+        let payload_b64 = b64url_encode(serde_json::to_string(claims).unwrap().as_bytes());
+        let signing_input = format!("{header_b64}.{payload_b64}");
+        let sig_b64 = b64url_encode(&self.sign_rs256_bytes(signing_input.as_bytes()));
         format!("{signing_input}.{sig_b64}")
     }
+}
+
+fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + body.len());
+    out.push(tag);
+    if body.len() < 0x80 {
+        out.push(u8::try_from(body.len()).unwrap());
+    } else if body.len() <= 0xFF {
+        out.push(0x81);
+        out.push(u8::try_from(body.len()).unwrap());
+    } else {
+        out.push(0x82);
+        out.push(u8::try_from(body.len() >> 8).unwrap());
+        out.push(u8::try_from(body.len() & 0xFF).unwrap());
+    }
+    out.extend_from_slice(body);
+    out
+}
+
+fn der_uint(bytes: &[u8]) -> Vec<u8> {
+    let trimmed = match bytes.iter().position(|&b| b != 0) {
+        Some(i) => &bytes[i..],
+        None => &[0_u8],
+    };
+    let mut body = Vec::with_capacity(trimmed.len() + 1);
+    if trimmed[0] & 0x80 != 0 {
+        body.push(0x00);
+    }
+    body.extend_from_slice(trimmed);
+    der_tlv(0x02, &body)
+}
+
+fn der_bit_string(bytes: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(bytes.len() + 1);
+    body.push(0x00);
+    body.extend_from_slice(bytes);
+    der_tlv(0x03, &body)
+}
+
+fn b64_std_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        out.push(char::from(TABLE[usize::from(b0 >> 2)]));
+        out.push(char::from(
+            TABLE[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))],
+        ));
+        if chunk.len() > 1 {
+            out.push(char::from(
+                TABLE[usize::from(((b1 & 0x0F) << 2) | (b2 >> 6))],
+            ));
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(char::from(TABLE[usize::from(b2 & 0x3F)]));
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Builds a minimal RFC 5280 self-signed X.509 v3 certificate (DER) with exact `CN=<cn>` signed by
+/// `key` using `sha256WithRSAEncryption` (for live Keycloak `26.8.2` `client-x509` tests).
+fn build_self_signed_x509_der(key: &TestRsaKeypair, cn: &str) -> Vec<u8> {
+    let version = der_tlv(0xA0, &der_tlv(0x02, &[0x02]));
+    let serial = der_tlv(0x02, &[0x01]);
+    let alg_sha256_rsa = der_tlv(
+        0x30,
+        &[
+            0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B, 0x05, 0x00,
+        ],
+    );
+    let mut cn_atv_body = vec![0x06, 0x03, 0x55, 0x04, 0x03];
+    cn_atv_body.extend_from_slice(&der_tlv(0x0C, cn.as_bytes()));
+    let name = der_tlv(0x30, &der_tlv(0x31, &der_tlv(0x30, &cn_atv_body)));
+    let mut validity_body = der_tlv(0x17, concat!("240101", "000000Z").as_bytes());
+    validity_body.extend_from_slice(&der_tlv(0x17, concat!("351231", "235959Z").as_bytes()));
+    let validity = der_tlv(0x30, &validity_body);
+
+    let alg_rsa = der_tlv(
+        0x30,
+        &[
+            0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01, 0x05, 0x00,
+        ],
+    );
+    let mut rsa_pub_body = der_uint(&key.n.to_be_bytes_minimal());
+    rsa_pub_body.extend_from_slice(&der_uint(&key.e.to_be_bytes_minimal()));
+    let mut spki_body = alg_rsa;
+    spki_body.extend_from_slice(&der_bit_string(&der_tlv(0x30, &rsa_pub_body)));
+    let spki = der_tlv(0x30, &spki_body);
+
+    let mut tbs_body = Vec::new();
+    tbs_body.extend_from_slice(&version);
+    tbs_body.extend_from_slice(&serial);
+    tbs_body.extend_from_slice(&alg_sha256_rsa);
+    tbs_body.extend_from_slice(&name);
+    tbs_body.extend_from_slice(&validity);
+    tbs_body.extend_from_slice(&name);
+    tbs_body.extend_from_slice(&spki);
+    let tbs = der_tlv(0x30, &tbs_body);
+
+    let sig = key.sign_rs256_bytes(&tbs);
+    let mut cert_body = Vec::new();
+    cert_body.extend_from_slice(&tbs);
+    cert_body.extend_from_slice(&alg_sha256_rsa);
+    cert_body.extend_from_slice(&der_bit_string(&sig));
+    der_tlv(0x30, &cert_body)
 }
 
 fn verify_rs256_against_public_jwk(
@@ -684,7 +813,13 @@ struct MockKeycloakState {
     next_token_seq: u64,
     next_client_uuid_seq: u64,
     next_mapper_uuid_seq: u64,
+    next_scope_uuid_seq: u64,
+    next_role_uuid_seq: u64,
     clients: BTreeMap<String, Map<String, Value>>,
+    realm_scopes: Vec<Map<String, Value>>,
+    default_realm_scopes: Vec<String>,
+    client_roles: BTreeMap<String, Vec<Map<String, Value>>>,
+    scope_mappings: BTreeMap<(String, String), Vec<Map<String, Value>>>,
     idps: BTreeMap<String, Map<String, Value>>,
     used_jtis: BTreeSet<String>,
     metrics: MockKeycloakMetrics,
@@ -730,7 +865,31 @@ impl MockKeycloakServer {
             next_token_seq: 1,
             next_client_uuid_seq: 1,
             next_mapper_uuid_seq: 1,
+            next_scope_uuid_seq: 1,
+            next_role_uuid_seq: 1,
             clients: BTreeMap::new(),
+            realm_scopes: MOCK_REALM_SCOPES
+                .iter()
+                .map(|(id, name)| {
+                    let mut m = Map::new();
+                    m.insert("id".to_owned(), Value::String((*id).to_owned()));
+                    m.insert("name".to_owned(), Value::String((*name).to_owned()));
+                    m.insert(
+                        "protocol".to_owned(),
+                        Value::String("openid-connect".to_owned()),
+                    );
+                    m.insert("attributes".to_owned(), Value::Object(Map::new()));
+                    m.insert("protocolMappers".to_owned(), Value::Array(Vec::new()));
+                    m
+                })
+                .collect(),
+            default_realm_scopes: vec![
+                "basic".to_owned(),
+                "roles".to_owned(),
+                "realm-kernel-scope".to_owned(),
+            ],
+            client_roles: BTreeMap::new(),
+            scope_mappings: BTreeMap::new(),
             idps: BTreeMap::new(),
             used_jtis: BTreeSet::new(),
             metrics: MockKeycloakMetrics::default(),
@@ -809,6 +968,60 @@ impl MockKeycloakServer {
             .values()
             .find(|c| c.get("clientId").and_then(Value::as_str) == Some(client_id))
             .cloned()
+    }
+
+    fn get_client_role_names(&self, client_id: &str) -> BTreeSet<String> {
+        let st = self.state.lock().unwrap();
+        let Some(uuid) = st
+            .clients
+            .iter()
+            .find(|(_, c)| c.get("clientId").and_then(Value::as_str) == Some(client_id))
+            .map(|(id, _)| id.clone())
+        else {
+            return BTreeSet::new();
+        };
+        st.client_roles
+            .get(&uuid)
+            .map(|roles| {
+                roles
+                    .iter()
+                    .filter_map(|r| r.get("name").and_then(Value::as_str).map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn get_scope_mapping_role_names(
+        &self,
+        client_id: &str,
+        target_client_id: &str,
+    ) -> BTreeSet<String> {
+        let st = self.state.lock().unwrap();
+        let Some(src_uuid) = st
+            .clients
+            .iter()
+            .find(|(_, c)| c.get("clientId").and_then(Value::as_str) == Some(client_id))
+            .map(|(id, _)| id.clone())
+        else {
+            return BTreeSet::new();
+        };
+        let Some(target_uuid) = st
+            .clients
+            .iter()
+            .find(|(_, c)| c.get("clientId").and_then(Value::as_str) == Some(target_client_id))
+            .map(|(id, _)| id.clone())
+        else {
+            return BTreeSet::new();
+        };
+        st.scope_mappings
+            .get(&(src_uuid, target_uuid))
+            .map(|roles| {
+                roles
+                    .iter()
+                    .filter_map(|r| r.get("name").and_then(Value::as_str).map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn mutate_client_by_client_id(
@@ -1280,30 +1493,154 @@ fn route_mock_keycloak(
         return route_mock_idps(&mut st, method, path, &idps_prefix, body);
     }
 
-    if method == "GET" && path == client_scopes_path {
-        return (
-            "200 OK",
-            Value::Array(
-                MOCK_REALM_SCOPES
-                    .iter()
-                    .map(|(id, name)| json!({"id": id, "name": name, "protocol": "openid-connect"}))
-                    .collect(),
-            )
-            .to_string(),
-        );
+    let default_realm_scopes_path =
+        format!("/admin/realms/{}/default-default-client-scopes", st.realm);
+    if method == "GET" && path == default_realm_scopes_path {
+        let items: Vec<Value> = st
+            .default_realm_scopes
+            .iter()
+            .map(|name| {
+                json!({
+                    "id": scope_id_for_name(&st.realm_scopes, name),
+                    "name": name,
+                    "protocol": "openid-connect",
+                })
+            })
+            .collect();
+        return ("200 OK", Value::Array(items).to_string());
+    }
+
+    if path == client_scopes_path {
+        if method == "GET" {
+            return (
+                "200 OK",
+                Value::Array(
+                    st.realm_scopes
+                        .iter()
+                        .map(|s| Value::Object(s.clone()))
+                        .collect(),
+                )
+                .to_string(),
+            );
+        }
+        if method == "POST" {
+            let Ok(Value::Object(mut obj)) = serde_json::from_slice::<Value>(body) else {
+                return (
+                    "400 Bad Request",
+                    json!({"error": "invalid_json"}).to_string(),
+                );
+            };
+            let Some(name) = obj.get("name").and_then(Value::as_str).map(str::to_owned) else {
+                return (
+                    "400 Bad Request",
+                    json!({"error": "missing_scope_name"}).to_string(),
+                );
+            };
+            if st
+                .realm_scopes
+                .iter()
+                .any(|s| s.get("name").and_then(Value::as_str) == Some(name.as_str()))
+            {
+                return (
+                    "409 Conflict",
+                    json!({"error": "client_scope_exists"}).to_string(),
+                );
+            }
+            let sid = format!("kc-scope-dyn-{}", st.next_scope_uuid_seq);
+            st.next_scope_uuid_seq += 1;
+            obj.insert("id".to_owned(), Value::String(sid));
+            obj.entry("protocol".to_owned())
+                .or_insert_with(|| Value::String("openid-connect".to_owned()));
+            obj.entry("attributes".to_owned())
+                .or_insert_with(|| Value::Object(Map::new()));
+            obj.entry("protocolMappers".to_owned())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            st.realm_scopes.push(obj);
+            st.metrics.admin_creates += 1;
+            return ("201 Created", String::new());
+        }
+    }
+
+    if let Some(rest) = path.strip_prefix(&format!("{client_scopes_path}/")) {
+        if let Some((raw_sid, sub)) = rest.split_once('/') {
+            let sid = url_decode(raw_sid);
+            let Some(scope) = st
+                .realm_scopes
+                .iter_mut()
+                .find(|s| s.get("id").and_then(Value::as_str) == Some(sid.as_str()))
+            else {
+                return ("404 Not Found", json!({"error": "not_found"}).to_string());
+            };
+            if sub == "protocol-mappers/models" && method == "GET" {
+                let mappers = scope
+                    .get("protocolMappers")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                return ("200 OK", Value::Array(mappers).to_string());
+            }
+            if let Some(raw_mid) = sub.strip_prefix("protocol-mappers/models/")
+                && method == "DELETE"
+            {
+                let mid = url_decode(raw_mid);
+                if let Some(Value::Array(arr)) = scope.get_mut("protocolMappers") {
+                    let before = arr.len();
+                    arr.retain(|m| m.get("id").and_then(Value::as_str) != Some(mid.as_str()));
+                    if arr.len() < before {
+                        st.metrics.mapper_deletes += 1;
+                        return ("204 No Content", String::new());
+                    }
+                }
+                return ("404 Not Found", json!({"error": "not_found"}).to_string());
+            }
+        } else if method == "PUT" {
+            let sid = url_decode(rest);
+            let Ok(Value::Object(mut obj)) = serde_json::from_slice::<Value>(body) else {
+                return (
+                    "400 Bad Request",
+                    json!({"error": "invalid_json"}).to_string(),
+                );
+            };
+            let Some(scope) = st
+                .realm_scopes
+                .iter_mut()
+                .find(|s| s.get("id").and_then(Value::as_str) == Some(sid.as_str()))
+            else {
+                return ("404 Not Found", json!({"error": "not_found"}).to_string());
+            };
+            let existing_mappers = scope
+                .get("protocolMappers")
+                .cloned()
+                .unwrap_or_else(|| Value::Array(Vec::new()));
+            obj.insert("id".to_owned(), Value::String(sid));
+            obj.insert("protocolMappers".to_owned(), existing_mappers);
+            *scope = obj;
+            st.metrics.admin_updates += 1;
+            return ("204 No Content", String::new());
+        }
     }
 
     if method == "GET" && path == clients_prefix {
         st.metrics.admin_lookups += 1;
         let qp = parse_form_urlencoded(query);
         let filter_id = qp.get("clientId").map(String::as_str);
+        let search_mode = qp.get("search").map(String::as_str) == Some("true");
         let omit_mappers = st.omit_mappers_in_client_list;
         let items: Vec<Value> = st
             .clients
             .values()
             .filter(|c| match filter_id {
                 None => true,
-                Some(target_id) => c.get("clientId").and_then(Value::as_str) == Some(target_id),
+                Some(target_id) => c
+                    .get("clientId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|cid| {
+                        if search_mode {
+                            cid.contains(target_id)
+                        } else {
+                            cid == target_id
+                        }
+                    }),
             })
             .cloned()
             .map(|mut obj| {
@@ -1419,6 +1756,9 @@ fn route_mock_keycloak(
         }
         if method == "DELETE" {
             if st.clients.remove(&id).is_some() {
+                st.client_roles.remove(&id);
+                st.scope_mappings
+                    .retain(|(src, target), _| src != &id && target != &id);
                 st.metrics.admin_deletes += 1;
                 return ("204 No Content", String::new());
             }
@@ -1628,6 +1968,13 @@ fn handle_mock_standard_token_exchange(
                         out_claims.insert(claim_name.to_owned(), json_val);
                     }
                 }
+                Some("oidc-usermodel-client-role-mapper") => {
+                    if let Some(claim_name) = cfg.get("claim.name").and_then(Value::as_str)
+                        && let Some(roles_val) = sub_claims.get(claim_name)
+                    {
+                        out_claims.insert(claim_name.to_owned(), roles_val.clone());
+                    }
+                }
                 _ => {}
             }
         }
@@ -1700,22 +2047,27 @@ fn handle_mock_standard_token_exchange(
     )
 }
 
-fn scope_id_for_name(name: &str) -> String {
-    MOCK_REALM_SCOPES
+fn scope_id_for_name(realm_scopes: &[Map<String, Value>], name: &str) -> String {
+    realm_scopes
         .iter()
-        .find(|(_, n)| *n == name)
-        .map_or_else(|| format!("kc-scope-{name}"), |(id, _)| (*id).to_owned())
+        .find(|s| s.get("name").and_then(Value::as_str) == Some(name))
+        .and_then(|s| s.get("id").and_then(Value::as_str))
+        .map_or_else(|| format!("kc-scope-{name}"), str::to_owned)
 }
 
-fn scope_name_for_id(scope_id: &str) -> Option<&'static str> {
-    MOCK_REALM_SCOPES
+fn scope_name_for_id<'a>(
+    realm_scopes: &'a [Map<String, Value>],
+    scope_id: &str,
+) -> Option<&'a str> {
+    realm_scopes
         .iter()
-        .find(|(id, _)| *id == scope_id)
-        .map(|(_, name)| *name)
+        .find(|s| s.get("id").and_then(Value::as_str) == Some(scope_id))
+        .and_then(|s| s.get("name").and_then(Value::as_str))
 }
 
-/// `/clients/{id}/protocol-mappers/models` and `/clients/{id}/{default,optional}-client-scopes`
-/// sub-resource routes matching Keycloak 26.8.2.
+/// `/clients/{id}/protocol-mappers/models`, `/clients/{id}/{default,optional}-client-scopes`,
+/// `/clients/{id}/roles`, and `/clients/{id}/scope-mappings/clients/{target}` sub-resource routes
+/// matching Keycloak 26.8.2.
 fn route_mock_client_subresource(
     st: &mut MockKeycloakState,
     method: &str,
@@ -1726,6 +2078,143 @@ fn route_mock_client_subresource(
     let not_found = || ("404 Not Found", json!({"error": "not_found"}).to_string());
     if !st.clients.contains_key(client_id) {
         return not_found();
+    }
+    if sub_path == "roles" {
+        match method {
+            "GET" => {
+                let roles = st
+                    .client_roles
+                    .get(client_id)
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(Value::Object)
+                    .collect();
+                return ("200 OK", Value::Array(roles).to_string());
+            }
+            "POST" => {
+                let Ok(Value::Object(mut obj)) = serde_json::from_slice::<Value>(body) else {
+                    return (
+                        "400 Bad Request",
+                        json!({"error": "invalid_json"}).to_string(),
+                    );
+                };
+                let Some(name) = obj.get("name").and_then(Value::as_str).map(str::to_owned) else {
+                    return (
+                        "400 Bad Request",
+                        json!({"error": "missing_role_name"}).to_string(),
+                    );
+                };
+                let dup = st.client_roles.get(client_id).is_some_and(|roles| {
+                    roles
+                        .iter()
+                        .any(|r| r.get("name").and_then(Value::as_str) == Some(name.as_str()))
+                });
+                if dup {
+                    return (
+                        "409 Conflict",
+                        json!({"errorMessage": "Role already exists"}).to_string(),
+                    );
+                }
+                let rid = format!("kc-role-{}", st.next_role_uuid_seq);
+                st.next_role_uuid_seq += 1;
+                obj.insert("id".to_owned(), Value::String(rid));
+                obj.insert("clientRole".to_owned(), Value::Bool(true));
+                obj.insert(
+                    "containerId".to_owned(),
+                    Value::String(client_id.to_owned()),
+                );
+                st.client_roles
+                    .entry(client_id.to_owned())
+                    .or_default()
+                    .push(obj);
+                return ("201 Created", String::new());
+            }
+            _ => return not_found(),
+        }
+    }
+    if let Some(raw_role_name) = sub_path.strip_prefix("roles/") {
+        let role_name = url_decode(raw_role_name);
+        if method == "DELETE" {
+            let Some(roles) = st.client_roles.get_mut(client_id) else {
+                return not_found();
+            };
+            let before = roles.len();
+            roles.retain(|r| r.get("name").and_then(Value::as_str) != Some(role_name.as_str()));
+            if roles.len() == before {
+                return not_found();
+            }
+            for ((_, target), mapped) in &mut st.scope_mappings {
+                if target == client_id {
+                    mapped.retain(|r| {
+                        r.get("name").and_then(Value::as_str) != Some(role_name.as_str())
+                    });
+                }
+            }
+            return ("204 No Content", String::new());
+        }
+        return not_found();
+    }
+    if let Some(raw_target_id) = sub_path.strip_prefix("scope-mappings/clients/") {
+        let target_id = url_decode(raw_target_id);
+        if !st.clients.contains_key(&target_id) {
+            return not_found();
+        }
+        let key = (client_id.to_owned(), target_id);
+        match method {
+            "GET" => {
+                let mapped: Vec<Value> = st
+                    .scope_mappings
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(Value::Object)
+                    .collect();
+                return ("200 OK", Value::Array(mapped).to_string());
+            }
+            "POST" => {
+                let Ok(Value::Array(items)) = serde_json::from_slice::<Value>(body) else {
+                    return (
+                        "400 Bad Request",
+                        json!({"error": "invalid_json"}).to_string(),
+                    );
+                };
+                let entry = st.scope_mappings.entry(key).or_default();
+                for item in items {
+                    if let Value::Object(obj) = item
+                        && let Some(name) = obj.get("name").and_then(Value::as_str)
+                        && !entry.iter().any(|existing| {
+                            existing.get("name").and_then(Value::as_str) == Some(name)
+                        })
+                    {
+                        entry.push(obj);
+                    }
+                }
+                return ("204 No Content", String::new());
+            }
+            "DELETE" => {
+                let Ok(Value::Array(items)) = serde_json::from_slice::<Value>(body) else {
+                    return (
+                        "400 Bad Request",
+                        json!({"error": "invalid_json"}).to_string(),
+                    );
+                };
+                let remove_names: BTreeSet<&str> = items
+                    .iter()
+                    .filter_map(|v| v.get("name").and_then(Value::as_str))
+                    .collect();
+                if let Some(entry) = st.scope_mappings.get_mut(&key) {
+                    entry.retain(|r| {
+                        r.get("name")
+                            .and_then(Value::as_str)
+                            .is_none_or(|n| !remove_names.contains(n))
+                    });
+                }
+                return ("204 No Content", String::new());
+            }
+            _ => return not_found(),
+        }
     }
     for (prefix, field) in [
         ("default-client-scopes", "defaultClientScopes"),
@@ -1746,13 +2235,15 @@ fn route_mock_client_subresource(
                 .unwrap_or_default();
             let items: Vec<Value> = names
                 .into_iter()
-                .map(|n| json!({"id": scope_id_for_name(&n), "name": n}))
+                .map(|n| json!({"id": scope_id_for_name(&st.realm_scopes, &n), "name": n}))
                 .collect();
             return ("200 OK", Value::Array(items).to_string());
         }
         if let Some(raw_scope_id) = sub_path.strip_prefix(&format!("{prefix}/")) {
             let scope_id = url_decode(raw_scope_id);
-            let Some(scope_name) = scope_name_for_id(&scope_id) else {
+            let Some(scope_name) =
+                scope_name_for_id(&st.realm_scopes, &scope_id).map(str::to_owned)
+            else {
                 return not_found();
             };
             let client = st.clients.get_mut(client_id).unwrap();
@@ -1764,14 +2255,14 @@ fn route_mock_client_subresource(
             };
             match method {
                 "PUT" => {
-                    if !vec.iter().any(|v| v.as_str() == Some(scope_name)) {
-                        vec.push(Value::String(scope_name.to_owned()));
+                    if !vec.iter().any(|v| v.as_str() == Some(scope_name.as_str())) {
+                        vec.push(Value::String(scope_name));
                     }
                     st.metrics.scope_adds += 1;
                     return ("204 No Content", String::new());
                 }
                 "DELETE" => {
-                    vec.retain(|v| v.as_str() != Some(scope_name));
+                    vec.retain(|v| v.as_str() != Some(scope_name.as_str()));
                     st.metrics.scope_deletes += 1;
                     return ("204 No Content", String::new());
                 }
@@ -4814,6 +5305,14 @@ async fn reconciles_kernel_token_exchange_client_repairs_drift_enforces_d19_and_
     assert_eq!(m_khuman["config"]["claim.value"], "true");
     assert_eq!(m_khuman["config"]["jsonType.label"], "boolean");
     assert_eq!(m_khuman["config"]["access.token.claim"], "true");
+    assert!(
+        ke_client["protocolMappers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["name"] != MAPPER_KERNEL_CHANNEL),
+        "unisolated Stream must NOT stamp nexus_channel on stream-alpha-kernel"
+    );
 
     // D19 ISOLATION INVARIANT on `stream-alpha-login`: carries NEITHER `roles` NOR
     // `<core.kernelAudience>`, and keeps `standard.token.exchange.enabled == "false"`!
@@ -5153,6 +5652,43 @@ async fn reconciles_kernel_token_exchange_client_repairs_drift_enforces_d19_and_
             .action,
         ReconcileAction::Unchanged
     );
+    // Opting into `isolatedConfirmationOrigin: true` adds `kernel-channel` (`first-party`),
+    // and reverting to `false` removes it cleanly.
+    let isolated_target = alpha_kernel_target
+        .clone()
+        .with_isolated_confirmation_origin(true);
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&isolated_target)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Updated
+    );
+    let isolated_ke = server
+        .get_client_by_client_id("stream-alpha-kernel")
+        .unwrap();
+    assert_eq!(isolated_ke["protocolMappers"].as_array().unwrap().len(), 4);
+    let iso_chan = find_mapper(&isolated_ke, MAPPER_KERNEL_CHANNEL);
+    assert_eq!(iso_chan["config"]["claim.name"], "nexus_channel");
+    assert_eq!(iso_chan["config"]["claim.value"], CHANNEL_FIRST_PARTY);
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&alpha_kernel_target)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Updated
+    );
+    assert_eq!(
+        server
+            .get_client_by_client_id("stream-alpha-kernel")
+            .unwrap()["protocolMappers"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
 
     // 6. Stream-name collision protection: while `alpha` owns `stream-alpha-kernel`, reconciling
     //    a Stream named `alpha-kernel` MUST fail closed on both upsert and detach!
@@ -5233,8 +5769,15 @@ async fn reconciles_kernel_token_exchange_client_repairs_drift_enforces_d19_and_
     wake_source.set(vec![flipped.clone()]);
     assert_eq!(
         next_trigger(&mut rx).await,
-        Some(IdentityTrigger::Stream(flipped)),
+        Some(IdentityTrigger::Stream(flipped.clone())),
         "usesKernel flip must trigger immediate identity reconciliation"
+    );
+    let flipped_iso = flipped.with_isolated_confirmation_origin(true);
+    wake_source.set(vec![flipped_iso.clone()]);
+    assert_eq!(
+        next_trigger(&mut rx).await,
+        Some(IdentityTrigger::Stream(flipped_iso)),
+        "isolatedConfirmationOrigin flip must trigger immediate identity reconciliation"
     );
     let _ = cancel_tx.send(true);
     let _ = poller.await;
@@ -5407,14 +5950,14 @@ async fn live_vcluster_jwks_sandbox_verifier() {
     let issuer = StreamSaIssuer::for_stream(&stream, "streams.sandbox.example.org").unwrap();
     assert_eq!(
         adapter
-            .upsert_stream_client_jwks(&stream, &issuer, &jwks, false, false)
+            .upsert_stream_client_jwks(&stream, &issuer, &jwks, false, false, false, None)
             .await
             .unwrap(),
         UpsertOutcome::Created
     );
     assert_eq!(
         adapter
-            .upsert_stream_client_jwks(&stream, &issuer, &jwks, false, false)
+            .upsert_stream_client_jwks(&stream, &issuer, &jwks, false, false, false, None)
             .await
             .unwrap(),
         UpsertOutcome::Unchanged
@@ -5450,12 +5993,28 @@ impl LiveKeycloak {
         content_type: &str,
         body: Vec<u8>,
     ) -> (u16, Value) {
+        self.send_with_headers(method, path, bearer, content_type, &[], body)
+            .await
+    }
+
+    async fn send_with_headers(
+        &self,
+        method: http::Method,
+        path: &str,
+        bearer: Option<&str>,
+        content_type: &str,
+        extra_headers: &[(&str, &str)],
+        body: Vec<u8>,
+    ) -> (u16, Value) {
         let mut request = http::Request::builder()
             .method(method)
             .uri(path)
             .header(http::header::ACCEPT, "application/json");
         if let Some(token) = bearer {
             request = request.header(http::header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        for (k, v) in extra_headers {
+            request = request.header(*k, *v);
         }
         if !body.is_empty() {
             request = request.header(http::header::CONTENT_TYPE, content_type);
@@ -5515,15 +6074,25 @@ impl LiveKeycloak {
     }
 
     async fn token(&self, realm: &str, fields: &[(&str, &str)]) -> (u16, Value) {
+        self.token_with_headers(realm, &[], fields).await
+    }
+
+    async fn token_with_headers(
+        &self,
+        realm: &str,
+        extra_headers: &[(&str, &str)],
+        fields: &[(&str, &str)],
+    ) -> (u16, Value) {
         let form: Vec<String> = fields
             .iter()
             .map(|(k, v)| format!("{k}={}", url_encode(v)))
             .collect();
-        self.send(
+        self.send_with_headers(
             http::Method::POST,
             &format!("/realms/{realm}/protocol/openid-connect/token"),
             None,
             "application/x-www-form-urlencoded",
+            extra_headers,
             form.join("&").into_bytes(),
         )
         .await
@@ -5554,6 +6123,197 @@ impl LiveKeycloak {
             .await;
         assert_eq!(status, 200);
         list[0]["id"].as_str().unwrap().to_owned()
+    }
+
+    /// Raw HTTP request returning status, response headers, and UTF-8 body (for PKCE auth/login).
+    async fn send_raw(
+        &self,
+        method: http::Method,
+        path_and_query: &str,
+        extra_headers: &[(&str, &str)],
+        body: Vec<u8>,
+    ) -> (u16, http::HeaderMap, String) {
+        let mut request = http::Request::builder().method(method).uri(path_and_query);
+        for (k, v) in extra_headers {
+            request = request.header(*k, *v);
+        }
+        let response = self
+            .http
+            .send(request.body(kube::client::Body::from(body)).unwrap())
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        let headers = response.headers().clone();
+        let bytes = response.into_body().collect_bytes().await.unwrap();
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        (status, headers, text)
+    }
+
+    /// Sends a PKCE `S256` authorization request to `/protocol/openid-connect/auth` and returns the
+    /// status, headers, and HTML body without logging in (useful for negative `redirect_uri` checks).
+    async fn pkce_auth_start(
+        &self,
+        client_id: &str,
+        redirect_uri: &str,
+        scope: &str,
+        code_verifier: &str,
+    ) -> (u16, http::HeaderMap, String) {
+        let challenge = b64url_encode(&sha256(code_verifier.as_bytes()));
+        let auth_path = format!(
+            "/realms/{}/protocol/openid-connect/auth?client_id={}&response_type=code&redirect_uri={}&scope={}&code_challenge={}&code_challenge_method=S256&state=ux1a-state",
+            self.realm,
+            url_encode(client_id),
+            url_encode(redirect_uri),
+            url_encode(scope),
+            url_encode(&challenge),
+        );
+        self.send_raw(http::Method::GET, &auth_path, &[], Vec::new())
+            .await
+    }
+
+    /// Executes the interactive PKCE (`S256`) login portion and returns the authorization code
+    /// without calling `/token` yet (allowing custom client-auth headers such as `x-ssl-client-cert`).
+    async fn pkce_login_code(
+        &self,
+        client_id: &str,
+        redirect_uri: &str,
+        scope: &str,
+        username: &str,
+        password: &str,
+        code_verifier: &str,
+    ) -> String {
+        let (auth_status, auth_headers, auth_html) = self
+            .pkce_auth_start(client_id, redirect_uri, scope, code_verifier)
+            .await;
+        assert_eq!(
+            auth_status, 200,
+            "PKCE auth start failed for {client_id} redirect={redirect_uri}: {auth_html}"
+        );
+        // Extract `<form ... action="...">` URL from Keycloak login page HTML.
+        let action_marker = "action=\"";
+        let action_start = auth_html
+            .find(action_marker)
+            .expect("Keycloak login form must contain action URL")
+            + action_marker.len();
+        let action_end = auth_html[action_start..]
+            .find('"')
+            .expect("Keycloak login form action closing quote")
+            + action_start;
+        let action_url = auth_html[action_start..action_end].replace("&amp;", "&");
+        let action_path = action_url
+            .split_once("/realms/")
+            .map(|(_, rest)| format!("/realms/{rest}"))
+            .unwrap_or(action_url);
+
+        // Collect all `Set-Cookie` name=value pairs and forward them on the login POST.
+        let cookies: Vec<String> = auth_headers
+            .get_all(http::header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .filter_map(|raw| raw.split(';').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let cookie_header = cookies.join("; ");
+        let form_body = format!(
+            "username={}&password={}&credentialId=",
+            url_encode(username),
+            url_encode(password),
+        );
+        let (login_status, login_headers, login_body) = self
+            .send_raw(
+                http::Method::POST,
+                &action_path,
+                &[
+                    ("Content-Type", "application/x-www-form-urlencoded"),
+                    ("Cookie", &cookie_header),
+                ],
+                form_body.into_bytes(),
+            )
+            .await;
+        assert_eq!(
+            login_status, 302,
+            "PKCE login POST must redirect with code (got {login_status}): {login_body}"
+        );
+        let location = login_headers
+            .get(http::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .expect("302 login response must include Location header");
+        assert!(
+            location.starts_with(redirect_uri),
+            "302 Location `{location}` must start with requested redirect_uri `{redirect_uri}`"
+        );
+        let query = location
+            .split_once('?')
+            .map(|(_, q)| q)
+            .expect("302 Location must contain query parameters");
+        let params = parse_form_urlencoded(query);
+        params
+            .get("code")
+            .expect("302 Location query must include authorization code")
+            .clone()
+    }
+
+    /// Executes a complete live OAuth 2.1 Authorization Code + PKCE (`S256`) login flow against
+    /// Keycloak 26.8.2 and exchanges the authorization code for an access token.
+    async fn pkce_login_token(
+        &self,
+        client_id: &str,
+        redirect_uri: &str,
+        scope: &str,
+        username: &str,
+        password: &str,
+        code_verifier: &str,
+    ) -> (u16, Value) {
+        self.pkce_login_token_with_headers(
+            client_id,
+            redirect_uri,
+            scope,
+            username,
+            password,
+            code_verifier,
+            &[],
+        )
+        .await
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PKCE login test helper accepts explicit OAuth parameters and custom token headers"
+    )]
+    async fn pkce_login_token_with_headers(
+        &self,
+        client_id: &str,
+        redirect_uri: &str,
+        scope: &str,
+        username: &str,
+        password: &str,
+        code_verifier: &str,
+        token_headers: &[(&str, &str)],
+    ) -> (u16, Value) {
+        let code = self
+            .pkce_login_code(
+                client_id,
+                redirect_uri,
+                scope,
+                username,
+                password,
+                code_verifier,
+            )
+            .await;
+        self.token_with_headers(
+            &self.realm,
+            token_headers,
+            &[
+                ("grant_type", "authorization_code"),
+                ("client_id", client_id),
+                ("code", &code),
+                ("redirect_uri", redirect_uri),
+                ("code_verifier", code_verifier),
+            ],
+        )
+        .await
     }
 }
 
@@ -6782,5 +7542,2161 @@ async fn app_login_client_without_app_domain_fails_closed() {
             .get_client_by_client_id("stream-alpha-apps")
             .is_none()
     );
+    let _ = fs::remove_dir_all(sa_path.parent().unwrap());
+}
+
+// ============================================================================
+// UX-1a: MCP/CLI OAuth 2.1 Trust Tiers, Optional Scopes, Stream-Scoped
+// `applicationRoles`, and Channel-Separated RFC 8693 Kernel Exchange
+// ============================================================================
+
+#[tokio::test]
+async fn ux1a_mcp_clients_lifecycle_drift_repair_scopes_roles_isolation_and_removal() {
+    let ctrl_key = TestRsaKeypair::from_prime_offsets("ctrl-ux1a", KEY_PAIR_CONTROLLER);
+    let key_a = TestRsaKeypair::from_prime_offsets("ux1a-alpha-k1", KEY_PAIR_STREAM_A_V1);
+    let key_b = TestRsaKeypair::from_prime_offsets("ux1a-sibling-k1", KEY_PAIR_STREAM_B_V1);
+    let host_issuer = "https://kubernetes.default.svc.cluster.local";
+    let entry_domain = "streams.nordwerk.example.org";
+    let app_domain = "apps.nordwerk.example.org";
+    let kernel_audience = "nordwerk-kernel-api";
+
+    let server = MockKeycloakServer::start(
+        "nordwerk-ux1a",
+        "workspace-controller-ux1a",
+        &ctrl_key,
+        host_issuer,
+        false,
+    )
+    .await;
+    let ctrl_jwt =
+        make_controller_sa_jwt(&ctrl_key, host_issuer, &server.realm_issuer(), "ux1a-001");
+    let sa_path = write_temp_sa_token("ux1a-mcp-mock", &ctrl_jwt);
+    let mut cfg = server.adapter_config(sa_path.clone(), StreamClientIdTemplate::default());
+    cfg.app_domain = Some(app_domain.to_owned());
+    cfg.kernel_audience = Some(kernel_audience.to_owned());
+    cfg.lowest_data_class = DEFAULT_LOWEST_DATA_CLASS.to_owned();
+    cfg.hosted_model_clearance = DEFAULT_HOSTED_MODEL_CLEARANCE.to_owned();
+
+    let fetcher = MapJwksFetcher::default();
+    fetcher.set_keys("alpha", &[&key_a]);
+    fetcher.set_keys("alpha-mcp", &[&key_b]);
+    fetcher.set_keys("alpha-mcp-cloud-foo", &[&key_b]);
+    fetcher.set_keys("foreign", &[&key_b]);
+    let reconciler = IdentityReconciler::new(
+        IdentityReconcilerConfig::new(entry_domain).unwrap(),
+        fetcher,
+        KeycloakIdentityAdapter::new(cfg).unwrap(),
+    );
+
+    let alpha = StreamName::parse("alpha").unwrap();
+    let alpha_issuer = StreamSaIssuer::for_stream(&alpha, entry_domain).unwrap();
+
+    let full_mcp = StreamMcpRegistration {
+        application_roles: vec!["admin".to_owned(), "bearbeiter".to_owned()],
+        data_class: "vertraulich".to_owned(),
+        allowed_scopes: vec![
+            MCP_SCOPE_READ.to_owned(),
+            MCP_SCOPE_DRAFT.to_owned(),
+            MCP_SCOPE_UPLOAD.to_owned(),
+        ],
+        managed_client: Some(McpManagedClientSpec {
+            enabled: true,
+            subject_dn: "CN=managed-desktop.nordwerk.example.org".to_owned(),
+            redirect_uris: vec![
+                MCP_LOOPBACK_REDIRECT_URI.to_owned(),
+                "https://desktop.nordwerk.example.org/cb".to_owned(),
+            ],
+        }),
+        cloud_connectors: vec![
+            McpCloudConnectorSpec {
+                vendor: "partner".to_owned(),
+                redirect_uris: vec!["https://partner.example.org/oauth/cb".to_owned()],
+            },
+            McpCloudConnectorSpec {
+                vendor: "second".to_owned(),
+                redirect_uris: vec!["https://second.example.org/oauth/cb".to_owned()],
+            },
+        ],
+    };
+
+    let full_target = StreamIdentityTarget::new(alpha.clone(), Lifecycle::Active)
+        .with_uses_kernel(true)
+        .with_applications(true)
+        .with_isolated_confirmation_origin(true)
+        .with_mcp(Some(full_mcp.clone()));
+
+    let mapper_names = |client: &Map<String, Value>| -> BTreeSet<String> {
+        client["protocolMappers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let find_mapper = |client: &Map<String, Value>, name: &str| -> Value {
+        client["protocolMappers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == name)
+            .unwrap_or_else(|| panic!("missing protocol mapper `{name}`"))
+            .clone()
+    };
+
+    // 1. Initial reconciliation creates all MCP clients, optional scopes, Stream roles, and scope mappings.
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&full_target)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Created
+    );
+    assert!(!server.metrics().saw_secret_field_in_client_write);
+
+    // With `isolated_confirmation_origin == true`, first-party `-apps` and `-kernel` stamp
+    // `nexus_channel: "first-party"`.
+    let apps_iso = server
+        .get_client_by_client_id("stream-alpha-apps")
+        .expect("stream-alpha-apps must exist");
+    assert_eq!(
+        find_mapper(&apps_iso, MAPPER_APP_CHANNEL)["config"]["claim.value"],
+        CHANNEL_FIRST_PARTY
+    );
+    let ke_iso = server
+        .get_client_by_client_id("stream-alpha-kernel")
+        .expect("stream-alpha-kernel must exist");
+    assert_eq!(
+        find_mapper(&ke_iso, MAPPER_KERNEL_CHANNEL)["config"]["claim.value"],
+        CHANNEL_FIRST_PARTY
+    );
+
+    // Public loopback MCP client (`stream-alpha-mcp`).
+    let pub_mcp = server
+        .get_client_by_client_id("stream-alpha-mcp")
+        .expect("stream-alpha-mcp must exist");
+    assert_eq!(pub_mcp["publicClient"], true);
+    assert_eq!(pub_mcp["standardFlowEnabled"], true);
+    assert_eq!(pub_mcp["directAccessGrantsEnabled"], false);
+    assert_eq!(pub_mcp["fullScopeAllowed"], false);
+    assert_eq!(pub_mcp["redirectUris"], json!([MCP_LOOPBACK_REDIRECT_URI]));
+    assert_eq!(
+        pub_mcp["attributes"][ATTR_WORKSPACE_CLIENT_ROLE],
+        CLIENT_ROLE_MCP_PUBLIC
+    );
+    assert_eq!(
+        pub_mcp["attributes"][ATTR_PKCE_CODE_CHALLENGE_METHOD],
+        LOGIN_PKCE_METHOD
+    );
+    assert_eq!(
+        pub_mcp["defaultClientScopes"],
+        json!([LOGIN_DEFAULT_CLIENT_SCOPE])
+    );
+    assert_eq!(
+        pub_mcp["optionalClientScopes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([MCP_SCOPE_READ, MCP_SCOPE_DRAFT, MCP_SCOPE_UPLOAD])
+    );
+    assert_eq!(
+        mapper_names(&pub_mcp),
+        BTreeSet::from([
+            MAPPER_MCP_APPLICATION_ROLES.to_owned(),
+            MAPPER_MCP_CHANNEL.to_owned(),
+            MAPPER_MCP_DESTINATION_CLEARANCE.to_owned(),
+            MAPPER_MCP_HUMAN.to_owned(),
+            MAPPER_MCP_KERNEL_EXCHANGE_AUDIENCE.to_owned(),
+            MAPPER_MCP_RESOURCE_AUDIENCE.to_owned(),
+            MAPPER_MCP_TRUST_TIER.to_owned(),
+        ])
+    );
+    assert_eq!(
+        find_mapper(&pub_mcp, MAPPER_MCP_CHANNEL)["config"]["claim.value"],
+        CHANNEL_MCP_PUBLIC
+    );
+    assert_eq!(
+        find_mapper(&pub_mcp, MAPPER_MCP_TRUST_TIER)["config"]["claim.value"],
+        TRUST_TIER_PUBLIC_LOOPBACK
+    );
+    assert_eq!(
+        find_mapper(&pub_mcp, MAPPER_MCP_DESTINATION_CLEARANCE)["config"]["claim.value"],
+        DEFAULT_LOWEST_DATA_CLASS
+    );
+    assert_eq!(
+        find_mapper(&pub_mcp, MAPPER_MCP_RESOURCE_AUDIENCE)["config"]["included.custom.audience"],
+        "https://alpha-mcp.apps.nordwerk.example.org/mcp"
+    );
+    assert_eq!(
+        find_mapper(&pub_mcp, MAPPER_MCP_KERNEL_EXCHANGE_AUDIENCE)["config"]["included.custom.audience"],
+        "stream-alpha-mcp-kernel"
+    );
+    assert_eq!(
+        find_mapper(&pub_mcp, MAPPER_MCP_APPLICATION_ROLES)["protocolMapper"],
+        "oidc-usermodel-client-role-mapper"
+    );
+    assert_eq!(
+        find_mapper(&pub_mcp, MAPPER_MCP_APPLICATION_ROLES)["config"]["usermodel.clientRoleMapping.clientId"],
+        "stream-alpha"
+    );
+
+    // Managed corporate client-x509 MCP client (`stream-alpha-mcp-managed`, Phase-1 exact DN,
+    // non-regex comparison, no RFC 8705 §3 `cnf` binding so RFC 8693 exchange succeeds).
+    let managed = server
+        .get_client_by_client_id("stream-alpha-mcp-managed")
+        .expect("stream-alpha-mcp-managed must exist");
+    assert_eq!(managed["publicClient"], false);
+    assert_eq!(managed["clientAuthenticatorType"], CLIENT_AUTH_X509);
+    assert_eq!(
+        managed["attributes"][ATTR_TLS_CLIENT_CERT_BOUND_ACCESS_TOKENS],
+        "false"
+    );
+    assert_eq!(
+        managed["attributes"][ATTR_X509_SUBJECTDN],
+        "CN=managed-desktop.nordwerk.example.org"
+    );
+    assert_eq!(managed["attributes"][ATTR_X509_ALLOW_REGEX], "false");
+    assert_eq!(
+        managed["attributes"][ATTR_WORKSPACE_CLIENT_ROLE],
+        CLIENT_ROLE_MCP_MANAGED
+    );
+    assert_eq!(
+        find_mapper(&managed, MAPPER_MCP_CHANNEL)["config"]["claim.value"],
+        CHANNEL_MCP_MANAGED
+    );
+    assert_eq!(
+        find_mapper(&managed, MAPPER_MCP_TRUST_TIER)["config"]["claim.value"],
+        TRUST_TIER_MANAGED_MTLS
+    );
+    assert_eq!(
+        find_mapper(&managed, MAPPER_MCP_DESTINATION_CLEARANCE)["config"]["claim.value"],
+        "vertraulich"
+    );
+
+    // Cloud connector clients (`stream-alpha-mcp-cloud-partner` and `...-second`).
+    for (vendor, uri) in [
+        ("partner", "https://partner.example.org/oauth/cb"),
+        ("second", "https://second.example.org/oauth/cb"),
+    ] {
+        let cc = server
+            .get_client_by_client_id(&format!("stream-alpha-mcp-cloud-{vendor}"))
+            .unwrap_or_else(|| panic!("missing cloud client for {vendor}"));
+        assert_eq!(cc["publicClient"], true);
+        assert_eq!(cc["redirectUris"], json!([uri]));
+        assert_eq!(
+            cc["attributes"][ATTR_WORKSPACE_CLIENT_ROLE],
+            CLIENT_ROLE_MCP_CLOUD
+        );
+        assert_eq!(
+            find_mapper(&cc, MAPPER_MCP_CHANNEL)["config"]["claim.value"],
+            CHANNEL_MCP_CLOUD
+        );
+        assert_eq!(
+            find_mapper(&cc, MAPPER_MCP_TRUST_TIER)["config"]["claim.value"],
+            TRUST_TIER_CLOUD_CONNECTOR
+        );
+        assert_eq!(
+            find_mapper(&cc, MAPPER_MCP_DESTINATION_CLEARANCE)["config"]["claim.value"],
+            DEFAULT_HOSTED_MODEL_CLEARANCE
+        );
+    }
+
+    // Dedicated MCP kernel-exchange client (`stream-alpha-mcp-kernel`):
+    // carries `applicationRoles`, `aud`, `nexus_channel: "mcp"`, `human: true`, and ZERO realm `roles`!
+    let mcp_ke = server
+        .get_client_by_client_id("stream-alpha-mcp-kernel")
+        .expect("stream-alpha-mcp-kernel must exist");
+    assert_eq!(mcp_ke["publicClient"], false);
+    assert_eq!(mcp_ke["serviceAccountsEnabled"], false);
+    assert_eq!(mcp_ke["clientAuthenticatorType"], "federated-jwt");
+    assert_eq!(
+        mcp_ke["attributes"]["jwt.credential.sub"],
+        STREAM_MCP_EXCHANGE_SUBJECT
+    );
+    assert_eq!(
+        mcp_ke["attributes"][ATTR_STANDARD_TOKEN_EXCHANGE_ENABLED],
+        "true"
+    );
+    assert_eq!(
+        mcp_ke["attributes"][ATTR_WORKSPACE_CLIENT_ROLE],
+        CLIENT_ROLE_MCP_KERNEL_EXCHANGE
+    );
+    assert_eq!(
+        mapper_names(&mcp_ke),
+        BTreeSet::from([
+            MAPPER_MCP_KERNEL_APPLICATION_ROLES.to_owned(),
+            MAPPER_MCP_KERNEL_AUDIENCE.to_owned(),
+            MAPPER_MCP_KERNEL_CHANNEL.to_owned(),
+            MAPPER_MCP_KERNEL_HUMAN.to_owned(),
+        ])
+    );
+    assert_eq!(
+        find_mapper(&mcp_ke, MAPPER_MCP_KERNEL_CHANNEL)["config"]["claim.value"],
+        CHANNEL_MCP
+    );
+    assert_eq!(
+        find_mapper(&mcp_ke, MAPPER_MCP_KERNEL_AUDIENCE)["config"]["included.custom.audience"],
+        kernel_audience
+    );
+
+    // Realm-level MCP client scopes carry `display.on.consent.screen: "false"`,
+    // `include.in.token.scope: "true"`, and zero protocol mappers.
+    {
+        let st = server.state.lock().unwrap();
+        for scope_name in [MCP_SCOPE_READ, MCP_SCOPE_DRAFT, MCP_SCOPE_UPLOAD] {
+            let scope = st
+                .realm_scopes
+                .iter()
+                .find(|s| s.get("name").and_then(Value::as_str) == Some(scope_name))
+                .unwrap_or_else(|| panic!("missing realm scope {scope_name}"));
+            assert_eq!(scope["protocol"], "openid-connect");
+            assert_eq!(scope["attributes"]["include.in.token.scope"], "true");
+            assert_eq!(scope["attributes"]["display.on.consent.screen"], "false");
+            assert_eq!(scope["protocolMappers"], json!([]));
+        }
+    }
+
+    // Per-Stream client roles on `stream-alpha` and exact scope-mappings on every MCP client.
+    let expected_roles = BTreeSet::from(["admin".to_owned(), "bearbeiter".to_owned()]);
+    assert_eq!(server.get_client_role_names("stream-alpha"), expected_roles);
+    for cid in [
+        "stream-alpha-mcp",
+        "stream-alpha-mcp-managed",
+        "stream-alpha-mcp-cloud-partner",
+        "stream-alpha-mcp-cloud-second",
+        "stream-alpha-mcp-kernel",
+    ] {
+        assert_eq!(
+            server.get_scope_mapping_role_names(cid, "stream-alpha"),
+            expected_roles,
+            "scope-mappings mismatch for {cid}"
+        );
+    }
+
+    // 2. Second reconciliation pass is strictly idempotent (`Unchanged`, zero admin writes).
+    let before = server.metrics();
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&full_target)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Unchanged
+    );
+    let after = server.metrics();
+    assert_eq!(
+        (
+            after.admin_creates,
+            after.admin_updates,
+            after.admin_deletes,
+            after.mapper_creates,
+            after.mapper_updates,
+            after.mapper_deletes,
+            after.scope_adds,
+            after.scope_deletes,
+        ),
+        (
+            before.admin_creates,
+            before.admin_updates,
+            before.admin_deletes,
+            before.mapper_creates,
+            before.mapper_updates,
+            before.mapper_deletes,
+            before.scope_adds,
+            before.scope_deletes,
+        )
+    );
+
+    // 2b. Drift repair on `stream-alpha-mcp-managed` X.509 attributes AND realm MCP client scope
+    //     attributes / stray protocol mappers, plus fail-closed refusal if an MCP scope is
+    //     promoted to realm-default client scopes!
+    server.mutate_client_by_client_id("stream-alpha-mcp-managed", |c| {
+        let attrs = c["attributes"].as_object_mut().unwrap();
+        attrs.insert(
+            ATTR_X509_ALLOW_REGEX.to_owned(),
+            Value::String("true".to_owned()),
+        );
+        attrs.insert(
+            ATTR_TLS_CLIENT_CERT_BOUND_ACCESS_TOKENS.to_owned(),
+            Value::String("true".to_owned()),
+        );
+    });
+    {
+        let mut st = server.state.lock().unwrap();
+        let read_scope = st
+            .realm_scopes
+            .iter_mut()
+            .find(|s| s.get("name").and_then(Value::as_str) == Some(MCP_SCOPE_READ))
+            .unwrap();
+        read_scope["attributes"]["include.in.token.scope"] = Value::String("false".to_owned());
+        read_scope["attributes"]["display.on.consent.screen"] = Value::String("true".to_owned());
+        read_scope["protocolMappers"] = json!([{
+            "id": "rogue-scope-mapper-1",
+            "name": "rogue-groups",
+            "protocol": "openid-connect",
+            "protocolMapper": "oidc-group-membership-mapper",
+            "config": {"claim.name": "groups", "access.token.claim": "true"},
+        }]);
+    }
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&full_target)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Updated
+    );
+    let repaired_managed = server
+        .get_client_by_client_id("stream-alpha-mcp-managed")
+        .unwrap();
+    assert_eq!(
+        repaired_managed["attributes"][ATTR_X509_ALLOW_REGEX],
+        "false"
+    );
+    assert_eq!(
+        repaired_managed["attributes"][ATTR_TLS_CLIENT_CERT_BOUND_ACCESS_TOKENS],
+        "false"
+    );
+    {
+        let st = server.state.lock().unwrap();
+        let read_scope = st
+            .realm_scopes
+            .iter()
+            .find(|s| s.get("name").and_then(Value::as_str) == Some(MCP_SCOPE_READ))
+            .unwrap();
+        assert_eq!(read_scope["attributes"]["include.in.token.scope"], "true");
+        assert_eq!(
+            read_scope["attributes"]["display.on.consent.screen"],
+            "false"
+        );
+        assert_eq!(read_scope["protocolMappers"], json!([]));
+    }
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&full_target)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Unchanged
+    );
+    // SF-2: Deleting `tls.client.certificate.bound.access.tokens` completely must trigger drift
+    // repair back to explicit `"false"`.
+    server.mutate_client_by_client_id("stream-alpha-mcp-managed", |c| {
+        c["attributes"]
+            .as_object_mut()
+            .unwrap()
+            .remove(ATTR_TLS_CLIENT_CERT_BOUND_ACCESS_TOKENS);
+    });
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&full_target)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Updated
+    );
+    assert_eq!(
+        server
+            .get_client_by_client_id("stream-alpha-mcp-managed")
+            .unwrap()["attributes"][ATTR_TLS_CLIENT_CERT_BOUND_ACCESS_TOKENS],
+        "false"
+    );
+    // Promoting an MCP scope into realm default-default-client-scopes MUST fail closed!
+    server
+        .state
+        .lock()
+        .unwrap()
+        .default_realm_scopes
+        .push(MCP_SCOPE_READ.to_owned());
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&full_target)
+            .await
+            .unwrap_err()
+            .code(),
+        "identity-ownership-conflict"
+    );
+    server
+        .state
+        .lock()
+        .unwrap()
+        .default_realm_scopes
+        .retain(|s| s != MCP_SCOPE_READ);
+
+    // 3. Narrowing allowedScopes, removing a cloud connector (`second`), dropping `bearbeiter`,
+    //    and rotating `subjectDn` repairs/prunes everything cleanly.
+    let narrowed_mcp = StreamMcpRegistration {
+        application_roles: vec!["admin".to_owned()],
+        data_class: "vertraulich".to_owned(),
+        allowed_scopes: vec![MCP_SCOPE_READ.to_owned()],
+        managed_client: Some(McpManagedClientSpec {
+            enabled: true,
+            subject_dn: "CN=managed-desktop-v2.nordwerk.example.org".to_owned(),
+            redirect_uris: vec![MCP_LOOPBACK_REDIRECT_URI.to_owned()],
+        }),
+        cloud_connectors: vec![McpCloudConnectorSpec {
+            vendor: "partner".to_owned(),
+            redirect_uris: vec!["https://partner.example.org/oauth/cb".to_owned()],
+        }],
+    };
+    let narrowed_target = StreamIdentityTarget::new(alpha.clone(), Lifecycle::Active)
+        .with_uses_kernel(true)
+        .with_applications(true)
+        .with_isolated_confirmation_origin(true)
+        .with_mcp(Some(narrowed_mcp));
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&narrowed_target)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Updated
+    );
+    assert!(
+        server
+            .get_client_by_client_id("stream-alpha-mcp-cloud-second")
+            .is_none(),
+        "removed cloud connector must be deleted"
+    );
+    assert_eq!(
+        server.get_client_by_client_id("stream-alpha-mcp").unwrap()["optionalClientScopes"],
+        json!([MCP_SCOPE_READ])
+    );
+    assert_eq!(
+        server
+            .get_client_by_client_id("stream-alpha-mcp-managed")
+            .unwrap()["attributes"][ATTR_X509_SUBJECTDN],
+        "CN=managed-desktop-v2.nordwerk.example.org"
+    );
+    assert_eq!(
+        server.get_client_role_names("stream-alpha"),
+        BTreeSet::from(["admin".to_owned()])
+    );
+    assert_eq!(
+        server.get_scope_mapping_role_names("stream-alpha-mcp", "stream-alpha"),
+        BTreeSet::from(["admin".to_owned()])
+    );
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&narrowed_target)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Unchanged
+    );
+    // SF-1: Even when `narrowed_target` only requests `nexus:mcp:read`, promoting ANY reserved
+    // MCP scope (such as `nexus:upload`) into realm defaults MUST still fail closed!
+    server
+        .state
+        .lock()
+        .unwrap()
+        .default_realm_scopes
+        .push(MCP_SCOPE_UPLOAD.to_owned());
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&narrowed_target)
+            .await
+            .unwrap_err()
+            .code(),
+        "identity-ownership-conflict"
+    );
+    server
+        .state
+        .lock()
+        .unwrap()
+        .default_realm_scopes
+        .retain(|s| s != MCP_SCOPE_UPLOAD);
+
+    // 4. Removing `mcp` (and disabling `isolated_confirmation_origin`) deletes ALL MCP clients,
+    //    prunes stale `stream-alpha` client roles (MF-7), and drops `nexus_channel` from
+    //    `stream-alpha-apps` + `stream-alpha-kernel` (MF-3a), while preserving workload/login/apps/kernel.
+    let no_mcp_target = StreamIdentityTarget::new(alpha.clone(), Lifecycle::Active)
+        .with_uses_kernel(true)
+        .with_applications(true);
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&no_mcp_target)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Updated
+    );
+    for removed in [
+        "stream-alpha-mcp",
+        "stream-alpha-mcp-managed",
+        "stream-alpha-mcp-cloud-partner",
+        "stream-alpha-mcp-kernel",
+    ] {
+        assert!(
+            server.get_client_by_client_id(removed).is_none(),
+            "{removed} must be deleted when stream.mcp is removed"
+        );
+    }
+    assert!(
+        server.get_client_role_names("stream-alpha").is_empty(),
+        "stale client roles on stream-alpha must be pruned when stream.mcp is removed"
+    );
+    assert!(server.get_client_by_client_id("stream-alpha").is_some());
+    let apps_unisolated = server
+        .get_client_by_client_id("stream-alpha-apps")
+        .expect("stream-alpha-apps must survive mcp removal");
+    assert!(
+        !mapper_names(&apps_unisolated).contains(MAPPER_APP_CHANNEL),
+        "unisolated stream-alpha-apps must not carry MAPPER_APP_CHANNEL"
+    );
+    let ke_unisolated = server
+        .get_client_by_client_id("stream-alpha-kernel")
+        .expect("stream-alpha-kernel must survive mcp removal");
+    assert!(
+        !mapper_names(&ke_unisolated).contains(MAPPER_KERNEL_CHANNEL),
+        "unisolated stream-alpha-kernel must not carry MAPPER_KERNEL_CHANNEL"
+    );
+
+    // 4b. SF-4: Toggling `isolatedConfirmationOrigin` `false -> true -> false` on the SAME active
+    //     Stream triggers `send_access_changes` in BOTH directions and adds/removes
+    //     `nexus_channel: "first-party"` on BOTH `-apps` and `-kernel`.
+    let wake_iso_source = StaticStreamSource::default();
+    let base_no_iso = no_mcp_target.clone().with_access_revision("rv-iso-1");
+    wake_iso_source.set(vec![base_no_iso.clone()]);
+    let seen_iso = seed_access(&wake_iso_source).await;
+    let (iso_tx, mut iso_rx) = mpsc::channel(8);
+    let (iso_cancel_tx, mut iso_cancel_rx) = watch::channel(false);
+    let iso_poller = tokio::spawn({
+        let src = wake_iso_source.clone();
+        async move {
+            send_access_changes(
+                &src,
+                &iso_tx,
+                Duration::from_millis(20),
+                seen_iso,
+                &mut iso_cancel_rx,
+            )
+            .await;
+        }
+    });
+    let with_iso = base_no_iso.clone().with_isolated_confirmation_origin(true);
+    wake_iso_source.set(vec![with_iso.clone()]);
+    assert_eq!(
+        next_trigger(&mut iso_rx).await,
+        Some(IdentityTrigger::Stream(with_iso.clone()))
+    );
+    assert_eq!(
+        reconciler.reconcile_stream(&with_iso).await.unwrap().action,
+        ReconcileAction::Updated
+    );
+    assert_eq!(
+        find_mapper(
+            &server.get_client_by_client_id("stream-alpha-apps").unwrap(),
+            MAPPER_APP_CHANNEL
+        )["config"]["claim.value"],
+        CHANNEL_FIRST_PARTY
+    );
+    assert_eq!(
+        find_mapper(
+            &server
+                .get_client_by_client_id("stream-alpha-kernel")
+                .unwrap(),
+            MAPPER_KERNEL_CHANNEL
+        )["config"]["claim.value"],
+        CHANNEL_FIRST_PARTY
+    );
+    wake_iso_source.set(vec![base_no_iso.clone()]);
+    assert_eq!(
+        next_trigger(&mut iso_rx).await,
+        Some(IdentityTrigger::Stream(base_no_iso.clone()))
+    );
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&base_no_iso)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Updated
+    );
+    assert!(
+        !mapper_names(&server.get_client_by_client_id("stream-alpha-apps").unwrap())
+            .contains(MAPPER_APP_CHANNEL)
+    );
+    assert!(
+        !mapper_names(
+            &server
+                .get_client_by_client_id("stream-alpha-kernel")
+                .unwrap()
+        )
+        .contains(MAPPER_KERNEL_CHANNEL)
+    );
+    let _ = iso_cancel_tx.send(true);
+    let _ = iso_poller.await;
+
+    // 5. MF-1: Valid sibling Streams `alpha-mcp` (`usesKernel: true` -> owns `stream-alpha-mcp` AND
+    //    `stream-alpha-mcp-kernel`) and `alpha-mcp-cloud-foo` (owns `stream-alpha-mcp-cloud-foo` AND
+    //    `stream-alpha-mcp-cloud-foo-login`) coexist cleanly with `alpha` (`mcp: None`) on both
+    //    Active reconciliation AND Detach, while `alpha` with `mcp: Some(...)` still fails closed!
+    let sibling_mcp = StreamName::parse("alpha-mcp").unwrap();
+    let sibling_cloud = StreamName::parse("alpha-mcp-cloud-foo").unwrap();
+    reconciler
+        .reconcile_stream(
+            &StreamIdentityTarget::new(sibling_mcp.clone(), Lifecycle::Active)
+                .with_uses_kernel(true),
+        )
+        .await
+        .unwrap();
+    reconciler
+        .reconcile_stream(&StreamIdentityTarget::new(
+            sibling_cloud.clone(),
+            Lifecycle::Active,
+        ))
+        .await
+        .unwrap();
+    assert!(
+        server
+            .get_client_by_client_id("stream-alpha-mcp-kernel")
+            .is_some()
+    );
+    assert!(
+        server
+            .get_client_by_client_id("stream-alpha-mcp-cloud-foo-login")
+            .is_some()
+    );
+    // Reconciling `alpha` WITHOUT `mcp` must succeed cleanly (`Unchanged`) despite sibling
+    // `stream-alpha-mcp-kernel` (`client-role: kernel-exchange`) and
+    // `stream-alpha-mcp-cloud-foo-login` (`client-role: human-login`)!
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&no_mcp_target)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Unchanged
+    );
+    // Trying to enable `mcp` on `alpha` while `alpha-mcp` exists MUST fail closed!
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&full_target)
+            .await
+            .unwrap_err()
+            .code(),
+        "identity-ownership-conflict"
+    );
+    // Detaching `alpha` succeeds cleanly and leaves BOTH siblings' clients completely untouched!
+    reconciler
+        .reconcile_stream(&StreamIdentityTarget::new(
+            alpha.clone(),
+            Lifecycle::Detached,
+        ))
+        .await
+        .unwrap();
+    assert!(server.get_client_by_client_id("stream-alpha-mcp").is_some());
+    assert!(
+        server
+            .get_client_by_client_id("stream-alpha-mcp-kernel")
+            .is_some()
+    );
+    assert!(
+        server
+            .get_client_by_client_id("stream-alpha-mcp-cloud-foo")
+            .is_some()
+    );
+    assert!(
+        server
+            .get_client_by_client_id("stream-alpha-mcp-cloud-foo-login")
+            .is_some()
+    );
+    reconciler
+        .reconcile_stream(&StreamIdentityTarget::new(sibling_mcp, Lifecycle::Detached))
+        .await
+        .unwrap();
+    reconciler
+        .reconcile_stream(&StreamIdentityTarget::new(
+            sibling_cloud,
+            Lifecycle::Detached,
+        ))
+        .await
+        .unwrap();
+
+    // 6. Recreating `full_target` and then detaching removes ALL MCP clients and leaves zero remaining registrations.
+    reconciler.reconcile_stream(&full_target).await.unwrap();
+    assert!(
+        reconciler
+            .adapter()
+            .find_remaining_stream_registration(&alpha, &alpha_issuer)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&StreamIdentityTarget::new(
+                alpha.clone(),
+                Lifecycle::Detached
+            ))
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Deleted
+    );
+    assert_eq!(
+        reconciler
+            .adapter()
+            .find_remaining_stream_registration(&alpha, &alpha_issuer)
+            .await
+            .unwrap(),
+        None
+    );
+
+    // 7. Foreign unmanaged `stream-foreign-mcp` fails closed with zero writes on upsert AND detach.
+    let mut foreign = Map::new();
+    foreign.insert("id".to_owned(), json!("foreign-mcp-uuid"));
+    foreign.insert("clientId".to_owned(), json!("stream-foreign-mcp"));
+    foreign.insert("publicClient".to_owned(), json!(true));
+    server.insert_preexisting_client("foreign-mcp-uuid", foreign);
+    let foreign_stream = StreamName::parse("foreign").unwrap();
+    let before_f = server.metrics();
+    assert_eq!(
+        reconciler
+            .reconcile_stream(
+                &StreamIdentityTarget::new(foreign_stream.clone(), Lifecycle::Active)
+                    .with_mcp(Some(full_mcp))
+            )
+            .await
+            .unwrap_err()
+            .code(),
+        "identity-ownership-conflict"
+    );
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&StreamIdentityTarget::new(
+                foreign_stream,
+                Lifecycle::Detached
+            ))
+            .await
+            .unwrap_err()
+            .code(),
+        "identity-ownership-conflict"
+    );
+    let after_f = server.metrics();
+    assert_eq!(
+        (
+            after_f.admin_creates,
+            after_f.admin_deletes,
+            after_f.idp_creates
+        ),
+        (
+            before_f.admin_creates,
+            before_f.admin_deletes,
+            before_f.idp_creates
+        )
+    );
+
+    let _ = fs::remove_dir_all(sa_path.parent().unwrap());
+}
+
+#[tokio::test]
+async fn ux1a_mcp_without_app_domain_fails_closed() {
+    let ctrl_key = TestRsaKeypair::from_prime_offsets("ctrl-mcp-nd", KEY_PAIR_CONTROLLER);
+    let key_a = TestRsaKeypair::from_prime_offsets("mcp-nd-k1", KEY_PAIR_STREAM_A_V1);
+    let host_issuer = "https://kubernetes.default.svc.cluster.local";
+    let server = MockKeycloakServer::start(
+        "nordwerk-mcp-nd",
+        "workspace-controller-mcp-nd",
+        &ctrl_key,
+        host_issuer,
+        false,
+    )
+    .await;
+    let ctrl_jwt =
+        make_controller_sa_jwt(&ctrl_key, host_issuer, &server.realm_issuer(), "mcp-nd-1");
+    let sa_path = write_temp_sa_token("ux1a-mcp-nd", &ctrl_jwt);
+    let fetcher = MapJwksFetcher::default();
+    fetcher.set_keys("alpha", &[&key_a]);
+    let reconciler = IdentityReconciler::new(
+        IdentityReconcilerConfig::new("streams.nordwerk.example.org").unwrap(),
+        fetcher,
+        KeycloakIdentityAdapter::new(
+            server.adapter_config(sa_path.clone(), StreamClientIdTemplate::default()),
+        )
+        .unwrap(),
+    );
+    let alpha = StreamName::parse("alpha").unwrap();
+    let mcp = StreamMcpRegistration {
+        application_roles: vec!["admin".to_owned()],
+        data_class: "normal".to_owned(),
+        allowed_scopes: vec![MCP_SCOPE_READ.to_owned()],
+        managed_client: None,
+        cloud_connectors: Vec::new(),
+    };
+    let err = reconciler
+        .reconcile_stream(
+            &StreamIdentityTarget::new(alpha.clone(), Lifecycle::Active)
+                .with_mcp(Some(mcp.clone())),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            IdentityError::InvalidConfig {
+                field: "appDomain",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert!(server.get_client_by_client_id("stream-alpha-mcp").is_none());
+
+    // MF-2: `core.kernelAudience` matching a Stream's derived MCP resource URI MUST fail closed!
+    let mut coll_cfg = server.adapter_config(sa_path.clone(), StreamClientIdTemplate::default());
+    coll_cfg.app_domain = Some("apps.nordwerk.example.org".to_owned());
+    coll_cfg.kernel_audience = Some("https://alpha-mcp.apps.nordwerk.example.org/mcp".to_owned());
+    let fetcher2 = MapJwksFetcher::default();
+    fetcher2.set_keys("alpha", &[&key_a]);
+    let coll_reconciler = IdentityReconciler::new(
+        IdentityReconcilerConfig::new("streams.nordwerk.example.org").unwrap(),
+        fetcher2,
+        KeycloakIdentityAdapter::new(coll_cfg).unwrap(),
+    );
+    let err_ka = coll_reconciler
+        .reconcile_stream(
+            &StreamIdentityTarget::new(alpha, Lifecycle::Active)
+                .with_uses_kernel(true)
+                .with_mcp(Some(mcp)),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err_ka,
+            IdentityError::InvalidConfig {
+                field: "kernelAudience",
+                ..
+            }
+        ),
+        "{err_ka:?}"
+    );
+    assert!(server.get_client_by_client_id("stream-alpha-mcp").is_none());
+    let _ = fs::remove_dir_all(sa_path.parent().unwrap());
+}
+
+#[test]
+fn ux1a_runtime_config_wires_mcp_exchange_subject_and_clearances_fail_closed() {
+    let base_env =
+        |extra: &[(&'static str, &'static str)]| -> BTreeMap<&'static str, &'static str> {
+            let mut map = BTreeMap::from([
+                (
+                    "WORKSPACE_CONTROLLER_IDENTITY_ADMIN_URL",
+                    "https://sso.nordwerk.example.org/admin/realms/nordwerk",
+                ),
+                (
+                    "WORKSPACE_CONTROLLER_IDENTITY_ISSUER",
+                    "https://sso.nordwerk.example.org/realms/nordwerk",
+                ),
+                (
+                    "WORKSPACE_CONTROLLER_LABEL_PREFIX",
+                    "ws.nordwerk.example.org",
+                ),
+                (
+                    "WORKSPACE_CONTROLLER_ENTRY_DOMAIN",
+                    "streams.nordwerk.example.org",
+                ),
+                (
+                    "WORKSPACE_CONTROLLER_IDENTITY_CLIENT_ID",
+                    "workspace-controller",
+                ),
+                (
+                    "WORKSPACE_CONTROLLER_APP_DOMAIN",
+                    "apps.nordwerk.example.org",
+                ),
+            ]);
+            for &(k, v) in extra {
+                map.insert(k, v);
+            }
+            map
+        };
+
+    let ctrl_cfg = ControllerConfig {
+        namespace: DnsLabel::parse("ws-ctrl", "namespace").unwrap(),
+        lease_name: DnsLabel::parse("ws-lease", "leaseName").unwrap(),
+        holder_identity: "ux1a-test-replica".to_owned(),
+        lease_duration_secs: 15,
+        lease_renew_interval_secs: 1,
+        probe_listen_addr: "127.0.0.1:0".parse().unwrap(),
+        shutdown_grace_secs: 5,
+        log_level: LogLevel::Info,
+        otel_endpoint: None,
+        otel_service_name: "ux1a-test".to_owned(),
+        otel_headers: Redacted::new(Vec::new()),
+        installation_name: Some(DnsLabel::parse("ux1a-inst", "installationName").unwrap()),
+        webhook_hmac_secret: None,
+    };
+
+    // Valid full env with kernel audience, distinct mcpExchangeSubject, and custom clearances.
+    let ok_env = base_env(&[
+        ("WORKSPACE_CONTROLLER_KERNEL_AUDIENCE", "nordwerk-kernel"),
+        (
+            "WORKSPACE_CONTROLLER_IDENTITY_MCP_EXCHANGE_SUBJECT",
+            "system:serviceaccount:mcp-gw:mcp-exchange",
+        ),
+        ("WORKSPACE_CONTROLLER_LOWEST_DATA_CLASS", "public"),
+        ("WORKSPACE_CONTROLLER_HOSTED_MODEL_CLEARANCE", "internal"),
+    ]);
+    let cfg = IdentityRuntimeConfig::from_controller_config_and_env(&ctrl_cfg, |k| {
+        ok_env.get(k).map(|v| (*v).to_owned())
+    })
+    .unwrap()
+    .expect("identity runtime config must be enabled");
+    assert_eq!(
+        cfg.keycloak().mcp_exchange_subject,
+        "system:serviceaccount:mcp-gw:mcp-exchange"
+    );
+    assert_eq!(cfg.keycloak().lowest_data_class, "public");
+    assert_eq!(cfg.keycloak().hosted_model_clearance, "internal");
+
+    // Setting mcpExchangeSubject without KERNEL_AUDIENCE fails closed.
+    let no_ka_env = base_env(&[(
+        "WORKSPACE_CONTROLLER_IDENTITY_MCP_EXCHANGE_SUBJECT",
+        "system:serviceaccount:mcp-gw:mcp-exchange",
+    )]);
+    let err_no_ka = IdentityRuntimeConfig::from_controller_config_and_env(&ctrl_cfg, |k| {
+        no_ka_env.get(k).map(|v| (*v).to_owned())
+    })
+    .unwrap_err();
+    assert!(matches!(
+        err_no_ka,
+        IdentityError::InvalidConfig {
+            field: "mcpExchangeSubject",
+            ..
+        }
+    ));
+
+    // Colliding mcpExchangeSubject with kernelExchangeSubject fails closed.
+    let colliding_env = base_env(&[
+        ("WORKSPACE_CONTROLLER_KERNEL_AUDIENCE", "nordwerk-kernel"),
+        (
+            "WORKSPACE_CONTROLLER_IDENTITY_MCP_EXCHANGE_SUBJECT",
+            STREAM_KERNEL_EXCHANGE_SUBJECT,
+        ),
+    ]);
+    let err_coll = IdentityRuntimeConfig::from_controller_config_and_env(&ctrl_cfg, |k| {
+        colliding_env.get(k).map(|v| (*v).to_owned())
+    })
+    .unwrap_err();
+    assert!(matches!(
+        err_coll,
+        IdentityError::InvalidConfig {
+            field: "mcpExchangeSubject",
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+#[ignore = "requires the Keycloak container started by `make verify-identity-live`"]
+async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isolation() {
+    let env = |key: &str| std::env::var(key).unwrap_or_else(|_| panic!("{key} must be set"));
+    let base_url = env("WS_IDENTITY_KEYCLOAK_URL");
+    let realm = "werkhof-ux1a-live";
+    let kc = LiveKeycloak::new(&base_url, realm);
+    let realm_issuer = format!("{base_url}/realms/{realm}");
+    let host_issuer = "https://kubernetes.default.svc.cluster.local";
+    let ctrl_client_id = "workspace-controller";
+    let ctrl_sub = CONTROLLER_SA_SUBJECT;
+    let entry_domain = "streams.werkhof.example.org";
+    let app_domain = "apps.werkhof.example.org";
+    let kernel_audience = "werkhof-kernel-api";
+    let ctrl_key = TestRsaKeypair::from_prime_offsets("host-ctrl-ux1a", KEY_PAIR_CONTROLLER);
+    let key_a1 = TestRsaKeypair::from_prime_offsets("ux1a-alpha-k1", KEY_PAIR_STREAM_A_V1);
+    let key_b1 = TestRsaKeypair::from_prime_offsets("ux1a-beta-k1", KEY_PAIR_STREAM_B_V1);
+
+    // 1. Bootstrap realm with `allowedProtocolMapperTypesForClientAdministrators` including
+    //    `oidc-usermodel-client-role-mapper`, zero `manage-realm` granted to controller.
+    let admin = kc.master_token().await;
+    let post = http::Method::POST;
+    let (status, body) = kc
+        .send(
+            post.clone(),
+            "/admin/realms",
+            Some(&admin),
+            "application/json",
+            serde_json::to_vec(&json!({
+                "realm": realm,
+                "enabled": true,
+                "sslRequired": "none",
+                "attributes": {
+                    "allowedProtocolMapperTypesForClientAdministrators": "oidc-audience-mapper,oidc-group-membership-mapper,oidc-hardcoded-claim-mapper,oidc-usermodel-client-role-mapper",
+                },
+            }))
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(status, 201, "create UX-1a live realm failed: {body}");
+
+    // Host IdP + least-privilege controller client (`manage-clients` + `manage-identity-providers` ONLY).
+    let ctrl_jwks = json!({ "keys": [ctrl_key.public_jwk_value()] }).to_string();
+    let (status, body) = kc
+        .admin(
+            post.clone(),
+            "/identity-provider/instances",
+            &admin,
+            Some(json!({
+                "alias": "host-cluster", "providerId": "oidc", "enabled": true, "hideOnLogin": true,
+                "config": {
+                    "issuer": host_issuer, "useJwksUrl": "false", "validateSignature": "true",
+                    "publicKeySignatureVerifier": ctrl_jwks, "supportsClientAssertions": "true",
+                    "supportsClientAssertionReuse": "true", "fedClientAssertionMaxExp": "3600",
+                },
+            })),
+        )
+        .await;
+    assert_eq!(status, 201, "create host IdP: {body}");
+
+    let (status, body) = kc
+        .admin(
+            post.clone(),
+            "/clients",
+            &admin,
+            Some(json!({
+                "clientId": ctrl_client_id, "enabled": true, "publicClient": false,
+                "serviceAccountsEnabled": true, "standardFlowEnabled": false,
+                "directAccessGrantsEnabled": false, "fullScopeAllowed": false,
+                "clientAuthenticatorType": "federated-jwt",
+                "attributes": {"jwt.credential.issuer": "host-cluster", "jwt.credential.sub": ctrl_sub},
+            })),
+        )
+        .await;
+    assert_eq!(status, 201, "create controller client: {body}");
+
+    let ctrl_uuid = kc.client_uuid(&admin, ctrl_client_id).await;
+    let rm_uuid = kc.client_uuid(&admin, "realm-management").await;
+    let mut ctrl_roles = Vec::new();
+    for role in ["manage-clients", "manage-identity-providers"] {
+        let path = format!("/clients/{rm_uuid}/roles/{role}");
+        ctrl_roles.push(kc.admin(http::Method::GET, &path, &admin, None).await.1);
+    }
+    let (_, sa_user) = kc
+        .admin(
+            http::Method::GET,
+            &format!("/clients/{ctrl_uuid}/service-account-user"),
+            &admin,
+            None,
+        )
+        .await;
+    let (status, _) = kc
+        .admin(
+            post.clone(),
+            &format!(
+                "/users/{}/role-mappings/clients/{rm_uuid}",
+                sa_user["id"].as_str().unwrap()
+            ),
+            &admin,
+            Some(Value::Array(ctrl_roles.clone())),
+        )
+        .await;
+    assert_eq!(status, 204);
+    let (_, scopes) = kc
+        .admin(http::Method::GET, "/client-scopes", &admin, None)
+        .await;
+    let admin_scope_id = scopes
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == ADMIN_API_SCOPE)
+        .and_then(|s| s["id"].as_str())
+        .unwrap()
+        .to_owned();
+    let (status, _) = kc
+        .admin(
+            post.clone(),
+            &format!("/client-scopes/{admin_scope_id}/scope-mappings/clients/{rm_uuid}"),
+            &admin,
+            Some(Value::Array(ctrl_roles)),
+        )
+        .await;
+    assert_eq!(status, 204);
+    let (status, _) = kc
+        .admin(
+            http::Method::PUT,
+            &format!("/clients/{ctrl_uuid}/optional-client-scopes/{admin_scope_id}"),
+            &admin,
+            None,
+        )
+        .await;
+    assert_eq!(status, 204);
+
+    // Kernel audience target client (`werkhof-kernel-api`).
+    let (status, body) = kc
+        .admin(
+            post.clone(),
+            "/clients",
+            &admin,
+            Some(json!({
+                "clientId": kernel_audience,
+                "enabled": true,
+                "publicClient": false,
+                "bearerOnly": true,
+            })),
+        )
+        .await;
+    assert_eq!(status, 201, "create kernel audience client: {body}");
+
+    // 2. Reconcile Streams `alpha` (full UX-1a MCP + apps + usesKernel) and `beta` (for cross-Stream role isolation).
+    let ctrl_jwt = make_controller_sa_jwt(&ctrl_key, host_issuer, &realm_issuer, "ux1a-live-1");
+    let sa_path = write_temp_sa_token("ux1a-kc-live", &ctrl_jwt);
+    let mut cfg = KeycloakAdapterConfig::new(
+        format!("{base_url}/admin/realms/{realm}"),
+        format!("{realm_issuer}/protocol/openid-connect/token"),
+        ctrl_client_id,
+    )
+    .allow_loopback_http_for_tests();
+    cfg.sa_token_path = sa_path.clone();
+    cfg.app_domain = Some(app_domain.to_owned());
+    cfg.kernel_audience = Some(kernel_audience.to_owned());
+    cfg.lowest_data_class = DEFAULT_LOWEST_DATA_CLASS.to_owned();
+    cfg.hosted_model_clearance = DEFAULT_HOSTED_MODEL_CLEARANCE.to_owned();
+
+    let fetcher = MapJwksFetcher::default();
+    fetcher.set_keys("alpha", &[&key_a1]);
+    fetcher.set_keys("beta", &[&key_b1]);
+    let reconciler = IdentityReconciler::new(
+        IdentityReconcilerConfig::new(entry_domain).unwrap(),
+        fetcher,
+        KeycloakIdentityAdapter::new(cfg).unwrap(),
+    );
+
+    let alpha = StreamName::parse("alpha").unwrap();
+    let beta = StreamName::parse("beta").unwrap();
+    let alpha_issuer = StreamSaIssuer::for_stream(&alpha, entry_domain).unwrap();
+    let beta_issuer = StreamSaIssuer::for_stream(&beta, entry_domain).unwrap();
+
+    let alpha_mcp = StreamMcpRegistration {
+        application_roles: vec!["admin".to_owned()],
+        data_class: "vertraulich".to_owned(),
+        allowed_scopes: vec![
+            MCP_SCOPE_READ.to_owned(),
+            MCP_SCOPE_DRAFT.to_owned(),
+            MCP_SCOPE_UPLOAD.to_owned(),
+        ],
+        managed_client: Some(McpManagedClientSpec {
+            enabled: true,
+            subject_dn: "CN=managed-desktop.werkhof.example.org".to_owned(),
+            redirect_uris: vec![MCP_LOOPBACK_REDIRECT_URI.to_owned()],
+        }),
+        cloud_connectors: vec![McpCloudConnectorSpec {
+            vendor: "partner".to_owned(),
+            redirect_uris: vec!["https://partner.example.org/oauth/cb".to_owned()],
+        }],
+    };
+    let alpha_target = StreamIdentityTarget::new(alpha.clone(), Lifecycle::Active)
+        .with_uses_kernel(true)
+        .with_applications(true)
+        .with_isolated_confirmation_origin(true)
+        .with_mcp(Some(alpha_mcp));
+    let beta_mcp = StreamMcpRegistration {
+        application_roles: vec!["admin".to_owned(), "beta-only".to_owned()],
+        data_class: "normal".to_owned(),
+        allowed_scopes: vec![MCP_SCOPE_READ.to_owned()],
+        managed_client: None,
+        cloud_connectors: Vec::new(),
+    };
+    // `beta` intentionally has `isolated_confirmation_origin == false` so we prove live on
+    // Keycloak 26.8.2 that unisolated Streams omit `nexus_channel` on `-apps` and `-kernel`.
+    let beta_target = StreamIdentityTarget::new(beta.clone(), Lifecycle::Active)
+        .with_uses_kernel(true)
+        .with_applications(true)
+        .with_mcp(Some(beta_mcp));
+
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&alpha_target)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Created
+    );
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&beta_target)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Created
+    );
+    // Strict idempotency against live Keycloak 26.8.2 representation.
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&alpha_target)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Unchanged
+    );
+
+    // 3. Wire Keycloak groups (`/werkhof/alpha/admin` -> `stream-alpha` role `admin`,
+    //    `/werkhof/beta/admin` -> `stream-beta` role `admin`,
+    //    `/werkhof/beta/beta-only` -> `stream-beta` role `beta-only`) and two users:
+    //    - `alice`: in `/werkhof/alpha/admin`, `/werkhof/beta/admin`, AND `/werkhof/beta/beta-only`
+    //      (proving distinct foreign-Stream role `beta-only` NEVER leaks into `alpha`'s `applicationRoles`!)
+    //    - `bob`: ONLY in `/werkhof/beta/admin` and `/werkhof/beta/beta-only`
+    let admin = kc.master_token().await;
+    let alpha_wl_uuid = kc.client_uuid(&admin, "stream-alpha").await;
+    let beta_wl_uuid = kc.client_uuid(&admin, "stream-beta").await;
+    let (_, alpha_admin_role) = kc
+        .admin(
+            http::Method::GET,
+            &format!("/clients/{alpha_wl_uuid}/roles/admin"),
+            &admin,
+            None,
+        )
+        .await;
+    let (_, beta_admin_role) = kc
+        .admin(
+            http::Method::GET,
+            &format!("/clients/{beta_wl_uuid}/roles/admin"),
+            &admin,
+            None,
+        )
+        .await;
+    let (_, beta_only_role) = kc
+        .admin(
+            http::Method::GET,
+            &format!("/clients/{beta_wl_uuid}/roles/beta-only"),
+            &admin,
+            None,
+        )
+        .await;
+
+    let (status, _) = kc
+        .admin(
+            post.clone(),
+            "/groups",
+            &admin,
+            Some(json!({"name": "werkhof"})),
+        )
+        .await;
+    assert_eq!(status, 201);
+    let (_, groups) = kc.admin(http::Method::GET, "/groups", &admin, None).await;
+    let root_gid = groups
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["name"] == "werkhof")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (_, alpha_g) = kc
+        .admin(
+            post.clone(),
+            &format!("/groups/{root_gid}/children"),
+            &admin,
+            Some(json!({"name": "alpha"})),
+        )
+        .await;
+    let alpha_gid = alpha_g["id"].as_str().unwrap().to_owned();
+    let (_, alpha_admin_g) = kc
+        .admin(
+            post.clone(),
+            &format!("/groups/{alpha_gid}/children"),
+            &admin,
+            Some(json!({"name": "admin"})),
+        )
+        .await;
+    let alpha_admin_gid = alpha_admin_g["id"].as_str().unwrap().to_owned();
+    let (_, beta_g) = kc
+        .admin(
+            post.clone(),
+            &format!("/groups/{root_gid}/children"),
+            &admin,
+            Some(json!({"name": "beta"})),
+        )
+        .await;
+    let beta_gid = beta_g["id"].as_str().unwrap().to_owned();
+    let (_, beta_admin_g) = kc
+        .admin(
+            post.clone(),
+            &format!("/groups/{beta_gid}/children"),
+            &admin,
+            Some(json!({"name": "admin"})),
+        )
+        .await;
+    let beta_admin_gid = beta_admin_g["id"].as_str().unwrap().to_owned();
+    let (_, beta_only_g) = kc
+        .admin(
+            post.clone(),
+            &format!("/groups/{beta_gid}/children"),
+            &admin,
+            Some(json!({"name": "beta-only"})),
+        )
+        .await;
+    let beta_only_gid = beta_only_g["id"].as_str().unwrap().to_owned();
+
+    let (status, _) = kc
+        .admin(
+            post.clone(),
+            &format!("/groups/{alpha_admin_gid}/role-mappings/clients/{alpha_wl_uuid}"),
+            &admin,
+            Some(Value::Array(vec![alpha_admin_role])),
+        )
+        .await;
+    assert_eq!(status, 204);
+    let (status, _) = kc
+        .admin(
+            post.clone(),
+            &format!("/groups/{beta_admin_gid}/role-mappings/clients/{beta_wl_uuid}"),
+            &admin,
+            Some(Value::Array(vec![beta_admin_role])),
+        )
+        .await;
+    assert_eq!(status, 204);
+    let (status, _) = kc
+        .admin(
+            post.clone(),
+            &format!("/groups/{beta_only_gid}/role-mappings/clients/{beta_wl_uuid}"),
+            &admin,
+            Some(Value::Array(vec![beta_only_role])),
+        )
+        .await;
+    assert_eq!(status, 204);
+
+    for (uname, pass, group_ids) in [
+        (
+            "alice-ux1a",
+            "alice-pass-ux1a",
+            vec![
+                alpha_admin_gid.as_str(),
+                beta_admin_gid.as_str(),
+                beta_only_gid.as_str(),
+            ],
+        ),
+        (
+            "bob-ux1a",
+            "bob-pass-ux1a",
+            vec![beta_admin_gid.as_str(), beta_only_gid.as_str()],
+        ),
+    ] {
+        let (status, body) = kc
+            .admin(
+                post.clone(),
+                "/users",
+                &admin,
+                Some(json!({
+                    "username": uname,
+                    "firstName": "Test",
+                    "lastName": "User",
+                    "email": format!("{uname}@werkhof.example.invalid"),
+                    "enabled": true,
+                    "emailVerified": true,
+                    "credentials": [{"type": "password", "value": pass, "temporary": false}],
+                })),
+            )
+            .await;
+        assert_eq!(status, 201, "create user {uname}: {body}");
+        let (_, users) = kc
+            .admin(
+                http::Method::GET,
+                &format!("/users?username={uname}"),
+                &admin,
+                None,
+            )
+            .await;
+        let uid = users[0]["id"].as_str().unwrap();
+        for gid in group_ids {
+            let (status, _) = kc
+                .admin(
+                    http::Method::PUT,
+                    &format!("/users/{uid}/groups/{gid}"),
+                    &admin,
+                    None,
+                )
+                .await;
+            assert_eq!(status, 204);
+        }
+    }
+
+    // 4. Live RFC 8252 ephemeral loopback PKCE on `stream-alpha-mcp` (exact registered
+    //    `http://127.0.0.1/callback` with zero `*`):
+    //    - Two distinct ephemeral ports (`41234`, `52345`) SUCCEED.
+    //    - Wrong path (`/wrong`) and wrong host (`http://localhost:41234/callback`) FAIL with 400!
+    let verifier_1 = "ux1a-live-pkce-verifier-alpha-port-41234-00000000001";
+    let verifier_2 = "ux1a-live-pkce-verifier-alpha-port-52345-00000000002";
+    let (bad_path_status, _, _) = kc
+        .pkce_auth_start(
+            "stream-alpha-mcp",
+            "http://127.0.0.1:41234/wrong",
+            "openid nexus:mcp:read",
+            verifier_1,
+        )
+        .await;
+    assert_eq!(
+        bad_path_status, 400,
+        "wrong loopback path must fail with 400"
+    );
+    let (bad_host_status, _, _) = kc
+        .pkce_auth_start(
+            "stream-alpha-mcp",
+            "http://localhost:41234/callback",
+            "openid nexus:mcp:read",
+            verifier_1,
+        )
+        .await;
+    assert_eq!(
+        bad_host_status, 400,
+        "non-127.0.0.1 host must fail with 400"
+    );
+
+    // 4a. `alice` with bare `scope="openid"` receives ZERO `nexus:mcp:*` scopes!
+    let (status, bare_tok) = kc
+        .pkce_login_token(
+            "stream-alpha-mcp",
+            "http://127.0.0.1:41234/callback",
+            "openid",
+            "alice-ux1a",
+            "alice-pass-ux1a",
+            verifier_1,
+        )
+        .await;
+    assert_eq!(
+        status, 200,
+        "PKCE port 41234 bare openid failed: {bare_tok}"
+    );
+    let bare_claims = DecodedJwtClaims::from_json_value(
+        &decode_jwt_part(bare_tok["access_token"].as_str().unwrap(), 1).unwrap(),
+    )
+    .unwrap();
+    assert!(!bare_claims.scope.contains(MCP_SCOPE_READ));
+    assert!(!bare_claims.scope.contains(MCP_SCOPE_DRAFT));
+    assert!(!bare_claims.scope.contains(MCP_SCOPE_UPLOAD));
+
+    // 4b. `alice` on a SECOND ephemeral port (`52345`) with `scope="openid nexus:mcp:read"`:
+    //     - `applicationRoles: ["admin"]`
+    //     - `groups` / `roles` absent (ZERO cross-Stream `/werkhof/beta/admin` leak!)
+    //     - `nexus_channel: "mcp-public"`, `client_trust_tier: "public-loopback"`, `destination_clearance: "normal"`
+    //     - `check_mcp_admission` PASSES
+    //     - `check_mcp_operation_scope(Read)` PASSES; `Draft` and `Upload` return 403 `insufficient_scope`!
+    let (status, alice_mcp_tok) = kc
+        .pkce_login_token(
+            "stream-alpha-mcp",
+            "http://127.0.0.1:52345/callback",
+            "openid nexus:mcp:read",
+            "alice-ux1a",
+            "alice-pass-ux1a",
+            verifier_2,
+        )
+        .await;
+    assert_eq!(
+        status, 200,
+        "PKCE port 52345 read scope failed: {alice_mcp_tok}"
+    );
+    let alice_mcp_raw = alice_mcp_tok["access_token"].as_str().unwrap().to_owned();
+    let alice_mcp_json = decode_jwt_part(&alice_mcp_raw, 1).unwrap();
+    assert!(
+        alice_mcp_json.get("groups").is_none() && alice_mcp_json.get("roles").is_none(),
+        "public MCP token must NEVER carry realm groups/roles (cross-Stream privacy): {alice_mcp_json}"
+    );
+    let alice_mcp_claims = DecodedJwtClaims::from_json_value(&alice_mcp_json).unwrap();
+    assert_eq!(alice_mcp_claims.application_roles, vec!["admin".to_owned()]);
+    assert!(
+        !alice_mcp_claims
+            .application_roles
+            .iter()
+            .any(|r| r == "beta-only"),
+        "foreign-Stream role beta-only must never leak into stream-alpha-mcp"
+    );
+    // Positive control on `stream-beta-mcp`: `alice` genuinely carries `beta-only` on Stream `beta`.
+    let (status, alice_beta_mcp_tok) = kc
+        .pkce_login_token(
+            "stream-beta-mcp",
+            "http://127.0.0.1:42348/callback",
+            "openid nexus:mcp:read",
+            "alice-ux1a",
+            "alice-pass-ux1a",
+            "ux1a-live-pkce-verifier-alice-beta-positive-00009",
+        )
+        .await;
+    assert_eq!(
+        status, 200,
+        "PKCE alice on stream-beta-mcp failed: {alice_beta_mcp_tok}"
+    );
+    let alice_beta_claims = DecodedJwtClaims::from_json_value(
+        &decode_jwt_part(alice_beta_mcp_tok["access_token"].as_str().unwrap(), 1).unwrap(),
+    )
+    .unwrap();
+    let alice_beta_roles: BTreeSet<&str> = alice_beta_claims
+        .application_roles
+        .iter()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        alice_beta_roles,
+        BTreeSet::from(["admin", "beta-only"]),
+        "positive control: alice must carry beta-only on stream-beta-mcp"
+    );
+    assert_eq!(
+        alice_mcp_claims.nexus_channel.as_deref(),
+        Some(CHANNEL_MCP_PUBLIC)
+    );
+    assert_eq!(
+        alice_mcp_claims.client_trust_tier.as_deref(),
+        Some(TRUST_TIER_PUBLIC_LOOPBACK)
+    );
+    assert_eq!(
+        alice_mcp_claims.destination_clearance.as_deref(),
+        Some(DEFAULT_LOWEST_DATA_CLASS)
+    );
+    let alpha_roles = vec!["admin".to_owned()];
+    assert_eq!(
+        check_mcp_admission(
+            &alice_mcp_claims,
+            "https://alpha-mcp.apps.werkhof.example.org/mcp",
+            &alpha_roles,
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        check_mcp_operation_scope(&alice_mcp_claims, McpOperation::Read),
+        Ok(())
+    );
+    let draft_rej = check_mcp_operation_scope(&alice_mcp_claims, McpOperation::Draft).unwrap_err();
+    assert_eq!(draft_rej.status, 403);
+    assert_eq!(draft_rej.error, "insufficient_scope");
+    assert_eq!(
+        draft_rej.www_authenticate.as_deref(),
+        Some("Bearer error=\"insufficient_scope\", scope=\"nexus:mcp:draft\"")
+    );
+    let upload_rej =
+        check_mcp_operation_scope(&alice_mcp_claims, McpOperation::Upload).unwrap_err();
+    assert_eq!(upload_rej.status, 403);
+    assert_eq!(upload_rej.error, "insufficient_scope");
+    assert_eq!(
+        upload_rej.www_authenticate.as_deref(),
+        Some("Bearer error=\"insufficient_scope\", scope=\"nexus:upload\"")
+    );
+
+    // 4c. `bob` (ONLY in beta group) receives absent `applicationRoles` on `stream-alpha-mcp` ->
+    //     `check_mcp_admission` returns 403 `insufficient_role`!
+    let verifier_bob = "ux1a-live-pkce-verifier-bob-beta-only-0000000000003";
+    let (status, bob_mcp_tok) = kc
+        .pkce_login_token(
+            "stream-alpha-mcp",
+            "http://127.0.0.1:41234/callback",
+            "openid nexus:mcp:read",
+            "bob-ux1a",
+            "bob-pass-ux1a",
+            verifier_bob,
+        )
+        .await;
+    assert_eq!(status, 200, "PKCE bob login failed: {bob_mcp_tok}");
+    let bob_claims = DecodedJwtClaims::from_json_value(
+        &decode_jwt_part(bob_mcp_tok["access_token"].as_str().unwrap(), 1).unwrap(),
+    )
+    .unwrap();
+    assert!(bob_claims.application_roles.is_empty());
+    let bob_rej = check_mcp_admission(
+        &bob_claims,
+        "https://alpha-mcp.apps.werkhof.example.org/mcp",
+        &alpha_roles,
+    )
+    .unwrap_err();
+    assert_eq!(bob_rej.status, 403);
+    assert_eq!(bob_rej.error, "insufficient_role");
+
+    // 5. Live RFC 8693 channel separation on Keycloak 26.8.2:
+    //    - Exchanging `alice`'s MCP token at `stream-alpha-kernel` returns 403!
+    //    - Exchanging `alice`'s MCP token at `stream-alpha-mcp-kernel` returns 200 with
+    //      `aud == kernel_audience`, `nexus_channel == "mcp"`, `human == true`, `applicationRoles == ["admin"]`,
+    //      and ZERO realm `roles`/`groups` (no foreign-Stream `/werkhof/beta/admin` leak, MF-4)!
+    //      `check_first_party_channel_write` rejects it on every first-party-only endpoint!
+    //    - Exchanging `alice`'s First-Party `stream-alpha-apps` PKCE token (`isolatedConfirmationOrigin == true`)
+    //      at `stream-alpha-kernel` returns 200 with `nexus_channel == "first-party"`
+    //      -> `check_first_party_channel_write` PASSES!
+    //    - Exchanging `alice`'s `stream-beta-apps` PKCE token (`isolatedConfirmationOrigin == false`)
+    //      at `stream-beta-kernel` returns 200 WITHOUT `nexus_channel`
+    //      -> `check_first_party_channel_write` REFUSES it (MF-3a live proof)!
+    let is_first_party_endpoint = |method: &str, path: &str| {
+        method == "POST"
+            && matches!(
+                path,
+                "/v1/actions/confirm" | "/v1/holds/h1/answer" | "/v1/sessions/start"
+            )
+    };
+    let now_ke = unix_now_secs();
+    let fp_ke_assertion = key_a1.sign_rs256_jwt(&json!({
+        "iss": alpha_issuer.as_str(),
+        "sub": STREAM_KERNEL_EXCHANGE_SUBJECT,
+        "aud": realm_issuer,
+        "jti": format!("ux1a-fp-ke-{now_ke}"),
+        "iat": now_ke,
+        "nbf": now_ke,
+        "exp": now_ke + 600,
+    }));
+    let mcp_ke_assertion = key_a1.sign_rs256_jwt(&json!({
+        "iss": alpha_issuer.as_str(),
+        "sub": STREAM_MCP_EXCHANGE_SUBJECT,
+        "aud": realm_issuer,
+        "jti": format!("ux1a-mcp-ke-{now_ke}"),
+        "iat": now_ke,
+        "nbf": now_ke,
+        "exp": now_ke + 600,
+    }));
+    let beta_ke_assertion = key_b1.sign_rs256_jwt(&json!({
+        "iss": beta_issuer.as_str(),
+        "sub": STREAM_KERNEL_EXCHANGE_SUBJECT,
+        "aud": realm_issuer,
+        "jti": format!("ux1a-beta-ke-{now_ke}"),
+        "iat": now_ke,
+        "nbf": now_ke,
+        "exp": now_ke + 600,
+    }));
+
+    let (status, cross_chan_refused) = kc
+        .token(
+            realm,
+            &[
+                ("grant_type", RFC8693_TOKEN_EXCHANGE_GRANT_TYPE),
+                ("client_id", "stream-alpha-kernel"),
+                ("client_assertion_type", RFC7523_JWT_BEARER_ASSERTION_TYPE),
+                ("client_assertion", &fp_ke_assertion),
+                ("subject_token", &alice_mcp_raw),
+                ("subject_token_type", RFC8693_ACCESS_TOKEN_TYPE),
+                ("audience", kernel_audience),
+            ],
+        )
+        .await;
+    assert_eq!(
+        status, 403,
+        "MCP token MUST NOT exchange at first-party stream-alpha-kernel: {cross_chan_refused}"
+    );
+
+    let (status, mcp_exchanged) = kc
+        .token(
+            realm,
+            &[
+                ("grant_type", RFC8693_TOKEN_EXCHANGE_GRANT_TYPE),
+                ("client_id", "stream-alpha-mcp-kernel"),
+                ("client_assertion_type", RFC7523_JWT_BEARER_ASSERTION_TYPE),
+                ("client_assertion", &mcp_ke_assertion),
+                ("subject_token", &alice_mcp_raw),
+                ("subject_token_type", RFC8693_ACCESS_TOKEN_TYPE),
+                ("audience", kernel_audience),
+            ],
+        )
+        .await;
+    assert_eq!(
+        status, 200,
+        "live MCP RFC 8693 exchange at stream-alpha-mcp-kernel failed: {mcp_exchanged}"
+    );
+    let mcp_ex_json = decode_jwt_part(mcp_exchanged["access_token"].as_str().unwrap(), 1).unwrap();
+    assert!(
+        mcp_ex_json.get("roles").is_none() && mcp_ex_json.get("groups").is_none(),
+        "stream-alpha-mcp-kernel must NEVER leak foreign-Stream realm groups/roles: {mcp_ex_json}"
+    );
+    let mcp_ex_claims = DecodedJwtClaims::from_json_value(&mcp_ex_json).unwrap();
+    assert!(mcp_ex_claims.aud.iter().any(|a| a == kernel_audience));
+    assert_eq!(mcp_ex_claims.nexus_channel.as_deref(), Some(CHANNEL_MCP));
+    assert_eq!(mcp_ex_claims.human, Some(true));
+    assert_eq!(mcp_ex_claims.application_roles, vec!["admin".to_owned()]);
+    for ep_path in [
+        "/v1/actions/confirm",
+        "/v1/holds/h1/answer",
+        "/v1/sessions/start",
+    ] {
+        let rej = check_first_party_channel_write(
+            &mcp_ex_claims,
+            kernel_audience,
+            "POST",
+            ep_path,
+            is_first_party_endpoint,
+        )
+        .unwrap_err();
+        assert_eq!(
+            rej.status, 403,
+            "MCP-exchanged token must be refused on {ep_path}"
+        );
+        assert_eq!(rej.error, "first_party_channel_required");
+    }
+
+    // First-party PKCE login on isolated `stream-alpha-apps` -> exchanged at `stream-alpha-kernel`.
+    let verifier_fp = "ux1a-live-pkce-verifier-alice-first-party-000000004";
+    let (status, fp_tok) = kc
+        .pkce_login_token(
+            "stream-alpha-apps",
+            "https://alpha.apps.werkhof.example.org/oauth2/callback",
+            "openid",
+            "alice-ux1a",
+            "alice-pass-ux1a",
+            verifier_fp,
+        )
+        .await;
+    assert_eq!(status, 200, "PKCE stream-alpha-apps login failed: {fp_tok}");
+    let fp_raw = fp_tok["access_token"].as_str().unwrap().to_owned();
+    let fp_raw_claims =
+        DecodedJwtClaims::from_json_value(&decode_jwt_part(&fp_raw, 1).unwrap()).unwrap();
+    assert_eq!(
+        fp_raw_claims.nexus_channel.as_deref(),
+        Some(CHANNEL_FIRST_PARTY)
+    );
+    let (status, fp_exchanged) = kc
+        .token(
+            realm,
+            &[
+                ("grant_type", RFC8693_TOKEN_EXCHANGE_GRANT_TYPE),
+                ("client_id", "stream-alpha-kernel"),
+                ("client_assertion_type", RFC7523_JWT_BEARER_ASSERTION_TYPE),
+                ("client_assertion", &fp_ke_assertion),
+                ("subject_token", &fp_raw),
+                ("subject_token_type", RFC8693_ACCESS_TOKEN_TYPE),
+                ("audience", kernel_audience),
+            ],
+        )
+        .await;
+    assert_eq!(
+        status, 200,
+        "live first-party RFC 8693 exchange at stream-alpha-kernel failed: {fp_exchanged}"
+    );
+    let fp_ex_claims = DecodedJwtClaims::from_json_value(
+        &decode_jwt_part(fp_exchanged["access_token"].as_str().unwrap(), 1).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        fp_ex_claims.nexus_channel.as_deref(),
+        Some(CHANNEL_FIRST_PARTY)
+    );
+    for ep_path in [
+        "/v1/actions/confirm",
+        "/v1/holds/h1/answer",
+        "/v1/sessions/start",
+    ] {
+        assert_eq!(
+            check_first_party_channel_write(
+                &fp_ex_claims,
+                kernel_audience,
+                "POST",
+                ep_path,
+                is_first_party_endpoint,
+            ),
+            Ok(()),
+            "first-party exchanged token must be admitted on {ep_path}"
+        );
+    }
+
+    // Unisolated Stream `beta` (`isolatedConfirmationOrigin == false`): neither `stream-beta-apps`
+    // nor `stream-beta-kernel` stamps `nexus_channel`, so first-party-only writes are refused!
+    let verifier_beta_apps = "ux1a-live-pkce-verifier-alice-beta-unisolated-00005";
+    let (status, beta_apps_tok) = kc
+        .pkce_login_token(
+            "stream-beta-apps",
+            "https://beta.apps.werkhof.example.org/oauth2/callback",
+            "openid",
+            "alice-ux1a",
+            "alice-pass-ux1a",
+            verifier_beta_apps,
+        )
+        .await;
+    assert_eq!(
+        status, 200,
+        "PKCE stream-beta-apps login failed: {beta_apps_tok}"
+    );
+    let beta_apps_raw = beta_apps_tok["access_token"].as_str().unwrap().to_owned();
+    let beta_apps_json = decode_jwt_part(&beta_apps_raw, 1).unwrap();
+    assert!(
+        beta_apps_json.get("nexus_channel").is_none(),
+        "unisolated stream-beta-apps must omit nexus_channel: {beta_apps_json}"
+    );
+    let (status, beta_exchanged) = kc
+        .token(
+            realm,
+            &[
+                ("grant_type", RFC8693_TOKEN_EXCHANGE_GRANT_TYPE),
+                ("client_id", "stream-beta-kernel"),
+                ("client_assertion_type", RFC7523_JWT_BEARER_ASSERTION_TYPE),
+                ("client_assertion", &beta_ke_assertion),
+                ("subject_token", &beta_apps_raw),
+                ("subject_token_type", RFC8693_ACCESS_TOKEN_TYPE),
+                ("audience", kernel_audience),
+            ],
+        )
+        .await;
+    assert_eq!(
+        status, 200,
+        "live unisolated RFC 8693 exchange at stream-beta-kernel failed: {beta_exchanged}"
+    );
+    let beta_ex_json =
+        decode_jwt_part(beta_exchanged["access_token"].as_str().unwrap(), 1).unwrap();
+    assert!(
+        beta_ex_json.get("nexus_channel").is_none(),
+        "unisolated stream-beta-kernel must omit nexus_channel: {beta_ex_json}"
+    );
+    let beta_ex_claims = DecodedJwtClaims::from_json_value(&beta_ex_json).unwrap();
+    assert_eq!(
+        check_first_party_channel_write(
+            &beta_ex_claims,
+            kernel_audience,
+            "POST",
+            "/v1/actions/confirm",
+            is_first_party_endpoint,
+        )
+        .unwrap_err()
+        .error,
+        "first_party_channel_required"
+    );
+
+    // 6. Live `client-x509` exact-DN + non-regex negative control + RFC 8693 exchange proof on
+    //    `stream-alpha-mcp-managed`, plus cloud connector & realm scope verification.
+    let admin = kc.master_token().await;
+    let (_, managed_list) = kc
+        .admin(
+            http::Method::GET,
+            "/clients?clientId=stream-alpha-mcp-managed",
+            &admin,
+            None,
+        )
+        .await;
+    let live_managed = &managed_list[0];
+    assert_eq!(live_managed["clientAuthenticatorType"], CLIENT_AUTH_X509);
+    assert_eq!(
+        live_managed["attributes"][ATTR_TLS_CLIENT_CERT_BOUND_ACCESS_TOKENS],
+        "false"
+    );
+    assert_eq!(
+        live_managed["attributes"][ATTR_X509_SUBJECTDN],
+        "CN=managed-desktop.werkhof.example.org"
+    );
+    assert_eq!(live_managed["attributes"][ATTR_X509_ALLOW_REGEX], "false");
+
+    let exact_cert_b64 = b64_std_encode(&build_self_signed_x509_der(
+        &key_a1,
+        "managed-desktop.werkhof.example.org",
+    ));
+    // `.` replaced with `X`: would match if `x509.allow.regex.pattern.comparison` were `"true"`.
+    let regex_bait_cert_b64 = b64_std_encode(&build_self_signed_x509_der(
+        &key_a1,
+        "managed-desktopXwerkhof.example.org",
+    ));
+
+    // 6a. Missing X.509 client certificate -> 401!
+    let (status, no_cert_body) = kc
+        .pkce_login_token_with_headers(
+            "stream-alpha-mcp-managed",
+            "http://127.0.0.1:42345/callback",
+            "openid nexus:mcp:read",
+            "alice-ux1a",
+            "alice-pass-ux1a",
+            "ux1a-live-pkce-verifier-managed-nocert-0000000006",
+            &[],
+        )
+        .await;
+    assert_eq!(
+        status, 401,
+        "stream-alpha-mcp-managed must refuse missing X.509 cert: {no_cert_body}"
+    );
+
+    // 6b. Regex-bait Subject DN (`CN=managed-desktopXwerkhof.example.org`) -> 401!
+    let (status, bait_cert_body) = kc
+        .pkce_login_token_with_headers(
+            "stream-alpha-mcp-managed",
+            "http://127.0.0.1:42346/callback",
+            "openid nexus:mcp:read",
+            "alice-ux1a",
+            "alice-pass-ux1a",
+            "ux1a-live-pkce-verifier-managed-bait-00000000007",
+            &[("x-ssl-client-cert", &regex_bait_cert_b64)],
+        )
+        .await;
+    assert_eq!(
+        status, 401,
+        "stream-alpha-mcp-managed must refuse regex-bait Subject DN: {bait_cert_body}"
+    );
+
+    // 6c. Exact Subject DN (`CN=managed-desktop.werkhof.example.org`) -> 200 OK!
+    let (status, managed_tok) = kc
+        .pkce_login_token_with_headers(
+            "stream-alpha-mcp-managed",
+            "http://127.0.0.1:42347/callback",
+            "openid nexus:mcp:read",
+            "alice-ux1a",
+            "alice-pass-ux1a",
+            "ux1a-live-pkce-verifier-managed-exact-0000000008",
+            &[("x-ssl-client-cert", &exact_cert_b64)],
+        )
+        .await;
+    assert_eq!(
+        status, 200,
+        "stream-alpha-mcp-managed exact X.509 cert login failed: {managed_tok}"
+    );
+    let managed_raw = managed_tok["access_token"].as_str().unwrap().to_owned();
+    let managed_json = decode_jwt_part(&managed_raw, 1).unwrap();
+    assert!(
+        managed_json.get("groups").is_none() && managed_json.get("roles").is_none(),
+        "managed MCP token must never leak realm groups/roles: {managed_json}"
+    );
+    let managed_claims = DecodedJwtClaims::from_json_value(&managed_json).unwrap();
+    assert_eq!(
+        managed_claims.nexus_channel.as_deref(),
+        Some(CHANNEL_MCP_MANAGED)
+    );
+    assert_eq!(
+        managed_claims.client_trust_tier.as_deref(),
+        Some(TRUST_TIER_MANAGED_MTLS)
+    );
+    assert_eq!(
+        managed_claims.destination_clearance.as_deref(),
+        Some("vertraulich")
+    );
+    assert_eq!(managed_claims.application_roles, vec!["admin".to_owned()]);
+    assert_eq!(
+        check_mcp_admission(
+            &managed_claims,
+            "https://alpha-mcp.apps.werkhof.example.org/mcp",
+            &alpha_roles,
+        ),
+        Ok(())
+    );
+    // Presenter-binding gate check: a managed-mTLS token without `cnf.x5t#S256` fails closed (401)
+    // whenever the mTLS presenter-binding helper is enforced.
+    let cnf_rej =
+        check_managed_presenter_binding(&managed_claims, Some("thumbprint-1")).unwrap_err();
+    assert_eq!(cnf_rej.status, 401);
+    assert_eq!(cnf_rej.error, "invalid_token");
+
+    // 6d. Live RFC 8693 exchange of the `stream-alpha-mcp-managed` access token succeeds at
+    //     `stream-alpha-mcp-kernel` (200, `nexus_channel: "mcp"`, zero `roles`/`groups`) and
+    //     is refused at first-party `stream-alpha-kernel` (403)!
+    let (status, managed_exchanged) = kc
+        .token(
+            realm,
+            &[
+                ("grant_type", RFC8693_TOKEN_EXCHANGE_GRANT_TYPE),
+                ("client_id", "stream-alpha-mcp-kernel"),
+                ("client_assertion_type", RFC7523_JWT_BEARER_ASSERTION_TYPE),
+                ("client_assertion", &mcp_ke_assertion),
+                ("subject_token", &managed_raw),
+                ("subject_token_type", RFC8693_ACCESS_TOKEN_TYPE),
+                ("audience", kernel_audience),
+            ],
+        )
+        .await;
+    assert_eq!(
+        status, 200,
+        "live managed MCP RFC 8693 exchange at stream-alpha-mcp-kernel failed: {managed_exchanged}"
+    );
+    let managed_ex_json =
+        decode_jwt_part(managed_exchanged["access_token"].as_str().unwrap(), 1).unwrap();
+    assert!(
+        managed_ex_json.get("roles").is_none() && managed_ex_json.get("groups").is_none(),
+        "managed MCP kernel exchange must never leak realm roles/groups: {managed_ex_json}"
+    );
+    let managed_ex_claims = DecodedJwtClaims::from_json_value(&managed_ex_json).unwrap();
+    assert!(managed_ex_claims.aud.iter().any(|a| a == kernel_audience));
+    assert_eq!(
+        managed_ex_claims.nexus_channel.as_deref(),
+        Some(CHANNEL_MCP)
+    );
+    assert_eq!(managed_ex_claims.human, Some(true));
+    assert_eq!(
+        managed_ex_claims.application_roles,
+        vec!["admin".to_owned()]
+    );
+    let (status, managed_cross_refused) = kc
+        .token(
+            realm,
+            &[
+                ("grant_type", RFC8693_TOKEN_EXCHANGE_GRANT_TYPE),
+                ("client_id", "stream-alpha-kernel"),
+                ("client_assertion_type", RFC7523_JWT_BEARER_ASSERTION_TYPE),
+                ("client_assertion", &fp_ke_assertion),
+                ("subject_token", &managed_raw),
+                ("subject_token_type", RFC8693_ACCESS_TOKEN_TYPE),
+                ("audience", kernel_audience),
+            ],
+        )
+        .await;
+    assert_eq!(
+        status, 403,
+        "managed MCP token MUST NOT exchange at first-party stream-alpha-kernel: {managed_cross_refused}"
+    );
+
+    // 6e. Live cloud connector + realm MCP scope attribute verification.
+    let (_, cloud_list) = kc
+        .admin(
+            http::Method::GET,
+            "/clients?clientId=stream-alpha-mcp-cloud-partner",
+            &admin,
+            None,
+        )
+        .await;
+    let live_cloud = &cloud_list[0];
+    assert_eq!(
+        live_cloud["redirectUris"],
+        json!(["https://partner.example.org/oauth/cb"])
+    );
+    let cloud_uuid = live_cloud["id"].as_str().unwrap();
+    let (_, cloud_mappers) = kc
+        .admin(
+            http::Method::GET,
+            &format!("/clients/{cloud_uuid}/protocol-mappers/models"),
+            &admin,
+            None,
+        )
+        .await;
+    assert!(cloud_mappers.as_array().unwrap().iter().any(
+        |m| m["name"] == MAPPER_MCP_CHANNEL && m["config"]["claim.value"] == CHANNEL_MCP_CLOUD
+    ));
+    assert!(
+        cloud_mappers
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["name"] == MAPPER_MCP_DESTINATION_CLEARANCE
+                && m["config"]["claim.value"] == DEFAULT_HOSTED_MODEL_CLEARANCE)
+    );
+    let (_, live_scopes) = kc
+        .admin(http::Method::GET, "/client-scopes", &admin, None)
+        .await;
+    for scope_name in [MCP_SCOPE_READ, MCP_SCOPE_DRAFT, MCP_SCOPE_UPLOAD] {
+        let sc = live_scopes
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == scope_name)
+            .unwrap_or_else(|| panic!("missing live realm scope {scope_name}"));
+        assert_eq!(sc["attributes"]["include.in.token.scope"], "true");
+        assert_eq!(sc["attributes"]["display.on.consent.screen"], "false");
+        let sc_id = sc["id"].as_str().unwrap();
+        let (_, sc_mappers) = kc
+            .admin(
+                http::Method::GET,
+                &format!("/client-scopes/{sc_id}/protocol-mappers/models"),
+                &admin,
+                None,
+            )
+            .await;
+        assert!(
+            sc_mappers.as_array().unwrap().is_empty(),
+            "live realm scope {scope_name} must have zero protocol mappers: {sc_mappers}"
+        );
+    }
+
+    // 7. Detach removes ALL MCP clients and `find_remaining_stream_registration` returns `Ok(None)`.
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&StreamIdentityTarget::new(
+                alpha.clone(),
+                Lifecycle::Detached
+            ))
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Deleted
+    );
+    assert_eq!(
+        reconciler
+            .adapter()
+            .find_remaining_stream_registration(&alpha, &alpha_issuer)
+            .await
+            .unwrap(),
+        None
+    );
+
     let _ = fs::remove_dir_all(sa_path.parent().unwrap());
 }

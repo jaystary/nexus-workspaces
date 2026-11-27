@@ -18,8 +18,9 @@ use crate::quantities::{
     has_non_zero_sha256_digest, is_adapter_name, is_board_label, is_board_repo, is_cidr,
     is_connect_rights_file, is_dns_label, is_dns_subdomain, is_ec2_instance_family,
     is_entry_domain, is_factory_name, is_git_revision, is_group_claim, is_group_scheme,
-    is_identity_client_id, is_identity_group_url_template, is_k8s_label_key, is_k8s_label_value,
-    is_k8s_taint_value, is_kernel_audience, is_login_redirect_uri, is_namespaced_dns_label,
+    is_https_redirect_uri, is_identity_client_id, is_identity_group_url_template, is_k8s_label_key,
+    is_k8s_label_value, is_k8s_taint_value, is_kernel_audience, is_login_redirect_uri,
+    is_mcp_scope, is_mcp_subject_dn, is_mcp_vendor_name, is_namespaced_dns_label,
     is_namespaced_service_name, is_namespaced_subdomain, is_oci_chart_ref, is_offer_service_name,
     is_pinned_image_ref, is_pod_security_version, is_provider_name, is_qualified_dns_name,
     is_relative_repo_path, is_rfc1035_service_name, is_spiffe_id, is_status_context,
@@ -31,7 +32,8 @@ use crate::scheduler::{
 };
 use crate::strict_yaml::{SpanMap, join_index, join_pointer};
 use crate::{
-    MAX_APPLICATION_SERVICE_NAME_LEN, MAX_INTERNAL_GATEWAY_REQUEST_BYTES, MAX_SCHEDULER_NAME_LEN,
+    MAX_APPLICATION_SERVICE_NAME_LEN, MAX_INTERNAL_GATEWAY_REQUEST_BYTES, MAX_MCP_CLOUD_CONNECTORS,
+    MAX_MCP_CLOUD_REDIRECT_URIS, MAX_MCP_MANAGED_REDIRECT_URIS, MAX_SCHEDULER_NAME_LEN,
     WORKSPACE_SCHEMA_VERSION,
 };
 
@@ -108,14 +110,55 @@ pub struct StreamSpec {
     pub reaches: Vec<ReachSpec>,
     /// Applications opened in a browser (`SPEC.md` §5.9); empty when absent.
     pub applications: Vec<ApplicationSpec>,
-    /// Roles whose groups may open the applications; empty exactly when `applications` is.
+    /// Roles whose groups may open the applications or MCP/CLI endpoint; empty iff neither
+    /// `applications` nor `mcp` is declared (`SPEC.md` §§4.3, 5.7, 5.9).
     pub application_roles: Vec<String>,
+    /// Whether `<stream>.<entry.appDomain>` is an isolated First-Party confirmation origin
+    /// (`SPEC.md` §§4.3, 5.9, `W5`, `UX-1a`); `false` when omitted.
+    pub isolated_confirmation_origin: bool,
+    /// Optional MCP/CLI Stream endpoint and OAuth 2.1 trust-tier declaration (`SPEC.md` §§4.3, 5.7, 5.9, `UX-1a`).
+    pub mcp: Option<StreamMcpSpec>,
     pub ring: u64,
     /// Issue number of the one epic or task on the board (`SPEC.md` §4.3, D24); required on head
     /// by `check`, admitted absent on base.
     pub board_item: Option<u64>,
     /// Optional zero-egress, ingress-only sandboxed push-broker isolation profile (`SPEC.md` §8.7).
     pub push_broker: Option<PushBrokerSpec>,
+}
+
+/// Validated `stream.mcp` block (`SPEC.md` §§4.3, 5.7, 5.9, `UX-1a`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamMcpSpec {
+    pub namespace: String,
+    pub service: String,
+    pub port: u16,
+    /// Optional operation-specific OAuth 2.1 scopes; `None` defaults to all three (`MCP_ALLOWED_SCOPES`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_scopes: Option<Vec<String>>,
+    /// Optional presenter-bound RFC 8705 §3 mTLS managed corporate OAuth client (`stream-<name>-mcp-managed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_client: Option<McpManagedClientSpec>,
+    /// Optional opt-in hosted cloud AI connectors (omitted/empty by default, `OD-UX-4`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cloud_connectors: Vec<McpCloudConnectorSpec>,
+}
+
+/// Validated `stream.mcp.managedClient` block (`RFC 8705 §3`, `UX-1a`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpManagedClientSpec {
+    pub enabled: bool,
+    pub redirect_uris: Vec<String>,
+    pub subject_dn: String,
+}
+
+/// Validated `stream.mcp.cloudConnectors[]` entry (`OD-UX-4`, `UX-1a`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpCloudConnectorSpec {
+    pub vendor: String,
+    pub redirect_uris: Vec<String>,
 }
 
 /// Validated `stream.pushBroker` block (`SPEC.md` §8.7).
@@ -290,6 +333,9 @@ pub struct IdentitySpec {
     /// The one virtual service account whose token a Stream's RFC 8693 human token-exchange client
     /// (`stream-<name>-kernel`, `W5`) accepts (`None`: default `system:serviceaccount:default:kernel-exchange`).
     pub kernel_exchange_subject: Option<String>,
+    /// The one virtual service account whose token a Stream's RFC 8693 MCP token-exchange client
+    /// (`stream-<name>-mcp-kernel`, `W5`, `UX-1a`) accepts (`None`: default `system:serviceaccount:default:mcp-exchange`).
+    pub mcp_exchange_subject: Option<String>,
     /// Optional inline PEM-encoded X.509 CA certificate bundle for private-CA issuers.
     pub certificate_authority: Option<String>,
     /// Optional OAuth 2.0 redirect URIs for per-Stream public PKCE login clients (`None`: default
@@ -1130,7 +1176,7 @@ fn validate_stream_spec(
     ctx: &mut ValidatorCtx<'_>,
     obj: &Map<String, Value>,
 ) -> Option<StreamSpec> {
-    const STREAM_KEYS: [&str; 17] = [
+    const STREAM_KEYS: [&str; 19] = [
         "name",
         "lifecycle",
         "size",
@@ -1145,6 +1191,8 @@ fn validate_stream_spec(
         "reaches",
         "applications",
         "applicationRoles",
+        "isolatedConfirmationOrigin",
+        "mcp",
         "ring",
         "boardItem",
         "pushBroker",
@@ -1263,6 +1311,37 @@ fn validate_stream_spec(
 
     let applications = validate_applications(ctx, obj);
 
+    let isolated_confirmation_origin = match obj.get("isolatedConfirmationOrigin") {
+        Some(v) => {
+            if !obj.contains_key("applications") {
+                ctx.err_key(
+                    "/stream/isolatedConfirmationOrigin",
+                    "schema-missing-field",
+                    "schema",
+                    "`/stream/isolatedConfirmationOrigin` requires `/stream/applications`",
+                );
+            }
+            match v.as_bool() {
+                Some(b) => Some(b),
+                None => {
+                    ctx.err_val(
+                        "/stream/isolatedConfirmationOrigin",
+                        "schema-invalid-type",
+                        "schema",
+                        "`/stream/isolatedConfirmationOrigin` must be a boolean",
+                    );
+                    None
+                }
+            }
+        }
+        None => Some(false),
+    };
+
+    let mcp = match obj.get("mcp") {
+        Some(v) => validate_stream_mcp(ctx, v).map(Some),
+        None => Some(None),
+    };
+
     let ring = ctx.require_u64_range(obj, "/stream", "ring", 0, u64::MAX);
 
     let board_item = match obj.get("boardItem") {
@@ -1293,6 +1372,8 @@ fn validate_stream_spec(
         reaches: reaches?,
         applications,
         application_roles,
+        isolated_confirmation_origin: isolated_confirmation_origin?,
+        mcp: mcp?,
         ring: ring?,
         board_item: board_item?,
         push_broker: push_broker?,
@@ -1381,121 +1462,139 @@ fn validate_push_broker(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<PushB
     })
 }
 
-/// Validates `stream.applications` and `stream.applicationRoles` (`SPEC.md` §§4.3, 5.9): both absent, or both
-/// non-empty, with unique `service`, `path` and role.
+/// Validates `stream.applications` and `stream.applicationRoles` (`SPEC.md` §§4.3, 5.7, 5.9):
+/// `applicationRoles` is required whenever `applications` or `mcp` is declared and forbidden when
+/// neither is declared.
 fn validate_applications(
     ctx: &mut ValidatorCtx<'_>,
     obj: &Map<String, Value>,
 ) -> Option<(Vec<ApplicationSpec>, Vec<String>)> {
     let apps_val = obj.get("applications");
+    let mcp_val = obj.get("mcp");
     let roles_val = obj.get("applicationRoles");
-    if apps_val.is_some() != roles_val.is_some() {
+    let needs_roles = apps_val.is_some() || mcp_val.is_some();
+    if needs_roles && roles_val.is_none() {
         let present = if apps_val.is_some() {
             "/stream/applications"
         } else {
-            "/stream/applicationRoles"
+            "/stream/mcp"
         };
         ctx.err_key(
             present,
             "schema-missing-field",
             "schema",
-            "`/stream/applications` and `/stream/applicationRoles` are declared together or not at all",
+            "`/stream/applicationRoles` is required whenever `/stream/applications` or `/stream/mcp` is declared",
         );
         return None;
     }
-    let (Some(apps_val), Some(roles_val)) = (apps_val, roles_val) else {
+    if !needs_roles && roles_val.is_some() {
+        ctx.err_key(
+            "/stream/applicationRoles",
+            "schema-missing-field",
+            "schema",
+            "`/stream/applicationRoles` requires `/stream/applications` or `/stream/mcp`",
+        );
+        return None;
+    }
+    if !needs_roles {
         return Some((Vec::new(), Vec::new()));
-    };
+    }
     let mut ok = true;
     let ptr = "/stream/applications";
     let mut apps = Vec::new();
-    match apps_val.as_array() {
-        Some(arr) if !arr.is_empty() => {
-            let mut services = BTreeSet::new();
-            let mut paths = BTreeSet::new();
-            for (idx, item) in arr.iter().enumerate() {
-                let item_ptr = join_index(ptr, idx);
-                let Some(o) = ctx.require_object(item, &item_ptr) else {
-                    ok = false;
-                    continue;
-                };
-                ctx.check_closed_keys(o, &item_ptr, &["namespace", "service", "port", "path"]);
-                let namespace = ctx.require_formatted_string(
-                    o,
-                    &item_ptr,
-                    "namespace",
-                    is_dns_label,
-                    "schema",
-                    "must be a valid DNS label (1..=63)",
-                );
-                let service = ctx.require_formatted_string(
-                    o,
-                    &item_ptr,
-                    "service",
-                    |s| validate_rfc1035_label(s, MAX_APPLICATION_SERVICE_NAME_LEN).is_ok(),
-                    "schema",
-                    "must be a 1..=59 character RFC 1035 label starting with [a-z]",
-                );
-                let port = ctx.require_port(o, &item_ptr, "port");
-                let path = ctx.require_formatted_string(
-                    o,
-                    &item_ptr,
-                    "path",
-                    is_application_path,
-                    "schema",
-                    "must start and end with `/`, hold only URL-safe segments without `.`/`..`, and not start with `/oauth2/`",
-                );
-                if let (Some(namespace), Some(service), Some(port), Some(path)) =
-                    (namespace, service, port, path)
-                {
-                    if !services.insert(service.clone()) {
-                        ctx.err_val(
-                            &join_pointer(&item_ptr, "service"),
-                            "schema-duplicate-item",
-                            "schema",
-                            format!("duplicate application service `{service}`"),
-                        );
+    if let Some(apps_val) = apps_val {
+        match apps_val.as_array() {
+            Some(arr) if !arr.is_empty() => {
+                let mut services = BTreeSet::new();
+                let mut paths = BTreeSet::new();
+                for (idx, item) in arr.iter().enumerate() {
+                    let item_ptr = join_index(ptr, idx);
+                    let Some(o) = ctx.require_object(item, &item_ptr) else {
+                        ok = false;
+                        continue;
+                    };
+                    ctx.check_closed_keys(o, &item_ptr, &["namespace", "service", "port", "path"]);
+                    let namespace = ctx.require_formatted_string(
+                        o,
+                        &item_ptr,
+                        "namespace",
+                        is_dns_label,
+                        "schema",
+                        "must be a valid DNS label (1..=63)",
+                    );
+                    let service = ctx.require_formatted_string(
+                        o,
+                        &item_ptr,
+                        "service",
+                        |s| {
+                            validate_rfc1035_label(s, MAX_APPLICATION_SERVICE_NAME_LEN).is_ok()
+                                && s != "mcp-ingress"
+                        },
+                        "schema",
+                        "must be a 1..=59 character RFC 1035 label starting with [a-z] and not equal to reserved `mcp-ingress`",
+                    );
+                    let port = ctx.require_port(o, &item_ptr, "port");
+                    let path = ctx.require_formatted_string(
+                        o,
+                        &item_ptr,
+                        "path",
+                        is_application_path,
+                        "schema",
+                        "must start and end with `/`, hold only URL-safe segments without `.`/`..`, and not start with `/oauth2/`",
+                    );
+                    if let (Some(namespace), Some(service), Some(port), Some(path)) =
+                        (namespace, service, port, path)
+                    {
+                        if !services.insert(service.clone()) {
+                            ctx.err_val(
+                                &join_pointer(&item_ptr, "service"),
+                                "schema-duplicate-item",
+                                "schema",
+                                format!("duplicate application service `{service}`"),
+                            );
+                            ok = false;
+                        }
+                        if !paths.insert(path.clone()) {
+                            ctx.err_val(
+                                &join_pointer(&item_ptr, "path"),
+                                "schema-duplicate-item",
+                                "schema",
+                                format!("duplicate application path `{path}`"),
+                            );
+                            ok = false;
+                        }
+                        apps.push(ApplicationSpec {
+                            namespace,
+                            service,
+                            port,
+                            path,
+                        });
+                    } else {
                         ok = false;
                     }
-                    if !paths.insert(path.clone()) {
-                        ctx.err_val(
-                            &join_pointer(&item_ptr, "path"),
-                            "schema-duplicate-item",
-                            "schema",
-                            format!("duplicate application path `{path}`"),
-                        );
-                        ok = false;
-                    }
-                    apps.push(ApplicationSpec {
-                        namespace,
-                        service,
-                        port,
-                        path,
-                    });
-                } else {
-                    ok = false;
                 }
             }
-        }
-        Some(_) => {
-            ctx.err_val(
-                ptr,
-                "schema-empty-collection",
-                "schema",
-                "`/stream/applications` must contain at least 1 item(s)",
-            );
-            ok = false;
-        }
-        None => {
-            ctx.err_val(
-                ptr,
-                "schema-invalid-type",
-                "schema",
-                "`/stream/applications` must be a list",
-            );
-            ok = false;
+            Some(_) => {
+                ctx.err_val(
+                    ptr,
+                    "schema-empty-collection",
+                    "schema",
+                    "`/stream/applications` must contain at least 1 item(s)",
+                );
+                ok = false;
+            }
+            None => {
+                ctx.err_val(
+                    ptr,
+                    "schema-invalid-type",
+                    "schema",
+                    "`/stream/applications` must be a list",
+                );
+                ok = false;
+            }
         }
     }
+    let roles_val = roles_val?;
     let rptr = "/stream/applicationRoles";
     let mut roles = Vec::new();
     match roles_val.as_array() {
@@ -1538,6 +1637,254 @@ fn validate_applications(
         }
     }
     if ok { Some((apps, roles)) } else { None }
+}
+
+/// Strictly parses and validates a JSON-serialized `stream.mcp` annotation payload using the exact
+/// same rules as `schemas/stream.schema.json` `$defs/streamMcp`.
+pub fn parse_stream_mcp_json(raw: &str) -> Result<StreamMcpSpec, &'static str> {
+    let value: Value = serde_json::from_str(raw).map_err(|_| "invalid JSON in mcp-config-json")?;
+    let spans = SpanMap::default();
+    let mut ctx = ValidatorCtx::new("mcp-config-json", TreeSide::Head, &spans);
+    let parsed = validate_stream_mcp(&mut ctx, &value);
+    if !ctx.findings.is_empty() {
+        return Err("invalid stream.mcp configuration in mcp-config-json");
+    }
+    parsed.ok_or("invalid stream.mcp configuration in mcp-config-json")
+}
+
+fn validate_stream_mcp(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<StreamMcpSpec> {
+    let p = "/stream/mcp";
+    let obj = ctx.require_object(val, p)?;
+    ctx.check_closed_keys(
+        obj,
+        p,
+        &[
+            "namespace",
+            "service",
+            "port",
+            "allowedScopes",
+            "managedClient",
+            "cloudConnectors",
+        ],
+    );
+    let namespace = ctx.require_formatted_string(
+        obj,
+        p,
+        "namespace",
+        |s| is_dns_label(s) && s != "kube-system",
+        "schema",
+        "must be a valid DNS label (1..=63) other than `kube-system`",
+    );
+    let service = ctx.require_formatted_string(
+        obj,
+        p,
+        "service",
+        |s| {
+            validate_rfc1035_label(s, MAX_APPLICATION_SERVICE_NAME_LEN).is_ok()
+                && s != "mcp-ingress"
+        },
+        "schema",
+        "must be a 1..=59 character RFC 1035 label starting with [a-z] and not equal to reserved `mcp-ingress`",
+    );
+    let port = ctx.require_port(obj, p, "port");
+
+    let allowed_scopes = match obj.get("allowedScopes") {
+        Some(v) => {
+            let sp = join_pointer(p, "allowedScopes");
+            ctx.validate_unique_string_array(
+                v,
+                &sp,
+                1,
+                is_mcp_scope,
+                "W15",
+                "must be one of `nexus:mcp:read`, `nexus:mcp:draft`, `nexus:upload`",
+            )
+            .and_then(|scopes| {
+                if scopes.len() > crate::MCP_ALLOWED_SCOPES.len() {
+                    ctx.err_val(
+                        &sp,
+                        "schema-out-of-range",
+                        "schema",
+                        "`/stream/mcp/allowedScopes` may contain at most 3 scopes",
+                    );
+                    None
+                } else {
+                    Some(Some(scopes))
+                }
+            })
+        }
+        None => Some(None),
+    };
+
+    let managed_client = match obj.get("managedClient") {
+        Some(v) => validate_mcp_managed_client(ctx, v).map(Some),
+        None => Some(None),
+    };
+
+    let cloud_connectors = match obj.get("cloudConnectors") {
+        Some(v) => validate_mcp_cloud_connectors(ctx, v),
+        None => Some(Vec::new()),
+    };
+
+    Some(StreamMcpSpec {
+        namespace: namespace?,
+        service: service?,
+        port: port?,
+        allowed_scopes: allowed_scopes?,
+        managed_client: managed_client?,
+        cloud_connectors: cloud_connectors?,
+    })
+}
+
+fn validate_mcp_managed_client(
+    ctx: &mut ValidatorCtx<'_>,
+    val: &Value,
+) -> Option<McpManagedClientSpec> {
+    let p = "/stream/mcp/managedClient";
+    let obj = ctx.require_object(val, p)?;
+    ctx.check_closed_keys(obj, p, &["enabled", "redirectUris", "subjectDn"]);
+    let enabled = ctx.require_bool(obj, p, "enabled").and_then(|b| {
+        if b {
+            Some(true)
+        } else {
+            ctx.err_val(
+                &join_pointer(p, "enabled"),
+                "schema-invalid-const",
+                "schema",
+                "`/stream/mcp/managedClient/enabled` must equal `true`",
+            );
+            None
+        }
+    });
+    let redirect_uris = ctx.require_field(obj, p, "redirectUris").and_then(|v| {
+        let up = join_pointer(p, "redirectUris");
+        let uris = ctx.validate_unique_string_array(
+            v,
+            &up,
+            1,
+            is_login_redirect_uri,
+            "W15",
+            "must be an https:// or loopback http:// redirect URI with no wildcards, userinfo, query, fragment, or path traversal",
+        )?;
+        if uris.len() > MAX_MCP_MANAGED_REDIRECT_URIS {
+            ctx.err_val(
+                &up,
+                "schema-out-of-range",
+                "schema",
+                format!("`{up}` may contain at most {MAX_MCP_MANAGED_REDIRECT_URIS} redirect URIs"),
+            );
+            return None;
+        }
+        Some(uris)
+    });
+    let subject_dn = ctx.require_formatted_string(
+        obj,
+        p,
+        "subjectDn",
+        is_mcp_subject_dn,
+        "schema",
+        "must be a non-blank X.509 subject DN (1..=256)",
+    );
+    Some(McpManagedClientSpec {
+        enabled: enabled?,
+        redirect_uris: redirect_uris?,
+        subject_dn: subject_dn?,
+    })
+}
+
+fn validate_mcp_cloud_connectors(
+    ctx: &mut ValidatorCtx<'_>,
+    val: &Value,
+) -> Option<Vec<McpCloudConnectorSpec>> {
+    let p = "/stream/mcp/cloudConnectors";
+    let Some(arr) = val.as_array() else {
+        ctx.err_val(
+            p,
+            "schema-invalid-type",
+            "schema",
+            "`/stream/mcp/cloudConnectors` must be a list",
+        );
+        return None;
+    };
+    if arr.is_empty() {
+        ctx.err_val(
+            p,
+            "schema-empty-collection",
+            "schema",
+            "`/stream/mcp/cloudConnectors` must contain at least 1 item(s)",
+        );
+        return None;
+    }
+    if arr.len() > MAX_MCP_CLOUD_CONNECTORS {
+        ctx.err_val(
+            p,
+            "schema-out-of-range",
+            "schema",
+            format!("`{p}` may contain at most {MAX_MCP_CLOUD_CONNECTORS} entries"),
+        );
+        return None;
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    let mut seen_vendors = BTreeSet::new();
+    let mut ok = true;
+    for (idx, item) in arr.iter().enumerate() {
+        let ip = join_index(p, idx);
+        let Some(obj) = ctx.require_object(item, &ip) else {
+            ok = false;
+            continue;
+        };
+        ctx.check_closed_keys(obj, &ip, &["vendor", "redirectUris"]);
+        let vendor = ctx.require_formatted_string(
+            obj,
+            &ip,
+            "vendor",
+            is_mcp_vendor_name,
+            "schema",
+            "must be a 1..=20 character RFC 1035 label starting with [a-z]",
+        );
+        let redirect_uris = ctx.require_field(obj, &ip, "redirectUris").and_then(|v| {
+            let up = join_pointer(&ip, "redirectUris");
+            let uris = ctx.validate_unique_string_array(
+                v,
+                &up,
+                1,
+                is_https_redirect_uri,
+                "W15",
+                "must be an https:// redirect URI with no http://, wildcards, userinfo, query, fragment, or path traversal",
+            )?;
+            if uris.len() > MAX_MCP_CLOUD_REDIRECT_URIS {
+                ctx.err_val(
+                    &up,
+                    "schema-out-of-range",
+                    "schema",
+                    format!(
+                        "`{up}` may contain at most {MAX_MCP_CLOUD_REDIRECT_URIS} redirect URIs"
+                    ),
+                );
+                return None;
+            }
+            Some(uris)
+        });
+        if let (Some(vendor), Some(redirect_uris)) = (vendor, redirect_uris) {
+            if !seen_vendors.insert(vendor.clone()) {
+                ctx.err_val(
+                    &join_pointer(&ip, "vendor"),
+                    "schema-duplicate-item",
+                    "schema",
+                    format!("duplicate cloud connector vendor `{vendor}`"),
+                );
+                ok = false;
+            } else {
+                out.push(McpCloudConnectorSpec {
+                    vendor,
+                    redirect_uris,
+                });
+            }
+        } else {
+            ok = false;
+        }
+    }
+    if ok { Some(out) } else { None }
 }
 
 /// `stream.applications[].path`: `/`-delimited URL-safe segments, never `.` or `..`, never under `/oauth2/`.
@@ -1929,14 +2276,24 @@ fn validate_installation_spec(
     );
 
     if let (Some(ident), Some(core_opt)) = (&identity, &core) {
-        if core_opt.is_none() && ident.kernel_exchange_subject.is_some() {
-            ctx.err_key(
-                "/installation/identity/kernelExchangeSubject",
-                "identity-kernel-exchange-subject-without-core",
-                "W5",
-                "`/installation/identity/kernelExchangeSubject` is only permitted when `installation.core` is present",
-            );
-        } else if core_opt.is_some() {
+        if core_opt.is_none() {
+            if ident.kernel_exchange_subject.is_some() {
+                ctx.err_key(
+                    "/installation/identity/kernelExchangeSubject",
+                    "identity-kernel-exchange-subject-without-core",
+                    "W5",
+                    "`/installation/identity/kernelExchangeSubject` is only permitted when `installation.core` is present",
+                );
+            }
+            if ident.mcp_exchange_subject.is_some() {
+                ctx.err_key(
+                    "/installation/identity/mcpExchangeSubject",
+                    "identity-mcp-exchange-subject-without-core",
+                    "W5",
+                    "`/installation/identity/mcpExchangeSubject` is only permitted when `installation.core` is present",
+                );
+            }
+        } else {
             let eff_wl = ident
                 .workload_subject
                 .as_deref()
@@ -1945,12 +2302,24 @@ fn validate_installation_spec(
                 .kernel_exchange_subject
                 .as_deref()
                 .unwrap_or("system:serviceaccount:default:kernel-exchange");
+            let eff_mcp = ident
+                .mcp_exchange_subject
+                .as_deref()
+                .unwrap_or("system:serviceaccount:default:mcp-exchange");
             if eff_wl == eff_ke {
                 ctx.err_val(
                     "/installation/identity/kernelExchangeSubject",
                     "identity-kernel-exchange-subject-collision",
                     "W5",
                     "effective `installation.identity.kernelExchangeSubject` must differ from `installation.identity.workloadSubject` so Keycloak federated-jwt lookup stays unambiguous",
+                );
+            }
+            if eff_mcp == eff_wl || eff_mcp == eff_ke {
+                ctx.err_val(
+                    "/installation/identity/mcpExchangeSubject",
+                    "identity-mcp-exchange-subject-collision",
+                    "W5",
+                    "effective `installation.identity.mcpExchangeSubject` must differ from both `workloadSubject` and `kernelExchangeSubject` so Keycloak federated-jwt lookup stays unambiguous",
                 );
             }
         }
@@ -2225,6 +2594,7 @@ fn validate_identity(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<Identity
             "groupScheme",
             "workloadSubject",
             "kernelExchangeSubject",
+            "mcpExchangeSubject",
             "certificateAuthority",
             "loginRedirectUris",
         ],
@@ -2290,6 +2660,20 @@ fn validate_identity(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<Identity
             obj,
             p,
             "kernelExchangeSubject",
+            is_workload_subject,
+            "schema",
+            "must be `system:serviceaccount:<namespace>:<name>` outside `kube-system`",
+        )
+        .map(Some)
+    } else {
+        Some(None)
+    };
+
+    let mcp_exchange_subject = if obj.contains_key("mcpExchangeSubject") {
+        ctx.require_formatted_string(
+            obj,
+            p,
+            "mcpExchangeSubject",
             is_workload_subject,
             "schema",
             "must be `system:serviceaccount:<namespace>:<name>` outside `kube-system`",
@@ -2407,6 +2791,7 @@ fn validate_identity(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<Identity
         group_scheme: group_scheme?,
         workload_subject: workload_subject?,
         kernel_exchange_subject: kernel_exchange_subject?,
+        mcp_exchange_subject: mcp_exchange_subject?,
         certificate_authority: certificate_authority?,
         login_redirect_uris: login_redirect_uris?,
     })

@@ -149,6 +149,15 @@
               },
               "pattern": "^system:serviceaccount:[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?:[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?)*$"
             },
+            "mcpExchangeSubject": {
+              "type": "string",
+              "maxLength": 339,
+              "description": "Optional virtual service account whose token a Stream's MCP/CLI RFC 8693 human token-exchange client (stream-<name>-mcp-kernel, UX-1a) accepts when installation.core is present; default system:serviceaccount:default:mcp-exchange (Vorschlag). Exact subject, never in kube-system, and must differ from both effective workloadSubject and effective kernelExchangeSubject.",
+              "not": {
+                "pattern": "^system:serviceaccount:kube-system:"
+              },
+              "pattern": "^system:serviceaccount:[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?:[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?)*$"
+            },
             "certificateAuthority": {
               "type": "string",
               "minLength": 1,
@@ -891,8 +900,17 @@
             "properties": {
               "identity": {
                 "not": {
-                  "required": [
-                    "kernelExchangeSubject"
+                  "anyOf": [
+                    {
+                      "required": [
+                        "kernelExchangeSubject"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "mcpExchangeSubject"
+                      ]
+                    }
                   ]
                 }
               }

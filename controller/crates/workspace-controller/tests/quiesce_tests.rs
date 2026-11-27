@@ -661,6 +661,8 @@ fn make_stream_spec(name: &str, lifecycle: Lifecycle, uses_kernel: bool) -> Stre
         reaches: Vec::new(),
         applications: Vec::new(),
         application_roles: Vec::new(),
+        isolated_confirmation_origin: false,
+        mcp: None,
         ring: 1,
         board_item: Some(1),
         push_broker: None,

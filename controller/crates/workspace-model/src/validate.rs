@@ -237,6 +237,129 @@ fn check_applications(head: &DeclarationSet, findings: &mut Vec<ValidationFindin
     // A Stream's people come through its three access groups and its application roles.
     for entry in &head.streams {
         let s = &entry.loaded.doc.stream;
+        if s.isolated_confirmation_origin {
+            if s.applications.len() != 1 || s.applications[0].path != "/" {
+                push_head(
+                    findings,
+                    &entry.loaded,
+                    "/stream/isolatedConfirmationOrigin",
+                    "isolated-confirmation-origin-invalid",
+                    "W5",
+                    format!(
+                        "Stream `{}` sets `isolatedConfirmationOrigin: true`, which requires exactly one application mounted at path `/` (`SPEC.md` §§4.3, 5.9)",
+                        s.name
+                    ),
+                );
+            } else {
+                let iso_ns = &s.applications[0].namespace;
+                if let Some(ref mcp) = s.mcp
+                    && mcp.namespace == *iso_ns
+                {
+                    push_head(
+                        findings,
+                        &entry.loaded,
+                        "/stream/mcp/namespace",
+                        "mcp-isolated-namespace-collision",
+                        "W5",
+                        format!(
+                            "Stream `{}` `mcp.namespace` (`{}`) must differ from the isolated confirmation application namespace (`SPEC.md` §5.9)",
+                            s.name, mcp.namespace
+                        ),
+                    );
+                }
+                for (idx, offer) in s.offers.iter().enumerate() {
+                    if offer.namespace == *iso_ns {
+                        let ptr = join_pointer(&join_index("/stream/offers", idx), "namespace");
+                        push_head(
+                            findings,
+                            &entry.loaded,
+                            &ptr,
+                            "isolated-origin-offer-collision",
+                            "W5",
+                            format!(
+                                "Stream `{}` offer `{}` targets isolated confirmation application namespace `{}` (`SPEC.md` §5.9)",
+                                s.name, offer.service, offer.namespace
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(ref mcp) = s.mcp {
+            if let Some(app_domain) = inst.entry.app_domain.as_deref() {
+                let mcp_host = format!("{}-mcp.{app_domain}", s.name);
+                if mcp_host.len() > 253 {
+                    push_head(
+                        findings,
+                        &entry.loaded,
+                        "/stream/mcp",
+                        "mcp-hostname-too-long",
+                        "W2",
+                        format!(
+                            "derived MCP hostname `{mcp_host}` ({} chars) exceeds 253-character DNS limit (`SPEC.md` §§4.3, 5.9)",
+                            mcp_host.len()
+                        ),
+                    );
+                }
+            }
+            for (idx, offer) in s.offers.iter().enumerate() {
+                if offer.namespace == mcp.namespace {
+                    let ptr = join_pointer(&join_index("/stream/offers", idx), "namespace");
+                    push_head(
+                        findings,
+                        &entry.loaded,
+                        &ptr,
+                        "mcp-offer-collision",
+                        "W5",
+                        format!(
+                            "Stream `{}` offer `{}` targets MCP namespace `{}` (`SPEC.md` §5.9)",
+                            s.name, offer.service, offer.namespace
+                        ),
+                    );
+                }
+            }
+            for app in &s.applications {
+                if app.service == mcp.service {
+                    push_head(
+                        findings,
+                        &entry.loaded,
+                        "/stream/mcp/service",
+                        "mcp-application-service-collision",
+                        "W6",
+                        format!(
+                            "Stream `{}` `mcp.service` `{}` collides with `applications[].service` on host Service `app-{}` (`SPEC.md` §§4.3, 5.9)",
+                            s.name, mcp.service, mcp.service
+                        ),
+                    );
+                }
+                if app.namespace == mcp.namespace && app.port == mcp.port {
+                    push_head(
+                        findings,
+                        &entry.loaded,
+                        "/stream/mcp/port",
+                        "mcp-application-port-collision",
+                        "W5",
+                        format!(
+                            "Stream `{}` `mcp.port` ({}) must differ from `applications[].port` when sharing virtual namespace `{}` (`SPEC.md` §5.9)",
+                            s.name, mcp.port, mcp.namespace
+                        ),
+                    );
+                }
+            }
+            if !s.applications.is_empty() && s.uses_kernel && !s.isolated_confirmation_origin {
+                push_head(
+                    findings,
+                    &entry.loaded,
+                    "/stream/mcp",
+                    "mcp-requires-isolated-confirmation-origin",
+                    "W5",
+                    format!(
+                        "Stream `{}` declares `mcp`, `applications`, and `usesKernel: true`, so `isolatedConfirmationOrigin: true` is required (`SPEC.md` §§4.3, 5.9)",
+                        s.name
+                    ),
+                );
+            }
+        }
         for other in &head.streams {
             let o = &other.loaded.doc.stream;
             if o.name == s.name {
@@ -783,6 +906,186 @@ fn check_names_and_tombstones(head: &DeclarationSet, findings: &mut Vec<Validati
         .filter(|entry| !entry.loaded.doc.stream.applications.is_empty())
         .map(|entry| entry.loaded.doc.stream.name.as_str())
         .collect();
+    // UX-1a / SPEC.md §§5.7, 5.9: Full cross-Stream derived OIDC client-ID collision check across
+    // ALL active Streams and tombstones (`<name>`, `<name>-login`, `<name>-apps`, `<name>-kernel`,
+    // `<name>-mcp`, `<name>-mcp-managed`, `<name>-mcp-kernel`, `<name>-mcp-cloud-<vendor>`).
+    let mut derived_clients: BTreeMap<String, Vec<(&StreamEntry, String, bool)>> = BTreeMap::new();
+    for entry in &head.streams {
+        let s = &entry.loaded.doc.stream;
+        let name = s.name.as_str();
+        derived_clients
+            .entry(format!("stream-{name}"))
+            .or_default()
+            .push((entry, "/stream/name".to_owned(), false));
+        derived_clients
+            .entry(format!("stream-{name}-login"))
+            .or_default()
+            .push((entry, "/stream/name".to_owned(), false));
+        if has_core && s.uses_kernel {
+            derived_clients
+                .entry(format!("stream-{name}-kernel"))
+                .or_default()
+                .push((entry, "/stream/name".to_owned(), false));
+        }
+        if !s.applications.is_empty() {
+            derived_clients
+                .entry(format!("stream-{name}-apps"))
+                .or_default()
+                .push((entry, "/stream/applications".to_owned(), false));
+        }
+        if let Some(ref mcp) = s.mcp {
+            derived_clients
+                .entry(format!("stream-{name}-mcp"))
+                .or_default()
+                .push((entry, "/stream/mcp".to_owned(), true));
+            if mcp.managed_client.is_some() {
+                derived_clients
+                    .entry(format!("stream-{name}-mcp-managed"))
+                    .or_default()
+                    .push((entry, "/stream/mcp/managedClient".to_owned(), true));
+            }
+            if has_core && s.uses_kernel {
+                derived_clients
+                    .entry(format!("stream-{name}-mcp-kernel"))
+                    .or_default()
+                    .push((entry, "/stream/mcp".to_owned(), true));
+            }
+            for (idx, cc) in mcp.cloud_connectors.iter().enumerate() {
+                derived_clients
+                    .entry(format!("stream-{name}-mcp-cloud-{}", cc.vendor))
+                    .or_default()
+                    .push((entry, join_index("/stream/mcp/cloudConnectors", idx), true));
+            }
+        }
+    }
+    let mut tombstone_reserved_clients: BTreeMap<String, &str> = BTreeMap::new();
+    for &tomb in &head_tombstones {
+        for suffix in [
+            "",
+            "-login",
+            "-apps",
+            "-kernel",
+            "-mcp",
+            "-mcp-managed",
+            "-mcp-kernel",
+        ] {
+            tombstone_reserved_clients.insert(format!("stream-{tomb}{suffix}"), tomb);
+        }
+    }
+    for (client_id, owners) in &derived_clients {
+        let distinct_streams: BTreeSet<&str> = owners
+            .iter()
+            .map(|(e, _, _)| e.loaded.doc.stream.name.as_str())
+            .collect();
+        if distinct_streams.len() > 1 && owners.iter().any(|(_, _, is_mcp)| *is_mcp) {
+            for (owner_entry, ptr, is_mcp) in owners {
+                if *is_mcp {
+                    let others: Vec<&str> = distinct_streams
+                        .iter()
+                        .copied()
+                        .filter(|&n| n != owner_entry.loaded.doc.stream.name.as_str())
+                        .collect();
+                    push_head(
+                        findings,
+                        &owner_entry.loaded,
+                        ptr,
+                        "stream-mcp-client-id-collision",
+                        "W15",
+                        format!(
+                            "Stream `{}` derived client ID `{client_id}` collides with sibling Stream(s) `{}` (`SPEC.md` §5.7)",
+                            owner_entry.loaded.doc.stream.name,
+                            others.join(", ")
+                        ),
+                    );
+                }
+            }
+        }
+        let Some(bare_derived) = client_id.strip_prefix("stream-") else {
+            continue;
+        };
+        for (owner_entry, ptr, is_mcp) in owners {
+            let owner_name = owner_entry.loaded.doc.stream.name.as_str();
+            let tomb_cloud_match = head_tombstones.iter().copied().find(|&tomb| {
+                tomb != owner_name
+                    && bare_derived
+                        .strip_prefix(&format!("{tomb}-mcp-cloud-"))
+                        .is_some_and(crate::quantities::is_mcp_vendor_name)
+            });
+            if *is_mcp {
+                if let Some(&tomb) = tombstone_reserved_clients
+                    .get(client_id.as_str())
+                    .filter(|&&t| t != owner_name)
+                {
+                    push_head(
+                        findings,
+                        &owner_entry.loaded,
+                        ptr,
+                        "stream-mcp-tombstone-collision",
+                        "W2",
+                        format!(
+                            "Stream `{owner_name}` derived MCP client ID `{client_id}` collides with tombstoned Stream `{tomb}` (`W2`, `SPEC.md` §§4.6, 5.9)"
+                        ),
+                    );
+                } else if let Some(base_tomb) = tomb_cloud_match {
+                    push_head(
+                        findings,
+                        &owner_entry.loaded,
+                        ptr,
+                        "stream-mcp-tombstone-collision",
+                        "W2",
+                        format!(
+                            "Stream `{owner_name}` derived MCP client ID `{client_id}` collides with tombstoned Stream `{base_tomb}` (`W2`, `SPEC.md` §§4.6, 5.9)"
+                        ),
+                    );
+                }
+            } else if let Some(&tomb) = tombstone_reserved_clients
+                .get(client_id.as_str())
+                .filter(|&&t| t != owner_name)
+            {
+                let is_tomb_mcp_suffix = bare_derived == format!("{tomb}-mcp")
+                    || bare_derived == format!("{tomb}-mcp-managed")
+                    || bare_derived == format!("{tomb}-mcp-kernel");
+                let already_reported_reverse = client_id == &format!("stream-{owner_name}")
+                    && (bare_derived == format!("{tomb}-login")
+                        || bare_derived == format!("{tomb}-apps")
+                        || (has_core && bare_derived == format!("{tomb}-kernel")));
+                if is_tomb_mcp_suffix {
+                    push_head(
+                        findings,
+                        &owner_entry.loaded,
+                        ptr,
+                        "stream-mcp-client-id-collision",
+                        "W15",
+                        format!(
+                            "Stream `{owner_name}` derived client ID `{client_id}` collides with reserved MCP client ID space of tombstoned Stream `{tomb}` (`SPEC.md` §5.7)"
+                        ),
+                    );
+                } else if !already_reported_reverse {
+                    push_head(
+                        findings,
+                        &owner_entry.loaded,
+                        ptr,
+                        "stream-tombstone-client-id-collision",
+                        "W2",
+                        format!(
+                            "Stream `{owner_name}` derived client ID `{client_id}` collides with tombstoned Stream `{tomb}` (`W2`, `SPEC.md` §§4.6, 5.7)"
+                        ),
+                    );
+                }
+            } else if let Some(base_tomb) = tomb_cloud_match {
+                push_head(
+                    findings,
+                    &owner_entry.loaded,
+                    ptr,
+                    "stream-mcp-client-id-collision",
+                    "W15",
+                    format!(
+                        "Stream `{owner_name}` derived client ID `{client_id}` collides with reserved MCP client ID space of tombstoned Stream `{base_tomb}` (`SPEC.md` §5.7)"
+                    ),
+                );
+            }
+        }
+    }
     let controller_client_id = head
         .installation
         .as_ref()
@@ -918,12 +1221,30 @@ fn check_names_and_tombstones(head: &DeclarationSet, findings: &mut Vec<Validati
         let login_id = format!("stream-{name}-login");
         let kernel_id = format!("stream-{name}-kernel");
         let apps_id = format!("stream-{name}-apps");
-        let has_apps = !entry.loaded.doc.stream.applications.is_empty();
+        let mcp_id = format!("stream-{name}-mcp");
+        let mcp_managed_id = format!("stream-{name}-mcp-managed");
+        let mcp_kernel_id = format!("stream-{name}-mcp-kernel");
+        let mcp_spec = entry.loaded.doc.stream.mcp.as_ref();
+        let mcp_cloud_ids: Vec<String> = mcp_spec
+            .map(|m| {
+                m.cloud_connectors
+                    .iter()
+                    .map(|cc| format!("stream-{name}-mcp-cloud-{}", cc.vendor))
+                    .collect()
+            })
+            .unwrap_or_default();
         if let Some(ctrl_id) = controller_client_id
             && (ctrl_id == workload_id
                 || ctrl_id == login_id
-                || (has_core && entry.loaded.doc.stream.uses_kernel && ctrl_id == kernel_id)
-                || (has_apps && ctrl_id == apps_id))
+                || ctrl_id == kernel_id
+                || ctrl_id == apps_id
+                || ctrl_id == mcp_id
+                || ctrl_id == mcp_managed_id
+                || ctrl_id == mcp_kernel_id
+                || mcp_cloud_ids.iter().any(|cid| cid == ctrl_id)
+                || ctrl_id
+                    .strip_prefix(&format!("stream-{name}-mcp-cloud-"))
+                    .is_some_and(crate::quantities::is_mcp_vendor_name))
         {
             push_head(
                 findings,
@@ -940,7 +1261,14 @@ fn check_names_and_tombstones(head: &DeclarationSet, findings: &mut Vec<Validati
             && (conn_id == workload_id
                 || conn_id == login_id
                 || conn_id == kernel_id
-                || conn_id == apps_id)
+                || conn_id == apps_id
+                || conn_id == mcp_id
+                || conn_id == mcp_managed_id
+                || conn_id == mcp_kernel_id
+                || mcp_cloud_ids.iter().any(|cid| cid == conn_id)
+                || conn_id
+                    .strip_prefix(&format!("stream-{name}-mcp-cloud-"))
+                    .is_some_and(crate::quantities::is_mcp_vendor_name))
         {
             push_head(
                 findings,
@@ -952,6 +1280,55 @@ fn check_names_and_tombstones(head: &DeclarationSet, findings: &mut Vec<Validati
                     "Stream `{name}` client ID (`{conn_id}`) collides with `installation.connect.clientId` (`SPEC.md` §5.8)"
                 ),
             );
+        }
+    }
+    if let Some(head_inst) = head.installation.as_ref()
+        && let Some(ref core) = head_inst.doc.installation.core
+        && let Some(app_domain) = head_inst.doc.installation.entry.app_domain.as_deref()
+    {
+        let entry_port = head_inst
+            .doc
+            .installation
+            .connect
+            .as_ref()
+            .and_then(|c| c.entry_port)
+            .unwrap_or(443);
+        let matches_mcp_uri = |stream_name: &str| {
+            let portless = format!("https://{stream_name}-mcp.{app_domain}/mcp");
+            let with_port = format!("https://{stream_name}-mcp.{app_domain}:{entry_port}/mcp");
+            core.kernel_audience == portless
+                || (entry_port != 443 && core.kernel_audience == with_port)
+        };
+        for entry in &head.streams {
+            let name = entry.loaded.doc.stream.name.as_str();
+            if matches_mcp_uri(name) {
+                push_head(
+                    findings,
+                    head_inst,
+                    "/installation/core/kernelAudience",
+                    "kernel-audience-mcp-resource-collision",
+                    "D19",
+                    format!(
+                        "`installation.core.kernelAudience` (`{}`) must not equal derived MCP resource URI of Stream `{name}` (would bypass RFC 8693 token exchange, `SPEC.md` §5.7)",
+                        core.kernel_audience
+                    ),
+                );
+            }
+        }
+        for &tomb in &head_tombstones {
+            if matches_mcp_uri(tomb) {
+                push_head(
+                    findings,
+                    head_inst,
+                    "/installation/core/kernelAudience",
+                    "kernel-audience-mcp-resource-collision",
+                    "D19",
+                    format!(
+                        "`installation.core.kernelAudience` (`{}`) must not equal derived MCP resource URI of tombstoned Stream `{tomb}` (would bypass RFC 8693 token exchange, `SPEC.md` §5.7)",
+                        core.kernel_audience
+                    ),
+                );
+            }
         }
     }
 }
@@ -1364,6 +1741,19 @@ fn check_rings_and_u18(
                 "schema",
                 format!(
                     "Stream `{}` declares applications, but `installation.entry.appDomain` is not set",
+                    hs.name
+                ),
+            );
+        }
+        if hs.mcp.is_some() && head_inst.doc.installation.entry.app_domain.is_none() {
+            push_head(
+                findings,
+                &h_entry.loaded,
+                "/stream/mcp",
+                "mcp-without-app-domain",
+                "schema",
+                format!(
+                    "Stream `{}` declares `mcp`, but `installation.entry.appDomain` is not set (`SPEC.md` §§4.3, 5.9)",
                     hs.name
                 ),
             );
@@ -2171,10 +2561,21 @@ fn check_installation_consistency_and_w31(
                 let login_id = format!("stream-{tomb_name}-login");
                 let kernel_id = format!("stream-{tomb_name}-kernel");
                 let apps_id = format!("stream-{tomb_name}-apps");
+                let mcp_id = format!("stream-{tomb_name}-mcp");
+                let mcp_managed_id = format!("stream-{tomb_name}-mcp-managed");
+                let mcp_kernel_id = format!("stream-{tomb_name}-mcp-kernel");
+                let mcp_cloud_prefix = format!("stream-{tomb_name}-mcp-cloud-");
                 if connect.client_id == workload_id
                     || connect.client_id == login_id
                     || connect.client_id == kernel_id
                     || connect.client_id == apps_id
+                    || connect.client_id == mcp_id
+                    || connect.client_id == mcp_managed_id
+                    || connect.client_id == mcp_kernel_id
+                    || connect
+                        .client_id
+                        .strip_prefix(&mcp_cloud_prefix)
+                        .is_some_and(crate::quantities::is_mcp_vendor_name)
                 {
                     push_head(
                         findings,
@@ -2923,6 +3324,19 @@ fn check_stream_push_broker(head: &DeclarationSet, findings: &mut Vec<Validation
                 "W26",
                 format!(
                     "Stream `{}` declares `pushBroker` zero-egress profile and must not declare browser `applications` (`SPEC.md` §8.7)",
+                    s.name
+                ),
+            );
+        }
+        if s.mcp.is_some() {
+            push_head(
+                findings,
+                &entry.loaded,
+                "/stream/mcp",
+                "push-broker-forbids-mcp",
+                "W26",
+                format!(
+                    "Stream `{}` declares `pushBroker` zero-egress profile and must not declare `mcp` (`SPEC.md` §8.7)",
                     s.name
                 ),
             );
@@ -5317,5 +5731,659 @@ installation:
         );
         assert_eq!(dup_findings[0].code, "duplicate-usage-kind-name");
         assert_eq!(dup_findings[0].rule_ref, "W14");
+    }
+
+    #[test]
+    fn ux1a_mcp_and_isolated_confirmation_origin_pr_validation() {
+        use crate::declarations::{
+            ApplicationSpec, McpCloudConnectorSpec, McpManagedClientSpec, StreamMcpSpec,
+        };
+
+        let make_mcp_stream_set = |with_app_domain: bool| {
+            let mut set = make_set(
+                &[],
+                &[(
+                    "alpha",
+                    Lifecycle::Active,
+                    AccessMode::Gitops,
+                    true,
+                    "small",
+                    0,
+                )],
+            );
+            if with_app_domain {
+                set.installation
+                    .as_mut()
+                    .unwrap()
+                    .doc
+                    .installation
+                    .entry
+                    .app_domain = Some("apps.example.org".to_owned());
+            }
+            let s = &mut set.streams[0].loaded.doc.stream;
+            s.application_roles = vec!["admin".to_owned(), "bearbeiter".to_owned()];
+            s.applications = vec![ApplicationSpec {
+                namespace: "ui-app".to_owned(),
+                service: "ui-http".to_owned(),
+                port: 8080,
+                path: "/".to_owned(),
+            }];
+            s.isolated_confirmation_origin = true;
+            s.mcp = Some(StreamMcpSpec {
+                namespace: "mcp-gw".to_owned(),
+                service: "mcp-server".to_owned(),
+                port: 8443,
+                allowed_scopes: Some(vec![
+                    "nexus:mcp:read".to_owned(),
+                    "nexus:mcp:draft".to_owned(),
+                    "nexus:upload".to_owned(),
+                ]),
+                managed_client: Some(McpManagedClientSpec {
+                    enabled: true,
+                    subject_dn: "CN=desktop.example.org".to_owned(),
+                    redirect_uris: vec!["http://127.0.0.1/callback".to_owned()],
+                }),
+                cloud_connectors: vec![McpCloudConnectorSpec {
+                    vendor: "partner".to_owned(),
+                    redirect_uris: vec!["https://partner.example.org/oauth/cb".to_owned()],
+                }],
+            });
+            set
+        };
+
+        let opts = ValidationOptions::default();
+        let base = make_set(&[], &[]);
+
+        // 1. Valid full UX-1a Stream with appDomain passes with zero findings.
+        let ok_head = make_mcp_stream_set(true);
+        let ok_findings = validate_declaration_pr(&base, &ok_head, &opts);
+        assert!(
+            ok_findings.is_empty(),
+            "expected zero findings, got {ok_findings:?}"
+        );
+
+        // 2. Missing installation.entry.appDomain triggers mcp-without-app-domain.
+        let no_domain = make_mcp_stream_set(false);
+        let no_domain_findings = validate_declaration_pr(&base, &no_domain, &opts);
+        assert!(
+            no_domain_findings
+                .iter()
+                .any(|f| f.code == "mcp-without-app-domain"),
+            "expected mcp-without-app-domain, got {no_domain_findings:?}"
+        );
+
+        // 3. mcp + applications + usesKernel=true without isolatedConfirmationOrigin fails closed.
+        let mut no_iso = make_mcp_stream_set(true);
+        no_iso.streams[0]
+            .loaded
+            .doc
+            .stream
+            .isolated_confirmation_origin = false;
+        let no_iso_findings = validate_declaration_pr(&base, &no_iso, &opts);
+        assert!(
+            no_iso_findings
+                .iter()
+                .any(|f| f.code == "mcp-requires-isolated-confirmation-origin"),
+            "expected mcp-requires-isolated-confirmation-origin, got {no_iso_findings:?}"
+        );
+
+        // 4. isolatedConfirmationOrigin with non-'/' path or >1 app triggers isolated-confirmation-origin-invalid.
+        let mut bad_path = make_mcp_stream_set(true);
+        bad_path.streams[0].loaded.doc.stream.applications[0].path = "/ui".to_owned();
+        let bad_path_findings = validate_declaration_pr(&base, &bad_path, &opts);
+        assert!(
+            bad_path_findings
+                .iter()
+                .any(|f| f.code == "isolated-confirmation-origin-invalid"),
+            "expected isolated-confirmation-origin-invalid, got {bad_path_findings:?}"
+        );
+
+        // 5. Service name collision and same-namespace port collision between mcp and applications.
+        let mut svc_coll = make_mcp_stream_set(true);
+        svc_coll.streams[0]
+            .loaded
+            .doc
+            .stream
+            .mcp
+            .as_mut()
+            .unwrap()
+            .service = "ui-http".to_owned();
+        let svc_coll_findings = validate_declaration_pr(&base, &svc_coll, &opts);
+        assert!(
+            svc_coll_findings
+                .iter()
+                .any(|f| f.code == "mcp-application-service-collision"),
+            "expected mcp-application-service-collision, got {svc_coll_findings:?}"
+        );
+
+        let mut port_coll = make_mcp_stream_set(true);
+        let mcp_pc = port_coll.streams[0].loaded.doc.stream.mcp.as_mut().unwrap();
+        mcp_pc.namespace = "ui-app".to_owned();
+        mcp_pc.port = 8080;
+        let port_coll_findings = validate_declaration_pr(&base, &port_coll, &opts);
+        assert!(
+            port_coll_findings
+                .iter()
+                .any(|f| f.code == "mcp-application-port-collision"),
+            "expected mcp-application-port-collision, got {port_coll_findings:?}"
+        );
+        // MF-2a: isolated confirmation origin forbids sharing ANY port in its namespace with mcp.
+        assert!(
+            port_coll_findings
+                .iter()
+                .any(|f| f.code == "mcp-isolated-namespace-collision"),
+            "expected mcp-isolated-namespace-collision, got {port_coll_findings:?}"
+        );
+        let mut iso_ns_coll = make_mcp_stream_set(true);
+        iso_ns_coll.streams[0]
+            .loaded
+            .doc
+            .stream
+            .mcp
+            .as_mut()
+            .unwrap()
+            .namespace = "ui-app".to_owned();
+        let iso_ns_findings = validate_declaration_pr(&base, &iso_ns_coll, &opts);
+        assert!(
+            iso_ns_findings
+                .iter()
+                .any(|f| f.code == "mcp-isolated-namespace-collision"),
+            "expected mcp-isolated-namespace-collision even with distinct port, got {iso_ns_findings:?}"
+        );
+
+        // MF-2b: offers targeting isolated confirmation app namespace OR mcp namespace fail closed.
+        let mut iso_offer = make_mcp_stream_set(true);
+        iso_offer.streams[0]
+            .loaded
+            .doc
+            .stream
+            .offers
+            .push(crate::declarations::OfferSpec {
+                namespace: "ui-app".to_owned(),
+                service: "shared-offer".to_owned(),
+                port: 8080,
+                output_data_class: None,
+            });
+        let iso_offer_findings = validate_declaration_pr(&base, &iso_offer, &opts);
+        assert!(
+            iso_offer_findings
+                .iter()
+                .any(|f| f.code == "isolated-origin-offer-collision"),
+            "expected isolated-origin-offer-collision, got {iso_offer_findings:?}"
+        );
+
+        let mut mcp_offer = make_mcp_stream_set(true);
+        mcp_offer.streams[0]
+            .loaded
+            .doc
+            .stream
+            .offers
+            .push(crate::declarations::OfferSpec {
+                namespace: "mcp-gw".to_owned(),
+                service: "mcp-offer".to_owned(),
+                port: 8443,
+                output_data_class: None,
+            });
+        let mcp_offer_findings = validate_declaration_pr(&base, &mcp_offer, &opts);
+        assert!(
+            mcp_offer_findings
+                .iter()
+                .any(|f| f.code == "mcp-offer-collision"),
+            "expected mcp-offer-collision, got {mcp_offer_findings:?}"
+        );
+
+        // 6. MCP hostname > 253 chars triggers mcp-hostname-too-long.
+        let mut long_host = make_mcp_stream_set(true);
+        long_host
+            .installation
+            .as_mut()
+            .unwrap()
+            .doc
+            .installation
+            .entry
+            .app_domain = Some(format!(
+            "{}.{}.{}.{}",
+            "a".repeat(60),
+            "b".repeat(60),
+            "c".repeat(60),
+            "d".repeat(65)
+        ));
+        let long_host_findings = validate_declaration_pr(&base, &long_host, &opts);
+        assert!(
+            long_host_findings
+                .iter()
+                .any(|f| f.code == "mcp-hostname-too-long"),
+            "expected mcp-hostname-too-long, got {long_host_findings:?}"
+        );
+
+        // 7. Sibling Stream client-ID collisions (`alpha-mcp`, `alpha-mcp-managed`, `alpha-mcp-kernel`, `alpha-mcp-cloud-partner`).
+        for sibling_name in [
+            "alpha-mcp",
+            "alpha-mcp-managed",
+            "alpha-mcp-kernel",
+            "alpha-mcp-cloud-partner",
+        ] {
+            let mut coll = make_set(
+                &[],
+                &[
+                    (
+                        "alpha",
+                        Lifecycle::Active,
+                        AccessMode::Gitops,
+                        true,
+                        "small",
+                        0,
+                    ),
+                    (
+                        sibling_name,
+                        Lifecycle::Active,
+                        AccessMode::Gitops,
+                        false,
+                        "small",
+                        0,
+                    ),
+                ],
+            );
+            coll.installation
+                .as_mut()
+                .unwrap()
+                .doc
+                .installation
+                .entry
+                .app_domain = Some("apps.example.org".to_owned());
+            let s = &mut coll.streams[0].loaded.doc.stream;
+            s.application_roles = vec!["admin".to_owned()];
+            s.mcp = ok_head.streams[0].loaded.doc.stream.mcp.clone();
+            let findings = validate_declaration_pr(&base, &coll, &opts);
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| f.code == "stream-mcp-client-id-collision"),
+                "expected stream-mcp-client-id-collision for sibling `{sibling_name}`, got {findings:?}"
+            );
+        }
+
+        // 8. Tombstone collision against derived MCP client ID (`alpha-mcp`).
+        let mut tomb_set = make_set(
+            &["alpha-mcp"],
+            &[(
+                "alpha",
+                Lifecycle::Active,
+                AccessMode::Gitops,
+                true,
+                "small",
+                0,
+            )],
+        );
+        tomb_set
+            .installation
+            .as_mut()
+            .unwrap()
+            .doc
+            .installation
+            .entry
+            .app_domain = Some("apps.example.org".to_owned());
+        tomb_set.streams[0].loaded.doc.stream.application_roles = vec!["admin".to_owned()];
+        tomb_set.streams[0].loaded.doc.stream.mcp =
+            ok_head.streams[0].loaded.doc.stream.mcp.clone();
+        let tomb_base = make_set(&["alpha-mcp"], &[]);
+        let tomb_findings = validate_declaration_pr(&tomb_base, &tomb_set, &opts);
+        assert!(
+            tomb_findings
+                .iter()
+                .any(|f| f.code == "stream-mcp-tombstone-collision"),
+            "expected stream-mcp-tombstone-collision, got {tomb_findings:?}"
+        );
+
+        // 9. Controller identityClientId colliding with stream-alpha-mcp fails closed.
+        let mut ctrl_coll = make_mcp_stream_set(true);
+        ctrl_coll
+            .installation
+            .as_mut()
+            .unwrap()
+            .doc
+            .installation
+            .controller
+            .identity_client_id = "stream-alpha-mcp".to_owned();
+        let ctrl_findings = validate_declaration_pr(&base, &ctrl_coll, &opts);
+        assert!(
+            ctrl_findings
+                .iter()
+                .any(|f| f.code == "controller-client-id-collision"),
+            "expected controller-client-id-collision, got {ctrl_findings:?}"
+        );
+
+        // 10. installation.identity.mcpExchangeSubject YAML parser validation (valid, collides with kernelExchangeSubject, without core).
+        let with_mcp_sub = sample_installation_yaml().replace(
+            "  identity:\n",
+            "  identity:\n    mcpExchangeSubject: system:serviceaccount:mcp-gw:mcp-exchange\n",
+        );
+        let (val, spans) = parse_strict_yaml_with_spans(&with_mcp_sub).unwrap();
+        let (doc, findings) =
+            validate_installation_value(&val, &spans, "installation.yaml", TreeSide::Head);
+        assert!(
+            doc.is_some() && findings.is_empty(),
+            "valid mcpExchangeSubject rejected: {findings:?}"
+        );
+        assert_eq!(
+            doc.unwrap()
+                .installation
+                .identity
+                .mcp_exchange_subject
+                .as_deref(),
+            Some("system:serviceaccount:mcp-gw:mcp-exchange")
+        );
+
+        let colliding_sub = sample_installation_yaml().replace(
+            "  identity:\n",
+            "  identity:\n    mcpExchangeSubject: system:serviceaccount:default:kernel-exchange\n",
+        );
+        let (val_c, spans_c) = parse_strict_yaml_with_spans(&colliding_sub).unwrap();
+        let (doc_c, findings_c) =
+            validate_installation_value(&val_c, &spans_c, "installation.yaml", TreeSide::Head);
+        assert!(
+            doc_c.is_none() && !findings_c.is_empty(),
+            "colliding mcpExchangeSubject must be rejected"
+        );
+
+        // 11. MF-5b: cross-Stream derived client-ID collision for cloudConnectors vendor suffix
+        //     (`alpha` vendor `acme-login` vs sibling Stream `alpha-mcp-cloud-acme` `-login` client,
+        //     AND tombstone `alpha-mcp-cloud-acme`).
+        let mut suffix_coll = make_set(
+            &[],
+            &[
+                (
+                    "alpha",
+                    Lifecycle::Active,
+                    AccessMode::Gitops,
+                    false,
+                    "small",
+                    0,
+                ),
+                (
+                    "alpha-mcp-cloud-acme",
+                    Lifecycle::Active,
+                    AccessMode::Gitops,
+                    false,
+                    "small",
+                    0,
+                ),
+            ],
+        );
+        suffix_coll
+            .installation
+            .as_mut()
+            .unwrap()
+            .doc
+            .installation
+            .entry
+            .app_domain = Some("apps.example.org".to_owned());
+        suffix_coll.streams[0].loaded.doc.stream.application_roles = vec!["admin".to_owned()];
+        suffix_coll.streams[0].loaded.doc.stream.mcp = Some(StreamMcpSpec {
+            namespace: "mcp-gw".to_owned(),
+            service: "mcp-server".to_owned(),
+            port: 8443,
+            allowed_scopes: None,
+            managed_client: None,
+            cloud_connectors: vec![McpCloudConnectorSpec {
+                vendor: "acme-login".to_owned(),
+                redirect_uris: vec!["https://acme.example.org/cb".to_owned()],
+            }],
+        });
+        let suffix_findings = validate_declaration_pr(&base, &suffix_coll, &opts);
+        assert!(
+            suffix_findings
+                .iter()
+                .any(|f| f.code == "stream-mcp-client-id-collision"),
+            "expected cross-Stream cloud connector suffix collision, got {suffix_findings:?}"
+        );
+
+        let mut tomb_suffix_set = make_set(
+            &["alpha-mcp-cloud-acme"],
+            &[(
+                "alpha",
+                Lifecycle::Active,
+                AccessMode::Gitops,
+                false,
+                "small",
+                0,
+            )],
+        );
+        tomb_suffix_set
+            .installation
+            .as_mut()
+            .unwrap()
+            .doc
+            .installation
+            .entry
+            .app_domain = Some("apps.example.org".to_owned());
+        tomb_suffix_set.streams[0]
+            .loaded
+            .doc
+            .stream
+            .application_roles = vec!["admin".to_owned()];
+        tomb_suffix_set.streams[0].loaded.doc.stream.mcp =
+            suffix_coll.streams[0].loaded.doc.stream.mcp.clone();
+        let tomb_suffix_base = make_set(&["alpha-mcp-cloud-acme"], &[]);
+        let tomb_suffix_findings =
+            validate_declaration_pr(&tomb_suffix_base, &tomb_suffix_set, &opts);
+        assert!(
+            tomb_suffix_findings
+                .iter()
+                .any(|f| f.code == "stream-mcp-tombstone-collision"),
+            "expected tombstone suffix collision, got {tomb_suffix_findings:?}"
+        );
+
+        // 12. MF-1b, MF-5a, MF-6: quantities & declarations parser reject blank/missing subjectDn,
+        //     reserved service `mcp-ingress`, and HTTPS loopback redirect URIs.
+        assert!(!crate::quantities::is_mcp_subject_dn(""));
+        assert!(!crate::quantities::is_mcp_subject_dn("   "));
+        assert!(crate::quantities::is_mcp_subject_dn(
+            "CN=desktop.example.org"
+        ));
+        for loopback in [
+            "https://localhost/cb",
+            "https://localhost:8443/cb",
+            "https://sub.localhost/cb",
+            "https://127.0.0.1/cb",
+            "https://127.1.2.3:8443/cb",
+            "https://127.1/cb",
+            "https://127.0.1/cb",
+            "https://0177.0.0.1/cb",
+            "https://2130706433/cb",
+            "https://0x7f000001/cb",
+            "https://0.0.0.0/cb",
+            "https://0/cb",
+            "https://[::1]/cb",
+        ] {
+            assert!(
+                !crate::quantities::is_https_redirect_uri(loopback),
+                "loopback/numeric HTTPS redirect URI must be rejected: {loopback}"
+            );
+        }
+        assert!(crate::quantities::is_https_redirect_uri(
+            "https://localhost.example.org/cb"
+        ));
+        assert!(crate::quantities::is_https_redirect_uri(
+            "https://123.example.org:8443/cb"
+        ));
+
+        // 13. Round 2 MF-1, MF-2, MF-5 regression coverage:
+        //     - controller.identityClientId colliding with stream-<name>-mcp* even when mcp is None
+        //     - core.kernelAudience colliding with active or tombstoned Stream's derived MCP URI
+        //     - tombstoned alpha-login / alpha-apps / alpha-kernel blocked against new alpha
+        //     - tombstoned a-mcp-cloud-b blocked against new a-mcp-cloud-b-mcp-cloud-c
+        for bad_ctrl_id in [
+            "stream-alpha-mcp",
+            "stream-alpha-mcp-managed",
+            "stream-alpha-mcp-kernel",
+            "stream-alpha-mcp-cloud-partner",
+        ] {
+            let mut ctrl_coll = make_set(
+                &[],
+                &[(
+                    "alpha",
+                    Lifecycle::Active,
+                    AccessMode::Gitops,
+                    false,
+                    "small",
+                    0,
+                )],
+            );
+            ctrl_coll
+                .installation
+                .as_mut()
+                .unwrap()
+                .doc
+                .installation
+                .controller
+                .identity_client_id = bad_ctrl_id.to_owned();
+            let c_findings = validate_declaration_pr(&base, &ctrl_coll, &opts);
+            assert!(
+                c_findings
+                    .iter()
+                    .any(|f| f.code == "controller-client-id-collision"),
+                "expected controller-client-id-collision for {bad_ctrl_id}, got {c_findings:?}"
+            );
+        }
+
+        // MF-2: core.kernelAudience == active or tombstoned Stream MCP resource URI (443 & custom port).
+        for (tombs, streams, port, aud) in [
+            (
+                vec![],
+                vec![(
+                    "alpha",
+                    Lifecycle::Active,
+                    AccessMode::Gitops,
+                    true,
+                    "small",
+                    0,
+                )],
+                None,
+                "https://alpha-mcp.apps.example.org/mcp",
+            ),
+            (
+                vec![],
+                vec![(
+                    "alpha",
+                    Lifecycle::Active,
+                    AccessMode::Gitops,
+                    true,
+                    "small",
+                    0,
+                )],
+                Some(8443),
+                "https://alpha-mcp.apps.example.org:8443/mcp",
+            ),
+            (
+                vec!["old-stream"],
+                vec![(
+                    "beta",
+                    Lifecycle::Active,
+                    AccessMode::Gitops,
+                    true,
+                    "small",
+                    0,
+                )],
+                None,
+                "https://old-stream-mcp.apps.example.org/mcp",
+            ),
+        ] {
+            let mut ka_set = make_set(&tombs, &streams);
+            let inst = &mut ka_set.installation.as_mut().unwrap().doc.installation;
+            inst.entry.app_domain = Some("apps.example.org".to_owned());
+            inst.core.as_mut().unwrap().kernel_audience = aud.to_owned();
+            if let Some(p) = port {
+                inst.connect = Some(crate::declarations::ConnectSpec {
+                    client_id: "connect-client".to_owned(),
+                    hostname: None,
+                    entry_port: Some(p),
+                    identity_group_url_template: None,
+                    rights_file: None,
+                });
+            }
+            let ka_base = make_set(&tombs, &[]);
+            let ka_findings = validate_declaration_pr(&ka_base, &ka_set, &opts);
+            assert!(
+                ka_findings
+                    .iter()
+                    .any(|f| f.code == "kernel-audience-mcp-resource-collision"),
+                "expected kernel-audience-mcp-resource-collision for {aud}, got {ka_findings:?}"
+            );
+        }
+
+        // MF-5a: tombstoned `alpha-login` blocked against new Stream `alpha` deriving `stream-alpha-login`.
+        let tomb_login_base = make_set(&["alpha-login"], &[]);
+        let tomb_login_head = make_set(
+            &["alpha-login"],
+            &[(
+                "alpha",
+                Lifecycle::Active,
+                AccessMode::Gitops,
+                false,
+                "small",
+                0,
+            )],
+        );
+        let tomb_login_findings =
+            validate_declaration_pr(&tomb_login_base, &tomb_login_head, &opts);
+        assert!(
+            tomb_login_findings
+                .iter()
+                .any(|f| f.code == "stream-tombstone-client-id-collision"),
+            "tombstoned alpha-login must block new alpha, got {tomb_login_findings:?}"
+        );
+
+        // MF-5b: tombstoned `a-mcp-cloud-b` blocked against new `a-mcp-cloud-b-mcp-cloud-c`.
+        let tomb_nested_base = make_set(&["a-mcp-cloud-b"], &[]);
+        let tomb_nested_head = make_set(
+            &["a-mcp-cloud-b"],
+            &[(
+                "a-mcp-cloud-b-mcp-cloud-c",
+                Lifecycle::Active,
+                AccessMode::Gitops,
+                false,
+                "small",
+                0,
+            )],
+        );
+        let tomb_nested_findings =
+            validate_declaration_pr(&tomb_nested_base, &tomb_nested_head, &opts);
+        assert!(
+            tomb_nested_findings
+                .iter()
+                .any(|f| f.code == "stream-mcp-client-id-collision"),
+            "tombstoned a-mcp-cloud-b must block a-mcp-cloud-b-mcp-cloud-c, got {tomb_nested_findings:?}"
+        );
+        let reserved_svc_yaml = "\
+schema: workspaces/v1
+stream:
+  name: alpha
+  lifecycle: active
+  size: small
+  pool: shared
+  runtime: default
+  access: gitops
+  usesKernel: false
+  dataClass: normal
+  modelTokensPerDay: 1000
+  offers: []
+  reaches: []
+  applicationRoles: [admin]
+  applications:
+    - namespace: ui-app
+      service: mcp-ingress
+      port: 8080
+      path: /
+  ring: 0
+  boardItem: 1
+";
+        let (rval, rspans) = parse_strict_yaml_with_spans(reserved_svc_yaml).unwrap();
+        let (rdoc, rfindings) =
+            validate_stream_value(&rval, &rspans, "streams/alpha.yaml", TreeSide::Head);
+        assert!(
+            rdoc.is_none() && !rfindings.is_empty(),
+            "applications[].service == mcp-ingress must fail closed"
+        );
     }
 }

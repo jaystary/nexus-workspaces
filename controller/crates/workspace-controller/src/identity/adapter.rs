@@ -4,6 +4,7 @@
 
 use core::future::Future;
 
+use workspace_model::declarations::{McpCloudConnectorSpec, McpManagedClientSpec};
 use workspace_model::domain::StreamName;
 
 use crate::identity::jwks::PublicJwks;
@@ -31,8 +32,26 @@ pub const KERNEL_EXCHANGE_CLIENT_SUFFIX: &str = "-kernel";
 /// login client identifier (`stream-<name>-apps`, `SPEC.md` §§5.7, 5.9).
 pub const APPS_CLIENT_SUFFIX: &str = "-apps";
 
-/// Longest per-Stream client suffix reserved by `workspace-controller` (`-kernel` = 7 bytes > `-login` = 6 bytes).
-const MAX_RESERVED_CLIENT_SUFFIX_LEN: usize = KERNEL_EXCHANGE_CLIENT_SUFFIX.len();
+/// Suffix appended to a Stream's workload client identifier to derive its public loopback PKCE
+/// MCP/CLI client identifier (`stream-<name>-mcp`, `SPEC.md` §§5.7, 5.9, `UX-1a`).
+pub const MCP_CLIENT_SUFFIX: &str = "-mcp";
+
+/// Suffix appended to a Stream's workload client identifier to derive its presenter-bound RFC 8705
+/// §3 mTLS managed corporate client identifier (`stream-<name>-mcp-managed`, `UX-1a`).
+pub const MCP_MANAGED_CLIENT_SUFFIX: &str = "-mcp-managed";
+
+/// Suffix appended to a Stream's workload client identifier to derive its dedicated MCP/CLI RFC
+/// 8693 kernel token-exchange client identifier (`stream-<name>-mcp-kernel`, `UX-1a`).
+pub const MCP_KERNEL_EXCHANGE_CLIENT_SUFFIX: &str = "-mcp-kernel";
+
+/// Prefix appended to a Stream's workload client identifier before `<vendor>` for opt-in hosted
+/// cloud AI connector clients (`stream-<name>-mcp-cloud-<vendor>`, `UX-1a`).
+pub const MCP_CLOUD_CLIENT_PREFIX: &str = "-mcp-cloud-";
+
+/// Longest per-Stream client suffix reserved by `workspace-controller`
+/// (`-mcp-cloud-` (11) + 20-char vendor = 31 bytes).
+const MAX_RESERVED_CLIENT_SUFFIX_LEN: usize =
+    MCP_CLOUD_CLIENT_PREFIX.len() + workspace_model::MAX_MCP_VENDOR_NAME_LEN;
 
 /// Validated template mapping a [`StreamName`] to a Stream-exclusive client identifier (`W7`, `W16`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +134,39 @@ impl StreamClientIdTemplate {
         format!("{}{APPS_CLIENT_SUFFIX}", self.render(stream))
     }
 
+    /// Renders the public loopback PKCE MCP/CLI client identifier (`<workload>-mcp`, `UX-1a`).
+    #[must_use]
+    pub fn render_mcp(&self, stream: &StreamName) -> String {
+        format!("{}{MCP_CLIENT_SUFFIX}", self.render(stream))
+    }
+
+    /// Renders the presenter-bound RFC 8705 §3 mTLS managed corporate MCP client identifier
+    /// (`<workload>-mcp-managed`, `UX-1a`).
+    #[must_use]
+    pub fn render_mcp_managed(&self, stream: &StreamName) -> String {
+        format!("{}{MCP_MANAGED_CLIENT_SUFFIX}", self.render(stream))
+    }
+
+    /// Renders the dedicated MCP/CLI RFC 8693 kernel token-exchange client identifier
+    /// (`<workload>-mcp-kernel`, `UX-1a`).
+    #[must_use]
+    pub fn render_mcp_kernel_exchange(&self, stream: &StreamName) -> String {
+        format!("{}{MCP_KERNEL_EXCHANGE_CLIENT_SUFFIX}", self.render(stream))
+    }
+
+    /// Renders an opt-in hosted cloud AI connector client identifier
+    /// (`<workload>-mcp-cloud-<vendor>`, `UX-1a`).
+    #[must_use]
+    pub fn render_mcp_cloud(&self, stream: &StreamName, vendor: &str) -> String {
+        format!("{}{MCP_CLOUD_CLIENT_PREFIX}{vendor}", self.render(stream))
+    }
+
+    /// Renders the prefix `<workload>-mcp-cloud-` used to discover owned cloud connector clients.
+    #[must_use]
+    pub fn render_mcp_cloud_prefix(&self, stream: &StreamName) -> String {
+        format!("{}{MCP_CLOUD_CLIENT_PREFIX}", self.render(stream))
+    }
+
     /// Borrows the raw template string.
     #[must_use]
     pub fn as_str(&self) -> &str {
@@ -126,6 +178,23 @@ impl Default for StreamClientIdTemplate {
     fn default() -> Self {
         Self(DEFAULT_STREAM_CLIENT_ID_TEMPLATE.to_owned())
     }
+}
+
+/// Desired MCP/CLI OAuth 2.1 registration inputs for one Stream (`SPEC.md` §§5.7, 5.9, `UX-1a`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamMcpRegistration {
+    /// Stream-scoped `stream.applicationRoles` mapped onto per-Stream client roles on
+    /// `stream-<name>` and emitted via `oidc-usermodel-client-role-mapper` into `applicationRoles`.
+    pub application_roles: Vec<String>,
+    /// Stream's declared `stream.dataClass` (upper clearance for managed corporate mTLS clients).
+    pub data_class: String,
+    /// Optional operation-specific scopes attached as optional client scopes on the Stream's MCP
+    /// clients (never default scopes).
+    pub allowed_scopes: Vec<String>,
+    /// Optional presenter-bound RFC 8705 §3 mTLS managed corporate client (`stream-<name>-mcp-managed`).
+    pub managed_client: Option<McpManagedClientSpec>,
+    /// Optional opt-in hosted cloud AI connectors (`stream-<name>-mcp-cloud-<vendor>`).
+    pub cloud_connectors: Vec<McpCloudConnectorSpec>,
 }
 
 /// Outcome of an idempotent Stream static JWKS registration or rotation.
@@ -166,6 +235,10 @@ pub trait IdentityAdapter: Send + Sync {
     /// Implementations must be idempotent: when the already-registered JWKS, issuer, and clients
     /// match, return [`UpsertOutcome::Unchanged`] without issuing mutating admin writes. Existing
     /// clients not owned by this controller for `(stream, issuer)` must be refused fail-closed.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "explicit per-capability identity flags prevent omitting required stream registration inputs"
+    )]
     fn upsert_stream_client_jwks(
         &self,
         stream: &StreamName,
@@ -173,6 +246,8 @@ pub trait IdentityAdapter: Send + Sync {
         jwks: &PublicJwks,
         uses_kernel: bool,
         applications: bool,
+        isolated_confirmation_origin: bool,
+        mcp: Option<&StreamMcpRegistration>,
     ) -> impl Future<Output = Result<UpsertOutcome, IdentityError>> + Send;
 
     /// Removes the Stream's identity registration cleanly (`detached` lifecycle, `SPEC.md` §4.6),

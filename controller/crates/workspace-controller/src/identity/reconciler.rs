@@ -36,12 +36,14 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 use workspace_model::LOCAL_OPERATIONAL_TASK_LABEL;
 use workspace_model::config::ControllerConfig;
+use workspace_model::declarations::parse_stream_mcp_json;
 use workspace_model::domain::{Lifecycle, StreamName};
 use workspace_model::error::ErrorClass;
+use workspace_model::quantities::is_dns_label;
 
 use crate::delivery::adapter::validate_dns_subdomain;
 use crate::identity::adapter::{
-    DeleteOutcome, IdentityAdapter, StreamClientIdTemplate, UpsertOutcome,
+    DeleteOutcome, IdentityAdapter, StreamClientIdTemplate, StreamMcpRegistration, UpsertOutcome,
 };
 use crate::identity::jwks::{KubeVirtualJwksFetcher, VirtualJwksFetcher};
 use crate::identity::keycloak::{
@@ -133,6 +135,14 @@ pub struct StreamIdentityTarget {
     /// Whether the Stream declares `applications` (`<labelPrefix>/applications: "true"`), which
     /// controls the `stream-<name>-apps` application login client (`SPEC.md` §5.9).
     pub applications: bool,
+    /// Whether the Stream declares `isolatedConfirmationOrigin: true`
+    /// (`<labelPrefix>/isolated-confirmation-origin: "true"`), gating `nexus_channel: "first-party"`
+    /// on `stream-<name>-apps` and `stream-<name>-kernel` (`W5`, `UX-1a`).
+    pub isolated_confirmation_origin: bool,
+    /// Optional MCP/CLI OAuth 2.1 registration inputs parsed from `<labelPrefix>/mcp`,
+    /// `<labelPrefix>/mcp-config-json`, `<labelPrefix>/application-roles-json`, and
+    /// `<labelPrefix>/data-class` (`SPEC.md` §§5.7, 5.9, `UX-1a`).
+    pub mcp: Option<StreamMcpRegistration>,
     /// Optional opaque revision of `vc-<name>-access` (e.g. Secret `resourceVersion`) observed on
     /// wake or control-plane restart.
     pub access_revision: Option<String>,
@@ -148,6 +158,8 @@ impl StreamIdentityTarget {
             lifecycle,
             uses_kernel: false,
             applications: false,
+            isolated_confirmation_origin: false,
+            mcp: None,
             access_revision: None,
         }
     }
@@ -163,6 +175,20 @@ impl StreamIdentityTarget {
     #[must_use]
     pub const fn with_applications(mut self, applications: bool) -> Self {
         self.applications = applications;
+        self
+    }
+
+    /// Sets whether the Stream declares `isolatedConfirmationOrigin: true` (`W5`, `UX-1a`).
+    #[must_use]
+    pub const fn with_isolated_confirmation_origin(mut self, isolated: bool) -> Self {
+        self.isolated_confirmation_origin = isolated;
+        self
+    }
+
+    /// Attaches optional MCP/CLI OAuth 2.1 registration inputs (`UX-1a`).
+    #[must_use]
+    pub fn with_mcp(mut self, mcp: Option<StreamMcpRegistration>) -> Self {
+        self.mcp = mcp;
         self
     }
 
@@ -208,11 +234,17 @@ pub struct KubeStreamNamespaceSource {
     lifecycle_label_key: String,
     uses_kernel_label_key: String,
     applications_label_key: String,
+    isolated_confirmation_origin_label_key: String,
+    mcp_label_key: String,
+    mcp_config_ann_key: String,
+    application_roles_ann_key: String,
+    data_class_ann_key: String,
 }
 
 impl KubeStreamNamespaceSource {
     /// Creates a namespace inventory reader using `<label_prefix>/stream`,
-    /// `<label_prefix>/lifecycle`, and `<label_prefix>/uses-kernel` (`SPEC.md` §4.4 item 1).
+    /// `<label_prefix>/lifecycle`, `<label_prefix>/uses-kernel`, `<label_prefix>/applications`,
+    /// `<label_prefix>/isolated-confirmation-origin`, and `<label_prefix>/mcp` (`SPEC.md` §4.4 item 1).
     pub fn new(host_client: kube::Client, label_prefix: &str) -> Result<Self, IdentityError> {
         validate_entry_domain(label_prefix).map_err(|_| IdentityError::InvalidConfig {
             field: "labelPrefix",
@@ -225,6 +257,13 @@ impl KubeStreamNamespaceSource {
             lifecycle_label_key: format!("{label_prefix}/lifecycle"),
             uses_kernel_label_key: format!("{label_prefix}/uses-kernel"),
             applications_label_key: format!("{label_prefix}/applications"),
+            isolated_confirmation_origin_label_key: format!(
+                "{label_prefix}/isolated-confirmation-origin"
+            ),
+            mcp_label_key: format!("{label_prefix}/mcp"),
+            mcp_config_ann_key: format!("{label_prefix}/mcp-config-json"),
+            application_roles_ann_key: format!("{label_prefix}/application-roles-json"),
+            data_class_ann_key: format!("{label_prefix}/data-class"),
         })
     }
 }
@@ -236,6 +275,11 @@ impl fmt::Debug for KubeStreamNamespaceSource {
             .field("lifecycle_label_key", &self.lifecycle_label_key)
             .field("uses_kernel_label_key", &self.uses_kernel_label_key)
             .field("applications_label_key", &self.applications_label_key)
+            .field(
+                "isolated_confirmation_origin_label_key",
+                &self.isolated_confirmation_origin_label_key,
+            )
+            .field("mcp_label_key", &self.mcp_label_key)
             .finish()
     }
 }
@@ -363,10 +407,129 @@ impl StreamIdentitySource for KubeStreamNamespaceSource {
                     continue;
                 }
             };
+            let isolated_confirmation_origin = match labels
+                .get(&self.isolated_confirmation_origin_label_key)
+                .map(String::as_str)
+            {
+                Some("true") => true,
+                Some("false") | None => false,
+                Some(_) => {
+                    tracing::warn!(
+                        event = "identity_stream_namespace_skipped",
+                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                        reason = "invalid_isolated_confirmation_origin_label",
+                        namespace = %ns_name,
+                        stream = %stream,
+                    );
+                    continue;
+                }
+            };
+            let mcp = match labels.get(&self.mcp_label_key).map(String::as_str) {
+                Some("true") => {
+                    let annotations = ns.metadata.annotations.as_ref();
+                    let Some(raw_mcp) = annotations.and_then(|a| a.get(&self.mcp_config_ann_key))
+                    else {
+                        tracing::warn!(
+                            event = "identity_stream_namespace_skipped",
+                            task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                            reason = "missing_mcp_config_annotation",
+                            namespace = %ns_name,
+                            stream = %stream,
+                        );
+                        continue;
+                    };
+                    let Ok(parsed_mcp) = parse_stream_mcp_json(raw_mcp) else {
+                        tracing::warn!(
+                            event = "identity_stream_namespace_skipped",
+                            task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                            reason = "invalid_mcp_config_annotation",
+                            namespace = %ns_name,
+                            stream = %stream,
+                        );
+                        continue;
+                    };
+                    let Some(raw_roles) =
+                        annotations.and_then(|a| a.get(&self.application_roles_ann_key))
+                    else {
+                        tracing::warn!(
+                            event = "identity_stream_namespace_skipped",
+                            task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                            reason = "missing_application_roles_annotation",
+                            namespace = %ns_name,
+                            stream = %stream,
+                        );
+                        continue;
+                    };
+                    let Ok(parsed_roles) = serde_json::from_str::<Vec<String>>(raw_roles) else {
+                        tracing::warn!(
+                            event = "identity_stream_namespace_skipped",
+                            task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                            reason = "invalid_application_roles_annotation",
+                            namespace = %ns_name,
+                            stream = %stream,
+                        );
+                        continue;
+                    };
+                    let unique_roles: BTreeSet<&str> =
+                        parsed_roles.iter().map(String::as_str).collect();
+                    if parsed_roles.is_empty()
+                        || unique_roles.len() != parsed_roles.len()
+                        || !parsed_roles.iter().all(|r| is_dns_label(r))
+                    {
+                        tracing::warn!(
+                            event = "identity_stream_namespace_skipped",
+                            task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                            reason = "invalid_application_roles_annotation",
+                            namespace = %ns_name,
+                            stream = %stream,
+                        );
+                        continue;
+                    }
+                    let Some(data_class) = annotations
+                        .and_then(|a| a.get(&self.data_class_ann_key))
+                        .filter(|dc| is_dns_label(dc))
+                    else {
+                        tracing::warn!(
+                            event = "identity_stream_namespace_skipped",
+                            task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                            reason = "invalid_data_class_annotation",
+                            namespace = %ns_name,
+                            stream = %stream,
+                        );
+                        continue;
+                    };
+                    let allowed_scopes = parsed_mcp.allowed_scopes.unwrap_or_else(|| {
+                        workspace_model::MCP_ALLOWED_SCOPES
+                            .iter()
+                            .map(|s| (*s).to_owned())
+                            .collect()
+                    });
+                    Some(StreamMcpRegistration {
+                        application_roles: parsed_roles,
+                        data_class: data_class.clone(),
+                        allowed_scopes,
+                        managed_client: parsed_mcp.managed_client,
+                        cloud_connectors: parsed_mcp.cloud_connectors,
+                    })
+                }
+                Some("false") | None => None,
+                Some(_) => {
+                    tracing::warn!(
+                        event = "identity_stream_namespace_skipped",
+                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                        reason = "invalid_mcp_label",
+                        namespace = %ns_name,
+                        stream = %stream,
+                    );
+                    continue;
+                }
+            };
             targets.push(
                 StreamIdentityTarget::new(stream, lifecycle)
                     .with_uses_kernel(uses_kernel)
-                    .with_applications(applications),
+                    .with_applications(applications)
+                    .with_isolated_confirmation_origin(isolated_confirmation_origin)
+                    .with_mcp(mcp),
             );
         }
 
@@ -536,9 +699,19 @@ pub enum IdentityTrigger {
 /// revisions *(Vorschlag)*.
 pub const DEFAULT_ACCESS_POLL_INTERVAL: Duration = Duration::from_secs(10);
 
-/// Last observation per Stream: its lifecycle, `usesKernel` flag, `applications` flag, and
-/// access revision.
-pub type AccessSeen = BTreeMap<StreamName, (Lifecycle, bool, bool, Option<String>)>;
+/// Last observation per Stream: its lifecycle, `usesKernel` flag, `applications` flag,
+/// `isolatedConfirmationOrigin` flag, optional MCP registration inputs, and access revision.
+pub type AccessSeen = BTreeMap<
+    StreamName,
+    (
+        Lifecycle,
+        bool,
+        bool,
+        bool,
+        Option<StreamMcpRegistration>,
+        Option<String>,
+    ),
+>;
 
 /// The first observation of every Stream, sending nothing: taken before the reconciler's initial
 /// full pass, so a change after it is sent and no Stream is reconciled twice at start.
@@ -630,6 +803,8 @@ async fn send_changed_streams<S: StreamIdentitySource>(
             target.lifecycle,
             target.uses_kernel,
             target.applications,
+            target.isolated_confirmation_origin,
+            target.mcp.clone(),
             revision,
         );
         if seen.get(&target.stream) != Some(&observation) {
@@ -796,6 +971,8 @@ where
                         &jwks,
                         target.uses_kernel,
                         target.applications,
+                        target.isolated_confirmation_origin,
+                        target.mcp.as_ref(),
                     )
                     .await?;
                 let action = match upsert {
@@ -1346,6 +1523,19 @@ impl IdentityRuntimeConfig {
             keycloak.kernel_exchange_subject.clone_from(subject);
         }
 
+        let explicit_mcp_exchange_subject =
+            non_empty("WORKSPACE_CONTROLLER_IDENTITY_MCP_EXCHANGE_SUBJECT");
+        if let Some(ref subject) = explicit_mcp_exchange_subject {
+            keycloak.mcp_exchange_subject.clone_from(subject);
+        }
+
+        if let Some(lowest_dc) = non_empty("WORKSPACE_CONTROLLER_LOWEST_DATA_CLASS") {
+            keycloak.lowest_data_class = lowest_dc;
+        }
+        if let Some(hosted_clearance) = non_empty("WORKSPACE_CONTROLLER_HOSTED_MODEL_CLEARANCE") {
+            keycloak.hosted_model_clearance = hosted_clearance;
+        }
+
         if let Some(group_claim) = non_empty("WORKSPACE_CONTROLLER_IDENTITY_GROUP_CLAIM") {
             keycloak.group_claim = group_claim;
         }
@@ -1383,6 +1573,11 @@ impl IdentityRuntimeConfig {
             return Err(IdentityError::InvalidConfig {
                 field: "kernelExchangeSubject",
                 reason: "WORKSPACE_CONTROLLER_IDENTITY_KERNEL_EXCHANGE_SUBJECT requires WORKSPACE_CONTROLLER_KERNEL_AUDIENCE",
+            });
+        } else if explicit_mcp_exchange_subject.is_some() {
+            return Err(IdentityError::InvalidConfig {
+                field: "mcpExchangeSubject",
+                reason: "WORKSPACE_CONTROLLER_IDENTITY_MCP_EXCHANGE_SUBJECT requires WORKSPACE_CONTROLLER_KERNEL_AUDIENCE",
             });
         }
 
