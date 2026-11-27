@@ -623,9 +623,40 @@ fn validate_timeout(timeout: Duration) -> Result<(), QuiesceError> {
 }
 
 fn is_valid_wire_ident(raw: &str) -> bool {
-    !raw.trim().is_empty()
-        && raw.len() <= MAX_WIRE_IDENT_LEN
-        && !raw.bytes().any(|b| b.is_ascii_control())
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_WIRE_IDENT_LEN {
+        return false;
+    }
+    // Single-pass UTF-8 check for ASCII control bytes and Unicode `White_Space` (exact parity with
+    // `!raw.trim().is_empty() && !raw.bytes().any(|b| b.is_ascii_control())`, proven exhaustively
+    // over all Unicode scalar values in unit tests while avoiding `str::trim()`'s bidirectional
+    // `MultiCharEqSearcher` and lookup tables during Kani bounded model checking).
+    let mut has_non_whitespace = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_control() {
+            return false;
+        }
+        if b == b' ' {
+            i += 1;
+        } else if b == 0xC2 && i + 1 < bytes.len() && matches!(bytes[i + 1], 0x85 | 0xA0) {
+            i += 2;
+        } else if i + 2 < bytes.len()
+            && ((b == 0xE1 && bytes[i + 1] == 0x9A && bytes[i + 2] == 0x80)
+                || (b == 0xE2
+                    && ((bytes[i + 1] == 0x80
+                        && matches!(bytes[i + 2], 0x80..=0x8A | 0xA8 | 0xA9 | 0xAF))
+                        || (bytes[i + 1] == 0x81 && bytes[i + 2] == 0x9F)))
+                || (b == 0xE3 && bytes[i + 1] == 0x80 && bytes[i + 2] == 0x80))
+        {
+            i += 3;
+        } else {
+            has_non_whitespace = true;
+            i += 1;
+        }
+    }
+    has_non_whitespace
 }
 
 pub(crate) fn map_config_transport_err(err: KernelTransportError) -> QuiesceError {
@@ -869,5 +900,41 @@ mod tests {
                 status_code: Some(503),
             }
         );
+    }
+
+    #[test]
+    fn wire_ident_validation_preserves_utf8_and_rejects_blank_and_control_bytes() {
+        assert!(is_valid_wire_ident("r1"));
+        assert!(is_valid_wire_ident("stream/acme/harbor"));
+        assert!(is_valid_wire_ident(" r1 "));
+        assert!(is_valid_wire_ident("run/café"));
+        assert!(is_valid_wire_ident("ä"));
+
+        assert!(!is_valid_wire_ident(""));
+        assert!(!is_valid_wire_ident("   "));
+        assert!(!is_valid_wire_ident("\t"));
+        assert!(!is_valid_wire_ident("r1\n"));
+        assert!(!is_valid_wire_ident("run/café\n"));
+        assert!(!is_valid_wire_ident("r1\x0b"));
+        assert!(!is_valid_wire_ident("r1\x7f"));
+        assert!(!is_valid_wire_ident("\u{00A0}"));
+        assert!(!is_valid_wire_ident("\u{2003}"));
+        assert!(!is_valid_wire_ident("\u{3000} \u{0085}\u{202F}"));
+        assert!(!is_valid_wire_ident(&"a".repeat(MAX_WIRE_IDENT_LEN + 1)));
+        assert!(is_valid_wire_ident(&"a".repeat(MAX_WIRE_IDENT_LEN)));
+
+        // Exhaustive parity proof against `str::trim()` + ASCII control rejection across every
+        // Unicode scalar value (`U+0000..=U+10FFFF`).
+        let mut buf = [0_u8; 4];
+        for c in '\u{0}'..=char::MAX {
+            let s = c.encode_utf8(&mut buf);
+            let expected = !s.trim().is_empty() && !s.bytes().any(|b| b.is_ascii_control());
+            assert_eq!(
+                is_valid_wire_ident(s),
+                expected,
+                "wire ident parity mismatch for U+{:04X}",
+                u32::from(c)
+            );
+        }
     }
 }

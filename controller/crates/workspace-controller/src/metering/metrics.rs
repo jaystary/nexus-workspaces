@@ -219,14 +219,17 @@ pub fn classify_pod_task(
         return PodTaskDisposition::IncludedMissingTaskLabel;
     }
 
-    let standing = stream.standing_task();
-    if raw_label == LOCAL_OPERATIONAL_TASK_LABEL || raw_label == standing {
+    if raw_label == LOCAL_OPERATIONAL_TASK_LABEL
+        || raw_label
+            .strip_prefix(workspace_model::STANDING_TASK_PREFIX)
+            .is_some_and(|rest| rest == stream.as_str())
+    {
         return PodTaskDisposition::IncludedStandingTaskLabel {
             task_label: raw_label.to_owned(),
         };
     }
 
-    if known_tasks.contains(raw_label) {
+    if !known_tasks.is_empty() && known_tasks.contains(raw_label) {
         PodTaskDisposition::ExcludedVerifiedApplicationTask {
             task_id: raw_label.to_owned(),
         }

@@ -17,6 +17,8 @@
 toolchain | rust | 1.99.1 | 2026-10-16 | 122310 | rust-lang (org) | Apache-2.0 OR MIT | pass | https://github.com/rust-lang/rust/releases/tag/1.99.1
 tool | cargo-deny | 0.20.2 | 2026-07-09 | 2505 | EmbarkStudios (org) | Apache-2.0 OR MIT | pass | https://github.com/EmbarkStudios/cargo-deny/releases/tag/0.20.2
 tool | helm | 3.22.1 | 2026-10-15 | 30468 | helm (org) | Apache-2.0 | pass | https://github.com/helm/helm/releases/tag/v3.22.1
+tool | kani-verifier | 0.68.0 | 2026-09-16 | 3772 | model-checking (org) | Apache-2.0 OR MIT | pass | https://github.com/model-checking/kani/releases/tag/kani-0.68.0
+tool | buildx | 0.39.0 | 2026-11-11 | 4552 | docker (org) | Apache-2.0 | pass | https://github.com/docker/buildx/releases/tag/v0.39.0
 # Guard Python libraries (Ubuntu 24.04 noble exact packages: python3-yaml=6.0.1-2build2,
 # python3-jsonschema=4.10.3-2ubuntu1) and pre-installed upstream rustup toolchain manager.
 tool | pyyaml | 6.0.1 | 2023-07-17 | 2985 | yaml (org) | MIT | pass | https://github.com/yaml/pyyaml/releases/tag/6.0.1
@@ -72,6 +74,7 @@ image | docker.io/library/python | 3.14.10-alpine3.24@sha256:5862d971d1f0ae26b25
 # companion Dockerfile repo rust-lang/docker-rust has 542 stars, Apache-2.0, not archived, pushed 2026-11-12).
 image | docker.io/library/rust | 1.99.1-slim-trixie@sha256:f6c4a35d21dbb3c89d7a8d056c193e94fc09037f2b58dd858b09c39a47dd02d7 | 2026-11-08 | 122310 | rust-lang (org) | Apache-2.0 OR MIT | pass | https://github.com/rust-lang/docker-rust
 image | gcr.io/distroless/cc-debian13 | nonroot@sha256:cb87acc574abe719b6e5c547384defa2f7b1f24af9605d3f618cf852495d8be2 | 2026-11-12 | 23301 | GoogleContainerTools (org) | Apache-2.0 | pass | https://github.com/GoogleContainerTools/distroless
+image | docker.io/moby/buildkit | v0.35.0@sha256:aa632b921ef07411d2cb77292cd34213d4f7b384001d6fceef1e1f25bf9752bb | 2026-11-11 | 10443 | moby (org) | Apache-2.0 | pass | https://github.com/moby/buildkit/releases/tag/v0.35.0
 
 # Feature: WS4a, WS6 — Rust controller workspace direct crates.
 crate | futures-util | 0.3.34 | 2026-08-11 | 5945 | rust-lang (org) | MIT OR Apache-2.0 | pass | https://github.com/rust-lang/futures-rs/releases/tag/0.3.34

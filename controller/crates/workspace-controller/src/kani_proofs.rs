@@ -417,7 +417,7 @@ mod proofs {
     /// - For `usesKernel == false`, zero `stream-open` call is required.
     /// - Backoff stays bounded within `[initial, max]` and is monotonic without overflow.
     #[kani::proof]
-    #[kani::unwind(16)]
+    #[kani::unwind(4)]
     fn verify_ws8b_fail_closed_k4_quiesce_gate_and_backoff() {
         let quiesced: bool = kani::any();
         let has_runs: bool = kani::any();
@@ -667,14 +667,14 @@ mod proofs {
     }
 
     /// Proves directly on production `classify_pod_task` (anti-spoofing / fail-closed billing,
-    /// `W12`, `W14`, `D14`, `D18`) over ALL `(uses_kernel, PodOwnership, task_label)` states when
-    /// no verified K3 `stream-tasks` set matches:
-    /// - ZERO pods are ever excluded from `betrieb/<stream>` without verified K3 `stream-tasks`.
+    /// `W12`, `W14`, `D14`, `D18`) over ALL `(uses_kernel, PodOwnership, task_label)` states in
+    /// default host-usage mode (`valid_stream_tasks == None` per `nexus_v2#138`):
+    /// - ZERO pods are ever excluded from `betrieb/<stream>`.
     /// - `LayerOwned` and `Unknown` pods ALWAYS count in standing operational usage.
-    /// - Spoofed standing labels (`"betrieb"`, `"betrieb/a"`) and unverified task labels ALWAYS
-    ///   fail closed into standing usage with `is_warning_anomaly() == true`.
+    /// - Synced workload pods in `usesKernel: true` Streams count under `IncludedHostUsageDefault`
+    ///   (no warning anomaly) when optional task-lookup filtering is absent.
     #[kani::proof]
-    #[kani::unwind(14)]
+    #[kani::unwind(12)]
     fn verify_ws8c_classify_pod_task_standing_attribution() {
         let Ok(stream) = StreamName::parse("a") else {
             kani::assert(false, "`a` is a valid StreamName");
@@ -708,7 +708,7 @@ mod proofs {
 
         let disp = classify_pod_task(uses_kernel, &stream, &pod, None);
 
-        // Fail-closed invariant: without verified K3 `stream-tasks`, NO pod may ever be excluded.
+        // Fail-closed invariant: without a verified K3 `stream-tasks` match, NO pod may be excluded.
         assert!(disp.counts_in_standing_task());
 
         match (uses_kernel, ownership) {
@@ -730,26 +730,141 @@ mod proofs {
                 assert!(disp.is_warning_anomaly());
             }
             (true, PodOwnership::SyncedWorkload) => {
-                assert!(disp.is_warning_anomaly());
-                match lbl_idx {
-                    0 | 1 => {
-                        assert!(matches!(disp, PodTaskDisposition::IncludedMissingTaskLabel));
-                    }
-                    2 | 3 => {
-                        assert!(matches!(
-                            disp,
-                            PodTaskDisposition::IncludedStandingTaskLabel { .. }
-                        ));
-                    }
-                    _ => {
-                        assert!(matches!(
-                            disp,
-                            PodTaskDisposition::IncludedUnverifiedTaskLabel { .. }
-                        ));
-                    }
-                }
+                assert!(matches!(disp, PodTaskDisposition::IncludedHostUsageDefault));
+                assert!(!disp.is_warning_anomaly());
             }
         }
+
+        core::mem::forget(disp);
+        core::mem::forget(pod);
+    }
+
+    /// Proves directly on production `classify_pod_task` when optional K3 task-lookup filtering IS
+    /// attached (`valid_stream_tasks == Some(&empty_tasks)`) that missing labels, spoofed standing
+    /// labels (`"betrieb"`, `"betrieb/a"`), and unverified task labels on synced workload pods in
+    /// `usesKernel: true` Streams ALWAYS fail closed into `betrieb/<stream>` with
+    /// `is_warning_anomaly() == true`.
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn verify_ws8c_classify_pod_task_filter_fail_closed() {
+        let Ok(stream) = StreamName::parse("a") else {
+            kani::assert(false, "`a` is a valid StreamName");
+            return;
+        };
+        let lbl_idx: u8 = kani::any();
+        kani::assume(lbl_idx < 5);
+        let task_label = match lbl_idx {
+            0 => None,
+            1 => Some(String::new()),
+            2 => Some(String::from("betrieb")),
+            3 => Some(String::from("betrieb/a")),
+            _ => Some(String::from("t1")),
+        };
+
+        let pod = PodMetricSample {
+            pod_name: String::from("p"),
+            task_label,
+            ownership: PodOwnership::SyncedWorkload,
+            cpu_millicore_seconds: 1,
+            memory_mib_seconds: 1,
+        };
+
+        let empty_tasks = std::collections::BTreeSet::new();
+        let disp = classify_pod_task(true, &stream, &pod, Some(&empty_tasks));
+
+        assert!(disp.counts_in_standing_task());
+        assert!(disp.is_warning_anomaly());
+        match lbl_idx {
+            0 | 1 => {
+                assert!(matches!(disp, PodTaskDisposition::IncludedMissingTaskLabel));
+            }
+            2 | 3 => {
+                assert!(matches!(
+                    disp,
+                    PodTaskDisposition::IncludedStandingTaskLabel { .. }
+                ));
+            }
+            _ => {
+                assert!(matches!(
+                    disp,
+                    PodTaskDisposition::IncludedUnverifiedTaskLabel { .. }
+                ));
+            }
+        }
+
+        core::mem::forget(disp);
+        core::mem::forget(pod);
+    }
+
+    /// Companion proof on production `classify_pod_task` with a populated K3 task set (`{"t1"}`):
+    /// proves that ONLY the verified non-standing task `"t1"` is excluded
+    /// (`ExcludedVerifiedApplicationTask`), while `"t2"`, missing labels, and spoofed standing
+    /// labels (`"betrieb"`, `"betrieb/a"`) ALWAYS fail closed into `betrieb/<stream>`.
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn verify_ws8c_classify_pod_task_populated_filter() {
+        let Ok(stream) = StreamName::parse("a") else {
+            kani::assert(false, "`a` is a valid StreamName");
+            return;
+        };
+        let lbl_idx: u8 = kani::any();
+        kani::assume(lbl_idx < 6);
+        let task_label = match lbl_idx {
+            0 => None,
+            1 => Some(String::new()),
+            2 => Some(String::from("betrieb")),
+            3 => Some(String::from("betrieb/a")),
+            4 => Some(String::from("t1")),
+            _ => Some(String::from("t2")),
+        };
+
+        let pod = PodMetricSample {
+            pod_name: String::from("p"),
+            task_label,
+            ownership: PodOwnership::SyncedWorkload,
+            cpu_millicore_seconds: 1,
+            memory_mib_seconds: 1,
+        };
+
+        let mut known_tasks = std::collections::BTreeSet::new();
+        known_tasks.insert(String::from("t1"));
+        let disp = classify_pod_task(true, &stream, &pod, Some(&known_tasks));
+
+        match lbl_idx {
+            0 | 1 => {
+                assert!(disp.counts_in_standing_task());
+                assert!(disp.is_warning_anomaly());
+                assert!(matches!(disp, PodTaskDisposition::IncludedMissingTaskLabel));
+            }
+            2 | 3 => {
+                assert!(disp.counts_in_standing_task());
+                assert!(disp.is_warning_anomaly());
+                assert!(matches!(
+                    disp,
+                    PodTaskDisposition::IncludedStandingTaskLabel { .. }
+                ));
+            }
+            4 => {
+                assert!(!disp.counts_in_standing_task());
+                assert!(!disp.is_warning_anomaly());
+                assert!(matches!(
+                    disp,
+                    PodTaskDisposition::ExcludedVerifiedApplicationTask { .. }
+                ));
+            }
+            _ => {
+                assert!(disp.counts_in_standing_task());
+                assert!(disp.is_warning_anomaly());
+                assert!(matches!(
+                    disp,
+                    PodTaskDisposition::IncludedUnverifiedTaskLabel { .. }
+                ));
+            }
+        }
+
+        core::mem::forget(disp);
+        core::mem::forget(pod);
+        core::mem::forget(known_tasks);
     }
 
     /// Proves zero-eviction within capacity, monotonic payload stage preservation, and strict

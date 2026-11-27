@@ -1,5 +1,5 @@
 # Feature: WS0b, WS-INST-1, WS-INST-3, WS-INST-4, WS-ONT-1. Offline verification entry points for local work and CI.
-.PHONY: pre-ci check-rules check-tests check-ontology ontology-deps-install check-helm check-rust deny deny-install helm-install verify-kernel-live verify-identity-live probe-identity-host e2e-sandbox kani-proofs controller-image throwaway-base-up throwaway-base-down throwaway-core-up throwaway-core-down throwaway-snapshots-up throwaway-snapshots-down throwaway-gateway-up throwaway-gateway-down throwaway-acceptance-up throwaway-acceptance-down
+.PHONY: pre-ci check-rules check-tests check-ontology ontology-deps-install check-helm check-rust deny deny-install helm-install verify-kernel-live verify-identity-live probe-identity-host e2e-sandbox kani-install kani-proofs controller-image-install controller-image throwaway-base-up throwaway-base-down throwaway-core-up throwaway-core-down throwaway-snapshots-up throwaway-snapshots-down throwaway-gateway-up throwaway-gateway-down throwaway-acceptance-up throwaway-acceptance-down
 
 export DENY_VERSION = 0.20.2
 DENY_SHA256_X86_64 = 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
@@ -13,10 +13,18 @@ ONTOLOGY_DEPS_DIR ?= .ontology-deps
 ONTOLOGY_PYTHONPATH ?=
 ONTOLOGY_PIP_WHEEL = https://files.pythonhosted.org/packages/69/00/5ac7aa77688ec4d34148b423d34dc0c9bc4febe0d872a9a1ad9860b2f6f1/pip-26.0-py3-none-any.whl
 ONTOLOGY_PIP_SHA256 = 98436feffb9e31bc9339cf369fd55d3331b1580b6a6f1173bacacddcf9c34754
+export KANI_VERSION = 0.68.0
+KANI_SHA256_X86_64 = 32e2b484d73ede0bbf64a2cf0879c4259422497d8aec4ee67d448de9ae7843d3
+KANI_SHA256_AARCH64 = 0042d2688bf1550270def4a79c96aaeea138631818cb4ab5480120f2d51a942c
+export BUILDX_VERSION = 0.39.0
+export BUILDX_DIR ?= $(HOME)/.local/share/nexus-tools/docker
+export BUILDKIT_IMAGE = docker.io/moby/buildkit:v0.35.0@sha256:aa632b921ef07411d2cb77292cd34213d4f7b384001d6fceef1e1f25bf9752bb
 CARGO_DENY_FLAGS ?=
 # Per-harness Kani verification timeout in seconds *(Vorschlag)*.
 KANI_TIMEOUT ?= 300
 CONTROLLER_IMAGE_OUT ?= controller/target/workspace-controller.oci.tar
+export CONTROLLER_IMAGE_OUT
+KERNEL_LIVE_TEST = live_kernel_node_gate_end_to_end
 IDENTITY_LIVE_TEST = keycloak_live_registers_rotates_removes_and_refuses_foreign_assertions
 
 pre-ci: check-rules check-tests check-ontology check-helm check-rust deny
@@ -172,7 +180,11 @@ verify-kernel-live:
 		printf 'error: set KERNEL_HANDOVER_DIR (or NEXUS_LIVE_KERNEL_NODE_BIN and NEXUS_LIVE_KEY_STAND_IN_BIN)\n' >&2; \
 		exit 1; \
 	fi; \
-	cargo test --manifest-path controller/Cargo.toml --test kernel_wire_contract live_kernel_node_gate_end_to_end -- --ignored --nocapture
+	if ! cargo test --manifest-path controller/Cargo.toml --locked -p workspace-controller --test kernel_wire_contract -- --ignored --exact --list $(KERNEL_LIVE_TEST) | grep -qx '$(KERNEL_LIVE_TEST): test'; then \
+		printf 'error: live test %s not found\n' '$(KERNEL_LIVE_TEST)' >&2; \
+		exit 1; \
+	fi; \
+	cargo test --manifest-path controller/Cargo.toml --locked -p workspace-controller --test kernel_wire_contract -- --ignored --exact --nocapture $(KERNEL_LIVE_TEST)
 
 # Live identity proof (Issue #17, U5): the Keycloak image pinned in deps.txt runs in a throwaway
 # loopback container that is removed on every exit, driven by the ignored `keycloak_live_*` test
@@ -344,14 +356,76 @@ helm-install:
 	mkdir -p "$(HELM_INSTALL_DIR)"; \
 	install -m 0755 "$$tmp/$$target/helm" "$(HELM_INSTALL_DIR)/helm"
 
-# Discovers and runs every bounded `#[kani::proof]` harness individually under an explicit timeout guard.
+# Installs the pinned Kani verifier bundle verified by SHA-256 digest (Linux x86_64/aarch64).
+# Requires the matching `cargo-kani` CLI plugin at exact KANI_VERSION (never runs unverified `cargo install`
+# and never invokes `cargo kani --version` before a verified local bundle is present).
+kani-install:
+	@set -eu; \
+	os=$$(uname -s); \
+	if [ "$$os" != "Linux" ]; then \
+		printf 'error: kani-install supports Linux only (found %s); install Kani %s manually\n' "$$os" "$(KANI_VERSION)" >&2; \
+		exit 1; \
+	fi; \
+	command -v cargo-kani >/dev/null 2>&1 || { printf 'error: pre-provisioned cargo-kani %s is required (missing)\n' "$(KANI_VERSION)" >&2; exit 1; }; \
+	kani_home="$${KANI_HOME:-$$HOME/.kani}"; \
+	kani_dir="$$kani_home/kani-$(KANI_VERSION)"; \
+	has_incomplete=0; \
+	if [ -d "$$kani_home" ] && find "$$kani_home" -maxdepth 2 -name '*.tar.gz' 2>/dev/null | grep -q .; then \
+		has_incomplete=1; \
+	fi; \
+	if [ -x "$$kani_dir/bin/kani-driver" ] && [ -x "$$kani_dir/bin/cbmc" ] && [ "$$has_incomplete" -eq 0 ]; then \
+		kani_ver="$$(cargo kani --version 2>/dev/null || true)"; \
+		case "$$kani_ver" in \
+			"Kani Rust Verifier $(KANI_VERSION) (cargo plugin)"*) exit 0 ;; \
+			*) printf 'error: pre-provisioned cargo-kani %s is required (got: %s)\n' "$(KANI_VERSION)" "$${kani_ver:-missing}" >&2; exit 1 ;; \
+		esac; \
+	fi; \
+	arch=$$(uname -m); \
+	case "$$arch" in \
+		x86_64) target="x86_64-unknown-linux-gnu"; sha="$(KANI_SHA256_X86_64)" ;; \
+		aarch64) target="aarch64-unknown-linux-gnu"; sha="$(KANI_SHA256_AARCH64)" ;; \
+		*) printf 'error: unsupported architecture %s; install Kani %s manually\n' "$$arch" "$(KANI_VERSION)" >&2; exit 1 ;; \
+	esac; \
+	archive="kani-$(KANI_VERSION)-$$target.tar.gz"; \
+	url="https://github.com/model-checking/kani/releases/download/kani-$(KANI_VERSION)/$$archive"; \
+	tmp=$$(mktemp -d); \
+	trap 'rm -rf "$$tmp"' EXIT; \
+	curl -fsSL "$$url" -o "$$tmp/$$archive"; \
+	printf '%s  %s\n' "$$sha" "$$tmp/$$archive" | sha256sum -c -; \
+	cargo kani setup --use-local-bundle "$$tmp/$$archive"; \
+	if [ ! -x "$$kani_dir/bin/kani-driver" ] || [ ! -x "$$kani_dir/bin/cbmc" ]; then \
+		printf 'error: Kani %s bundle missing under %s after setup\n' "$(KANI_VERSION)" "$$kani_dir" >&2; \
+		exit 1; \
+	fi; \
+	kani_ver="$$(cargo kani --version 2>/dev/null || true)"; \
+	case "$$kani_ver" in \
+		"Kani Rust Verifier $(KANI_VERSION) (cargo plugin)"*) ;; \
+		*) printf 'error: pre-provisioned cargo-kani %s is required (got: %s)\n' "$(KANI_VERSION)" "$${kani_ver:-missing}" >&2; exit 1 ;; \
+	esac
+
+# Discovers and runs every bounded `#[kani::proof]` harness across all crate source files under an explicit timeout guard.
 kani-proofs:
 	@set -eu; \
-	command -v cargo-kani >/dev/null 2>&1 || { printf 'error: cargo-kani is not installed; run kani-proofs where Kani is available\n' >&2; exit 1; }; \
+	command -v cargo-kani >/dev/null 2>&1 || { printf 'error: cargo-kani is not installed; provision Kani %s first\n' "$(KANI_VERSION)" >&2; exit 1; }; \
 	command -v timeout >/dev/null 2>&1 || { printf 'error: timeout is not installed\n' >&2; exit 1; }; \
-	cargo kani --version; \
+	kani_home="$${KANI_HOME:-$$HOME/.kani}"; \
+	kani_dir="$$kani_home/kani-$(KANI_VERSION)"; \
+	if [ ! -x "$$kani_dir/bin/kani-driver" ] || [ ! -x "$$kani_dir/bin/cbmc" ]; then \
+		printf 'error: Kani %s bundle is missing under %s; run make kani-install\n' "$(KANI_VERSION)" "$$kani_dir" >&2; \
+		exit 1; \
+	fi; \
+	if [ -d "$$kani_home" ] && find "$$kani_home" -maxdepth 2 -name '*.tar.gz' 2>/dev/null | grep -q .; then \
+		printf 'error: incomplete Kani bundle archive present under %s; clean and run make kani-install\n' "$$kani_home" >&2; \
+		exit 1; \
+	fi; \
+	kani_ver="$$(cargo kani --version)"; \
+	case "$$kani_ver" in \
+		"Kani Rust Verifier $(KANI_VERSION) (cargo plugin)"*) ;; \
+		*) printf 'error: expected Kani Rust Verifier %s, got %s\n' "$(KANI_VERSION)" "$$kani_ver" >&2; exit 1 ;; \
+	esac; \
+	printf '%s\n' "$$kani_ver"; \
 	for pkg in workspace-model workspace-controller; do \
-		harnesses=$$(python3 -c 'import pathlib, re, sys; src = pathlib.Path(sys.argv[1]).read_text(); names = re.findall(r"#\[kani::proof\](?:\s*#\[[^\]]*\])*\s*fn\s+([A-Za-z0-9_]+)", src); assert names, f"no #[kani::proof] harnesses found in {sys.argv[1]}"; print("\n".join(names))' "controller/crates/$$pkg/src/kani_proofs.rs"); \
+		harnesses=$$(python3 -c 'import pathlib, re, sys; root = pathlib.Path(sys.argv[1]); pat = re.compile(r"#\[kani::proof\](?:\s*(?:#\[[^\]]*\]|//[^\n]*|/\*[\s\S]*?\*/))*\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z0-9_]+)"); names = [m for p in sorted(root.rglob("*.rs")) for m in pat.findall(p.read_text(encoding="utf-8"))]; assert names, f"no #[kani::proof] harnesses found under {root}"; print("\n".join(names))' "controller/crates/$$pkg/src"); \
 		printf '%s\n' "$$harnesses" | while IFS= read -r harness; do \
 			[ -n "$$harness" ] || continue; \
 			printf '==> Kani [%s] %s (timeout=%ss)\n' "$$pkg" "$$harness" "$(KANI_TIMEOUT)"; \
@@ -369,24 +443,16 @@ IDENTITY_HOST_FAULT ?=
 probe-identity-host:
 	python3 -m harness.probes.identity_host.probe run --host-file "$(IDENTITY_HOST_FILE)" $(if $(IDENTITY_HOST_EVIDENCE),--evidence "$(IDENTITY_HOST_EVIDENCE)") $(if $(IDENTITY_HOST_FAULT),--plant-fault "$(IDENTITY_HOST_FAULT)")
 
+# Feature: WS-INST-1. Installs the pinned docker-buildx CLI plugin verified by SHA-256 digest.
+controller-image-install:
+	sh controller/scripts/buildx-install.sh
+
 # Feature: WS-INST-1. Builds the reproducible non-root distroless `workspace-controller` OCI archive
-# using Docker BuildKit with SOURCE_DATE_EPOCH and rewrite-timestamp=true. Kept strictly outside
-# offline `make pre-ci` (requires a build host with Docker BuildKit).
+# twice with Docker BuildKit (`SOURCE_DATE_EPOCH`, `rewrite-timestamp=true`, `--no-cache`) from
+# `git archive HEAD controller` and compares index, manifest, config, and layer digests fail-closed.
+# Set `CONTROLLER_IMAGE_PLANT_NONDETERMINISTIC=1` to plant a non-deterministic layer and prove refusal.
 controller-image:
-	@set -eu; \
-	command -v docker >/dev/null 2>&1 || { printf 'error: docker with buildx/BuildKit is required for controller-image\n' >&2; exit 1; }; \
-	docker buildx version >/dev/null 2>&1 || { printf 'error: docker buildx is required for reproducible OCI output\n' >&2; exit 1; }; \
-	epoch="$${SOURCE_DATE_EPOCH:-$$(git log -1 --format=%ct 2>/dev/null || printf '0')}"; \
-	mkdir -p "$$(dirname "$(CONTROLLER_IMAGE_OUT)")"; \
-	docker buildx build \
-		--no-cache \
-		--provenance=false \
-		--sbom=false \
-		--build-arg "SOURCE_DATE_EPOCH=$$epoch" \
-		--output "type=oci,dest=$(CONTROLLER_IMAGE_OUT),rewrite-timestamp=true" \
-		-f controller/Containerfile \
-		controller; \
-	printf 'built %s (SOURCE_DATE_EPOCH=%s)\n' "$(CONTROLLER_IMAGE_OUT)" "$$epoch"
+	sh controller/scripts/build-reproducible-image.sh
 
 # Feature: WS-INST-3. Declarative single-node throwaway-host base composition bring-up and teardown
 # (strictly outside offline `make pre-ci`; targets the cluster configured by KUBECONFIG).

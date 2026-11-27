@@ -1,0 +1,45 @@
+# Feature: WS-INST-1. Builds the distroless controller OCI image twice with BuildKit and compares digests fail-closed.
+name: controller-image
+
+on:
+  pull_request:
+    paths:
+      - 'controller/**'
+      - 'rust-toolchain.toml'
+      - 'Makefile'
+      - 'deps.txt'
+      - '.github/workflows/controller-image.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'controller/**'
+      - 'rust-toolchain.toml'
+      - 'Makefile'
+      - 'deps.txt'
+      - '.github/workflows/controller-image.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: controller-image-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  controller-image:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: nexus-workspaces-runner
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Install pinned docker buildx plugin
+        run: make controller-image-install
+
+      - name: Build controller image twice and compare OCI digests
+        env:
+          CONTROLLER_IMAGE_OUT: ${{ runner.temp }}/workspace-controller.oci.tar
+        run: make controller-image

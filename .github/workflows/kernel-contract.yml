@@ -1,0 +1,57 @@
+# Feature: WS8a, WS8b, WS8c. Calls kernel-live.yml (wire verification only, no cluster) when kernel contract files change.
+name: kernel-contract
+
+on:
+  pull_request:
+    paths:
+      - 'fixtures/kernel-contract/**'
+      - 'controller/crates/workspace-model/**'
+      - 'controller/crates/workspace-controller/Cargo.toml'
+      - 'controller/crates/workspace-controller/src/lib.rs'
+      - 'controller/crates/workspace-controller/src/gate/**'
+      - 'controller/crates/workspace-controller/src/git/adapter.rs'
+      - 'controller/crates/workspace-controller/src/quiesce/**'
+      - 'controller/crates/workspace-controller/src/metering/**'
+      - 'controller/crates/workspace-controller/src/kernel_transport.rs'
+      - 'controller/crates/workspace-controller/tests/common/**'
+      - 'controller/crates/workspace-controller/tests/kernel_wire_contract.rs'
+      - 'controller/Cargo.toml'
+      - 'controller/Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'Makefile'
+      - '.github/workflows/kernel-live.yml'
+      - '.github/workflows/kernel-contract.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'fixtures/kernel-contract/**'
+      - 'controller/crates/workspace-model/**'
+      - 'controller/crates/workspace-controller/Cargo.toml'
+      - 'controller/crates/workspace-controller/src/lib.rs'
+      - 'controller/crates/workspace-controller/src/gate/**'
+      - 'controller/crates/workspace-controller/src/git/adapter.rs'
+      - 'controller/crates/workspace-controller/src/quiesce/**'
+      - 'controller/crates/workspace-controller/src/metering/**'
+      - 'controller/crates/workspace-controller/src/kernel_transport.rs'
+      - 'controller/crates/workspace-controller/tests/common/**'
+      - 'controller/crates/workspace-controller/tests/kernel_wire_contract.rs'
+      - 'controller/Cargo.toml'
+      - 'controller/Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'Makefile'
+      - '.github/workflows/kernel-live.yml'
+      - '.github/workflows/kernel-contract.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kernel-contract-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  kernel-contract:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    uses: ./.github/workflows/kernel-live.yml
+    with:
+      run_e2e_sandbox: false

@@ -300,6 +300,15 @@ ONTOLOGY_PIP_WHEEL_VER_RE = re.compile(r"/pip-([0-9][0-9A-Za-z._+-]*)-py3-none-a
 ONTOLOGY_REQ_LINE_RE = re.compile(
     r"^([A-Za-z0-9_.-]+)==([A-Za-z0-9._+-]+)\s+--hash=sha256:([0-9a-f]{64})$"
 )
+MAKEFILE_KANI_VERSION_RE = re.compile(
+    r"^(?:export\s+)?KANI_VERSION\s*[:?]?=\s*([^\s#]+)"
+)
+MAKEFILE_BUILDX_VERSION_RE = re.compile(
+    r"^(?:export\s+)?BUILDX_VERSION\s*[:?]?=\s*([^\s#]+)"
+)
+MAKEFILE_BUILDKIT_IMAGE_RE = re.compile(
+    r"^(?:export\s+)?BUILDKIT_IMAGE\s*[:?]?=\s*([^\s#]+)"
+)
 SPEC_FEATURE_TABLE_HEADER_RE = re.compile(r"^\|\s*ID\s*\|\s*Package\s*\|")
 SPEC_FEATURE_ROW_RE = re.compile(
     r"^\|\s*`?(WS(?:[0-9]+[a-z]?|-[A-Z]+-[0-9]+[a-z]?))`?\s*\|"
@@ -1356,56 +1365,63 @@ def check_rust_workspace(
     makefile_path = root / "Makefile"
     if makefile_path.exists():
         tools_by_name = {e.name: e for e in dep_entries if e.kind == "tool"}
-        checked_deny = False
-        checked_helm = False
-        for line in makefile_path.read_text(encoding="utf-8").splitlines():
+        images_by_name = {e.name: e for e in dep_entries if e.kind == "image"}
+        makefile_pin_specs: tuple[tuple[str, re.Pattern[str], str, str, bool], ...] = (
+            ("DENY_VERSION", MAKEFILE_DENY_VERSION_RE, "tool", "cargo-deny", False),
+            ("HELM_VERSION", MAKEFILE_HELM_VERSION_RE, "tool", "helm", False),
+            ("KANI_VERSION", MAKEFILE_KANI_VERSION_RE, "tool", "kani-verifier", False),
+            ("BUILDX_VERSION", MAKEFILE_BUILDX_VERSION_RE, "tool", "buildx", False),
+            ("BUILDKIT_IMAGE", MAKEFILE_BUILDKIT_IMAGE_RE, "image", "docker.io/moby/buildkit", True),
+        )
+        pin_matches: dict[str, list[tuple[int, str]]] = {spec[0]: [] for spec in makefile_pin_specs}
+        for line_no, line in enumerate(makefile_path.read_text(encoding="utf-8").splitlines(), start=1):
             stripped = line.strip()
-            if not checked_deny:
-                m = MAKEFILE_DENY_VERSION_RE.match(stripped)
+            for var_name, pattern, _kind, _dep_name, _is_image_ref in makefile_pin_specs:
+                m = pattern.match(stripped)
                 if m:
-                    checked_deny = True
-                    mk_deny_ver = m.group(1)
-                    deny_entry = tools_by_name.get("cargo-deny")
-                    if deny_entry is None:
-                        findings.append(
-                            Finding(
-                                "DEP_UNLISTED",
-                                "deps.txt",
-                                "missing `tool | cargo-deny` entry in deps.txt",
-                            )
+                    pin_matches[var_name].append((line_no, m.group(1)))
+
+        for var_name, _pattern, dep_kind, dep_name, is_image_ref in makefile_pin_specs:
+            found = pin_matches[var_name]
+            if not found:
+                findings.append(
+                    Finding(
+                        "DEP_NOT_PINNED",
+                        "Makefile",
+                        f"missing required `{var_name}` pin declaration in Makefile",
+                    )
+                )
+                continue
+            if len(found) > 1:
+                line_list = ", ".join(str(ln) for ln, _ in found)
+                findings.append(
+                    Finding(
+                        "DEP_PIN_MISMATCH",
+                        "Makefile",
+                        f"duplicate `{var_name}` declarations in Makefile (lines {line_list})",
+                    )
+                )
+            lookup = images_by_name if dep_kind == "image" else tools_by_name
+            entry = lookup.get(dep_name)
+            if entry is None:
+                findings.append(
+                    Finding(
+                        "DEP_UNLISTED",
+                        "deps.txt",
+                        f"missing `{dep_kind} | {dep_name}` entry in deps.txt",
+                    )
+                )
+                continue
+            expected = f"{dep_name}:{entry.pin}" if is_image_ref else entry.pin
+            for ln, declared in found:
+                if declared != expected:
+                    findings.append(
+                        Finding(
+                            "DEP_PIN_MISMATCH",
+                            f"Makefile:{ln}",
+                            f"{var_name} `{declared}` differs from deps.txt {dep_name} pin `{expected}`",
                         )
-                    elif deny_entry.pin != mk_deny_ver:
-                        findings.append(
-                            Finding(
-                                "DEP_PIN_MISMATCH",
-                                "Makefile",
-                                f"DENY_VERSION `{mk_deny_ver}` differs from deps.txt cargo-deny pin `{deny_entry.pin}`",
-                            )
-                        )
-            if not checked_helm:
-                mh = MAKEFILE_HELM_VERSION_RE.match(stripped)
-                if mh:
-                    checked_helm = True
-                    mk_helm_ver = mh.group(1)
-                    helm_entry = tools_by_name.get("helm")
-                    if helm_entry is None:
-                        findings.append(
-                            Finding(
-                                "DEP_UNLISTED",
-                                "deps.txt",
-                                "missing `tool | helm` entry in deps.txt",
-                            )
-                        )
-                    elif helm_entry.pin != mk_helm_ver:
-                        findings.append(
-                            Finding(
-                                "DEP_PIN_MISMATCH",
-                                "Makefile",
-                                f"HELM_VERSION `{mk_helm_ver}` differs from deps.txt helm pin `{helm_entry.pin}`",
-                            )
-                        )
-            if checked_deny and checked_helm:
-                break
+                    )
 
     crates_dir = root / "controller" / "crates"
     if crates_dir.exists():
@@ -5210,6 +5226,8 @@ EXCLUDED_MAKE_TARGETS = frozenset({
     "deny-install",
     "helm-install",
     "ontology-deps-install",
+    "kani-install",
+    "controller-image-install",
     "throwaway-base-up",
     "throwaway-base-down",
     "throwaway-core-up",
