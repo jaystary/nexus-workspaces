@@ -2219,6 +2219,43 @@ class RepositoryChecksTest(unittest.TestCase):
             findings_probe = check_rules.check_testing_doc(root)
             self.assertIn("TESTING_DOC_MISSING_PROBE", {f.code for f in findings_probe})
 
+    def test_ontology_deps_reconciled_with_deps_txt_and_root_only_cache_skip(self) -> None:
+        dep_entries, dep_findings = check_rules.parse_deps_ledger(REPO_ROOT, date(2026, 11, 27))
+        self.assertEqual(dep_findings, [])
+        self.assertEqual(check_rules.check_ontology_deps(REPO_ROOT, dep_entries), [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _create_clean_repo(Path(tmp))
+            (root / "ontology").mkdir(parents=True, exist_ok=True)
+            (root / "ontology" / "requirements.txt").write_text(
+                "unlistedpkg==1.0.0 --hash=sha256:" + ("a" * 64) + "\n",
+                encoding="utf-8",
+            )
+            bad_findings = check_rules.check_ontology_deps(root, dep_entries)
+            self.assertIn("DEP_UNLISTED", {f.code for f in bad_findings})
+
+            # Missing or empty ontology/requirements.txt fails closed when ontology/ exists.
+            (root / "ontology" / "requirements.txt").write_text("# empty\n", encoding="utf-8")
+            empty_findings = check_rules.check_ontology_deps(root, dep_entries)
+            self.assertIn("DEP_NOT_PINNED", {f.code for f in empty_findings})
+            (root / "ontology" / "requirements.txt").unlink()
+            missing_findings = check_rules.check_ontology_deps(root, dep_entries)
+            self.assertIn("DEP_NOT_PINNED", {f.code for f in missing_findings})
+
+            # Root .ontology-deps is ignored by hygiene, while nested .ontology-deps is still scanned.
+            sample_arn = "arn:aws:iam::" + ("1234" * 3) + ":root\n"
+            (root / ".ontology-deps").mkdir(parents=True, exist_ok=True)
+            (root / ".ontology-deps" / "cache.txt").write_text(sample_arn, encoding="utf-8")
+            self.assertEqual(check_rules.check_hygiene(root), [])
+            nested = root / "docs" / ".ontology-deps"
+            nested.mkdir(parents=True, exist_ok=True)
+            (nested / "leaked.txt").write_text(sample_arn, encoding="utf-8")
+            nested_findings = check_rules.check_hygiene(root)
+            self.assertTrue(
+                any(f.code == "HYGIENE_AWS_ACCOUNT" and "docs/.ontology-deps/leaked.txt" in f.path for f in nested_findings),
+                nested_findings,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

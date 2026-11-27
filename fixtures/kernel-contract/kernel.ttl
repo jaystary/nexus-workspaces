@@ -1,0 +1,986 @@
+# Feature: N3
+#
+# The vocabulary of the kernel, declared once (REPORT.md sections 3.2, 3.4 and 5.3; O7):
+# RDF 1.1 in Turtle with SHACL. `crates/kernel-core/src/vocabulary.rs` is generated from
+# this file by `make vocabulary`, and `make pre-ci` is red when the two differ.
+#
+# The profile of SHACL the generator reads. A triple outside it is refused, so nothing
+# stands here that the kernel does not check.
+#
+#   value shape   a sh:NodeShape with one of
+#                   sh:datatype xsd:string and sh:pattern "^<prefix>[<class>]{n}$" or
+#                     "…{n,m}$": a fixed prefix, then n to m characters of the class. The
+#                     class lists characters and ranges `a-z`; a `-` stands last. No escapes.
+#                   sh:datatype xsd:integer and sh:minInclusive n, n not negative, and
+#                     sh:maxInclusive m when the integer has a bound (without it: 2^53;
+#                     Feature: N30)
+#                   sh:in ( "…" … ): a closed list of names. It becomes a Rust enum.
+#   data shape    a sh:NodeShape with k:typ (the record type), k:typVersion (its format
+#                 version, from 1), sh:closed true and any number of sh:property. It is
+#                 the shape of `data` of that record type in that version.
+#   member shape  Feature: N30. A sh:NodeShape with sh:closed and any number of sh:property,
+#                 without k:typ: an object inside a value, and so a value shape itself. With
+#                 sh:closed false it holds members that another shape checks; a data shape
+#                 holds none such, directly or inside, so a record never holds content.
+#   property      sh:path k:<member of the object>, sh:node <a value shape above it>, sh:maxCount,
+#                 and sh:minCount when the member is required (without it: 0).
+#                 sh:maxCount 1 is a single value, above 1 an array.
+#
+# The namespace is the kernel's own *(Vorschlag: the IRI)*. The enterprise layer and the
+# factory declare theirs elsewhere.
+
+@prefix k:   <https://nexus.example.org/kernel#> .
+@prefix sh:  <http://www.w3.org/ns/shacl#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+# ---- What `data` may hold: names, references and counts, never content (section 3.2).
+
+# A name: an id, a key, a chain, a state, a role. 200 is the bound of a key and a chain
+# in the journal (section 8.2); the characters are a *(Vorschlag)*.
+k:Name a sh:NodeShape ; sh:datatype xsd:string ; sh:pattern "^[A-Za-z0-9._:/@+-]{1,200}$" .
+
+# A payload by its digest, as the manifests write it (section 5.1).
+k:Reference a sh:NodeShape ; sh:datatype xsd:string ; sh:pattern "^sha256:[0-9a-f]{64}$" .
+
+# A subject by its keyed digest, never by its id (sections 3.6 and 8.4: `hmac-sha256`);
+# the 64 hex digits as `k:Reference` writes them *(Vorschlag)*.
+k:SubjectDigest a sh:NodeShape ; sh:datatype xsd:string ; sh:pattern "^hmac-sha256:[0-9a-f]{64}$" .
+
+# A count. An instant is a count too, as the `Clock` port gives it *(Vorschlag)*.
+k:Count a sh:NodeShape ; sh:datatype xsd:integer ; sh:minInclusive 0 .
+
+# Feature: N7b. The revision of a question as `decide/v1` declares it: 1 to 256 visible
+# ASCII characters, `!` to `~`, no space (section 5.1).
+k:Revision a sh:NodeShape ; sh:datatype xsd:string ; sh:pattern "^[!-~]{1,256}$" .
+
+# A number that starts at 1: a version, an attempt.
+k:Ordinal a sh:NodeShape ; sh:datatype xsd:integer ; sh:minInclusive 1 .
+
+# ---- Closed lists.
+
+# The kinds of `Change` the Gate judges (sections 3.2 and 3.3). Feature: N46. `fork` is the
+# change of `Fork` (O35) *(Vorschlag: the name)*. Feature: N29. `mode` is the change of
+# `SetMode` *(Vorschlag: the name)*.
+k:ChangeKind a sh:NodeShape ; sh:in ( "action" "edge" "authority" "pin" "code" "pointer" "fork" "mode" ) .
+
+# Feature: N29. The modes of a Factory (section 3.6): A normal, B other routes of the gateway,
+# C no model.
+k:Mode a sh:NodeShape ; sh:in ( "A" "B" "C" ) .
+
+# The link kinds the kernel checks (section 5.3). Their shapes come with `link` (N17);
+# the decision question comes with the decision models. The report names the view
+# declaration without a kind name: `ViewDeclaration` *(Vorschlag)*.
+k:LinkKind a sh:NodeShape ;
+    sh:in ( "CapabilityLink" "SystemBinding" "FederationAgreement" "ViewDeclaration" ) .
+
+# The instruction kinds of `decide/v1` (section 3.4). Feature: N50a. `batch` is the one kind
+# `decide/v2` adds (Settled C13).
+k:InstructionKind a sh:NodeShape ;
+    sh:in ( "read" "read-all" "evaluate" "act" "ask" "wait-until" "use" "agent-step" "done" "batch" ) .
+
+# Feature: N50a. The contract versions; a capability version declares the one it speaks
+# (`instructionSet`, section 5.1).
+k:ContractVersion a sh:NodeShape ; sh:in ( "decide/v1" "decide/v2" ) .
+
+# Feature: N50a. The kinds of the members of a `batch` (section 3.4, "`batch`"): each member is
+# one instruction of these kinds with its declared read and write sets, never `act`, `ask`,
+# `wait-until`, `agent-step`, `done` or a decision question; a batch holds at most the members
+# its declared state names (input).
+k:BatchMemberKind a sh:NodeShape ; sh:in ( "read" "read-all" "evaluate" "use" ) .
+
+# The outcomes of an effect (section 3.4).
+k:EffectOutcome a sh:NodeShape ; sh:in ( "gewirkt" "gescheitert" "unklar" ) .
+
+# What an agent step gives back to the run (section 3.4).
+k:AdviceEvent a sh:NodeShape ; sh:in ( "agent-step-done" "agent-step-skipped" ) .
+
+# ---- The record types of section 3.4, each with the shape of `data` per format version.
+# The report names the members in sections 3.2 to 3.4; a member it does not name there
+# carries *(Vorschlag)*. Payloads stand in `refs` or here by digest, never as content.
+#
+# Feature: N7b. `time`, where a record has it, is the instant of the `Clock` port the record
+# was written at; a decide request takes its `now` from it (section 5.1). It is optional, so a
+# chain written before N7b still verifies and folds on step version 1 (O33).
+
+k:LaufBegonnenV1 a sh:NodeShape ; k:typ "lauf.begonnen" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:step_version ; sh:node k:Ordinal ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:capability_version ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:input ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:parent ; sh:node k:Name ; sh:maxCount 1 ] ,
+                [ sh:path k:start ; sh:node k:Reference ; sh:maxCount 1 ] ,
+                [ sh:path k:run ; sh:node k:Name ; sh:maxCount 1 ] ,
+                [ sh:path k:time ; sh:node k:Count ; sh:maxCount 1 ] ,
+                [ sh:path k:relation ; sh:node k:Reference ; sh:maxCount 1 ] .
+# Feature: N7b. `run` is the run's name, the `run` of a decide request; `time` is the instant of
+# the `Clock` port the run began at. Both are absent on a chain begun before N7b, which still
+# folds (O33).
+# Feature: N12. `parent` is the chain of the run whose `use` started this one; absent for a
+# run a caller began *(Vorschlag: as a member)*.
+# Feature: N13. `start` is the start of a run a caller began by digest: its starter and the
+# relation it began under, as a blob beside the journal, since a subject never stands in a
+# record by its id; absent for a child *(Vorschlag: as a member)*. Feature: N13h. The blob names
+# `role` too, the subject of the start row that passed through a membership of the starter's
+# account, and has none when a row of the starter itself passed; so does the start of a fork.
+# Feature: N38a. It names `reference` too, what the run refers to (`person`, `case`, `unit`) as
+# `Begin` gave it, and none without one; the start of a fork names its source's.
+# Feature: N41b. `relation` is the digest of the rows of the version a child began on, which
+# the child pins as a run a caller began pins the one its start names; absent for such a run
+# and for a child begun before N41b, which pins the relation of the run at the top.
+
+# `state` is the state the response names *(Vorschlag)*.
+# Feature: N40c. `row`, on this record and on `wirkung.beabsichtigt`, `nutzung.begonnen` and
+# `beratung.angefragt`, is the digest of the row that allowed the call (section 3.9.1): here
+# of the inline `read` or `read-all` whose event the call delivers.
+# Feature: N50c. `members` is the number of members of a `batch`, which its commit has to
+# carry; absent for every other instruction *(Vorschlag: as a member)*.
+k:AufrufEntschiedenV1 a sh:NodeShape ; k:typ "aufruf.entschieden" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:request ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:response ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:instruction ; sh:node k:InstructionKind ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:state ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:row ; sh:node k:Reference ; sh:maxCount 1 ] ,
+                [ sh:path k:members ; sh:node k:Ordinal ; sh:maxCount 1 ] .
+
+# No response when time or fuel ran out.
+k:AufrufAbgewiesenV1 a sh:NodeShape ; k:typ "aufruf.abgewiesen" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:request ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:response ; sh:node k:Reference ; sh:maxCount 1 ] ,
+                [ sh:path k:cause ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] .
+
+# `key` is the key of the intent, the same on every attempt.
+k:WirkungBeabsichtigtV1 a sh:NodeShape ; k:typ "wirkung.beabsichtigt" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:key ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:action ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:input ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:row ; sh:node k:Reference ; sh:maxCount 1 ] .
+
+# Feature: N18a. The intent names its receipt, the Gate record by digest, so an attempt sends it
+# without a read of the evidence chain, and the amount the call counts against the limit of
+# its row (A9), where the binding names one.
+k:WirkungBeabsichtigtV2 a sh:NodeShape ; k:typ "wirkung.beabsichtigt" ; k:typVersion 2 ; sh:closed true ;
+    sh:property [ sh:path k:key ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:action ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:input ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:row ; sh:node k:Reference ; sh:maxCount 1 ] ,
+                [ sh:path k:receipt ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:amount ; sh:node k:Count ; sh:maxCount 1 ] .
+
+k:WirkungVersuchtV1 a sh:NodeShape ; k:typ "wirkung.versucht" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:key ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:attempt ; sh:node k:Ordinal ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:deadline ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] .
+
+# `receipt` *(Vorschlag)*: what the adapter returned, by digest.
+k:WirkungErgebnisV1 a sh:NodeShape ; k:typ "wirkung.ergebnis" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:key ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:outcome ; sh:node k:EffectOutcome ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:receipt ; sh:node k:Reference ; sh:maxCount 1 ] ,
+                [ sh:path k:time ; sh:node k:Count ; sh:maxCount 1 ] .
+
+# The members of `Hold` (section 3.2) with its bounds: 1 to 16 roles, 1 to 32 options.
+k:FrageGestelltV1 a sh:NodeShape ; k:typ "frage.gestellt" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:hold ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:question ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:roles ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 16 ] ,
+                [ sh:path k:options ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 32 ] ,
+                [ sh:path k:deadline ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:revision ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] .
+
+# Feature: N7b. `revision` as `decide/v1` declares it, text; version 1 kept it as a count. The
+# deadline is the instant of `ask`, a count of the `Clock` port.
+k:FrageGestelltV2 a sh:NodeShape ; k:typ "frage.gestellt" ; k:typVersion 2 ; sh:closed true ;
+    sh:property [ sh:path k:hold ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:question ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:roles ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 16 ] ,
+                [ sh:path k:options ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 32 ] ,
+                [ sh:path k:deadline ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:revision ; sh:node k:Revision ; sh:minCount 1 ; sh:maxCount 1 ] .
+
+# Feature: N54c. Version 3 adds `fields`: the fields the Hold shows, the input of the `ask` in
+# canonical form, by digest, a blob. A run over recorded cases (`retro`, REPORT.md section 7.4)
+# rebuilds the input of a question from it.
+k:FrageGestelltV3 a sh:NodeShape ; k:typ "frage.gestellt" ; k:typVersion 3 ; sh:closed true ;
+    sh:property [ sh:path k:hold ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:question ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:roles ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 16 ] ,
+                [ sh:path k:options ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 32 ] ,
+                [ sh:path k:deadline ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:revision ; sh:node k:Revision ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:fields ; sh:node k:Reference ; sh:maxCount 1 ] .
+
+# The reason of an answer is content and stands by digest. `subject` is the answerer for the
+# four-eyes comparison; `role` is the role the answer is stored with (section 3.6,
+# Invariant 2) *(Vorschlag: as a member)*.
+k:FrageBeantwortetV1 a sh:NodeShape ; k:typ "frage.beantwortet" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:hold ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:subject ; sh:node k:SubjectDigest ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:role ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:choice ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:reason ; sh:node k:Reference ; sh:maxCount 1 ] ,
+                [ sh:path k:time ; sh:node k:Count ; sh:maxCount 1 ] .
+
+k:TimerGesetztV1 a sh:NodeShape ; k:typ "timer.gesetzt" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:key ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:due ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] .
+
+# Feature: N7b. `time` is the instant the timer was due, not the one it was seen due at.
+# Feature: N50c. `member` is the member of a batch whose child's deadline fired; absent outside a
+# batch, like on `nutzung.begonnen` and `nutzung.beendet` *(Vorschlag: as a member)*.
+k:TimerGefeuertV1 a sh:NodeShape ; k:typ "timer.gefeuert" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:key ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:time ; sh:node k:Count ; sh:maxCount 1 ] ,
+                [ sh:path k:member ; sh:node k:Count ; sh:maxCount 1 ] .
+
+# `child` is the chain of the child run.
+k:NutzungBegonnenV1 a sh:NodeShape ; k:typ "nutzung.begonnen" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:key ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:capability ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:child ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:input ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:deadline ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:row ; sh:node k:Reference ; sh:maxCount 1 ] ,
+                [ sh:path k:member ; sh:node k:Count ; sh:maxCount 1 ] .
+
+# `end` is the end of the child, which the parent gets as the option.
+k:NutzungBeendetV1 a sh:NodeShape ; k:typ "nutzung.beendet" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:key ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:end ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:time ; sh:node k:Count ; sh:maxCount 1 ] ,
+                [ sh:path k:member ; sh:node k:Count ; sh:maxCount 1 ] .
+
+# Feature: N50c. The commit of a batch (section 3.4, "`batch`"): `key` is the position of the
+# `aufruf.entschieden` that named it, `members` its number of members, `results` the events of
+# its members by member index, by digest, one blob, since 256 references would not fit the 8 KiB
+# of `data` (section 8.2) *(Vorschlag: the type name and the members)*. Feature: N53b. `rows`
+# the rows of the relation that allowed its inline members, each once and sorted, which the usage
+# evidence counts as used (section 3.9.2): one per inline member at most, which the response
+# check admits 64 of (`plan::INLINE_MAX` *(Vorschlag: what fits the 8 KiB)*).
+k:BuendelErledigtV1 a sh:NodeShape ; k:typ "buendel.erledigt" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:key ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:members ; sh:node k:Ordinal ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:results ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:rows ; sh:node k:Reference ; sh:maxCount 64 ] ,
+                [ sh:path k:time ; sh:node k:Count ; sh:maxCount 1 ] .
+
+k:BeratungAngefragtV1 a sh:NodeShape ; k:typ "beratung.angefragt" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:key ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:template ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:version ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:input ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:row ; sh:node k:Reference ; sh:maxCount 1 ] .
+
+# `answer` is the proposal or the decision record by digest; `cause` says why a step was skipped.
+k:BeratungErgebnisV1 a sh:NodeShape ; k:typ "beratung.ergebnis" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:key ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:event ; sh:node k:AdviceEvent ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:answer ; sh:node k:Reference ; sh:maxCount 1 ] ,
+                [ sh:path k:cause ; sh:node k:Name ; sh:maxCount 1 ] ,
+                [ sh:path k:time ; sh:node k:Count ; sh:maxCount 1 ] .
+
+k:EreignisZugestelltV1 a sh:NodeShape ; k:typ "ereignis.zugestellt" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:event ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:payload ; sh:node k:Reference ; sh:maxCount 1 ] ,
+                [ sh:path k:time ; sh:node k:Count ; sh:maxCount 1 ] .
+
+# Feature: N20a. An event of an enterprise system, through the call `inbound` (REPORT.md section
+# 5.2, "Inbound"), on its event chain: `binding` the binding it came through, `source` and `id`
+# the members of its CloudEvents envelope, `digest` the envelope by its digest, never its data.
+# Taken in, with `run` the chain of the run it started in the same append, none where no trigger
+# names it; set aside where its data is outside the form its binding declares, with no run. The
+# type names are working names *(Vorschlag)*.
+k:EreignisEingegangenV1 a sh:NodeShape ; k:typ "ereignis.eingegangen" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:binding ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:source ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:id ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:digest ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:run ; sh:node k:Name ; sh:maxCount 1 ] .
+
+k:EreignisAusgesondertV1 a sh:NodeShape ; k:typ "ereignis.ausgesondert" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:binding ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:source ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:id ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:digest ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] .
+
+# The answer of a person to a Fehlerhalt *(Vorschlag: the members)*.
+k:HoldBeantwortetV1 a sh:NodeShape ; k:typ "hold.beantwortet" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:hold ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:choice ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] .
+
+k:LaufPausiertV1 a sh:NodeShape ; k:typ "lauf.pausiert" ; k:typVersion 1 ; sh:closed true .
+
+k:LaufFortgesetztV1 a sh:NodeShape ; k:typ "lauf.fortgesetzt" ; k:typVersion 1 ; sh:closed true .
+
+# `end` is one of the ends the capability declares; `result` is `done.result` by
+# digest *(Vorschlag)*. Feature: N11. `dropped` names the delivered events nobody consumed,
+# oldest first, exactly the inbox of the run (O34, section 11.3 item 36); at most the 128 of
+# the inbox.
+k:LaufBeendetV1 a sh:NodeShape ; k:typ "lauf.beendet" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:end ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:result ; sh:node k:Reference ; sh:maxCount 1 ] ,
+                [ sh:path k:dropped ; sh:node k:Name ; sh:maxCount 128 ] .
+
+k:LaufGestopptV1 a sh:NodeShape ; k:typ "lauf.gestoppt" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:reason ; sh:node k:Reference ; sh:maxCount 1 ] .
+
+# Feature: N13f. A stop asked for of a run with an open attempt or a child (section 3.4; the
+# type name is a working name of this report's kind *(Vorschlag)*): the run ends by
+# `lauf.gestoppt` with the same reason once the outcome or the child's end is recorded.
+k:StoppVerlangtV1 a sh:NodeShape ; k:typ "stopp.verlangt" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:reason ; sh:node k:Reference ; sh:maxCount 1 ] .
+
+# Feature: N49. The `Usage` record (sections 3.2 and 3.10; section 11.3 item 43), one per
+# metered step, kind and resource, on the usage chain the declared scheme names; its task is the
+# record's `task`, its idempotency key the record's `key`. `run` is the run chain, `step`
+# the position of the record the usage was committed with, `kind` one of the declared
+# kinds, `resource` what was used (the model, the class of machine), `quantity` an integer
+# in `unit` *(Vorschlag: the type name and the member names `step` and `resource`)*.
+k:VerbrauchGemeldetV1 a sh:NodeShape ; k:typ "verbrauch.gemeldet" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:run ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:step ; sh:node k:Ordinal ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:kind ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:resource ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:quantity ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:unit ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] .
+
+# Feature: N13d. The budget of a Task (sections 3.3 and 6.4, Settled C20), set by the control
+# call `Budget` on the budget chain of the Task, which the declared scheme names by the Task
+# alone; the newest record of that chain is in force. `bounds` are the most the Task may use
+# of each bounded kind, a kind at most once (64 *(Vorschlag)*); a kind it does not name is
+# unbounded. `time` is the time of the request *(Vorschlag: the type name and the members)*.
+k:Bound a sh:NodeShape ; sh:closed true ;
+    sh:property [ sh:path k:kind ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:quantity ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] .
+
+k:BudgetGesetztV1 a sh:NodeShape ; k:typ "budget.gesetzt" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:bounds ; sh:node k:Bound ; sh:maxCount 64 ] ,
+                [ sh:path k:time ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] .
+
+# Feature: N15. The label of a run as a journal fact beside its chain (section 3.9.5: "the journal
+# holds the label with each step"; the run state of section 3.4 has no label, so `step` does not fold
+# it). `run` is the run chain, `step` the position of the run record after which the run has this
+# label, `label` the name of the highest class of any type it has read, one of the declared classes
+# of the ontology *(Vorschlag: the type name and the members)*.
+k:LaufEingestuftV1 a sh:NodeShape ; k:typ "lauf.eingestuft" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:run ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:step ; sh:node k:Ordinal ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:label ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] .
+
+# Feature: N11. The chains of holds and leases (sections 3.2 and 8.2, Settled C4 and C5);
+# the record types are working names of this report's kind *(Vorschlag)*. A hold chain
+# begins with the run it belongs to; its second record is the canonical answer. Feature: N13f.
+# `starters` are the pseudonyms of whom the run or the fork acts for, each once: its starter, up
+# to 16 forkers and 16 runs above it (`DEPTH`), so at most 64 *(Vorschlag)*.
+k:HoldEroeffnetV1 a sh:NodeShape ; k:typ "hold.eroeffnet" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:run ; sh:node k:Name ; sh:maxCount 1 ] ,
+                [ sh:path k:key ; sh:node k:Name ; sh:maxCount 1 ] ,
+                [ sh:path k:roles ; sh:node k:Name ; sh:maxCount 16 ] ,
+                [ sh:path k:options ; sh:node k:Name ; sh:maxCount 32 ] ,
+                [ sh:path k:starter ; sh:node k:Reference ; sh:maxCount 1 ] ,
+                [ sh:path k:starters ; sh:node k:Reference ; sh:maxCount 64 ] ,
+                [ sh:path k:fork ; sh:node k:Reference ; sh:maxCount 1 ] ,
+                [ sh:path k:member ; sh:node k:Count ; sh:maxCount 1 ] .
+# Feature: N12. `key` is the effect key of the `act` or `use` start whose consent the hold
+# asks (O5); absent for a question of the run *(Vorschlag: as a member)*.
+# Feature: N18a. Version 2 adds `deadline`: the instant the consent hold of an `act` or a `use`
+# start waits until, from the consent window of the capability.
+k:HoldEroeffnetV2 a sh:NodeShape ; k:typ "hold.eroeffnet" ; k:typVersion 2 ; sh:closed true ;
+    sh:property [ sh:path k:run ; sh:node k:Name ; sh:maxCount 1 ] ,
+                [ sh:path k:key ; sh:node k:Name ; sh:maxCount 1 ] ,
+                [ sh:path k:roles ; sh:node k:Name ; sh:maxCount 16 ] ,
+                [ sh:path k:options ; sh:node k:Name ; sh:maxCount 32 ] ,
+                [ sh:path k:starter ; sh:node k:Reference ; sh:maxCount 1 ] ,
+                [ sh:path k:starters ; sh:node k:Reference ; sh:maxCount 64 ] ,
+                [ sh:path k:fork ; sh:node k:Reference ; sh:maxCount 1 ] ,
+                [ sh:path k:member ; sh:node k:Count ; sh:maxCount 1 ] ,
+                [ sh:path k:deadline ; sh:node k:Count ; sh:maxCount 1 ] .
+# Feature: N41b. A hold of no run names no `run`, and its `roles` and `options` instead: the
+# review after an emergency use, under four eyes against its `starter`, the account that used
+# it by digest, and the Hold of an expired tolerance for the roles that sign its principle,
+# which names no starter (REPORT.md section 3.9.3). Feature: N13f. The consent of a fork is
+# a hold of no run too, under four eyes against every starter and forker of the fork by digest,
+# its `starters`, and names the digest of the fork's first record, its `fork`: the consent is
+# for that fork only.
+# Feature: N50c. `member` is the `use` member of a batch at that key whose start it asks.
+# Feature: N54c. Version 3 adds `fields`, the fields the Hold shows by digest, as `frage.gestellt`
+# names them: the review Hold of a decision record (REPORT.md section 7.2, `label.source`
+# `review`) is a Hold of no run for the role the question names, which shows the input of the
+# decision record and nothing of the model's answer; its chain derives from the record's digest.
+k:HoldEroeffnetV3 a sh:NodeShape ; k:typ "hold.eroeffnet" ; k:typVersion 3 ; sh:closed true ;
+    sh:property [ sh:path k:run ; sh:node k:Name ; sh:maxCount 1 ] ,
+                [ sh:path k:key ; sh:node k:Name ; sh:maxCount 1 ] ,
+                [ sh:path k:roles ; sh:node k:Name ; sh:maxCount 16 ] ,
+                [ sh:path k:options ; sh:node k:Name ; sh:maxCount 32 ] ,
+                [ sh:path k:starter ; sh:node k:Reference ; sh:maxCount 1 ] ,
+                [ sh:path k:starters ; sh:node k:Reference ; sh:maxCount 64 ] ,
+                [ sh:path k:fork ; sh:node k:Reference ; sh:maxCount 1 ] ,
+                [ sh:path k:member ; sh:node k:Count ; sh:maxCount 1 ] ,
+                [ sh:path k:deadline ; sh:node k:Count ; sh:maxCount 1 ] ,
+                [ sh:path k:fields ; sh:node k:Reference ; sh:maxCount 1 ] .
+# Feature: N12a. Version 4 adds `action`, the action of the `act` whose consent the hold asks,
+# named only when the action carries the duty `vier-augen`: whoever answered a question of the
+# run does not give that consent.
+k:HoldEroeffnetV4 a sh:NodeShape ; k:typ "hold.eroeffnet" ; k:typVersion 4 ; sh:closed true ;
+    sh:property [ sh:path k:run ; sh:node k:Name ; sh:maxCount 1 ] ,
+                [ sh:path k:key ; sh:node k:Name ; sh:maxCount 1 ] ,
+                [ sh:path k:roles ; sh:node k:Name ; sh:maxCount 16 ] ,
+                [ sh:path k:options ; sh:node k:Name ; sh:maxCount 32 ] ,
+                [ sh:path k:starter ; sh:node k:Reference ; sh:maxCount 1 ] ,
+                [ sh:path k:starters ; sh:node k:Reference ; sh:maxCount 64 ] ,
+                [ sh:path k:fork ; sh:node k:Reference ; sh:maxCount 1 ] ,
+                [ sh:path k:member ; sh:node k:Count ; sh:maxCount 1 ] ,
+                [ sh:path k:deadline ; sh:node k:Count ; sh:maxCount 1 ] ,
+                [ sh:path k:fields ; sh:node k:Reference ; sh:maxCount 1 ] ,
+                [ sh:path k:action ; sh:node k:Name ; sh:maxCount 1 ] .
+
+# A lease of objects until an instant; its fence is the `chain_seq` of this record. 64
+# objects as today [measured: sfa/internal/lease/state.go:111].
+k:LeaseErteiltV1 a sh:NodeShape ; k:typ "lease.erteilt" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:holder ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:objects ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 64 ] ,
+                [ sh:path k:until ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] .
+
+# A renewal keeps the fence.
+k:LeaseVerlaengertV1 a sh:NodeShape ; k:typ "lease.verlaengert" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:until ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] .
+
+k:LeaseFreiV1 a sh:NodeShape ; k:typ "lease.frei" ; k:typVersion 1 ; sh:closed true .
+
+# Feature: N12. What the Gate decided about a passage (sections 3.2, 3.3 and 5.2).
+k:GateOutcome a sh:NodeShape ; sh:in ( "offen" "geschlossen" ) .
+
+# Feature: N12. The Gate record of a passage of `act` or `use` on the evidence chain, signed
+# (sections 3.2 and 3.3): `key` is the effect key `<run>/<n>`, `results` the rule results by
+# digest, `consent` the hold chain of the consent (O5). The type name is a working name of
+# this report's kind *(Vorschlag)*.
+k:GateEntschiedenV1 a sh:NodeShape ; k:typ "gate.entschieden" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:key ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:kind ; sh:node k:ChangeKind ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:class ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:outcome ; sh:node k:GateOutcome ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:results ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:consent ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                # Feature: N12. What the signature covers besides the key (section 5.2): the
+                # action or child capability, the input and the digest of the consent answer.
+                [ sh:path k:object ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:input ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:consent_answer ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                # Feature: N19a. When it was signed: the time its signature is checked at.
+                [ sh:path k:time ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] .
+
+# Feature: N18a. The receipt an adapter checks (section 5.2): beside version 1, for an `act`, the
+# binding the effect goes to and the instant after which no adapter acts on it, and the id of
+# the key that signed it where the node input names its key service.
+k:GateEntschiedenV2 a sh:NodeShape ; k:typ "gate.entschieden" ; k:typVersion 2 ; sh:closed true ;
+    sh:property [ sh:path k:key ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:kind ; sh:node k:ChangeKind ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:class ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:outcome ; sh:node k:GateOutcome ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:results ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:consent ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:object ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:input ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:consent_answer ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:time ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:binding ; sh:node k:Name ; sh:maxCount 1 ] ,
+                [ sh:path k:expires ; sh:node k:Count ; sh:maxCount 1 ] ,
+                [ sh:path k:signer ; sh:node k:Name ; sh:maxCount 1 ] .
+
+# Feature: N13b. The Gate record of a change of the Client API on the evidence chain, signed
+# (section 3.3): `key` and `input` are the request by digest, `results` the rule results and
+# `rules` the Gate rules it was decided under, by digest, `time` the time of the request. A
+# change has no consent, so it is a type of its own beside the record of a passage. The type
+# name is a working name of this report's kind *(Vorschlag)*.
+k:AenderungEntschiedenV1 a sh:NodeShape ; k:typ "aenderung.entschieden" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:key ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:kind ; sh:node k:ChangeKind ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:class ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:outcome ; sh:node k:GateOutcome ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:results ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:input ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:rules ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:time ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                # Feature: N51d. The facts of a change of kind `code` the kernel read from the
+                # forge, by digest; none where it read none.
+                [ sh:path k:facts ; sh:node k:Reference ; sh:maxCount 1 ] .
+
+# Feature: N46. The first record of a fork, on a chain of its own (O35, section 3.3; the type
+# name is the report's working name): `source` is the chain of the source run, `position` the
+# position of the last record of the source prefix the fork folds from, `digest` the digest of
+# that record, `reason` the reason by digest.
+k:LaufAbgezweigtV1 a sh:NodeShape ; k:typ "lauf.abgezweigt" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:source ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:position ; sh:node k:Ordinal ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:digest ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:reason ; sh:node k:Reference ; sh:maxCount 1 ] ,
+                # Feature: N13f. The start of the forker by digest, in the form of the start of
+                # `lauf.begonnen`: the fork acts for its forker too.
+                [ sh:path k:start ; sh:node k:Reference ; sh:maxCount 1 ] .
+
+# Feature: N13f. The records of the scope chain of a Factory (section 3.3; the type names are
+# working names of this report's kind *(Vorschlag)*): `bereich.gestoppt` stops every run whose
+# chain lies under `scope`, a prefix of the declared run scheme, and refuses a begin there;
+# `bereich.freigegeben` lifts it. `reason` by digest.
+k:BereichGestopptV1 a sh:NodeShape ; k:typ "bereich.gestoppt" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:scope ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:reason ; sh:node k:Reference ; sh:maxCount 1 ] .
+
+k:BereichFreigegebenV1 a sh:NodeShape ; k:typ "bereich.freigegeben" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:scope ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:reason ; sh:node k:Reference ; sh:maxCount 1 ] .
+
+# Feature: N29. The records of the mode chain of a Factory (section 3.3; the type names are
+# working names of this report's kind *(Vorschlag)*). `modus.gesetzt` is a `SetMode` the Gate
+# opened: `mode` the declared mode, `gate` the key of its Gate record. `modus.ausgefallen` is an
+# outage the latch of a driver detected: `port` the model port whose failures tripped it.
+k:ModusGesetztV1 a sh:NodeShape ; k:typ "modus.gesetzt" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:mode ; sh:node k:Mode ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:gate ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] .
+
+k:ModusAusgefallenV1 a sh:NodeShape ; k:typ "modus.ausgefallen" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:port ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] .
+
+# Feature: N41b. The records of the authority chain of the node input (REPORT.md section
+# 3.9.3; the type names are working names of this report's kind *(Vorschlag)*).
+# An account stands by its digest, never by its id (section 8.4).
+# `vertretung.aktiviert` switches the standing substitute `account` in `subject` on for the
+# window that begins on `from`, signed by a person of a role that signs its principle.
+# `notfall.genutzt` is a use of the emergency subject `subject` by `account` on `day`, the day
+# it counts on. `befugnis.berechnet` is the relation computed again at the boundary to `day`,
+# with its `relation` digest and that of the memberships in force that day.
+k:VertretungAktiviertV1 a sh:NodeShape ; k:typ "vertretung.aktiviert" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:account ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:subject ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:from ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] .
+
+k:NotfallGenutztV1 a sh:NodeShape ; k:typ "notfall.genutzt" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:account ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:subject ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:day ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:review ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] .
+
+k:BefugnisBerechnetV1 a sh:NodeShape ; k:typ "befugnis.berechnet" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:day ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:relation ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:memberships ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] .
+
+# Feature: N44. The record of a write to an owned row (section 3.9.6, item 2; O12 as O32 added
+# to it), signed like a Gate record: `table` is the table as `schema.table`, `row` the key of
+# the row, `digest` the digest of the row after the write (`kernel_load::dbpath::row_digest`),
+# absent when the write removed it. A digest per write, no history of the row's content. The
+# type name is a working name of this report's kind *(Vorschlag)*.
+k:ZeileGeschriebenV1 a sh:NodeShape ; k:typ "zeile.geschrieben" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:table ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:row ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:digest ; sh:node k:Reference ; sh:maxCount 1 ] ,
+                # Feature: N19a. When it was signed: the time its signature is checked at.
+                [ sh:path k:time ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] .
+
+# Feature: N25a. What a pointer change moves (section 6.2, O15 (ii)): a release of a version, a
+# restriction of new starts to an earlier released version (to none: a withdrawal), or the
+# lifting of a restriction by a person *(Vorschlag: the names)*.
+k:PointerKind a sh:NodeShape ; sh:in ( "release" "restriction" "lift" ) .
+
+# Feature: N25a. A pointer record of a unit, on its pointer chain, written by the Gate in one
+# append with the open `aenderung.entschieden` it names by `change`. A release names `version`
+# and `digest`; a restriction names them for the version new starts are held back to, none for
+# a withdrawal, and `cause`, the cause key it is for; a lift names in `lifts` the position of
+# the restriction it ends. The release history is the fold of these records. The type name is
+# a working name of this report's kind *(Vorschlag)*.
+k:ZeigerGesetztV1 a sh:NodeShape ; k:typ "zeiger.gesetzt" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:change ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:pointer ; sh:node k:PointerKind ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:version ; sh:node k:Name ; sh:maxCount 1 ] ,
+                [ sh:path k:digest ; sh:node k:Reference ; sh:maxCount 1 ] ,
+                [ sh:path k:cause ; sh:node k:Name ; sh:maxCount 1 ] ,
+                [ sh:path k:lifts ; sh:node k:Ordinal ; sh:maxCount 1 ] .
+
+# ---- Feature: N25b. H0, the model-free healing of the kernel (REPORT.md section 6.2): the states
+# of a case and what a step of it does *(Vorschlag: the names)*.
+
+k:Health a sh:NodeShape ; sh:in ( "gesund" "verdacht" "mildernd" "gemildert" "quarantaene" "eingefroren" ) .
+
+k:HealAction a sh:NodeShape ; sh:in ( "keine" "erneut" "zurueck" "rueckzug" "hold" "stopp" ) .
+
+# A step of H0, on the chain of its scope; only H0 writes it, and its fold is the state of every
+# case. A case names its unit by `stream`, `capability` and `major`, its cause key by `cause`
+# and the digest of the release it was seen on by `release`; `runs` is the signal's runs then.
+# A step that submits a pointer change names its key by `change`, and a rollback the release it
+# holds new starts back to by `version` and `digest`, so a later round submits the same change
+# again from this record alone; a Hold names the role it is for. `node` names the node that took
+# the step, so two nodes that take one step write different records under its key. The freeze
+# of a scope names no case.
+k:HeilungSchrittV1 a sh:NodeShape ; k:typ "heilung.schritt" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:stream ; sh:node k:Name ; sh:maxCount 1 ] ,
+                [ sh:path k:capability ; sh:node k:Name ; sh:maxCount 1 ] ,
+                [ sh:path k:major ; sh:node k:Name ; sh:maxCount 1 ] ,
+                [ sh:path k:cause ; sh:node k:Name ; sh:maxCount 1 ] ,
+                [ sh:path k:release ; sh:node k:Reference ; sh:maxCount 1 ] ,
+                [ sh:path k:from ; sh:node k:Health ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:to ; sh:node k:Health ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:action ; sh:node k:HealAction ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:time ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:runs ; sh:node k:Count ; sh:maxCount 1 ] ,
+                [ sh:path k:version ; sh:node k:Name ; sh:maxCount 1 ] ,
+                [ sh:path k:digest ; sh:node k:Reference ; sh:maxCount 1 ] ,
+                [ sh:path k:change ; sh:node k:Reference ; sh:maxCount 1 ] ,
+                [ sh:path k:role ; sh:node k:Name ; sh:maxCount 1 ] ,
+                [ sh:path k:node ; sh:node k:Name ; sh:maxCount 1 ] .
+
+# ---- Feature: N30. The case file of a decision question (REPORT.md section 7.2): a list of
+# cases, each of the member shape `k:Case`. A case is no record: its input is content, which
+# the closed input shape of its question checks (`kernel_core::case`).
+
+# A probability or a threshold in basis points (Settled C9).
+k:BasisPoints a sh:NodeShape ; sh:datatype xsd:integer ; sh:minInclusive 0 ; sh:maxInclusive 10000 .
+
+# The input of a case: its members are those of the closed input shape of its question.
+k:Input a sh:NodeShape ; sh:closed false .
+
+# An option the model ranked, by its value, with its probability.
+k:Candidate a sh:NodeShape ; sh:closed true ;
+    sh:property [ sh:path k:option ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:probability ; sh:node k:BasisPoints ; sh:minCount 1 ; sh:maxCount 1 ] .
+
+# The recorded answer, the `answer` of the decision record of section 7.3 with the options by
+# value: the top option and its probability, the probability of the companion where the
+# question has one, and the candidates, each option at most once.
+k:Answer a sh:NodeShape ; sh:closed true ;
+    sh:property [ sh:path k:top ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:probability ; sh:node k:BasisPoints ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:companion ; sh:node k:BasisPoints ; sh:maxCount 1 ] ,
+                [ sh:path k:candidates ; sh:node k:Candidate ; sh:maxCount 32 ] .
+
+# A case: the input, the options by value (1 to 32, as on a Hold), the recorded answer, and
+# the label where one exists, which is one of the options.
+k:Case a sh:NodeShape ; sh:closed true ;
+    sh:property [ sh:path k:input ; sh:node k:Input ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:options ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 32 ] ,
+                [ sh:path k:answer ; sh:node k:Answer ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:label ; sh:node k:Name ; sh:maxCount 1 ] .
+
+# ---- Feature: N32a. The decision record (REPORT.md sections 7.2 and 7.3): one record per
+# `Ask` on the chain of its question, written before `Ask` returns. It holds digests, integers
+# and names, never content; options stand by their index into the options of the request.
+
+# The stages of a binding (section 7.4); until N32b a binding is at its desired stage.
+k:Stage a sh:NodeShape ; sh:in ( "off" "shadow" "suspended" "proposes" "decides" ) .
+
+# Where a question is asked (section 7.2).
+k:Attach a sh:NodeShape ; sh:in ( "observer" "step" "service" ) .
+
+k:DecisionOutcome a sh:NodeShape ; sh:in ( "decided" "deferred" "skipped" ) .
+
+# Why a decision is not `decided`; a proposal at stage `proposes` has none (section 7.3).
+k:DecisionCause a sh:NodeShape ;
+    sh:in ( "below-threshold" "no-fit" "audit" "shadow" "suspended" "off" "mode-c" "budget" "failed" "invalid-output" ) .
+
+# What kept the answer out, as `Ask` saw it: the effective mode was C or no model port was
+# there, the day budget of the question or the budget of the Task was used, the port failed,
+# or its answer broke the options or the declared usage kinds.
+k:Skip a sh:NodeShape ; sh:in ( "mode-c" "budget" "failed" "invalid-output" ) .
+
+k:QuestionRef a sh:NodeShape ; sh:closed true ;
+    sh:property [ sh:path k:name ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:version ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:digest ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] .
+
+# The model as its port names it: the contract of the declaration, the version as the server
+# reports it, the image by digest.
+k:ModelRef a sh:NodeShape ; sh:closed true ;
+    sh:property [ sh:path k:contract ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:version ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:image ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] .
+
+k:Ranked a sh:NodeShape ; sh:closed true ;
+    sh:property [ sh:path k:option ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:probability ; sh:node k:BasisPoints ; sh:minCount 1 ; sh:maxCount 1 ] .
+
+# The answer of the model with the options by index.
+k:Ranking a sh:NodeShape ; sh:closed true ;
+    sh:property [ sh:path k:top ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:probability ; sh:node k:BasisPoints ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:companion ; sh:node k:BasisPoints ; sh:maxCount 1 ] ,
+                [ sh:path k:candidates ; sh:node k:Ranked ; sh:maxCount 32 ] .
+
+k:Thresholds a sh:NodeShape ; sh:closed true ;
+    sh:property [ sh:path k:accept ; sh:node k:BasisPoints ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:companion ; sh:node k:BasisPoints ; sh:maxCount 1 ] .
+
+# A quantity of a declared usage kind that an answer reported (section 11.3 item 43).
+k:Used a sh:NodeShape ; sh:closed true ;
+    sh:property [ sh:path k:kind ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:quantity ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] .
+
+# Feature: N49b. An open reservation: its key, the run and step that hold it, its deadline and its
+# ceiling per kind.
+k:Offen a sh:NodeShape ; sh:closed true ;
+    sh:property [ sh:path k:key ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:run ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:step ; sh:node k:Ordinal ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:deadline ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:ceiling ; sh:node k:Used ; sh:maxCount 32 ] .
+
+# The record of section 7.3 *(Vorschlag: the type name)*. `draw` is the audit draw in basis
+# points, a hit below `guarantee.audit`, present exactly where an answer was evaluated; `skip` what kept the answer out; `memo` the record whose
+# answer was reused (DR2); `choice` and `candidates` index the options; `run` the run that asked,
+# absent for attach `service`; `day` the day of the `Clock` port since 1970-01-01, which the day
+# budget counts in; `usage` what the answer reported, booked with it.
+k:EntscheidungErfasstV1 a sh:NodeShape ; k:typ "entscheidung.erfasst" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:question ; sh:node k:QuestionRef ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:attach ; sh:node k:Attach ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:inputDigest ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:optionsDigest ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:model ; sh:node k:ModelRef ; sh:maxCount 1 ] ,
+                [ sh:path k:answer ; sh:node k:Ranking ; sh:maxCount 1 ] ,
+                [ sh:path k:thresholds ; sh:node k:Thresholds ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:stage ; sh:node k:Stage ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:draw ; sh:node k:BasisPoints ; sh:maxCount 1 ] ,
+                [ sh:path k:skip ; sh:node k:Skip ; sh:maxCount 1 ] ,
+                [ sh:path k:memo ; sh:node k:Reference ; sh:maxCount 1 ] ,
+                [ sh:path k:outcome ; sh:node k:DecisionOutcome ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:cause ; sh:node k:DecisionCause ; sh:maxCount 1 ] ,
+                [ sh:path k:choice ; sh:node k:Count ; sh:maxCount 1 ] ,
+                [ sh:path k:candidates ; sh:node k:Count ; sh:maxCount 32 ] ,
+                [ sh:path k:run ; sh:node k:Name ; sh:maxCount 1 ] ,
+                [ sh:path k:day ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:usage ; sh:node k:Used ; sh:maxCount 32 ] .
+
+# Feature: N54c. Version 2 adds the binding the record was asked at, `capability` and `state`
+# (none for `service`), which a calibration counts by, and `retro`: for a record made from a
+# recorded case, the journal sequence of the `frage.gestellt` of its Hold (section 7.3).
+k:EntscheidungErfasstV2 a sh:NodeShape ; k:typ "entscheidung.erfasst" ; k:typVersion 2 ; sh:closed true ;
+    sh:property [ sh:path k:question ; sh:node k:QuestionRef ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:attach ; sh:node k:Attach ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:inputDigest ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:optionsDigest ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:model ; sh:node k:ModelRef ; sh:maxCount 1 ] ,
+                [ sh:path k:answer ; sh:node k:Ranking ; sh:maxCount 1 ] ,
+                [ sh:path k:thresholds ; sh:node k:Thresholds ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:stage ; sh:node k:Stage ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:draw ; sh:node k:BasisPoints ; sh:maxCount 1 ] ,
+                [ sh:path k:skip ; sh:node k:Skip ; sh:maxCount 1 ] ,
+                [ sh:path k:memo ; sh:node k:Reference ; sh:maxCount 1 ] ,
+                [ sh:path k:outcome ; sh:node k:DecisionOutcome ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:cause ; sh:node k:DecisionCause ; sh:maxCount 1 ] ,
+                [ sh:path k:choice ; sh:node k:Count ; sh:maxCount 1 ] ,
+                [ sh:path k:candidates ; sh:node k:Count ; sh:maxCount 32 ] ,
+                [ sh:path k:run ; sh:node k:Name ; sh:maxCount 1 ] ,
+                [ sh:path k:day ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:usage ; sh:node k:Used ; sh:maxCount 32 ] ,
+                [ sh:path k:capability ; sh:node k:Name ; sh:maxCount 1 ] ,
+                [ sh:path k:state ; sh:node k:Name ; sh:maxCount 1 ] ,
+                [ sh:path k:retro ; sh:node k:Count ; sh:maxCount 1 ] .
+
+# Feature: N13e. The installation of a version by `link` (section 3.2, "How a run meets new code
+# in the node"), on the installation chain of the Cell: `manifest` is the digest of the canonical
+# manifest, a blob, which names the declaration and the artifact by digest. Every node folds these
+# records beside the versions of its input. The type name is a working name of this report's kind
+# *(Vorschlag)*.
+k:VersionInstalliertV1 a sh:NodeShape ; k:typ "version.installiert" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:manifest ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] .
+
+# Feature: N58a. A blob published by `publish` (section 3.2, "Blobs published by `Publish`"), on
+# the publish chain of the Cell: `blob` its digest, `bytes` its size, `subject` the caller by the
+# digest of its id (section 8.4), never the bytes. The type name is a working name *(Vorschlag)*.
+k:BlobVeroeffentlichtV1 a sh:NodeShape ; k:typ "blob.veroeffentlicht" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:blob ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:bytes ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:subject ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] .
+
+# Feature: N32b. The records of the monitor on the chain of a question (REPORT.md section 7.4;
+# the names *(Vorschlag)*). A binding a calibration names, by attach point, capability and state
+# (none for `service`), with the accepted decisions of its batch and their disagreements with the
+# label.
+k:Counted a sh:NodeShape ; sh:closed true ;
+    sh:property [ sh:path k:attach ; sh:node k:Attach ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:capability ; sh:node k:Name ; sh:maxCount 1 ] ,
+                [ sh:path k:state ; sh:node k:Name ; sh:maxCount 1 ] ,
+                [ sh:path k:count ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:disagreements ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] .
+
+# The calibration record: the key it certifies (question digest, model version, option set), up
+# to `stage`; the window of its cases as first and last journal sequence; the `delta` of the
+# question's table; the counts per binding; and the role of the caller that promotes.
+k:KalibrierungErfasstV1 a sh:NodeShape ; k:typ "kalibrierung.erfasst" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:question ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:model ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:optionsDigest ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:stage ; sh:node k:Stage ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:first ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:last ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:delta ; sh:node k:BasisPoints ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:bindings ; sh:node k:Counted ; sh:minCount 1 ; sh:maxCount 32 ] ,
+                [ sh:path k:role ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] .
+
+# The suspension the monitor writes for a failed batch, early stop included: the calibration
+# that failed, with no stage.
+k:FrageAusgesetztV1 a sh:NodeShape ; k:typ "frage.ausgesetzt" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:question ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:model ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:optionsDigest ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:first ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:last ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:delta ; sh:node k:BasisPoints ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:bindings ; sh:node k:Counted ; sh:minCount 1 ; sh:maxCount 32 ] ,
+                [ sh:path k:role ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] .
+
+# Feature: N54c. A stratum of a batch: the option the labels name, by index, with the accepted
+# decisions labelled with it and their disagreements.
+k:Stratum a sh:NodeShape ; sh:closed true ;
+    sh:property [ sh:path k:option ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:count ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:disagreements ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] .
+
+# Feature: N54c. Where the labels of a batch come from: label records of live cases, label records
+# of which one at least is of a recorded case (`retro`), or counts the call reported for a
+# question that declares no label.
+k:Cases a sh:NodeShape ; sh:in ( "live" "recorded" "reported" ) .
+
+# Feature: N54c. Version 2 of the calibration record and of the suspension holds every member of
+# REPORT.md section 7.4: the image digest of the model the counted decisions name (none where the
+# counts were reported), `alpha`, `delta` and the thresholds of the question, the batch as `n`
+# labels with `k` disagreements and its `kMax` (none where no `k` certifies at `n`), the counts
+# per binding and per stratum, the loss definition (`top/` and the label source: the top option
+# against the label), and whether the cases are live, recorded or reported.
+k:KalibrierungErfasstV2 a sh:NodeShape ; k:typ "kalibrierung.erfasst" ; k:typVersion 2 ; sh:closed true ;
+    sh:property [ sh:path k:question ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:model ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:image ; sh:node k:Reference ; sh:maxCount 1 ] ,
+                [ sh:path k:optionsDigest ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:stage ; sh:node k:Stage ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:first ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:last ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:alpha ; sh:node k:BasisPoints ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:delta ; sh:node k:BasisPoints ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:thresholds ; sh:node k:Thresholds ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:n ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:k ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:kMax ; sh:node k:Count ; sh:maxCount 1 ] ,
+                [ sh:path k:bindings ; sh:node k:Counted ; sh:minCount 1 ; sh:maxCount 32 ] ,
+                [ sh:path k:strata ; sh:node k:Stratum ; sh:maxCount 32 ] ,
+                [ sh:path k:loss ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:cases ; sh:node k:Cases ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:role ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] .
+
+k:FrageAusgesetztV2 a sh:NodeShape ; k:typ "frage.ausgesetzt" ; k:typVersion 2 ; sh:closed true ;
+    sh:property [ sh:path k:question ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:model ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:image ; sh:node k:Reference ; sh:maxCount 1 ] ,
+                [ sh:path k:optionsDigest ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:first ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:last ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:alpha ; sh:node k:BasisPoints ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:delta ; sh:node k:BasisPoints ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:thresholds ; sh:node k:Thresholds ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:n ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:k ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:kMax ; sh:node k:Count ; sh:maxCount 1 ] ,
+                [ sh:path k:bindings ; sh:node k:Counted ; sh:minCount 1 ; sh:maxCount 32 ] ,
+                [ sh:path k:strata ; sh:node k:Stratum ; sh:maxCount 32 ] ,
+                [ sh:path k:loss ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:cases ; sh:node k:Cases ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:role ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] .
+
+# Feature: N54c. A blind label of a decision record, on the chain of its question (REPORT.md
+# sections 7.2 and 7.3, `label`; the type name *(Vorschlag)*): the decision record by digest, the
+# source the question declares, the option it labels by index, the Hold it was answered at for
+# `answer` and `review`, and the time it was taken. It names no person and no role; only blind
+# labels are written, so it has no member for that.
+k:LabelSource a sh:NodeShape ; sh:in ( "answer" "review" "field" ) .
+k:LabelErfasstV1 a sh:NodeShape ; k:typ "label.erfasst" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:decision ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:source ; sh:node k:LabelSource ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:choice ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:hold ; sh:node k:Name ; sh:maxCount 1 ] ,
+                [ sh:path k:time ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] .
+
+# A question a cut lists, by digest and model version.
+k:Listed a sh:NodeShape ; sh:closed true ;
+    sh:property [ sh:path k:question ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:model ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] .
+
+# The cut of a binding's recorded cases, on the cut chain of the binding: its certification
+# window as first and last journal sequence, the `delta` it certifies at, the questions listed
+# for it, and the role of the caller that cut.
+k:SchnittErfasstV1 a sh:NodeShape ; k:typ "schnitt.erfasst" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:capability ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:state ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:first ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:last ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:delta ; sh:node k:BasisPoints ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:listed ; sh:node k:Listed ; sh:minCount 1 ; sh:maxCount 32 ] ,
+                [ sh:path k:role ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] .
+
+# Feature: N49b. The records of the reservation chain of a Task with a budget (REPORT.md section
+# 3.2, "Reservations"; the names *(Vorschlag)*). `run` is the run chain, or the chain of the
+# question for a decision ask; `step` the position of the record the step is committed with; `key`
+# the key of the reservation. Each record carries the state after it: `booked` per kind and the
+# `open` reservations, at most 32 *(Vorschlag)*. `verbrauch.freigegeben` names its `cause` (`answer`, `skipped`, `deadline`
+# or `stop`), what it `charged`: the usage the step reported, or its ceiling where it reported none;
+# and `over`, the kinds reported above the ceiling.
+k:VerbrauchReserviertV1 a sh:NodeShape ; k:typ "verbrauch.reserviert" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:run ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:step ; sh:node k:Ordinal ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:key ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:ceiling ; sh:node k:Used ; sh:maxCount 32 ] ,
+                [ sh:path k:deadline ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:booked ; sh:node k:Used ; sh:maxCount 32 ] ,
+                [ sh:path k:open ; sh:node k:Offen ; sh:maxCount 32 ] .
+
+k:VerbrauchFreigegebenV1 a sh:NodeShape ; k:typ "verbrauch.freigegeben" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:run ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:step ; sh:node k:Ordinal ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:key ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:cause ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:charged ; sh:node k:Used ; sh:maxCount 32 ] ,
+                [ sh:path k:over ; sh:node k:Name ; sh:maxCount 32 ] ,
+                [ sh:path k:booked ; sh:node k:Used ; sh:maxCount 32 ] ,
+                [ sh:path k:open ; sh:node k:Offen ; sh:maxCount 32 ] .
+
+# Feature: N51b. Usage of a Task outside any run (section 3.3, `UsageAppend`), such as the host
+# resources of a Stream, which its caller measured from `from` to `to` (milliseconds of the
+# caller's clock) and reports under a key of its own. It stands on the reservation chain of the
+# Task, where its budget is checked, and names no run and no step, so no step's usage counts it.
+# `used` are the quantities per declared kind in the declared unit; `booked` and `open` the state
+# of the chain after it, present once the Task has a budget *(Vorschlag: the type name and the
+# members)*.
+k:VerbrauchAusserhalbV1 a sh:NodeShape ; k:typ "verbrauch.ausserhalb" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:from ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:to ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:used ; sh:node k:Used ; sh:minCount 1 ; sh:maxCount 32 ] ,
+                [ sh:path k:booked ; sh:node k:Used ; sh:maxCount 32 ] ,
+                [ sh:path k:open ; sh:node k:Offen ; sh:maxCount 32 ] .
+
+# Feature: N51c. The Stream chain of a Stream (section 3.3, `StreamQuiesce`), which the declared
+# scheme names by its Factory and its name: one `stream.begonnen` for each run begun in the
+# Stream, appended with the run's first record, `run` its chain; `stream.stillgelegt` and
+# `stream.fortgesetzt` quiesce and resume the Stream. The Stream is quiesced while the head of the
+# chain is `stream.stillgelegt` *(Vorschlag: the type names)*.
+k:StreamBegonnenV1 a sh:NodeShape ; k:typ "stream.begonnen" ; k:typVersion 1 ; sh:closed true ;
+    sh:property [ sh:path k:run ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] .
+
+k:StreamStillgelegtV1 a sh:NodeShape ; k:typ "stream.stillgelegt" ; k:typVersion 1 ; sh:closed true .
+
+k:StreamFortgesetztV1 a sh:NodeShape ; k:typ "stream.fortgesetzt" ; k:typVersion 1 ; sh:closed true .
+
+# ---- Feature: N21a. The view declaration (REPORT.md section 5.6), the link kind
+# `ViewDeclaration`: a view, what it is over, the fields of its items and the filters a call of it
+# may set, each from the fixed set the run index holds *(Vorschlag: the form)*. It is node input
+# (`views`, loaded by `kernel-load`), no record.
+
+# What a view is over: runs, which the kernel holds itself. Object types read through a binding
+# come with N21b.
+k:ViewOver a sh:NodeShape ; sh:in ( "run" ) .
+
+# The fields of an item of a view over runs: its chain, its capability and version, its Stream,
+# the time it began, and its end.
+k:ViewField a sh:NodeShape ; sh:in ( "chain" "capability" "version" "stream" "began" "end" ) .
+
+# The filters of a view over runs: the capabilities, and whether the run has ended.
+k:ViewFilter a sh:NodeShape ; sh:in ( "capability" "end" ) .
+
+k:ViewDeclaration a sh:NodeShape ; sh:closed true ;
+    sh:property [ sh:path k:view ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:over ; sh:node k:ViewOver ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:fields ; sh:node k:ViewField ; sh:minCount 1 ; sh:maxCount 6 ] ,
+                [ sh:path k:filters ; sh:node k:ViewFilter ; sh:maxCount 2 ] .

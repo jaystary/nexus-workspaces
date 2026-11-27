@@ -3,6 +3,7 @@
 *.pyc
 *.pyo
 .pytest_cache/
+.ontology-deps/
 .DS_Store
 *.tmp
 *.swp

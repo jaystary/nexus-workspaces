@@ -239,5 +239,10 @@
     "version": "0.2.3",
     "values_schema_path": "fixtures/kernel-contract/kernel-values.schema.json",
     "values_schema_sha256": "5fa64ed1cd6a3d305b8ea99c884a2f954817ccab3150cdc503fe7c389a54080a"
+  },
+  "vocabulary": {
+    "source_path": "kernel/vocabulary/kernel.ttl",
+    "vendored_path": "fixtures/kernel-contract/kernel.ttl",
+    "sha256": "8f47c2a1f067f005953f8d1e9d4bf08dcc58317b5b35b369a4a4a6da244e3433"
   }
 }

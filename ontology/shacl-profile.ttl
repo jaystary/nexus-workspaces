@@ -1,0 +1,84 @@
+# Feature: WS-ONT-1
+# Shared SHACL 1.0 profile mirrored from nexus-enterprise/schemas/shacl-profile.ttl (O7).
+#
+# Every shape under ontology/ may use only these SHACL terms:
+#   kinds of shape     sh:NodeShape, sh:PropertyShape
+#   target             sh:targetClass
+#   structure          sh:property, sh:path, sh:inversePath, sh:node
+#   value type         sh:datatype, sh:class, sh:nodeKind with sh:IRI, sh:BlankNodeOrIRI or sh:Literal
+#   count              sh:minCount, sh:maxCount
+#   range and text     sh:minInclusive, sh:maxInclusive, sh:minLength, sh:maxLength, sh:pattern
+#   values             sh:in, sh:hasValue
+#   logic              sh:not, sh:or, sh:xone
+#   qualified          sh:qualifiedValueShape, sh:qualifiedMaxCount
+#   closed             sh:closed, sh:ignoredProperties
+#   no constraint      sh:order, sh:description, sh:defaultValue
+#
+# Two structural forms are outside the profile:
+#   a path   must be an IRI or a blank node with exactly one sh:inversePath of an IRI
+#   a shape  must never also be an rdfs:Class or owl:Class (no implicit class targets)
+
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix profil: <urn:nexus-enterprise:shacl-profile#> .
+
+profil:Profil a sh:NodeShape ;
+    sh:targetNode profil:graph ;
+    sh:sparql [
+        a sh:SPARQLConstraint ;
+        sh:message "a sh:path that is neither an IRI nor one sh:inversePath of an IRI is outside the profile" ;
+        sh:select """
+            SELECT DISTINCT $this ?value WHERE {
+                ?shape <http://www.w3.org/ns/shacl#path> ?value .
+                FILTER (!isIRI(?value))
+                FILTER NOT EXISTS {
+                    ?value <http://www.w3.org/ns/shacl#inversePath> ?iri .
+                    FILTER (isIRI(?iri))
+                    FILTER NOT EXISTS {
+                        ?value ?other ?object .
+                        FILTER (?other != <http://www.w3.org/ns/shacl#inversePath> || ?object != ?iri)
+                    }
+                }
+            }
+        """ ;
+    ] ;
+    sh:sparql [
+        a sh:SPARQLConstraint ;
+        sh:message "{?value} is a shape and a class, an implicit class target outside the profile" ;
+        sh:select """
+            SELECT DISTINCT $this ?value WHERE {
+                { ?value a <http://www.w3.org/ns/shacl#NodeShape> } UNION { ?value a <http://www.w3.org/ns/shacl#PropertyShape> }
+                UNION { ?value <http://www.w3.org/ns/shacl#property> ?property } UNION { ?value <http://www.w3.org/ns/shacl#path> ?path }
+                UNION { ?value <http://www.w3.org/ns/shacl#targetClass> ?tc }
+                { ?value a <http://www.w3.org/2000/01/rdf-schema#Class> } UNION { ?value a <http://www.w3.org/2002/07/owl#Class> }
+            }
+        """ ;
+    ] ;
+    sh:sparql [
+        a sh:SPARQLConstraint ;
+        sh:message "{?value} is a SHACL term outside the profile of ontology/shacl-profile.ttl" ;
+        sh:select """
+            SELECT DISTINCT $this ?value WHERE {
+                { ?value ?p ?o } UNION { ?s ?value ?o } UNION { ?s ?p ?value }
+                FILTER (isIRI(?value) && STRSTARTS(STR(?value), "http://www.w3.org/ns/shacl#"))
+                FILTER (?value NOT IN (
+                    <http://www.w3.org/ns/shacl#NodeShape>, <http://www.w3.org/ns/shacl#PropertyShape>,
+                    <http://www.w3.org/ns/shacl#targetClass>,
+                    <http://www.w3.org/ns/shacl#property>, <http://www.w3.org/ns/shacl#path>,
+                    <http://www.w3.org/ns/shacl#inversePath>, <http://www.w3.org/ns/shacl#node>,
+                    <http://www.w3.org/ns/shacl#datatype>, <http://www.w3.org/ns/shacl#class>,
+                    <http://www.w3.org/ns/shacl#nodeKind>, <http://www.w3.org/ns/shacl#IRI>,
+                    <http://www.w3.org/ns/shacl#BlankNodeOrIRI>, <http://www.w3.org/ns/shacl#Literal>,
+                    <http://www.w3.org/ns/shacl#minCount>, <http://www.w3.org/ns/shacl#maxCount>,
+                    <http://www.w3.org/ns/shacl#minInclusive>, <http://www.w3.org/ns/shacl#maxInclusive>,
+                    <http://www.w3.org/ns/shacl#minLength>, <http://www.w3.org/ns/shacl#maxLength>,
+                    <http://www.w3.org/ns/shacl#pattern>,
+                    <http://www.w3.org/ns/shacl#in>, <http://www.w3.org/ns/shacl#hasValue>,
+                    <http://www.w3.org/ns/shacl#not>, <http://www.w3.org/ns/shacl#or>, <http://www.w3.org/ns/shacl#xone>,
+                    <http://www.w3.org/ns/shacl#qualifiedValueShape>, <http://www.w3.org/ns/shacl#qualifiedMaxCount>,
+                    <http://www.w3.org/ns/shacl#closed>, <http://www.w3.org/ns/shacl#ignoredProperties>,
+                    <http://www.w3.org/ns/shacl#order>, <http://www.w3.org/ns/shacl#description>,
+                    <http://www.w3.org/ns/shacl#defaultValue>
+                ))
+            }
+        """ ;
+    ] .

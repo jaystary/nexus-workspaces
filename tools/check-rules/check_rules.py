@@ -290,6 +290,16 @@ MAKEFILE_DENY_VERSION_RE = re.compile(
 MAKEFILE_HELM_VERSION_RE = re.compile(
     r"^(?:export\s+)?HELM_VERSION\s*[:?]?=\s*([^\s#]+)"
 )
+MAKEFILE_ONTOLOGY_PIP_WHEEL_RE = re.compile(
+    r"^(?:export\s+)?ONTOLOGY_PIP_WHEEL\s*[:?]?=\s*([^\s#]+)"
+)
+MAKEFILE_ONTOLOGY_PIP_SHA256_RE = re.compile(
+    r"^(?:export\s+)?ONTOLOGY_PIP_SHA256\s*[:?]?=\s*([^\s#]+)"
+)
+ONTOLOGY_PIP_WHEEL_VER_RE = re.compile(r"/pip-([0-9][0-9A-Za-z._+-]*)-py3-none-any\.whl$")
+ONTOLOGY_REQ_LINE_RE = re.compile(
+    r"^([A-Za-z0-9_.-]+)==([A-Za-z0-9._+-]+)\s+--hash=sha256:([0-9a-f]{64})$"
+)
 SPEC_FEATURE_TABLE_HEADER_RE = re.compile(r"^\|\s*ID\s*\|\s*Package\s*\|")
 SPEC_FEATURE_ROW_RE = re.compile(
     r"^\|\s*`?(WS(?:[0-9]+[a-z]?|-[A-Z]+-[0-9]+[a-z]?))`?\s*\|"
@@ -307,8 +317,18 @@ GIT_WORKTREE_POINTER_RE = re.compile(r"gitdir: [^\r\n]+\r?\n?")
 DRAFT_2020_12_URI = "https://json-schema.org/draft/2020-12/schema"
 
 SKIP_DIRS: frozenset[str] = frozenset(
-    {".git", "target", "__pycache__", ".pytest_cache", "node_modules", ".venv", "venv"}
+    {
+        ".git",
+        "target",
+        "__pycache__",
+        ".pytest_cache",
+        "node_modules",
+        ".venv",
+        "venv",
+    }
 )
+# Root-only generated tool caches skipped solely at the repository root (never nested tracked dirs).
+ROOT_ONLY_SKIP_DIRS: frozenset[str] = frozenset({".ontology-deps"})
 
 # Assembled without embedding literal banned tokens in this file.
 _BRAND_TOKENS: tuple[str, ...] = tuple(
@@ -434,13 +454,21 @@ def relpath(root: Path, path: Path) -> str:
         return path.as_posix()
 
 
-def iter_files(base: Path) -> list[Path]:
+def iter_files(
+    base: Path,
+    *,
+    skip_root_dirs: frozenset[str] = frozenset(),
+) -> list[Path]:
     if not base.exists():
         return []
     found: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
         cur = Path(dirpath)
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if d not in SKIP_DIRS and not (cur == base and d in skip_root_dirs)
+        )
         for name in sorted(filenames):
             path = cur / name
             if path.is_symlink() or not path.is_file():
@@ -641,7 +669,7 @@ def check_feature_ids(root: Path) -> list[Finding]:
             findings,
         )
 
-    for script_root_name in ("tools", "charts", "harness", "schemas"):
+    for script_root_name in ("tools", "charts", "harness", "schemas", "ontology"):
         script_root = root / script_root_name
         for script_file in iter_files(script_root):
             if script_file.suffix not in {".py", ".sh"}:
@@ -671,6 +699,8 @@ def _is_w7_exempt_test_path(root: Path, path: Path) -> bool:
         if rel[3] == "tests":
             return True
     if len(rel) >= 2 and rel[0] == "harness" and rel[1] == "tests":
+        return True
+    if len(rel) >= 2 and rel[0] == "ontology" and rel[1] == "tests":
         return True
     return False
 
@@ -797,6 +827,7 @@ def check_w7_universality(root: Path) -> list[Finding]:
         root / "charts",
         root / "controller" / "crates",
         root / "harness",
+        root / "ontology",
     ):
         for path in iter_files(sub):
             if _is_w7_exempt_test_path(root, path):
@@ -4717,8 +4748,12 @@ def _iter_scope_files(root: Path) -> list[tuple[Path, Path]]:
     resolved_root = root.resolve()
     found: list[tuple[Path, Path]] = []
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
         cur = Path(dirpath)
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if d not in SKIP_DIRS and not (cur == root and d in ROOT_ONLY_SKIP_DIRS)
+        )
         for name in sorted(filenames):
             path = cur / name
             if path.is_symlink():
@@ -5041,9 +5076,98 @@ def line_has_aws_account(line: str) -> bool:
     return False
 
 
+def check_ontology_deps(root: Path, dep_entries: list[DepEntry]) -> list[Finding]:
+    """Reconciles ontology/requirements.txt and Makefile ONTOLOGY_PIP_WHEEL against deps.txt."""
+    findings: list[Finding] = []
+    ont_dir = root / "ontology"
+    req_path = ont_dir / "requirements.txt"
+    if not ont_dir.is_dir():
+        return findings
+    if not req_path.is_file() or req_path.is_symlink():
+        findings.append(
+            Finding(
+                "DEP_NOT_PINNED",
+                "ontology/requirements.txt",
+                "ontology/ exists without a regular pinned ontology/requirements.txt file",
+            )
+        )
+        return findings
+
+    tools_by_name = {e.name.lower(): e for e in dep_entries if e.kind == "tool"}
+    seen_pkgs: set[str] = set()
+    for line_no, raw_line in enumerate(req_path.read_text(encoding="utf-8").splitlines(), start=1):
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        loc = f"ontology/requirements.txt:{line_no}"
+        m = ONTOLOGY_REQ_LINE_RE.fullmatch(stripped)
+        if not m:
+            findings.append(
+                Finding(
+                    "DEP_NOT_PINNED",
+                    loc,
+                    "ontology requirement must be exact `pkg==version --hash=sha256:<64-hex>`",
+                )
+            )
+            continue
+        pkg, ver, digest = m.group(1).lower(), m.group(2), m.group(3)
+        if digest == "0" * 64:
+            findings.append(Finding("DEP_NOT_PINNED", loc, f"placeholder zero sha256 hash for `{pkg}`"))
+        if pkg in seen_pkgs:
+            findings.append(Finding("DEPS_DUPLICATE", loc, f"duplicate ontology requirement `{pkg}`"))
+        seen_pkgs.add(pkg)
+        entry = tools_by_name.get(pkg)
+        if entry is None:
+            findings.append(
+                Finding("DEP_UNLISTED", loc, f"ontology requirement `{pkg}` ({ver}) is missing `tool | {pkg}` in deps.txt")
+            )
+        elif entry.pin != ver:
+            findings.append(
+                Finding("DEP_PIN_MISMATCH", loc, f"ontology requirement `{pkg}=={ver}` differs from deps.txt pin `{entry.pin}`")
+            )
+    if not seen_pkgs and not findings:
+        findings.append(
+            Finding(
+                "DEP_NOT_PINNED",
+                "ontology/requirements.txt",
+                "ontology/requirements.txt must declare at least one hash-pinned dependency",
+            )
+        )
+
+    makefile_path = root / "Makefile"
+    if makefile_path.is_file():
+        pip_wheel: str | None = None
+        pip_sha: str | None = None
+        for line in makefile_path.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            mw = MAKEFILE_ONTOLOGY_PIP_WHEEL_RE.match(stripped)
+            if mw and pip_wheel is None:
+                pip_wheel = mw.group(1)
+            ms = MAKEFILE_ONTOLOGY_PIP_SHA256_RE.match(stripped)
+            if ms and pip_sha is None:
+                pip_sha = ms.group(1)
+        if pip_wheel is None:
+            findings.append(Finding("DEP_NOT_PINNED", "Makefile", "missing ONTOLOGY_PIP_WHEEL pin for ontology/requirements.txt"))
+        else:
+            mv = ONTOLOGY_PIP_WHEEL_VER_RE.search(pip_wheel)
+            if not mv or not pip_wheel.startswith("https://"):
+                findings.append(Finding("DEP_NOT_PINNED", "Makefile", f"ONTOLOGY_PIP_WHEEL `{pip_wheel}` must pin exact HTTPS py3-none-any wheel"))
+            else:
+                pip_ver = mv.group(1)
+                pip_entry = tools_by_name.get("pip")
+                if pip_entry is None:
+                    findings.append(Finding("DEP_UNLISTED", "deps.txt", f"missing `tool | pip` entry for ONTOLOGY_PIP_WHEEL `{pip_ver}`"))
+                elif pip_entry.pin != pip_ver:
+                    findings.append(Finding("DEP_PIN_MISMATCH", "Makefile", f"ONTOLOGY_PIP_WHEEL version `{pip_ver}` differs from deps.txt pip pin `{pip_entry.pin}`"))
+        if pip_sha is None or not re.fullmatch(r"[0-9a-f]{64}", pip_sha) or pip_sha == "0" * 64:
+            findings.append(Finding("DEP_NOT_PINNED", "Makefile", "ONTOLOGY_PIP_SHA256 must be a non-zero 64-hex SHA-256 digest"))
+
+    return findings
+
+
 def check_hygiene(root: Path) -> list[Finding]:
     findings: list[Finding] = []
-    for path in iter_files(root):
+    for path in iter_files(root, skip_root_dirs=ROOT_ONLY_SKIP_DIRS):
         text = read_text_if_utf8(path)
         if text is None:
             continue
@@ -5085,6 +5209,7 @@ MAKEFILE_TARGET_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)\s*:(?![=])")
 EXCLUDED_MAKE_TARGETS = frozenset({
     "deny-install",
     "helm-install",
+    "ontology-deps-install",
     "throwaway-base-up",
     "throwaway-base-down",
     "throwaway-core-up",
@@ -5243,6 +5368,7 @@ def run_all_checks(root: Path, today: date | None = None) -> list[Finding]:
     findings.extend(check_feature_ids(root))
     findings.extend(check_w7_universality(root))
     findings.extend(check_rust_workspace(root, dep_entries, banned_crates))
+    findings.extend(check_ontology_deps(root, dep_entries))
     findings.extend(check_charts(root, dep_entries))
     findings.extend(check_workflows(root, dep_entries))
     findings.extend(check_host_service_scope(root, dep_entries))

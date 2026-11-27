@@ -1,0 +1,286 @@
+# Feature: WS-ONT-1
+# Tier-2 Platform SHACL 1.0 Shapes (SPEC.md section 4.7, O7).
+#
+# Strictly conforms to ontology/shacl-profile.ttl (zero out-of-profile SHACL
+# terms, zero implicit class targets, IRI-only paths).
+
+@prefix fleet: <https://fabrik.example.org/ontologie/fleet#> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+fleet:FactoryShape a sh:NodeShape ;
+    sh:targetClass fleet:Factory ;
+    sh:closed true ;
+    sh:ignoredProperties ( rdf:type rdfs:label rdfs:comment skos:definition ) ;
+    sh:property [
+        sh:path fleet:factoryName ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:string ;
+        sh:minLength 1 ;
+        sh:maxLength 30 ;
+        sh:pattern "^[a-z0-9](?:[a-z0-9-]{0,28}[a-z0-9])?$" ;
+    ] .
+
+fleet:StreamShape a sh:NodeShape ;
+    sh:targetClass fleet:Stream ;
+    sh:closed true ;
+    sh:ignoredProperties ( rdf:type rdfs:label rdfs:comment skos:definition ) ;
+    sh:property [
+        sh:path fleet:streamName ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:string ;
+        sh:minLength 1 ;
+        sh:maxLength 35 ;
+        sh:pattern "^[a-z](?:[a-z0-9-]{0,33}[a-z0-9])?$" ;
+    ] ;
+    sh:property [
+        sh:path fleet:streamLifecycle ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:nodeKind sh:IRI ;
+        sh:class fleet:StreamLifecycle ;
+        sh:in (
+            fleet:StreamLifecycle-active
+            fleet:StreamLifecycle-draining
+            fleet:StreamLifecycle-sleeping
+            fleet:StreamLifecycle-detached
+        ) ;
+    ] ;
+    sh:property [
+        sh:path fleet:streamAccess ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:nodeKind sh:IRI ;
+        sh:class fleet:StreamAccess ;
+        sh:in (
+            fleet:StreamAccess-gitops
+            fleet:StreamAccess-admin
+        ) ;
+    ] ;
+    sh:property [
+        sh:path fleet:streamPool ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:nodeKind sh:IRI ;
+        sh:class fleet:StreamPool ;
+        sh:in (
+            fleet:StreamPool-shared
+            fleet:StreamPool-own
+        ) ;
+    ] ;
+    sh:property [
+        sh:path fleet:streamRuntime ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:nodeKind sh:IRI ;
+        sh:class fleet:StreamRuntime ;
+        sh:in (
+            fleet:StreamRuntime-default
+            fleet:StreamRuntime-sandboxed
+        ) ;
+    ] ;
+    sh:property [
+        sh:path fleet:streamUsesKernel ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:boolean ;
+    ] ;
+    sh:property [
+        sh:path fleet:streamDataClass ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:nodeKind sh:IRI ;
+        sh:class fleet:DataClass ;
+    ] ;
+    sh:property [
+        sh:path fleet:belongsToFactory ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:nodeKind sh:IRI ;
+        sh:class fleet:Factory ;
+    ] .
+
+fleet:TaskShape a sh:NodeShape ;
+    sh:targetClass fleet:Task ;
+    sh:closed true ;
+    sh:ignoredProperties ( rdf:type rdfs:label rdfs:comment skos:definition ) ;
+    sh:property [
+        sh:path fleet:taskId ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:string ;
+        sh:minLength 1 ;
+        sh:maxLength 128 ;
+        sh:pattern "^[A-Za-z0-9._:/-]+$" ;
+    ] ;
+    sh:property [
+        sh:path fleet:belongsToStream ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:nodeKind sh:IRI ;
+        sh:class fleet:Stream ;
+    ] .
+
+fleet:BindingAdapterShape a sh:NodeShape ;
+    sh:targetClass fleet:BindingAdapter ;
+    sh:closed true ;
+    sh:ignoredProperties ( rdf:type rdfs:label rdfs:comment skos:definition ) ;
+    sh:property [
+        sh:path fleet:adapterName ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:string ;
+        sh:minLength 1 ;
+        sh:maxLength 45 ;
+        sh:pattern "^[a-z](?:[a-z0-9-]{0,43}[a-z0-9])?$" ;
+    ] ;
+    sh:property [
+        sh:path fleet:adapterLifecycle ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:nodeKind sh:IRI ;
+        sh:class fleet:BindingAdapterLifecycle ;
+        sh:in (
+            fleet:BindingAdapterLifecycle-active
+            fleet:BindingAdapterLifecycle-disabled
+        ) ;
+    ] ;
+    sh:property [
+        sh:path fleet:adapterKind ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:nodeKind sh:IRI ;
+        sh:class fleet:BindingAdapterKind ;
+        sh:in (
+            fleet:BindingAdapterKind-reference-pg
+            fleet:BindingAdapterKind-schema-pg
+            fleet:BindingAdapterKind-schema-pg-rds
+            fleet:BindingAdapterKind-gateway
+        ) ;
+    ] ;
+    sh:property [
+        sh:path fleet:adapterPort ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:integer ;
+        sh:minInclusive 1024 ;
+        sh:maxInclusive 65535 ;
+    ] .
+
+fleet:DataClassShape a sh:NodeShape ;
+    sh:targetClass fleet:DataClass ;
+    sh:closed true ;
+    sh:ignoredProperties ( rdf:type rdfs:label rdfs:comment skos:definition ) ;
+    sh:property [
+        sh:path fleet:dataClassName ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:string ;
+        sh:minLength 1 ;
+        sh:maxLength 63 ;
+        sh:pattern "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$" ;
+    ] ;
+    sh:property [
+        sh:path fleet:dataClassOrder ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:integer ;
+        sh:minInclusive 0 ;
+        sh:maxInclusive 31 ;
+    ] .
+
+fleet:UsageKindShape a sh:NodeShape ;
+    sh:targetClass fleet:UsageKind ;
+    sh:closed true ;
+    sh:ignoredProperties ( rdf:type rdfs:label rdfs:comment skos:definition ) ;
+    sh:property [
+        sh:path fleet:usageKindKey ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:string ;
+        sh:in ( "cpu" "memory" "storage" "ownNode" ) ;
+    ] ;
+    sh:property [
+        sh:path fleet:usageUnit ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:nodeKind sh:IRI ;
+        sh:class fleet:UsageUnit ;
+        sh:in (
+            fleet:UsageUnit-mcpu-s
+            fleet:UsageUnit-mib-s
+            fleet:UsageUnit-gib-h
+            fleet:UsageUnit-node-s
+        ) ;
+    ] .
+
+fleet:PlatformActionShape a sh:NodeShape ;
+    sh:targetClass fleet:PlatformAction ;
+    sh:closed true ;
+    sh:ignoredProperties ( rdf:type rdfs:label rdfs:comment skos:definition ) ;
+    sh:property [
+        sh:path fleet:actionName ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:string ;
+        sh:in ( "StartCapability" "AnswerHold" "CapabilityNutzen" "CreateCapabilityRecord" "UpdateCapabilityRecord" ) ;
+    ] ;
+    sh:property [
+        sh:path fleet:actionRiskClass ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:integer ;
+        sh:hasValue 2 ;
+    ] ;
+    sh:property [
+        sh:path fleet:actionReversible ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:boolean ;
+        sh:hasValue false ;
+    ] ;
+    sh:property [
+        sh:path fleet:actionObjectKind ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:string ;
+        sh:hasValue "unbekannt" ;
+    ] .
+
+fleet:DatensatzVerweisShape a sh:NodeShape ;
+    sh:targetClass fleet:DatensatzVerweis ;
+    fleet:schema "RecordReference" ;
+    fleet:dokument "decide" ;
+    fleet:sichtVon fleet:DatensatzVerweis ;
+    sh:closed true ;
+    sh:ignoredProperties ( rdf:type ) ;
+    sh:property [
+        sh:path fleet:decideName ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:string ;
+        sh:minLength 1 ;
+        sh:maxLength 253 ;
+        sh:pattern "^[!-~]+(?![\\s\\S])" ;
+    ] ;
+    sh:property [
+        sh:path fleet:decideRevision ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:string ;
+        sh:minLength 1 ;
+        sh:maxLength 256 ;
+        sh:pattern "^[!-~]+(?![\\s\\S])" ;
+    ] ;
+    sh:property [
+        sh:path fleet:decideDigest ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:string ;
+        sh:maxLength 71 ;
+        sh:pattern "^sha256:[0-9a-f]{64}(?![\\s\\S])" ;
+    ] .

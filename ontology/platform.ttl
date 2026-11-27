@@ -1,0 +1,574 @@
+# Feature: WS-ONT-1
+# Tier-2 Platform Ontology (SPEC.md section 4.7, O7).
+#
+# Owns active, Cell-free platform concepts shared across the workspace layer and
+# enterprise layers while preserving the `fleet:` namespace IRI so Tier-3 `ex:`
+# files need zero breaking renames. Strictly excludes Tier-1 `k:` terms, run
+# states, Cell/CellPlacement/project-space concepts, Tier-3 `ex:` domain terms,
+# runtime CRDs (W8), factory-application concepts (agents, templates, loops),
+# and installation/Factory/Stream proper names (W7).
+
+@prefix fleet: <https://fabrik.example.org/ontologie/fleet#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+<https://fabrik.example.org/ontologie/plattform> a owl:Ontology ;
+    owl:versionInfo "1.0.0" ;
+    rdfs:label "Nexus Tier-2 Platform Ontology"@en ;
+    rdfs:comment "Active, Cell-free Tier-2 platform concepts, schema-aligned value sets, Tier-3 annotation marks, and the five platform authority actions (SPEC.md section 4.7, WS-ONT-1)."@en .
+
+# ---- Tier-2 Platform Classes -------------------------------------------------
+
+fleet:Factory a owl:Class ;
+    rdfs:label "Factory"@en ;
+    rdfs:comment "Organisational grouping name shared by the Streams of one installation; not a runtime object and owns no cluster, namespace, or workload (D1, D10)."@en .
+
+fleet:Stream a owl:Class ;
+    rdfs:label "Stream"@en ;
+    rdfs:comment "A team's unit of work and runtime: one open-source vCluster virtual cluster in one host namespace stream-<name> declared in streams/<name>.yaml (D1, W1)."@en .
+
+fleet:Task a owl:Class ;
+    rdfs:label "Task"@en ;
+    rdfs:comment "Smallest unit of work for usage attribution and capability execution (standing Task betrieb/<stream> or capability Task); carries no Task budget in the workspace layer (D14, D18, W21)."@en .
+
+fleet:BindingAdapter a owl:Class ;
+    rdfs:label "Binding Adapter"@en ;
+    rdfs:comment "Isolated enterprise system-binding adapter deployed in its own host namespace adapter-<name> under installation.core.adapters (W1, SPEC.md section 8.5)."@en .
+
+fleet:DataClass a owl:Class ;
+    rdfs:label "Data Class"@en ;
+    rdfs:comment "Ordered installation data-classification level declared in installation.dataClasses (SPEC.md section 4.2)."@en .
+
+fleet:UsageKind a owl:Class ;
+    rdfs:label "Usage Kind"@en ;
+    rdfs:comment "Metered host resource usage dimension mapped to one canonical integer UsageUnit emitted to the kernel usage journal (SPEC.md sections 4.2 and 9)."@en .
+
+fleet:PlatformAction a owl:Class ;
+    rdfs:label "Platform Authority Action"@en ;
+    rdfs:comment "Platform-level authority action governing capability starts, Hold answers, capability edges, and capability record writes (SPEC.md section 4.7; settles nexus-enterprise SPEC.md section 13 Open Point 1)."@en .
+
+fleet:DatensatzVerweis a owl:Class ;
+    rdfs:label "Record Reference"@en ;
+    rdfs:comment "Opaque reference to a capability record (name, revision, digest) carrying no record content."@en .
+
+# ---- Schema-Aligned Enumerated Value Sets (SKOS ConceptSchemes) --------------
+
+fleet:StreamLifecycle a owl:Class, skos:ConceptScheme ;
+    rdfs:subClassOf skos:Concept ;
+    rdfs:label "Stream Lifecycle"@en ;
+    skos:definition "Declared lifecycle state of a Stream aligned 1-to-1 with schemas/stream.schema.json."@en .
+
+fleet:StreamLifecycle-active a fleet:StreamLifecycle ;
+    skos:inScheme fleet:StreamLifecycle ;
+    skos:notation "active" ;
+    skos:prefLabel "active"@en .
+
+fleet:StreamLifecycle-draining a fleet:StreamLifecycle ;
+    skos:inScheme fleet:StreamLifecycle ;
+    skos:notation "draining" ;
+    skos:prefLabel "draining"@en .
+
+fleet:StreamLifecycle-sleeping a fleet:StreamLifecycle ;
+    skos:inScheme fleet:StreamLifecycle ;
+    skos:notation "sleeping" ;
+    skos:prefLabel "sleeping"@en .
+
+fleet:StreamLifecycle-detached a fleet:StreamLifecycle ;
+    skos:inScheme fleet:StreamLifecycle ;
+    skos:notation "detached" ;
+    skos:prefLabel "detached"@en .
+
+fleet:StreamAccess a owl:Class, skos:ConceptScheme ;
+    rdfs:subClassOf skos:Concept ;
+    rdfs:label "Stream Access Mode"@en ;
+    skos:definition "Declared access mode of a Stream aligned 1-to-1 with schemas/stream.schema.json (D13)."@en .
+
+fleet:StreamAccess-gitops a fleet:StreamAccess ;
+    skos:inScheme fleet:StreamAccess ;
+    skos:notation "gitops" ;
+    skos:prefLabel "gitops"@en .
+
+fleet:StreamAccess-admin a fleet:StreamAccess ;
+    skos:inScheme fleet:StreamAccess ;
+    skos:notation "admin" ;
+    skos:prefLabel "admin"@en .
+
+fleet:StreamPool a owl:Class, skos:ConceptScheme ;
+    rdfs:subClassOf skos:Concept ;
+    rdfs:label "Stream Pool Class"@en ;
+    skos:definition "Declared node-pool placement axis of a Stream aligned 1-to-1 with schemas/stream.schema.json (D15)."@en .
+
+fleet:StreamPool-shared a fleet:StreamPool ;
+    skos:inScheme fleet:StreamPool ;
+    skos:notation "shared" ;
+    skos:prefLabel "shared"@en .
+
+fleet:StreamPool-own a fleet:StreamPool ;
+    skos:inScheme fleet:StreamPool ;
+    skos:notation "own" ;
+    skos:prefLabel "own"@en .
+
+fleet:StreamRuntime a owl:Class, skos:ConceptScheme ;
+    rdfs:subClassOf skos:Concept ;
+    rdfs:label "Stream Runtime Class"@en ;
+    skos:definition "Declared container runtime axis of a Stream aligned 1-to-1 with schemas/stream.schema.json (D15)."@en .
+
+fleet:StreamRuntime-default a fleet:StreamRuntime ;
+    skos:inScheme fleet:StreamRuntime ;
+    skos:notation "default" ;
+    skos:prefLabel "default"@en .
+
+fleet:StreamRuntime-sandboxed a fleet:StreamRuntime ;
+    skos:inScheme fleet:StreamRuntime ;
+    skos:notation "sandboxed" ;
+    skos:prefLabel "sandboxed"@en .
+
+fleet:BindingAdapterLifecycle a owl:Class, skos:ConceptScheme ;
+    rdfs:subClassOf skos:Concept ;
+    rdfs:label "Binding Adapter Lifecycle"@en ;
+    skos:definition "Declared lifecycle state of a binding adapter aligned 1-to-1 with schemas/adapter.schema.json."@en .
+
+fleet:BindingAdapterLifecycle-active a fleet:BindingAdapterLifecycle ;
+    skos:inScheme fleet:BindingAdapterLifecycle ;
+    skos:notation "active" ;
+    skos:prefLabel "active"@en .
+
+fleet:BindingAdapterLifecycle-disabled a fleet:BindingAdapterLifecycle ;
+    skos:inScheme fleet:BindingAdapterLifecycle ;
+    skos:notation "disabled" ;
+    skos:prefLabel "disabled"@en .
+
+fleet:BindingAdapterKind a owl:Class, skos:ConceptScheme ;
+    rdfs:subClassOf skos:Concept ;
+    rdfs:label "Binding Adapter Kind"@en ;
+    skos:definition "Declared runtime mode of a binding adapter aligned 1-to-1 with schemas/adapter.schema.json."@en .
+
+fleet:BindingAdapterKind-reference-pg a fleet:BindingAdapterKind ;
+    skos:inScheme fleet:BindingAdapterKind ;
+    skos:notation "reference-pg" ;
+    skos:prefLabel "reference-pg"@en .
+
+fleet:BindingAdapterKind-schema-pg a fleet:BindingAdapterKind ;
+    skos:inScheme fleet:BindingAdapterKind ;
+    skos:notation "schema-pg" ;
+    skos:prefLabel "schema-pg"@en .
+
+fleet:BindingAdapterKind-schema-pg-rds a fleet:BindingAdapterKind ;
+    skos:inScheme fleet:BindingAdapterKind ;
+    skos:notation "schema-pg-rds" ;
+    skos:prefLabel "schema-pg-rds"@en .
+
+fleet:BindingAdapterKind-gateway a fleet:BindingAdapterKind ;
+    skos:inScheme fleet:BindingAdapterKind ;
+    skos:notation "gateway" ;
+    skos:prefLabel "gateway"@en .
+
+fleet:UsageUnit a owl:Class, skos:ConceptScheme ;
+    rdfs:subClassOf skos:Concept ;
+    rdfs:label "Canonical Usage Unit"@en ;
+    skos:definition "Canonical integer metering unit aligned 1-to-1 with schemas/installation.schema.json core.usageKinds (SPEC.md section 9)."@en .
+
+fleet:UsageUnit-mcpu-s a fleet:UsageUnit ;
+    skos:inScheme fleet:UsageUnit ;
+    skos:notation "mcpu-s" ;
+    skos:prefLabel "millicore-seconds"@en .
+
+fleet:UsageUnit-mib-s a fleet:UsageUnit ;
+    skos:inScheme fleet:UsageUnit ;
+    skos:notation "mib-s" ;
+    skos:prefLabel "MiB-seconds"@en .
+
+fleet:UsageUnit-gib-h a fleet:UsageUnit ;
+    skos:inScheme fleet:UsageUnit ;
+    skos:notation "gib-h" ;
+    skos:prefLabel "GiB-hours"@en .
+
+fleet:UsageUnit-node-s a fleet:UsageUnit ;
+    skos:inScheme fleet:UsageUnit ;
+    skos:notation "node-s" ;
+    skos:prefLabel "node-seconds"@en .
+
+# Canonical host usage kind individuals binding dimension keys to exact units.
+fleet:UsageKind-cpu a fleet:UsageKind ;
+    rdfs:label "CPU Usage Kind"@en ;
+    fleet:usageKindKey "cpu" ;
+    fleet:usageUnit fleet:UsageUnit-mcpu-s .
+
+fleet:UsageKind-memory a fleet:UsageKind ;
+    rdfs:label "Memory Usage Kind"@en ;
+    fleet:usageKindKey "memory" ;
+    fleet:usageUnit fleet:UsageUnit-mib-s .
+
+fleet:UsageKind-storage a fleet:UsageKind ;
+    rdfs:label "Storage Usage Kind"@en ;
+    fleet:usageKindKey "storage" ;
+    fleet:usageUnit fleet:UsageUnit-gib-h .
+
+fleet:UsageKind-ownNode a fleet:UsageKind ;
+    rdfs:label "Own-Pool Node Usage Kind"@en ;
+    fleet:usageKindKey "ownNode" ;
+    fleet:usageUnit fleet:UsageUnit-node-s .
+
+# ---- Tier-3 Compatibility Value Sets (Preserved fleet: IRIs) -----------------
+
+fleet:Einstufung a owl:Class, skos:ConceptScheme ;
+    rdfs:subClassOf skos:Concept ;
+    rdfs:label "Classification Level"@en ;
+    skos:definition "Standard platform data classification mark referenced by Tier-3 enterprise classes via fleet:einstufung."@en .
+
+fleet:Einstufung-normal a fleet:Einstufung ;
+    skos:inScheme fleet:Einstufung ;
+    skos:notation "normal" ;
+    skos:prefLabel "normal"@en .
+
+fleet:Einstufung-vertraulich a fleet:Einstufung ;
+    skos:inScheme fleet:Einstufung ;
+    skos:notation "vertraulich" ;
+    skos:prefLabel "confidential"@en .
+
+fleet:Einstufung-besonders a fleet:Einstufung ;
+    skos:inScheme fleet:Einstufung ;
+    skos:notation "besonders" ;
+    skos:prefLabel "special category"@en .
+
+fleet:Zeilenregel a owl:Class, skos:ConceptScheme ;
+    rdfs:subClassOf skos:Concept ;
+    rdfs:label "Row Access Rule"@en ;
+    skos:definition "Row-level read/write access marker referenced by Tier-3 enterprise classes via fleet:zeilenregel (S self, L unit, F function, A all, R run read, W effect write)."@en .
+
+fleet:Zeilenregel-lesen-S a fleet:Zeilenregel ;
+    skos:inScheme fleet:Zeilenregel ;
+    skos:notation "lesen-S" ;
+    skos:prefLabel "self reads"@en .
+
+fleet:Zeilenregel-lesen-L a fleet:Zeilenregel ;
+    skos:inScheme fleet:Zeilenregel ;
+    skos:notation "lesen-L" ;
+    skos:prefLabel "unit reads"@en .
+
+fleet:Zeilenregel-lesen-F a fleet:Zeilenregel ;
+    skos:inScheme fleet:Zeilenregel ;
+    skos:notation "lesen-F" ;
+    skos:prefLabel "function reads"@en .
+
+fleet:Zeilenregel-lesen-A a fleet:Zeilenregel ;
+    skos:inScheme fleet:Zeilenregel ;
+    skos:notation "lesen-A" ;
+    skos:prefLabel "all read"@en .
+
+fleet:Zeilenregel-lesen-R a fleet:Zeilenregel ;
+    skos:inScheme fleet:Zeilenregel ;
+    skos:notation "lesen-R" ;
+    skos:prefLabel "run reads"@en .
+
+fleet:Zeilenregel-schreiben-S a fleet:Zeilenregel ;
+    skos:inScheme fleet:Zeilenregel ;
+    skos:notation "schreiben-S" ;
+    skos:prefLabel "self writes"@en .
+
+fleet:Zeilenregel-schreiben-F a fleet:Zeilenregel ;
+    skos:inScheme fleet:Zeilenregel ;
+    skos:notation "schreiben-F" ;
+    skos:prefLabel "function writes"@en .
+
+fleet:Zeilenregel-schreiben-L a fleet:Zeilenregel ;
+    skos:inScheme fleet:Zeilenregel ;
+    skos:notation "schreiben-L" ;
+    skos:prefLabel "unit proposes"@en .
+
+fleet:Zeilenregel-schreiben-W a fleet:Zeilenregel ;
+    skos:inScheme fleet:Zeilenregel ;
+    skos:notation "schreiben-W" ;
+    skos:prefLabel "effect writes"@en .
+
+fleet:Lesart a owl:Class, skos:ConceptScheme ;
+    rdfs:subClassOf skos:Concept ;
+    rdfs:label "Document Reading Mode"@en ;
+    skos:definition "Document extraction mode referenced by Tier-3 document classes (text vs page images)."@en .
+
+fleet:Lesart-text a fleet:Lesart ;
+    skos:inScheme fleet:Lesart ;
+    skos:notation "text" ;
+    skos:prefLabel "text"@en .
+
+fleet:Lesart-bild a fleet:Lesart ;
+    skos:inScheme fleet:Lesart ;
+    skos:notation "bild" ;
+    skos:prefLabel "page images"@en .
+
+# ---- Platform Annotation Marks Referenced by Tier-3 Ontologies ---------------
+
+fleet:einstufung a owl:ObjectProperty ;
+    rdfs:label "classification"@en ;
+    rdfs:range fleet:Einstufung ;
+    fleet:feld "einstufung" ;
+    rdfs:comment "Assigns a data classification concept from fleet:Einstufung to a Tier-3 domain class."@en .
+
+fleet:personenbezogen a owl:AnnotationProperty ;
+    rdfs:label "personal data"@en ;
+    rdfs:comment "Boolean annotation on a Tier-3 domain class marking instances that identify or describe natural persons (propagates transitively across rdfs:subClassOf)."@en .
+
+fleet:zeilenregel a owl:ObjectProperty ;
+    rdfs:label "row rule"@en ;
+    rdfs:range fleet:Zeilenregel ;
+    fleet:feld "zeilenregel" ;
+    rdfs:comment "Assigns row-level read/write access markers from fleet:Zeilenregel to a Tier-3 domain class."@en .
+
+fleet:feld a owl:AnnotationProperty ;
+    rdfs:label "field name"@en ;
+    rdfs:comment "Canonical JSON wire field name corresponding to a datatype or object property."@en .
+
+fleet:testdaten a owl:DatatypeProperty ;
+    rdfs:label "synthetic test data"@en ;
+    rdfs:range xsd:boolean ;
+    fleet:feld "testdaten" ;
+    rdfs:comment "Marks a record as synthetic test data rather than production data."@en .
+
+fleet:oeffentlich a owl:DatatypeProperty ;
+    rdfs:label "public data"@en ;
+    rdfs:range xsd:boolean ;
+    fleet:feld "oeffentlich" ;
+    rdfs:comment "Marks a non-personal normal-class type whose records may hold real public reference values."@en .
+
+fleet:schema a owl:AnnotationProperty ;
+    rdfs:label "schema name"@en ;
+    rdfs:comment "Contract schema identifier emitted by Tier-3 schema generators."@en .
+
+fleet:dokument a owl:AnnotationProperty ;
+    rdfs:label "document"@en ;
+    rdfs:comment "Generated contract document to which a shape with fleet:schema belongs (for example decide)."@en .
+
+fleet:sichtVon a owl:AnnotationProperty ;
+    rdfs:label "view of class"@en ;
+    rdfs:comment "Domain class whose instances or projections a SHACL NodeShape describes."@en .
+
+fleet:liste a owl:AnnotationProperty ;
+    rdfs:label "list field"@en ;
+    rdfs:comment "Boolean annotation marking a property serialized as a JSON array."@en .
+
+fleet:pflicht a owl:AnnotationProperty ;
+    rdfs:label "required list"@en ;
+    rdfs:comment "Boolean annotation marking a JSON array field as required even when empty."@en .
+
+fleet:minEintraege a owl:AnnotationProperty ;
+    rdfs:label "minimum array items"@en ;
+    rdfs:comment "Minimum item count for a serialized JSON array property."@en .
+
+fleet:nullbar a owl:AnnotationProperty ;
+    rdfs:label "nullable"@en ;
+    rdfs:comment "Boolean annotation allowing explicit JSON null for a property."@en .
+
+fleet:nurLesen a owl:AnnotationProperty ;
+    rdfs:label "read-only"@en ;
+    rdfs:comment "Boolean annotation marking a property read-only in generated contracts."@en .
+
+fleet:teilform a owl:AnnotationProperty ;
+    rdfs:label "partial form"@en ;
+    rdfs:comment "Boolean annotation marking a NodeShape eligible for derived partial-input schemas."@en .
+
+fleet:jsonSchema a owl:AnnotationProperty ;
+    rdfs:label "embedded JSON schema"@en ;
+    rdfs:comment "Embedded JSON Schema fragment for structured JSON literal values."@en .
+
+# ---- Tier-2 Structural Properties --------------------------------------------
+
+fleet:factoryName a owl:DatatypeProperty ;
+    rdfs:label "factory name"@en ;
+    rdfs:domain fleet:Factory ;
+    rdfs:range xsd:string ;
+    fleet:feld "factory" .
+
+fleet:belongsToFactory a owl:ObjectProperty ;
+    rdfs:label "belongs to factory"@en ;
+    rdfs:domain fleet:Stream ;
+    rdfs:range fleet:Factory .
+
+fleet:belongsToStream a owl:ObjectProperty ;
+    rdfs:label "belongs to stream"@en ;
+    rdfs:domain fleet:Task ;
+    rdfs:range fleet:Stream .
+
+fleet:streamName a owl:DatatypeProperty ;
+    rdfs:label "stream name"@en ;
+    rdfs:domain fleet:Stream ;
+    rdfs:range xsd:string ;
+    fleet:feld "name" .
+
+fleet:streamLifecycle a owl:ObjectProperty ;
+    rdfs:label "stream lifecycle"@en ;
+    rdfs:domain fleet:Stream ;
+    rdfs:range fleet:StreamLifecycle ;
+    fleet:feld "lifecycle" .
+
+fleet:streamAccess a owl:ObjectProperty ;
+    rdfs:label "stream access"@en ;
+    rdfs:domain fleet:Stream ;
+    rdfs:range fleet:StreamAccess ;
+    fleet:feld "access" .
+
+fleet:streamPool a owl:ObjectProperty ;
+    rdfs:label "stream pool"@en ;
+    rdfs:domain fleet:Stream ;
+    rdfs:range fleet:StreamPool ;
+    fleet:feld "pool" .
+
+fleet:streamRuntime a owl:ObjectProperty ;
+    rdfs:label "stream runtime"@en ;
+    rdfs:domain fleet:Stream ;
+    rdfs:range fleet:StreamRuntime ;
+    fleet:feld "runtime" .
+
+fleet:streamUsesKernel a owl:DatatypeProperty ;
+    rdfs:label "stream uses kernel"@en ;
+    rdfs:domain fleet:Stream ;
+    rdfs:range xsd:boolean ;
+    fleet:feld "usesKernel" .
+
+fleet:streamDataClass a owl:ObjectProperty ;
+    rdfs:label "stream data class"@en ;
+    rdfs:domain fleet:Stream ;
+    rdfs:range fleet:DataClass ;
+    fleet:feld "dataClass" .
+
+fleet:taskId a owl:DatatypeProperty ;
+    rdfs:label "task identifier"@en ;
+    rdfs:domain fleet:Task ;
+    rdfs:range xsd:string ;
+    fleet:feld "task" .
+
+fleet:adapterName a owl:DatatypeProperty ;
+    rdfs:label "adapter name"@en ;
+    rdfs:domain fleet:BindingAdapter ;
+    rdfs:range xsd:string ;
+    fleet:feld "name" .
+
+fleet:adapterLifecycle a owl:ObjectProperty ;
+    rdfs:label "adapter lifecycle"@en ;
+    rdfs:domain fleet:BindingAdapter ;
+    rdfs:range fleet:BindingAdapterLifecycle ;
+    fleet:feld "lifecycle" .
+
+fleet:adapterKind a owl:ObjectProperty ;
+    rdfs:label "adapter kind"@en ;
+    rdfs:domain fleet:BindingAdapter ;
+    rdfs:range fleet:BindingAdapterKind ;
+    fleet:feld "kind" .
+
+fleet:adapterPort a owl:DatatypeProperty ;
+    rdfs:label "adapter port"@en ;
+    rdfs:domain fleet:BindingAdapter ;
+    rdfs:range xsd:integer ;
+    fleet:feld "port" .
+
+fleet:dataClassName a owl:DatatypeProperty ;
+    rdfs:label "data class name"@en ;
+    rdfs:domain fleet:DataClass ;
+    rdfs:range xsd:string ;
+    fleet:feld "name" .
+
+fleet:dataClassOrder a owl:DatatypeProperty ;
+    rdfs:label "data class order"@en ;
+    rdfs:domain fleet:DataClass ;
+    rdfs:range xsd:integer ;
+    fleet:feld "order" .
+
+fleet:usageKindKey a owl:DatatypeProperty ;
+    rdfs:label "usage kind key"@en ;
+    rdfs:domain fleet:UsageKind ;
+    rdfs:range xsd:string ;
+    fleet:feld "key" .
+
+fleet:usageUnit a owl:ObjectProperty ;
+    rdfs:label "usage unit"@en ;
+    rdfs:domain fleet:UsageKind ;
+    rdfs:range fleet:UsageUnit ;
+    fleet:feld "unit" .
+
+fleet:actionName a owl:DatatypeProperty ;
+    rdfs:label "platform action name"@en ;
+    rdfs:domain fleet:PlatformAction ;
+    rdfs:range xsd:string ;
+    fleet:feld "name" .
+
+fleet:actionRiskClass a owl:DatatypeProperty ;
+    rdfs:label "platform action risk class"@en ;
+    rdfs:domain fleet:PlatformAction ;
+    rdfs:range xsd:integer ;
+    fleet:feld "riskClass" .
+
+fleet:actionReversible a owl:DatatypeProperty ;
+    rdfs:label "platform action reversible"@en ;
+    rdfs:domain fleet:PlatformAction ;
+    rdfs:range xsd:boolean ;
+    fleet:feld "reversibel" .
+
+fleet:actionObjectKind a owl:DatatypeProperty ;
+    rdfs:label "platform action object kind"@en ;
+    rdfs:domain fleet:PlatformAction ;
+    rdfs:range xsd:string ;
+    fleet:feld "objectKind" .
+
+fleet:decideName a owl:DatatypeProperty ;
+    rdfs:label "record name"@en ;
+    rdfs:domain fleet:DatensatzVerweis ;
+    rdfs:range xsd:string ;
+    fleet:feld "name" .
+
+fleet:decideRevision a owl:DatatypeProperty ;
+    rdfs:label "record revision"@en ;
+    rdfs:domain fleet:DatensatzVerweis ;
+    rdfs:range xsd:string ;
+    fleet:feld "revision" .
+
+fleet:decideDigest a owl:DatatypeProperty ;
+    rdfs:label "record digest"@en ;
+    rdfs:domain fleet:DatensatzVerweis ;
+    rdfs:range xsd:string ;
+    fleet:feld "digest" .
+
+# ---- Five Platform Authority Actions (nexus-enterprise SPEC.md §13 Open Point 1) ----
+# All five platform actions preserve conservative Risk Class 2, non-reversible execution,
+# and object kind "unbekannt" matching nexus-enterprise's authority lowering contract.
+
+fleet:StartCapability a fleet:PlatformAction ;
+    rdfs:label "StartCapability"@en ;
+    rdfs:comment "Starts a new execution run of a declared capability under conservative Risk Class 2."@en ;
+    fleet:actionName "StartCapability" ;
+    fleet:actionRiskClass 2 ;
+    fleet:actionReversible false ;
+    fleet:actionObjectKind "unbekannt" .
+
+fleet:AnswerHold a fleet:PlatformAction ;
+    rdfs:label "AnswerHold"@en ;
+    rdfs:comment "Records an append-only, irreversible human answer to an open Hold (first valid answer wins) preserving conservative Risk Class 2 lowering parity."@en ;
+    fleet:actionName "AnswerHold" ;
+    fleet:actionRiskClass 2 ;
+    fleet:actionReversible false ;
+    fleet:actionObjectKind "unbekannt" .
+
+fleet:CapabilityNutzen a fleet:PlatformAction ;
+    rdfs:label "CapabilityNutzen"@en ;
+    rdfs:comment "Invokes a declared child capability edge under conservative Risk Class 2 (kernel computes effective edge class)."@en ;
+    fleet:actionName "CapabilityNutzen" ;
+    fleet:actionRiskClass 2 ;
+    fleet:actionReversible false ;
+    fleet:actionObjectKind "unbekannt" .
+
+fleet:CreateCapabilityRecord a fleet:PlatformAction ;
+    rdfs:label "CreateCapabilityRecord"@en ;
+    rdfs:comment "Creates a capability-owned record via a bound domain action under conservative Risk Class 2."@en ;
+    fleet:actionName "CreateCapabilityRecord" ;
+    fleet:actionRiskClass 2 ;
+    fleet:actionReversible false ;
+    fleet:actionObjectKind "unbekannt" .
+
+fleet:UpdateCapabilityRecord a fleet:PlatformAction ;
+    rdfs:label "UpdateCapabilityRecord"@en ;
+    rdfs:comment "Updates an existing capability-owned record via a bound domain action under conservative Risk Class 2."@en ;
+    fleet:actionName "UpdateCapabilityRecord" ;
+    fleet:actionRiskClass 2 ;
+    fleet:actionReversible false ;
+    fleet:actionObjectKind "unbekannt" .
