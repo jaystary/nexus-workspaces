@@ -34,11 +34,18 @@ pub struct ServeArgs {
     pub config: Option<PathBuf>,
 }
 
+/// Arguments for `workspace-controller render-scheduler-overlay`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderSchedulerOverlayArgs {
+    pub head: PathBuf,
+}
+
 /// Top-level CLI command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Check(CheckArgs),
     Serve(ServeArgs),
+    RenderSchedulerOverlay(RenderSchedulerOverlayArgs),
     Help,
     Version,
 }
@@ -49,6 +56,7 @@ workspace-controller
 
 USAGE:
   workspace-controller check --base <dir> --head <dir> [--format json|text] [--u18-matrix <path>] [--host-k8s-minor <X.Y>]
+  workspace-controller render-scheduler-overlay --head <dir>
   workspace-controller serve [--config <path>]
   workspace-controller --help
   workspace-controller --version
@@ -76,9 +84,10 @@ where
         "-h" | "--help" | "help" => Ok(Command::Help),
         "-V" | "--version" => Ok(Command::Version),
         "check" => parse_check_args(iter),
+        "render-scheduler-overlay" => parse_render_scheduler_overlay_args(iter),
         "serve" => parse_serve_args(iter),
         _ => Err(ControllerError::CliUsage {
-            detail: "unknown subcommand (expected `check` or `serve`)",
+            detail: "unknown subcommand (expected `check`, `render-scheduler-overlay`, or `serve`)",
         }),
     }
 }
@@ -227,6 +236,48 @@ where
     }
 
     Ok(Command::Serve(ServeArgs { config }))
+}
+
+fn parse_render_scheduler_overlay_args<I>(mut iter: I) -> Result<Command, ControllerError>
+where
+    I: Iterator<Item = OsString>,
+{
+    let mut head: Option<PathBuf> = None;
+
+    while let Some(arg) = iter.next() {
+        let Some(flag) = arg.to_str() else {
+            return Err(ControllerError::CliUsage {
+                detail: "CLI flags must be valid UTF-8",
+            });
+        };
+        match flag {
+            "-h" | "--help" => return Ok(Command::Help),
+            "--head" => {
+                if head.is_some() {
+                    return Err(ControllerError::CliUsage {
+                        detail: "`--head` may only be specified once",
+                    });
+                }
+                let value = iter.next().ok_or(ControllerError::CliUsage {
+                    detail: "`--head` requires a directory argument",
+                })?;
+                head = Some(PathBuf::from(value));
+            }
+            _ => {
+                return Err(ControllerError::CliUsage {
+                    detail: "unexpected argument to `render-scheduler-overlay`",
+                });
+            }
+        }
+    }
+
+    let head = head.ok_or(ControllerError::CliUsage {
+        detail: "`render-scheduler-overlay` requires `--head <dir>`",
+    })?;
+
+    Ok(Command::RenderSchedulerOverlay(
+        RenderSchedulerOverlayArgs { head },
+    ))
 }
 
 #[cfg(test)]

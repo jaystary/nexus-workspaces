@@ -24,6 +24,7 @@ set (Stream browser applications in `stream-*`, SPEC.md §5.9).
 {{- include "installation.validateNoAdapterSystemNamespaces" . -}}
 {{- $hasCore := eq (include "installation.hasCore" .) "true" -}}
 {{- $hasAdapters := eq (include "installation.hasAdapters" .) "true" -}}
+{{- $hasSchedulerRuntime := eq (include "installation.hasSchedulerRuntime" .) "true" -}}
 {{- $gatewayNs := "" -}}
 {{- if $hasCore -}}
   {{- $gatewayNs = include "installation.serviceNamespace" (dict "name" "installation.core.gateway.service" "value" .Values.installation.core.gateway.service) -}}
@@ -32,6 +33,9 @@ set (Stream browser applications in `stream-*`, SPEC.md §5.9).
   {{- end -}}
   {{- if hasPrefix "adapter-" $gatewayNs -}}
     {{- fail (printf "installation.core.gateway.service namespace %q must not use reserved adapter-* prefix (SPEC.md section 8.5)" $gatewayNs) -}}
+  {{- end -}}
+  {{- if hasPrefix "scheduler-" $gatewayNs -}}
+    {{- fail (printf "installation.core.gateway.service namespace %q must not use reserved scheduler-* prefix (SPEC.md section 8.6)" $gatewayNs) -}}
   {{- end -}}
   {{- if has $gatewayNs (list "kube-system" "kube-public" "kube-node-lease" "default") -}}
     {{- fail (printf "installation.core.gateway.service namespace %q must not target reserved Kubernetes system namespace" $gatewayNs) -}}
@@ -64,6 +68,10 @@ spec:
     {{- if $hasAdapters }}
     - server: https://kubernetes.default.svc
       namespace: "adapter-*"
+    {{- end }}
+    {{- if $hasSchedulerRuntime }}
+    - server: https://kubernetes.default.svc
+      namespace: "scheduler-*"
     {{- end }}
     - server: https://kubernetes.default.svc
       namespace: {{ $deliveryNs | quote }}
@@ -107,7 +115,7 @@ spec:
       kind: NetworkPolicy
     - group: {{ $cniGroup | quote }}
       kind: {{ $cniKind | quote }}
-    {{- if $hasAdapters }}
+    {{- if or $hasAdapters $hasSchedulerRuntime }}
     - group: policy
       kind: PodDisruptionBudget
     {{- end }}

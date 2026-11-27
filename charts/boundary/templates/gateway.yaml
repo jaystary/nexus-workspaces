@@ -1,5 +1,5 @@
-{{- /* Feature: WS2c */ -}}
-{{- /* SPEC.md sections 4.4 (item 6), 4.6, 5.2, 6, W3, W9, W10, W11, D5, and U21 (strict SPIFFE-only 2A + envoyproxy/ratelimit 1B). */ -}}
+{{- /* Feature: WS2c, WS-ENT-4 */ -}}
+{{- /* SPEC.md sections 4.4 (item 6), 4.6, 5.2, 6, 8.7, W3, W9, W10, W11, D5, and U21 (strict SPIFFE-only 2A + envoyproxy/ratelimit 1B + optional model-gateway-internal:9443 kernel-mtls). */ -}}
 {{- /* Per-Stream agentgateway v1.7.0 HTTPRoute and AgentgatewayPolicy objects rendered into installation.core.gateway.service's namespace (outside stream-<name> and syncer Role reach). */ -}}
 {{- include "boundary.requireInputs" . -}}
 {{- if eq (include "boundary.includeGateway" .) "true" }}
@@ -65,8 +65,9 @@
 {{- fail "stream.usesKernel must be a boolean" -}}
 {{- end -}}
 {{- $usesKernel := index $stream "usesKernel" -}}
+{{- $isZeroEgressPushBroker := eq (include "boundary.validatePushBroker" .) "true" -}}
 {{- $hostedModelsAllowed := le $streamIdx $clearanceIdx -}}
-{{- if $hasCore -}}
+{{- if and $hasCore (not $isZeroEgressPushBroker) -}}
 {{- if gt $streamTokens 4294967295 -}}
 {{- fail (printf "stream.modelTokensPerDay %d exceeds agentgateway uint32 limitOverride ceiling (4294967295)" $streamTokens) -}}
 {{- end -}}
@@ -310,6 +311,243 @@ spec:
       failureMode: FailClosed
     {{- end }}
     {{- end }}
+{{- $hasInternalGw := and $usesKernel (hasKey $gw "internalGatewayName") (not (empty (index $gw "internalGatewayName"))) }}
+{{- if $hasInternalGw }}
+{{- $internalGwName := toString (index $gw "internalGatewayName") }}
+{{- include "boundary.validateRfc1035Label" (dict "name" "installation.core.gateway.internalGatewayName" "value" $internalGwName) }}
+{{- if eq $internalGwName $gwName }}
+  {{- fail "installation.core.gateway.internalGatewayName must be distinct from installation.core.gateway.gatewayName" }}
+{{- end }}
+{{- $internalPort := int64 9443 }}
+{{- if hasKey $gw "internalPort" }}
+  {{- $rawIport := index $gw "internalPort" }}
+  {{- if or (kindIs "invalid" $rawIport) (kindIs "bool" $rawIport) (kindIs "string" $rawIport) (kindIs "map" $rawIport) (kindIs "slice" $rawIport) }}
+    {{- fail (printf "installation.core.gateway.internalPort must be an integer in 1..65535, got %v" $rawIport) }}
+  {{- end }}
+  {{- $internalPort = int64 $rawIport }}
+  {{- if or (ne (float64 $internalPort) (float64 $rawIport)) (lt $internalPort 1) (gt $internalPort 65535) }}
+    {{- fail (printf "installation.core.gateway.internalPort must be in 1..65535, got %v" $rawIport) }}
+  {{- end }}
+{{- end }}
+{{- $internalMaxBytes := int64 8388608 }}
+{{- if hasKey $gw "internalMaxRequestBytes" }}
+  {{- $rawMax := index $gw "internalMaxRequestBytes" }}
+  {{- if or (kindIs "invalid" $rawMax) (kindIs "bool" $rawMax) (kindIs "string" $rawMax) (kindIs "map" $rawMax) (kindIs "slice" $rawMax) }}
+    {{- fail (printf "installation.core.gateway.internalMaxRequestBytes must be an integer in 1..=8388608, got %v" $rawMax) }}
+  {{- end }}
+  {{- $internalMaxBytes = int64 $rawMax }}
+  {{- if or (ne (float64 $internalMaxBytes) (float64 $rawMax)) (lt $internalMaxBytes 1) (gt $internalMaxBytes 8388608) }}
+    {{- fail (printf "installation.core.gateway.internalMaxRequestBytes must be in 1..=8388608 (<= 8 MiB), got %v" $rawMax) }}
+  {{- end }}
+{{- end }}
+{{- $kernelSpiffeId := toString (required "installation.core.kernelSpiffeId is required for internal gateway policies" $inst.core.kernelSpiffeId) }}
+{{- $tdPrefix := printf "spiffe://%s/" $inst.core.trustDomain }}
+{{- if or (not (hasPrefix $tdPrefix $kernelSpiffeId)) (not (regexMatch "^spiffe://[a-z0-9]([a-z0-9._-]{0,253}[a-z0-9])?(/[A-Za-z0-9._-]+)+$" $kernelSpiffeId)) (regexMatch "/\\.{1,2}(/|$)" $kernelSpiffeId) (regexMatch "^spiffe://[^/]+/(stream|adapter|scheduler)(/|$)" $kernelSpiffeId) }}
+  {{- fail (printf "installation.core.kernelSpiffeId (%q) must be a valid non-stream/non-adapter/non-scheduler SPIFFE ID under %s" $kernelSpiffeId $tdPrefix) }}
+{{- end }}
+{{- if gt (len $dataClasses) 32 }}
+  {{- fail (printf "installation.dataClasses length %d exceeds schema ceiling of 32" (len $dataClasses)) }}
+{{- end }}
+{{- $internalRouteName := printf "workspace-internal-%s-models" $name }}
+{{- $kernelAuthExpr := printf "has(source.spiffeId) && source.spiffeId == '%s'" $kernelSpiffeId }}
+{{- $allDataClassesCel := list }}
+{{- $clearedDataClasses := list }}
+{{- range $idx, $cls := $dataClasses }}
+  {{- $clsStr := toString $cls }}
+  {{- if not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" $clsStr) }}
+    {{- fail (printf "installation.dataClasses[%d] (%q) must be a valid DNS label" $idx $clsStr) }}
+  {{- end }}
+  {{- $allDataClassesCel = append $allDataClassesCel (printf "'%s'" $clsStr) }}
+  {{- if le $idx $clearanceIdx }}
+    {{- $clearedDataClasses = append $clearedDataClasses $clsStr }}
+  {{- end }}
+{{- end }}
+{{- $internalAttrAuthExpr := printf "%s && ('x-agw-verified-stream' in request.headers) && request.headers['x-agw-verified-stream'] == '%s' && ('x-agw-verified-epic' in request.headers) && request.headers['x-agw-verified-epic'].matches('^[A-Za-z0-9._:/#-]{1,128}$') && ('x-agw-verified-task' in request.headers) && request.headers['x-agw-verified-task'].matches('^[A-Za-z0-9._:/#-]{1,128}$') && ('x-agw-verified-data-class' in request.headers) && request.headers['x-agw-verified-data-class'] in [%s]" $kernelAuthExpr $name (join ", " $allDataClassesCel) }}
+{{- $internalHostedDenySection := ternary "hosted-models-clearance-deny" "hosted-models" $hostedModelsAllowed }}
+{{- $internalHostedDenyBody := dict "error" "hosted_model_clearance_exceeded" "attributedStream" $name "dataClass" $dataClass "hostedModelClearance" $clearance | toJson }}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ $internalRouteName | quote }}
+  namespace: {{ $gwNs | quote }}
+  labels:
+    {{- include "boundary.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway-settings
+spec:
+  parentRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: {{ $internalGwName | quote }}
+      sectionName: kernel-mtls
+      port: {{ printf "%d" $internalPort }}
+  rules:
+    - name: hosted-models
+      matches:
+        {{- if $hostedModelsAllowed }}
+        - path:
+            type: PathPrefix
+            value: /v1/hosted/
+          headers:
+            - type: Exact
+              name: x-agw-verified-stream
+              value: {{ $name | quote }}
+            {{- if eq (len $clearedDataClasses) 1 }}
+            - type: Exact
+              name: x-agw-verified-data-class
+              value: {{ index $clearedDataClasses 0 | quote }}
+            {{- else }}
+            - type: RegularExpression
+              name: x-agw-verified-data-class
+              value: {{ printf "^(%s)$" (join "|" $clearedDataClasses) | quote }}
+            {{- end }}
+        {{- else }}
+        - path:
+            type: PathPrefix
+            value: /v1/hosted/
+          headers:
+            - type: Exact
+              name: x-agw-verified-stream
+              value: {{ $name | quote }}
+        {{- end }}
+      {{- if $hostedModelsAllowed }}
+      filters:
+        - type: URLRewrite
+          urlRewrite:
+            path:
+              type: ReplacePrefixMatch
+              replacePrefixMatch: /v1/
+      backendRefs:
+        - group: agentgateway.dev
+          kind: AgentgatewayBackend
+          name: {{ $hostedBackend | quote }}
+      {{- end }}
+    {{- if $hostedModelsAllowed }}
+    - name: hosted-models-clearance-deny
+      matches:
+        - path:
+            type: PathPrefix
+            value: /v1/hosted/
+          headers:
+            - type: Exact
+              name: x-agw-verified-stream
+              value: {{ $name | quote }}
+    {{- end }}
+    - name: self-hosted-models
+      matches:
+        - path:
+            type: PathPrefix
+            value: /v1/self-hosted/
+          headers:
+            - type: Exact
+              name: x-agw-verified-stream
+              value: {{ $name | quote }}
+      filters:
+        - type: URLRewrite
+          urlRewrite:
+            path:
+              type: ReplacePrefixMatch
+              replacePrefixMatch: /v1/
+      backendRefs:
+        - group: agentgateway.dev
+          kind: AgentgatewayBackend
+          name: {{ $selfHostedBackend | quote }}
+---
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: {{ printf "workspace-internal-deny-%s" $name | quote }}
+  namespace: {{ $gwNs | quote }}
+  labels:
+    {{- include "boundary.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway-settings
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: {{ $internalRouteName | quote }}
+      sectionName: {{ $internalHostedDenySection | quote }}
+  traffic:
+    authorization:
+      action: Require
+      policy:
+        matchExpressions:
+          - {{ $kernelAuthExpr | quote }}
+    directResponse:
+      status: 403
+      headers:
+        - name: content-type
+          value: "'application/json'"
+        - name: x-agw-verified-stream
+          value: {{ printf "'%s'" $name | quote }}
+      body: {{ $internalHostedDenyBody | quote }}
+---
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: {{ printf "workspace-internal-stream-%s" $name | quote }}
+  namespace: {{ $gwNs | quote }}
+  labels:
+    {{- include "boundary.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway-settings
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: {{ $internalRouteName | quote }}
+  traffic:
+    authorization:
+      action: Require
+      policy:
+        matchExpressions:
+          - {{ $internalAttrAuthExpr | quote }}
+    buffer:
+      request:
+        maxBytes: {{ printf "%d" $internalMaxBytes }}
+        failureMode: FailClosed
+    transformation:
+      response:
+        set:
+          - name: x-agw-verified-stream
+            value: {{ printf "'%s'" $name | quote }}
+          - name: x-agw-verified-epic
+            value: "'agw_verified_epic' in metadata ? metadata['agw_verified_epic'] : ''"
+          - name: x-agw-verified-task
+            value: "'agw_verified_task' in metadata ? metadata['agw_verified_task'] : ''"
+          - name: x-agw-verified-data-class
+            value: "'agw_verified_data_class' in metadata ? metadata['agw_verified_data_class'] : ''"
+    {{- if or (eq $streamTokens 0) (eq $instTokens 0) }}
+    directResponse:
+      status: 429
+      headers:
+        - name: content-type
+          value: "'application/json'"
+        - name: x-agw-verified-stream
+          value: {{ printf "'%s'" $name | quote }}
+      body: {{ $zeroCapBody | quote }}
+    {{- else }}
+    rateLimit:
+      global:
+        domain: {{ $rlsDomain | quote }}
+        failureMode: FailClosed
+        backendRef:
+          group: ""
+          kind: Service
+          name: {{ $rlsName | quote }}
+          port: {{ printf "%d" $rlsPort }}
+        descriptors:
+          - unit: Tokens
+            entries:
+              - name: stream
+                expression: {{ printf "'%s'" $name | quote }}
+            limitOverride: {{ printf "{\"unit\":\"day\",\"requestsPerUnit\":%d}" $streamTokens | quote }}
+          - unit: Tokens
+            entries:
+              - name: installation
+                expression: "'all'"
+            limitOverride: {{ printf "{\"unit\":\"day\",\"requestsPerUnit\":%d}" $instTokens | quote }}
+    {{- end }}
+{{- end }}
 {{- end }}
 {{- end }}
 {{- end }}

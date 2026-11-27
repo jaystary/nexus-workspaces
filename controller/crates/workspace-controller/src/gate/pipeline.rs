@@ -69,11 +69,14 @@ use workspace_model::enterprise::{
     validate_enterprise_binding_value, validate_kernel_generated_value,
 };
 use workspace_model::error::{ErrorClass, ModelError};
-use workspace_model::quantities::{is_adapter_name, parse_k8s_minor};
+use workspace_model::quantities::{is_adapter_name, is_scheduler_name, parse_k8s_minor};
+use workspace_model::scheduler::{
+    SCHEDULER_YAML_FILENAME, SCHEDULER_YAML_GATE_OBJECT_KEY, validate_scheduler_yaml_value,
+};
 use workspace_model::strict_yaml::{SpanMap, parse_strict_yaml_with_spans};
 use workspace_model::validate::{
-    DeclarationSet, LoadedAdapterSlot, LoadedDoc, StreamEntry, ValidationOptions, sort_findings,
-    validate_declaration_pr,
+    DeclarationSet, LoadedAdapterSlot, LoadedDoc, LoadedSchedulerSlot, StreamEntry,
+    ValidationOptions, sort_findings, validate_declaration_pr,
 };
 
 use crate::check::{
@@ -182,6 +185,10 @@ pub struct PreGateTransitionRequirements {
     /// Binding adapters present on `base` and removed on `head` requiring verified absence of
     /// `ClusterSPIFFEID/workspace-adapter-<name>` and all pods in `adapter-<name>` (`SPEC.md` §8.5).
     pub deleted_adapters: Vec<String>,
+    /// True when `base` configured `installation.core.schedulerRuntime` and `head` removes it,
+    /// requiring verified absence of live `Application/scheduler-*`, `ClusterSPIFFEID/workspace-scheduler-*`,
+    /// and all pods in `scheduler-*` namespaces before removing AppProject/VAP guards (`SPEC.md` §8.6).
+    pub scheduler_runtime_removed: bool,
     /// `usesKernel: true` Streams leaving `draining` to `sleeping` or `detached` requiring K4
     /// `stream-open` confirmation (`quiesced == true` and zero open runs/holds/timers; `WS8b`, `W34`).
     pub quiesce_required_streams: Vec<StreamName>,
@@ -244,6 +251,13 @@ pub trait PreGateHook: Send + Sync {
     ) -> impl Future<Output = Result<bool, String>> + Send {
         let empty = deleted_adapters.is_empty();
         async move { Ok(empty) }
+    }
+
+    /// Verifies that zero live `Application/scheduler-*`, `ClusterSPIFFEID/workspace-scheduler-*`,
+    /// and `Pod`s in `scheduler-*` namespaces remain before removing `installation.core.schedulerRuntime`
+    /// (`SPEC.md` §8.6). Defaults to failing closed.
+    fn check_scheduler_prune(&self) -> impl Future<Output = Result<bool, String>> + Send {
+        async move { Ok(false) }
     }
 
     /// Verifies that every Stream in `quiesce_required_streams` has `quiesced == true` and zero
@@ -464,6 +478,16 @@ where
         Ok(true)
     }
 
+    async fn check_scheduler_prune(&self) -> Result<bool, String> {
+        let Some(ref reporter) = self.prune_reporter else {
+            return Ok(false);
+        };
+        match reporter.report_scheduler_runtime_deletion().await {
+            Ok(report) => Ok(report.ready_for_deletion),
+            Err(err) => Err(err.code().to_owned()),
+        }
+    }
+
     async fn check_quiesce_ready(
         &self,
         quiesce_required_streams: &[StreamName],
@@ -522,6 +546,7 @@ pub struct PrGateOutcome {
     pub check_report: CheckReport,
     pub detached_prune_ready: bool,
     pub adapter_prune_ready: bool,
+    pub scheduler_prune_ready: bool,
     pub quiesce_ready: bool,
     pub gate_open: bool,
     pub gate_status: CommitStatusState,
@@ -834,6 +859,7 @@ where
             check_report,
             detached_prune_ready: false,
             adapter_prune_ready: false,
+            scheduler_prune_ready: false,
             quiesce_ready: false,
             gate_open: false,
             gate_status: CommitStatusState::Error,
@@ -1032,6 +1058,7 @@ where
                 check_report,
                 detached_prune_ready: false,
                 adapter_prune_ready: false,
+                scheduler_prune_ready: false,
                 quiesce_ready: false,
                 gate_open: false,
                 gate_status: CommitStatusState::Failure,
@@ -1159,6 +1186,7 @@ where
                     check_report,
                     detached_prune_ready: false,
                     adapter_prune_ready: false,
+                    scheduler_prune_ready: false,
                     quiesce_ready: false,
                     gate_open: false,
                     gate_status: CommitStatusState::Error,
@@ -1323,6 +1351,7 @@ where
                 check_report,
                 detached_prune_ready,
                 adapter_prune_ready: true,
+                scheduler_prune_ready: true,
                 quiesce_ready,
                 gate_open,
                 gate_status,
@@ -1415,6 +1444,31 @@ where
                 }
         };
 
+        let (scheduler_prune_ready, scheduler_prune_block_reason) = if !transition_reqs
+            .scheduler_runtime_removed
+        {
+            (true, None)
+        } else if !check_passed {
+            (false, Some("declaration check failed".to_owned()))
+        } else {
+            match self.pre_gate_hook.check_scheduler_prune().await {
+                    Ok(true) => (true, None),
+                    Ok(false) => (
+                        false,
+                        Some(
+                            "scheduler runtime removal verification not complete (Application/scheduler-*, ClusterSPIFFEID/workspace-scheduler-*, or scheduler-* pods still present)"
+                                .to_owned(),
+                        ),
+                    ),
+                    Err(code) => (
+                        false,
+                        Some(format!(
+                            "scheduler runtime removal verifier unavailable ({code})"
+                        )),
+                    ),
+                }
+        };
+
         let (quiesce_ready, quiesce_block_reason) =
             if transition_reqs.quiesce_required_streams.is_empty() {
                 (true, None)
@@ -1442,7 +1496,8 @@ where
         //    whenever canonical `declarations.authority` changed between `base` and `head`) over
         //    SPIFFE mTLS ONLY when check & pre-gate checks pass, and compute fail-closed
         //    `<statusContext>/gate` status (`SPEC.md` §§8.1–8.5).
-        let pre_gate_ok = detached_prune_ready && adapter_prune_ready && quiesce_ready;
+        let pre_gate_ok =
+            detached_prune_ready && adapter_prune_ready && scheduler_prune_ready && quiesce_ready;
 
         let (
             mut gate_open,
@@ -1482,6 +1537,19 @@ where
             let reason = adapter_prune_block_reason
                 .as_deref()
                 .unwrap_or("binding adapter deletion prune check not ready");
+            (
+                false,
+                CommitStatusState::Failure,
+                format!("Gate closed (fail closed): {reason}"),
+                None,
+                None,
+                None,
+                None,
+            )
+        } else if !scheduler_prune_ready {
+            let reason = scheduler_prune_block_reason
+                .as_deref()
+                .unwrap_or("scheduler runtime removal prune check not ready");
             (
                 false,
                 CommitStatusState::Failure,
@@ -1858,6 +1926,7 @@ where
             findings_count = check_report.findings.len(),
             detached_prune_ready = detached_prune_ready,
             adapter_prune_ready = adapter_prune_ready,
+            scheduler_prune_ready = scheduler_prune_ready,
             quiesce_ready = quiesce_ready,
             gate_open = gate_open,
             gate_status = gate_status.as_str(),
@@ -1876,6 +1945,7 @@ where
             check_report,
             detached_prune_ready,
             adapter_prune_ready,
+            scheduler_prune_ready,
             quiesce_ready,
             gate_open,
             gate_status,
@@ -2205,7 +2275,7 @@ fn snapshot_file_map(
     for entry in &tree.root_entries {
         if matches!(
             entry.name.as_str(),
-            "streams" | "enterprise" | "kernel" | "adapters"
+            "streams" | "enterprise" | "kernel" | "adapters" | "schedulers"
         ) && entry.kind == TreeEntryKind::Directory
         {
             continue;
@@ -2241,6 +2311,21 @@ fn snapshot_file_map(
         for child in &dir.children {
             map.insert(
                 format!("adapters/{}/{}", dir.entry.name, child.name),
+                (&child.kind, &child.content),
+            );
+        }
+    }
+    for dir in &tree.schedulers_entries {
+        if dir.entry.kind != TreeEntryKind::Directory {
+            map.insert(
+                format!("schedulers/{}", dir.entry.name),
+                (&dir.entry.kind, &dir.entry.content),
+            );
+            continue;
+        }
+        for child in &dir.children {
+            map.insert(
+                format!("schedulers/{}/{}", dir.entry.name, child.name),
                 (&child.kind, &child.content),
             );
         }
@@ -2288,6 +2373,18 @@ fn compute_changed_declaration_paths(
                         changed.insert(path);
                     }
                 }
+            } else if let Some(rest) = path.strip_prefix("schedulers/") {
+                // SPEC.md §8.6: emit fixed literal `"schedulers/*/scheduler.yaml"` (never concrete
+                // `<scheduler>` names) so Gate bundles stay installation-agnostic and match
+                // kernel-core exact-key Class 3 Gate classification.
+                match rest.split_once('/') {
+                    Some((name, SCHEDULER_YAML_FILENAME)) if !name.is_empty() => {
+                        changed.insert(SCHEDULER_YAML_GATE_OBJECT_KEY.to_owned());
+                    }
+                    _ => {
+                        changed.insert(path);
+                    }
+                }
             } else {
                 changed.insert(path);
             }
@@ -2312,6 +2409,7 @@ fn load_snapshot_tree(
     let mut has_valid_enterprise_dir = false;
     let mut has_valid_kernel_dir = false;
     let mut has_valid_adapters_dir = false;
+    let mut has_valid_schedulers_dir = false;
 
     for entry in root_sorted {
         let name = entry.name.as_str();
@@ -2327,6 +2425,10 @@ fn load_snapshot_tree(
                 "kernel" => set.has_kernel_entries = true,
                 "adapters" => {
                     set.has_adapters_entries = true;
+                    raw_mentions_kernel = true;
+                }
+                "schedulers" => {
+                    set.has_schedulers_entries = true;
                     raw_mentions_kernel = true;
                 }
                 _ => set.has_unknown_root_entries = true,
@@ -2529,6 +2631,23 @@ fn load_snapshot_tree(
                 }
                 has_valid_adapters_dir = true;
             }
+            "schedulers" => {
+                set.has_schedulers_entries = true;
+                raw_mentions_kernel = true;
+                if entry.kind != TreeEntryKind::Directory {
+                    findings.push(ValidationFinding::new(
+                        "unexpected-schedulers-entry",
+                        side,
+                        "schedulers",
+                        1,
+                        1,
+                        "W6",
+                        "`schedulers` must be a directory containing `<scheduler>/scheduler.yaml` subdirectories (`SPEC.md` §8.6)",
+                    ));
+                    continue;
+                }
+                has_valid_schedulers_dir = true;
+            }
             _ => {
                 set.has_unknown_root_entries = true;
                 findings.push(ValidationFinding::new(
@@ -2539,7 +2658,7 @@ fn load_snapshot_tree(
                     1,
                     "W6",
                     format!(
-                        "unexpected root entry `{name}`; declaration repository admits only `installation.yaml`, `tombstones.yaml`, optional `budgets.yaml`, `streams/`, and (when `installation.core` is present) `enterprise/`, `kernel/`, and (when `installation.core.adapters` is present) `adapters/` (`SPEC.md` §§4.1, 8.4, 8.5, 9.8)"
+                        "unexpected root entry `{name}`; declaration repository admits only `installation.yaml`, `tombstones.yaml`, optional `budgets.yaml`, `streams/`, and (when `installation.core` is present) `enterprise/`, `kernel/`, `adapters/`, and `schedulers/` (`SPEC.md` §§4.1, 8.4, 8.5, 8.6, 9.8)"
                     ),
                 ));
             }
@@ -2554,6 +2673,10 @@ fn load_snapshot_tree(
     }
     if !tree.adapters_entries.is_empty() {
         set.has_adapters_entries = true;
+        raw_mentions_kernel = true;
+    }
+    if !tree.schedulers_entries.is_empty() {
+        set.has_schedulers_entries = true;
         raw_mentions_kernel = true;
     }
 
@@ -3079,6 +3202,175 @@ fn load_snapshot_tree(
         }
     }
 
+    if has_valid_schedulers_dir || !tree.schedulers_entries.is_empty() {
+        let mut schedulers_sorted: Vec<&crate::git::adapter::AdapterDirSnapshot> =
+            tree.schedulers_entries.iter().collect();
+        schedulers_sorted.sort_by(|a, b| a.entry.name.cmp(&b.entry.name));
+
+        if schedulers_sorted.is_empty() {
+            findings.push(ValidationFinding::new(
+                "empty-schedulers-directory",
+                side,
+                "schedulers",
+                1,
+                1,
+                "W6",
+                "`schedulers/` must not be empty; omit the directory when no dedicated schedulers are declared (`SPEC.md` §8.6)",
+            ));
+        } else {
+            for dir_snap in schedulers_sorted {
+                let name = dir_snap.entry.name.as_str();
+                let rel = format!("schedulers/{name}");
+                if dir_snap.entry.kind == TreeEntryKind::Symlink {
+                    findings.push(ValidationFinding::new(
+                        "declaration-symlink-forbidden",
+                        side,
+                        rel,
+                        1,
+                        1,
+                        "D20",
+                        "symlinks are forbidden inside declaration trees",
+                    ));
+                    continue;
+                }
+                if name.starts_with('.') {
+                    findings.push(ValidationFinding::new(
+                        "unexpected-schedulers-entry",
+                        side,
+                        rel,
+                        1,
+                        1,
+                        "W6",
+                        "dot-prefixed entries are forbidden inside `schedulers/` (`SPEC.md` §8.6)",
+                    ));
+                    continue;
+                }
+                if dir_snap.entry.kind != TreeEntryKind::Directory {
+                    findings.push(ValidationFinding::new(
+                        "unexpected-schedulers-entry",
+                        side,
+                        rel,
+                        1,
+                        1,
+                        "W6",
+                        "`schedulers/` admits only direct `<scheduler>` subdirectories (`SPEC.md` §8.6)",
+                    ));
+                    continue;
+                }
+                if !is_scheduler_name(name) {
+                    findings.push(ValidationFinding::new(
+                        "invalid-scheduler-directory-name",
+                        side,
+                        rel,
+                        1,
+                        1,
+                        "W2",
+                        format!(
+                            "`schedulers/{name}` must be a 1..=45 character RFC 1035 DNS label (`SPEC.md` §8.6)"
+                        ),
+                    ));
+                    continue;
+                }
+
+                let scheduler_name = name.to_owned();
+                set.present_scheduler_dirs.insert(scheduler_name.clone());
+
+                let mut children_sorted: Vec<&TreeFileEntry> = dir_snap.children.iter().collect();
+                children_sorted.sort_by(|a, b| a.name.cmp(&b.name));
+
+                let mut slot = LoadedSchedulerSlot::default();
+                for child in children_sorted {
+                    let fname = child.name.as_str();
+                    let child_rel = format!("schedulers/{scheduler_name}/{fname}");
+                    if child.kind == TreeEntryKind::Symlink {
+                        findings.push(ValidationFinding::new(
+                            "declaration-symlink-forbidden",
+                            side,
+                            child_rel,
+                            1,
+                            1,
+                            "D20",
+                            "symlinks are forbidden inside declaration trees",
+                        ));
+                        continue;
+                    }
+                    if fname.starts_with('.') {
+                        findings.push(ValidationFinding::new(
+                            "unexpected-scheduler-entry",
+                            side,
+                            child_rel,
+                            1,
+                            1,
+                            "W6",
+                            "dot-prefixed entries are forbidden inside `schedulers/<scheduler>/` (`SPEC.md` §8.6)",
+                        ));
+                        continue;
+                    }
+                    if child.kind != TreeEntryKind::File {
+                        findings.push(ValidationFinding::new(
+                            "unexpected-scheduler-entry",
+                            side,
+                            child_rel,
+                            1,
+                            1,
+                            "W6",
+                            "`schedulers/<scheduler>/` admits strictly the regular file `scheduler.yaml` (`SPEC.md` §8.6)",
+                        ));
+                        continue;
+                    }
+                    if fname != SCHEDULER_YAML_FILENAME {
+                        findings.push(ValidationFinding::new(
+                            "unexpected-scheduler-entry",
+                            side,
+                            child_rel,
+                            1,
+                            1,
+                            "W6",
+                            "`schedulers/<scheduler>/` admits strictly `scheduler.yaml` (`SPEC.md` §8.6)",
+                        ));
+                        continue;
+                    }
+                    slot.has_scheduler_yaml = true;
+                    if let Some((value, spans)) =
+                        parse_entry_strict(&child.content, &child_rel, side, &mut checked, findings)
+                    {
+                        let (doc, schema_findings) = validate_scheduler_yaml_value(
+                            &scheduler_name,
+                            &value,
+                            &spans,
+                            &child_rel,
+                            side,
+                        );
+                        findings.extend(schema_findings);
+                        if let Some(doc) = doc {
+                            slot.scheduler_yaml = Some(LoadedDoc {
+                                path: child_rel,
+                                doc,
+                                spans,
+                            });
+                        }
+                    }
+                }
+
+                if !slot.has_scheduler_yaml {
+                    findings.push(ValidationFinding::new(
+                        "scheduler-yaml-missing",
+                        side,
+                        format!("schedulers/{scheduler_name}/{SCHEDULER_YAML_FILENAME}"),
+                        1,
+                        1,
+                        "W38",
+                        format!(
+                            "`schedulers/{scheduler_name}/` is missing required `{SCHEDULER_YAML_FILENAME}` (`SPEC.md` §8.6)"
+                        ),
+                    ));
+                }
+
+                set.schedulers.insert(scheduler_name, slot);
+            }
+        }
+    }
+
     (set, checked, raw_mentions_kernel)
 }
 
@@ -3282,23 +3574,39 @@ fn compute_transition_requirements(
         }
     }
 
+    let scheduler_runtime_removed = base
+        .installation
+        .as_ref()
+        .and_then(|i| i.doc.installation.core.as_ref())
+        .is_some_and(|c| c.scheduler_runtime.is_some())
+        && head
+            .installation
+            .as_ref()
+            .and_then(|i| i.doc.installation.core.as_ref())
+            .is_none_or(|c| c.scheduler_runtime.is_none());
+
     let requires_kernel = raw_mentions_kernel
         || base.has_adapters_entries
         || head.has_adapters_entries
+        || base.has_schedulers_entries
+        || head.has_schedulers_entries
         || base
             .installation
             .as_ref()
-            .is_some_and(|i| i.doc.installation.core.is_some())
+            .and_then(|i| i.doc.installation.core.as_ref())
+            .is_some()
         || head
             .installation
             .as_ref()
-            .is_some_and(|i| i.doc.installation.core.is_some())
+            .and_then(|i| i.doc.installation.core.as_ref())
+            .is_some()
         || base.streams.iter().any(|e| e.loaded.doc.stream.uses_kernel)
         || head.streams.iter().any(|e| e.loaded.doc.stream.uses_kernel);
 
     PreGateTransitionRequirements {
         deleted_streams: deleted.into_iter().collect(),
         deleted_adapters: deleted_adapters.into_iter().collect(),
+        scheduler_runtime_removed,
         quiesce_required_streams: quiesce_needed.into_iter().collect(),
         requires_kernel,
         ..PreGateTransitionRequirements::default()
@@ -3956,4 +4264,83 @@ pub async fn stop_webhook_server(
     };
     let _ = stop_tx.send(true);
     srv.join(budget).await;
+}
+
+#[cfg(test)]
+mod scheduler_gate_key_tests {
+    use super::*;
+    use crate::git::{AdapterDirSnapshot, TreeEntryContent, TreeEntryKind, TreeFileEntry};
+
+    #[test]
+    fn changed_scheduler_yaml_normalizes_to_fixed_wildcard_gate_object_key() {
+        let base = DeclarationTreeSnapshot {
+            root_entries: Vec::new(),
+            streams_entries: Vec::new(),
+            enterprise_entries: Vec::new(),
+            kernel_entries: Vec::new(),
+            adapters_entries: Vec::new(),
+            schedulers_entries: vec![AdapterDirSnapshot {
+                entry: TreeFileEntry {
+                    name: "tick-worker".to_owned(),
+                    kind: TreeEntryKind::Directory,
+                    content: TreeEntryContent::None,
+                },
+                children: vec![TreeFileEntry {
+                    name: SCHEDULER_YAML_FILENAME.to_owned(),
+                    kind: TreeEntryKind::File,
+                    content: TreeEntryContent::Utf8("replicas: 1\n".to_owned()),
+                }],
+            }],
+        };
+        let mut head = base.clone();
+        head.schedulers_entries[0].children[0].content =
+            TreeEntryContent::Utf8("replicas: 2\n".to_owned());
+        head.schedulers_entries.push(AdapterDirSnapshot {
+            entry: TreeFileEntry {
+                name: "other-worker".to_owned(),
+                kind: TreeEntryKind::Directory,
+                content: TreeEntryContent::None,
+            },
+            children: vec![TreeFileEntry {
+                name: SCHEDULER_YAML_FILENAME.to_owned(),
+                kind: TreeEntryKind::File,
+                content: TreeEntryContent::Utf8("replicas: 1\n".to_owned()),
+            }],
+        });
+
+        let changed = compute_changed_declaration_paths(&base, &head);
+        assert_eq!(changed, vec![SCHEDULER_YAML_GATE_OBJECT_KEY.to_owned()]);
+        assert!(
+            changed
+                .iter()
+                .all(|k| !k.contains("tick-worker") && !k.contains("other-worker")),
+            "concrete scheduler names must never appear in Gate objects: {changed:?}"
+        );
+
+        // empty -> first scheduler (creating root `schedulers/` dir) and last scheduler -> empty
+        // (removing root `schedulers/` dir) MUST emit strictly `"schedulers/*/scheduler.yaml"`,
+        // NEVER bare `"schedulers"`.
+        let empty_tree = DeclarationTreeSnapshot {
+            root_entries: Vec::new(),
+            streams_entries: Vec::new(),
+            enterprise_entries: Vec::new(),
+            kernel_entries: Vec::new(),
+            adapters_entries: Vec::new(),
+            schedulers_entries: Vec::new(),
+        };
+        let mut with_root_sched_dir = base.clone();
+        with_root_sched_dir.root_entries.push(TreeFileEntry {
+            name: "schedulers".to_owned(),
+            kind: TreeEntryKind::Directory,
+            content: TreeEntryContent::None,
+        });
+        assert_eq!(
+            compute_changed_declaration_paths(&empty_tree, &with_root_sched_dir),
+            vec![SCHEDULER_YAML_GATE_OBJECT_KEY.to_owned()]
+        );
+        assert_eq!(
+            compute_changed_declaration_paths(&with_root_sched_dir, &empty_tree),
+            vec![SCHEDULER_YAML_GATE_OBJECT_KEY.to_owned()]
+        );
+    }
 }

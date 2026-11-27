@@ -466,6 +466,7 @@
               { "const": "default" },
               { "pattern": "^stream-" },
               { "pattern": "^adapter-" },
+              { "pattern": "^scheduler-" },
               { "pattern": "^kube-" }
             ]
           }
@@ -475,7 +476,14 @@
           "maxProperties": 16
         },
         "spiffeId": {
-          "$ref": "#/$defs/spiffeId"
+          "allOf": [
+            { "$ref": "#/$defs/spiffeId" },
+            {
+              "not": {
+                "pattern": "^spiffe://[^/]+/(?:[Ss][Tt][Rr][Ee][Aa][Mm]|[Aa][Dd][Aa][Pp][Tt][Ee][Rr]|[Ss][Cc][Hh][Ee][Dd][Uu][Ll][Ee][Rr])(?:/|$)"
+              }
+            }
+          ]
         }
       }
     },

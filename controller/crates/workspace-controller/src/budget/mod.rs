@@ -1,6 +1,6 @@
-//! Leader-gated monthly epic budget reconciler (`SPEC.md` §§4.6, 5.6, 5.8, 9.5 B10, 9.8; `#137`).
+//! Leader-gated monthly epic budget reconciler (`SPEC.md` §§4.6, 5.6, 5.8, 8.7, 9.5 B10, 9.8; `#137`, `#151`).
 //!
-//! Feature: WS-COST-6
+//! Feature: WS-COST-6, WS-ENT-4
 //!
 //! Enforces monthly epic money caps derived strictly from:
 //! 1. Root `budgets.yaml` (`workspaces/v1`) read from `git.declarationRepo`'s default branch; and
@@ -50,7 +50,9 @@ use workspace_model::config::ControllerConfig;
 use workspace_model::declarations::TreeSide;
 use workspace_model::domain::{DnsLabel, Lifecycle, StreamName};
 use workspace_model::error::ErrorClass;
-use workspace_model::quantities::{is_board_repo, is_dns_subdomain, is_trust_domain};
+use workspace_model::quantities::{
+    is_board_repo, is_dns_subdomain, is_spiffe_id, is_trust_domain, spiffe_trust_domain,
+};
 use workspace_model::strict_yaml::parse_strict_yaml_with_spans;
 
 use crate::delivery::adapter::validate_dns_subdomain;
@@ -238,6 +240,9 @@ pub struct BudgetGatewayConfig {
     /// alongside the projected per-Stream descriptor when rule-level overrides replace the
     /// route-level `rateLimit` block (`SPEC.md` §9.8).
     pub installation_tokens_per_day: u32,
+    /// Optional kernel SPIFFE ID enabling paired `AgentgatewayPolicy/workspace-budget-internal-<stream>`
+    /// enforcement on `model-gateway-internal:9443` (`SPEC.md` §8.7, `WS-ENT-4`).
+    pub internal_kernel_spiffe_id: Option<String>,
 }
 
 /// Validated runtime configuration for [`BudgetReconciler`].
@@ -480,6 +485,28 @@ impl BudgetConfig {
                             field: "installationTokensPerDay",
                             reason: "must be an integer between 0 and 4294967295",
                         })?;
+                let internal_kernel_spiffe_id = match non_empty(
+                    "WORKSPACE_CONTROLLER_BUDGET_INTERNAL_GATEWAY_NAME",
+                ) {
+                    Some(_) => {
+                        let ksid = non_empty("WORKSPACE_CONTROLLER_SPIFFE_KERNEL_ID").ok_or(
+                            BudgetError::InvalidConfig {
+                                field: "internalKernelSpiffeId",
+                                reason: "WORKSPACE_CONTROLLER_SPIFFE_KERNEL_ID is required when WORKSPACE_CONTROLLER_BUDGET_INTERNAL_GATEWAY_NAME is set",
+                            },
+                        )?;
+                        if !is_spiffe_id(&ksid)
+                            || spiffe_trust_domain(&ksid) != Some(trust_domain.as_str())
+                        {
+                            return Err(BudgetError::InvalidConfig {
+                                field: "internalKernelSpiffeId",
+                                reason: "must be a valid SPIFFE ID under trustDomain",
+                            });
+                        }
+                        Some(ksid)
+                    }
+                    None => None,
+                };
                 Some(BudgetGatewayConfig {
                     gateway_namespace,
                     trust_domain,
@@ -487,6 +514,7 @@ impl BudgetConfig {
                     rls_service_port,
                     rls_domain,
                     installation_tokens_per_day,
+                    internal_kernel_spiffe_id,
                 })
             }
             None => None,
@@ -516,6 +544,13 @@ pub fn budget_gateway_policy_name(stream: &StreamName) -> String {
     format!("workspace-budget-stream-{}", stream.as_str())
 }
 
+/// Returns the deterministic non-colliding `AgentgatewayPolicy` name for a Stream's internal
+/// `kernel-mtls` gateway budget enforcement policy (`SPEC.md` §§8.7, 9.8).
+#[must_use]
+pub fn budget_internal_gateway_policy_name(stream: &StreamName) -> String {
+    format!("workspace-budget-internal-{}", stream.as_str())
+}
+
 /// Metadata recorded as annotations on `ResourceQuota/workspace-budget-suspend` when suspending a
 /// Stream, enforcing the clean lift invariant (`SPEC.md` §9.8) and budget-owned quiesce tracking (`SPEC.md` §9.8).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -540,6 +575,10 @@ pub struct BudgetStreamInfo {
     /// `<labelPrefix>/hosted-models-allowed` on `Namespace/stream-<name>`, defaulting fail-closed
     /// to `false` when absent).
     pub hosted_models_allowed: bool,
+    /// Whether this Stream runs the zero-egress push-broker isolation profile
+    /// (`<labelPrefix>/isolation-profile: zero-egress-push-broker`, `SPEC.md` §8.7), which renders
+    /// zero external or internal model-gateway routes.
+    pub is_push_broker: bool,
 }
 
 /// Enforcement mode applied to `AgentgatewayPolicy/workspace-budget-stream-<name>`.
@@ -599,6 +638,22 @@ pub trait BudgetClusterOps: Send + Sync {
         &self,
         stream: &StreamName,
     ) -> impl Future<Output = Result<bool, BudgetError>> + Send;
+
+    fn apply_internal_gateway_budget_policy(
+        &self,
+        _stream: &StreamName,
+        _hosted_models_allowed: bool,
+        _mode: GatewayBudgetMode,
+    ) -> impl Future<Output = Result<(), BudgetError>> + Send {
+        async { Ok(()) }
+    }
+
+    fn delete_internal_gateway_budget_policy(
+        &self,
+        _stream: &StreamName,
+    ) -> impl Future<Output = Result<bool, BudgetError>> + Send {
+        async { Ok(false) }
+    }
 }
 
 /// Git/Forgejo operations required by [`BudgetReconciler`].
@@ -1080,6 +1135,164 @@ pub fn build_gateway_budget_policy_manifest(
     })
 }
 
+/// Builds the internal `kernel-mtls` `AgentgatewayPolicy/workspace-budget-internal-<name>`
+/// manifest enforcing `429` or projected token caps on kernel-attributed calls (`SPEC.md` §§8.7, 9.8).
+#[must_use]
+pub fn build_internal_gateway_budget_policy_manifest(
+    stream: &StreamName,
+    installation_name: &str,
+    label_prefix: &str,
+    gw: &BudgetGatewayConfig,
+    kernel_spiffe_id: &str,
+    hosted_models_allowed: bool,
+    mode: GatewayBudgetMode,
+) -> serde_json::Value {
+    let policy_name = budget_internal_gateway_policy_name(stream);
+    let route_name = format!("workspace-internal-{}-models", stream.as_str());
+    let spiffe_auth_expr =
+        format!("has(source.spiffeId) && source.spiffeId == '{kernel_spiffe_id}'");
+    let stream_cel = format!("'{}'", stream.as_str());
+
+    let traffic = match (mode, gw.installation_tokens_per_day) {
+        (GatewayBudgetMode::Suspended429, _)
+        | (GatewayBudgetMode::IncompleteSpend429, _)
+        | (GatewayBudgetMode::ProjectedTokenCap(0), _)
+        | (GatewayBudgetMode::ProjectedTokenCap(_), 0) => {
+            let reason = match mode {
+                GatewayBudgetMode::Suspended429 => "epic_budget_exceeded",
+                GatewayBudgetMode::IncompleteSpend429 => "epic_spend_incomplete",
+                GatewayBudgetMode::ProjectedTokenCap(0) => "epic_budget_projected_exhausted",
+                GatewayBudgetMode::ProjectedTokenCap(_) => "daily_token_cap_zero",
+            };
+            let body = json!({
+                "error": reason,
+                "attributedStream": stream.as_str(),
+            })
+            .to_string();
+            json!({
+                "authorization": {
+                    "action": "Require",
+                    "policy": {
+                        "matchExpressions": [spiffe_auth_expr]
+                    }
+                },
+                "directResponse": {
+                    "status": 429,
+                    "headers": [
+                        {"name": "content-type", "value": "'application/json'"},
+                        {"name": "x-agw-verified-stream", "value": stream_cel}
+                    ],
+                    "body": body
+                }
+            })
+        }
+        (GatewayBudgetMode::ProjectedTokenCap(cap), inst_tokens) => {
+            let limit_override = format!("{{\"unit\":\"day\",\"requestsPerUnit\":{cap}}}");
+            let inst_override = format!("{{\"unit\":\"day\",\"requestsPerUnit\":{inst_tokens}}}");
+            let descriptors = vec![
+                json!({
+                    "unit": "Tokens",
+                    "entries": [
+                        {
+                            "name": "stream",
+                            "expression": stream_cel
+                        }
+                    ],
+                    "limitOverride": limit_override
+                }),
+                json!({
+                    "unit": "Tokens",
+                    "entries": [
+                        {
+                            "name": "installation",
+                            "expression": "'all'"
+                        }
+                    ],
+                    "limitOverride": inst_override
+                }),
+            ];
+            json!({
+                "authorization": {
+                    "action": "Require",
+                    "policy": {
+                        "matchExpressions": [spiffe_auth_expr]
+                    }
+                },
+                "transformation": {
+                    "response": {
+                        "set": [
+                            {
+                                "name": "x-agw-verified-stream",
+                                "value": stream_cel
+                            },
+                            {
+                                "name": "x-agw-verified-epic",
+                                "value": "'agw_verified_epic' in metadata ? metadata['agw_verified_epic'] : ''"
+                            },
+                            {
+                                "name": "x-agw-verified-task",
+                                "value": "'agw_verified_task' in metadata ? metadata['agw_verified_task'] : ''"
+                            },
+                            {
+                                "name": "x-agw-verified-data-class",
+                                "value": "'agw_verified_data_class' in metadata ? metadata['agw_verified_data_class'] : ''"
+                            }
+                        ]
+                    }
+                },
+                "rateLimit": {
+                    "global": {
+                        "domain": gw.rls_domain,
+                        "failureMode": "FailClosed",
+                        "backendRef": {
+                            "group": "",
+                            "kind": "Service",
+                            "name": gw.rls_service_name,
+                            "port": gw.rls_service_port
+                        },
+                        "descriptors": descriptors
+                    }
+                }
+            })
+        }
+    };
+
+    let mut target_refs = Vec::with_capacity(2);
+    if hosted_models_allowed {
+        target_refs.push(json!({
+            "group": "gateway.networking.k8s.io",
+            "kind": "HTTPRoute",
+            "name": route_name,
+            "sectionName": "hosted-models"
+        }));
+    }
+    target_refs.push(json!({
+        "group": "gateway.networking.k8s.io",
+        "kind": "HTTPRoute",
+        "name": route_name,
+        "sectionName": "self-hosted-models"
+    }));
+
+    json!({
+        "apiVersion": "agentgateway.dev/v1alpha1",
+        "kind": "AgentgatewayPolicy",
+        "metadata": {
+            "name": policy_name,
+            "namespace": gw.gateway_namespace.as_str(),
+            "labels": {
+                "app.kubernetes.io/managed-by": "workspace-controller",
+                "app.kubernetes.io/component": "budget-enforcement",
+                format!("{label_prefix}/installation"): installation_name,
+                format!("{label_prefix}/stream"): stream.as_str(),
+            }
+        },
+        "spec": {
+            "targetRefs": target_refs,
+            "traffic": traffic
+        }
+    })
+}
+
 /// Summary of actions taken during one [`BudgetReconciler::reconcile_once`] pass.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BudgetReconcileSummary {
@@ -1251,20 +1464,133 @@ where
         }
     }
 
+    async fn apply_stream_gateway_policies(
+        &self,
+        stream: &BudgetStreamInfo,
+        mode: GatewayBudgetMode,
+    ) -> Result<bool, BudgetError> {
+        let Some(ref gw) = self.config.gateway else {
+            return Ok(false);
+        };
+        let mut applied_any = false;
+        let mut first_err: Option<BudgetError> = None;
+        // External gateway (`workspace-budget-stream-<stream>`): never created for zero-egress
+        // pushBroker Streams (always cleaned up if stale, even when Sleeping, without touching
+        // compute/pods), and otherwise never mutated on Sleeping Streams (`W33`, `W63`).
+        if stream.is_push_broker {
+            if let Err(err) = self
+                .cluster
+                .delete_gateway_budget_policy(&stream.name)
+                .await
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        } else if stream.lifecycle != Lifecycle::Sleeping {
+            match self
+                .cluster
+                .apply_gateway_budget_policy(&stream.name, stream.hosted_models_allowed, mode)
+                .await
+            {
+                Ok(()) => applied_any = true,
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        // Internal kernel gateway (`workspace-budget-internal-<stream>`): enforced independently
+        // ONLY for `usesKernel: true` non-pushBroker Streams (including `Sleeping` Streams whose
+        // C2 internal HTTPRoute remains active). Cleans up stale internal policies otherwise.
+        if gw.internal_kernel_spiffe_id.is_some() && stream.uses_kernel && !stream.is_push_broker {
+            match self
+                .cluster
+                .apply_internal_gateway_budget_policy(
+                    &stream.name,
+                    stream.hosted_models_allowed,
+                    mode,
+                )
+                .await
+            {
+                Ok(()) => applied_any = true,
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        } else if let Err(err) = self
+            .cluster
+            .delete_internal_gateway_budget_policy(&stream.name)
+            .await
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(applied_any)
+    }
+
+    async fn delete_stream_gateway_policies(
+        &self,
+        stream: &BudgetStreamInfo,
+        include_external_when_sleeping: bool,
+    ) -> Result<bool, BudgetError> {
+        if self.config.gateway.is_none() {
+            return Ok(false);
+        }
+        let mut deleted_any = false;
+        let mut first_err: Option<BudgetError> = None;
+        if include_external_when_sleeping
+            || stream.lifecycle != Lifecycle::Sleeping
+            || stream.is_push_broker
+        {
+            match self
+                .cluster
+                .delete_gateway_budget_policy(&stream.name)
+                .await
+            {
+                Ok(deleted) => deleted_any |= deleted,
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        match self
+            .cluster
+            .delete_internal_gateway_budget_policy(&stream.name)
+            .await
+        {
+            Ok(deleted) => deleted_any |= deleted,
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(deleted_any)
+    }
+
     async fn suspend_stream(
         &self,
         stream: &BudgetStreamInfo,
         record: &SuspendQuotaRecord,
         summary: &mut BudgetReconcileSummary,
     ) -> Result<(), BudgetError> {
-        if self.config.gateway.is_some() {
-            self.cluster
-                .apply_gateway_budget_policy(
-                    &stream.name,
-                    stream.hosted_models_allowed,
-                    GatewayBudgetMode::Suspended429,
-                )
-                .await?;
+        let mut first_err: Option<BudgetError> = None;
+        if let Err(err) = self
+            .apply_stream_gateway_policies(stream, GatewayBudgetMode::Suspended429)
+            .await
+        {
+            first_err = Some(err);
         }
         let mut persisted_record = record.clone();
         // Preserve existing budget-owned quiesce flag once set; otherwise set it ONLY when this
@@ -1272,42 +1598,96 @@ where
         // lift must never resume it).
         persisted_record.budget_quiesced =
             record.budget_quiesced || (stream.uses_kernel && stream.lifecycle == Lifecycle::Active);
-
         // Serialize durable `ResourceQuota/workspace-budget-suspend` creation + `stream_quiesce`
         // against concurrent `QuiesceReconciler::reconcile_active` ticks (`#148`, `SPEC.md` §9.8).
-        {
+        // Gateway write failures remain decoupled (`first_err`), but `apply_suspend_quota` MUST
+        // succeed before quiescing or deleting pods so `QuiesceReconciler` can never observe a
+        // missing durable quota marker and resume the Stream mid-drain.
+        let (quota_ok, quiesce_ok) = {
             let _stream_guard = match &self.stream_locks {
                 Some(locks) => Some(locks.lock_stream(&stream.name).await),
                 None => None,
             };
-            self.cluster
+            match self
+                .cluster
                 .apply_suspend_quota(&stream.name, &persisted_record)
-                .await?;
-
-            if stream.uses_kernel {
-                self.quiesce
-                    .stream_quiesce(&self.config.factory_name, stream.name.as_str())
-                    .await?;
+                .await
+            {
+                Ok(()) => {
+                    if stream.uses_kernel {
+                        match self
+                            .quiesce
+                            .stream_quiesce(&self.config.factory_name, stream.name.as_str())
+                            .await
+                        {
+                            Ok(()) => (true, true),
+                            Err(err) => {
+                                if first_err.is_none() {
+                                    first_err = Some(err);
+                                }
+                                (true, false)
+                            }
+                        }
+                    } else {
+                        (true, true)
+                    }
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    (false, false)
+                }
             }
-        }
-
-        let ready_to_delete_pods = if stream.uses_kernel {
-            self.quiesce
-                .stream_open_drained(&self.config.factory_name, stream.name.as_str())
-                .await?
-        } else {
-            true
         };
 
-        if ready_to_delete_pods {
-            let deleted = self
+        let ready_to_delete_pods = if !quota_ok {
+            None
+        } else if stream.uses_kernel {
+            if quiesce_ok {
+                match self
+                    .quiesce
+                    .stream_open_drained(&self.config.factory_name, stream.name.as_str())
+                    .await
+                {
+                    Ok(drained) => Some(drained),
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            Some(true)
+        };
+
+        match ready_to_delete_pods {
+            Some(true) => match self
                 .cluster
                 .delete_synced_workload_pods(&stream.name, self.config.pod_grace_period_secs)
-                .await?;
-            summary.pods_deleted = summary.pods_deleted.saturating_add(deleted);
-            summary.streams_suspended = summary.streams_suspended.saturating_add(1);
-        } else {
-            summary.streams_waiting_drain = summary.streams_waiting_drain.saturating_add(1);
+                .await
+            {
+                Ok(deleted) => {
+                    summary.pods_deleted = summary.pods_deleted.saturating_add(deleted);
+                    summary.streams_suspended = summary.streams_suspended.saturating_add(1);
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            },
+            Some(false) => {
+                summary.streams_waiting_drain = summary.streams_waiting_drain.saturating_add(1);
+            }
+            None => {}
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
         Ok(())
     }
@@ -1529,12 +1909,7 @@ where
         // detached-prune completes cleanly without touching kernel quiesce.
         if stream.lifecycle == Lifecycle::Detached {
             let mut cleaned = false;
-            if self.config.gateway.is_some()
-                && self
-                    .cluster
-                    .delete_gateway_budget_policy(&stream.name)
-                    .await?
-            {
+            if self.delete_stream_gateway_policies(stream, true).await? {
                 cleaned = true;
             }
             if self.cluster.delete_suspend_quota(&stream.name).await? {
@@ -1579,13 +1954,14 @@ where
                     if let Some(quota) = self.cluster.get_suspend_quota(&stream.name).await? {
                         self.lift_suspension(stream, &quota, summary).await?;
                     }
-                    if self.config.gateway.is_some() {
-                        let _ = self
-                            .cluster
-                            .delete_gateway_budget_policy(&stream.name)
-                            .await?;
-                    }
+                    let _ = self.delete_stream_gateway_policies(stream, false).await?;
                 }
+            } else if self.config.required {
+                let _ = self
+                    .apply_stream_gateway_policies(stream, GatewayBudgetMode::Suspended429)
+                    .await?;
+            } else {
+                let _ = self.delete_stream_gateway_policies(stream, false).await?;
             }
             return Ok(());
         };
@@ -1601,18 +1977,25 @@ where
         // and post one best-effort idempotent alert comment when stale or invalid telemetry is
         // observed.
         if !fresh_for_month_turn {
-            if eval.state == BudgetState::Suspended && stream.lifecycle != Lifecycle::Sleeping {
-                // Current-month snapshot ALREADY exceeded 100% -> keep fail-closed suspension and
-                // stamp refreshed metadata while preserving budget-owned quiesce ownership.
+            if eval.state == BudgetState::Suspended {
+                if stream.lifecycle != Lifecycle::Sleeping {
+                    // Current-month snapshot ALREADY exceeded 100% -> keep fail-closed suspension
+                    // and stamp refreshed metadata while preserving budget-owned quiesce ownership.
+                    next_cache.insert(stream.name.clone(), card);
+                    let rec = SuspendQuotaRecord {
+                        month: now_utc_month.to_owned(),
+                        epic: current_epic_key,
+                        epic_cap_cents: eval.monthly_budget_cents,
+                        allocation_cap_cents: eval.allocation_cap_cents,
+                        budget_quiesced: existing_quota.as_ref().is_some_and(|q| q.budget_quiesced),
+                    };
+                    self.suspend_stream(stream, &rec, summary).await?;
+                    return Ok(());
+                }
                 next_cache.insert(stream.name.clone(), card);
-                let rec = SuspendQuotaRecord {
-                    month: now_utc_month.to_owned(),
-                    epic: current_epic_key,
-                    epic_cap_cents: eval.monthly_budget_cents,
-                    allocation_cap_cents: eval.allocation_cap_cents,
-                    budget_quiesced: existing_quota.as_ref().is_some_and(|q| q.budget_quiesced),
-                };
-                self.suspend_stream(stream, &rec, summary).await?;
+                let _ = self
+                    .apply_stream_gateway_policies(stream, GatewayBudgetMode::Suspended429)
+                    .await?;
                 return Ok(());
             }
             let was_suspended = existing_quota.is_some();
@@ -1642,6 +2025,35 @@ where
                     summary.warnings_posted = summary.warnings_posted.saturating_add(1);
                 }
             }
+            // When the Stream is already suspended (`existing_quota.is_some()`), repair/enforce
+            // `Suspended429` policies even during a stale/missing spend snapshot (which also
+            // cleans up ineligible/disabled internal policies). Otherwise clean up stale internal
+            // gateway policies if internal gateway was disabled or this Stream no longer qualifies.
+            if was_suspended {
+                let _ = self
+                    .apply_stream_gateway_policies(stream, GatewayBudgetMode::Suspended429)
+                    .await?;
+            } else if self.config.gateway.is_some() {
+                if stream.is_push_broker {
+                    let _ = self
+                        .cluster
+                        .delete_gateway_budget_policy(&stream.name)
+                        .await?;
+                }
+                if !stream.uses_kernel
+                    || stream.is_push_broker
+                    || self
+                        .config
+                        .gateway
+                        .as_ref()
+                        .is_none_or(|g| g.internal_kernel_spiffe_id.is_none())
+                {
+                    let _ = self
+                        .cluster
+                        .delete_internal_gateway_budget_policy(&stream.name)
+                        .await?;
+                }
+            }
             return Ok(());
         }
 
@@ -1667,8 +2079,12 @@ where
                 {
                     summary.warnings_posted = summary.warnings_posted.saturating_add(1);
                 }
-                // Sleeping Streams stay asleep (`W33`, `W63`): never wake or mutate pods.
+                // Sleeping Streams stay asleep (`W33`, `W63`): never wake or mutate pods, but
+                // still enforce `429` on `model-gateway-internal` when `usesKernel` is true.
                 if stream.lifecycle == Lifecycle::Sleeping {
+                    let _ = self
+                        .apply_stream_gateway_policies(stream, GatewayBudgetMode::Suspended429)
+                        .await?;
                     return Ok(());
                 }
                 let rec = SuspendQuotaRecord {
@@ -1700,7 +2116,16 @@ where
                         self.lift_suspension(stream, quota, summary).await?;
                         false
                     } else {
-                        if stream.lifecycle != Lifecycle::Sleeping {
+                        if stream.lifecycle == Lifecycle::Sleeping {
+                            // Sleeping `usesKernel` Streams stay asleep (`W33`, `W63`), but still
+                            // repair/enforce internal `429` on `model-gateway-internal`.
+                            let _ = self
+                                .apply_stream_gateway_policies(
+                                    stream,
+                                    GatewayBudgetMode::Suspended429,
+                                )
+                                .await?;
+                        } else {
                             self.suspend_stream(stream, quota, summary).await?;
                         }
                         true
@@ -1732,16 +2157,14 @@ where
                     summary.warnings_posted = summary.warnings_posted.saturating_add(1);
                 }
                 if !still_pod_suspended
-                    && stream.lifecycle != Lifecycle::Sleeping
                     && self.config.gateway.is_some()
-                {
-                    self.cluster
-                        .apply_gateway_budget_policy(
-                            &stream.name,
-                            stream.hosted_models_allowed,
+                    && self
+                        .apply_stream_gateway_policies(
+                            stream,
                             GatewayBudgetMode::IncompleteSpend429,
                         )
-                        .await?;
+                        .await?
+                {
                     summary.model_blocked_streams = summary.model_blocked_streams.saturating_add(1);
                 }
             }
@@ -1759,6 +2182,12 @@ where
                 {
                     card.state = BudgetState::Suspended;
                     next_cache.insert(stream.name.clone(), card);
+                    // Repair/enforce `Suspended429` policies across BOTH sleeping and active/draining
+                    // Streams with an unliftable suspend quota (handles policy drift or enabling
+                    // `internalGatewayName` after suspension; `SPEC.md` §8.7).
+                    let _ = self
+                        .apply_stream_gateway_policies(stream, GatewayBudgetMode::Suspended429)
+                        .await?;
                     return Ok(());
                 }
                 next_cache.insert(stream.name.clone(), card);
@@ -1788,12 +2217,12 @@ where
                     }
                 }
 
-                // Sleeping Streams stay asleep (`W33`, `W63`): never resume or lift onto active.
-                if stream.lifecycle == Lifecycle::Sleeping {
-                    return Ok(());
-                }
-
-                let lifted_this_tick = if let Some(ref quota) = existing_quota {
+                // Sleeping Streams stay asleep (`W33`, `W63`): never resume or lift onto active,
+                // while still updating or clearing `workspace-budget-internal-<stream>` on
+                // `usesKernel` Streams whose C2 route remains active.
+                let lifted_this_tick = if stream.lifecycle == Lifecycle::Sleeping {
+                    false
+                } else if let Some(ref quota) = existing_quota {
                     self.lift_suspension(stream, quota, summary).await?;
                     true
                 } else {
@@ -1836,27 +2265,41 @@ where
                     });
                     match projected {
                         Some(cap) => {
-                            self.cluster
-                                .apply_gateway_budget_policy(
-                                    &stream.name,
-                                    stream.hosted_models_allowed,
+                            if self
+                                .apply_stream_gateway_policies(
+                                    stream,
                                     GatewayBudgetMode::ProjectedTokenCap(cap),
                                 )
-                                .await?;
-                            summary.token_caps_projected =
-                                summary.token_caps_projected.saturating_add(1);
+                                .await?
+                            {
+                                summary.token_caps_projected =
+                                    summary.token_caps_projected.saturating_add(1);
+                            }
                         }
                         None if fresh_current_month
                             || month_turned
                             || lifted_this_tick
                             || fresh_day1 =>
                         {
-                            let _ = self
-                                .cluster
-                                .delete_gateway_budget_policy(&stream.name)
-                                .await?;
+                            let _ = self.delete_stream_gateway_policies(stream, false).await?;
                         }
-                        None => {}
+                        None => {
+                            // Even without a fresh price table, clean up stale internal policies if
+                            // internal gateway was disabled or the Stream no longer qualifies.
+                            if !stream.uses_kernel
+                                || stream.is_push_broker
+                                || self
+                                    .config
+                                    .gateway
+                                    .as_ref()
+                                    .is_none_or(|g| g.internal_kernel_spiffe_id.is_none())
+                            {
+                                let _ = self
+                                    .cluster
+                                    .delete_internal_gateway_budget_policy(&stream.name)
+                                    .await?;
+                            }
+                        }
                     }
                 }
             }
@@ -1889,33 +2332,44 @@ where
             let mut first_err: Option<BudgetError> = None;
             for stream in &streams {
                 if stream.lifecycle == Lifecycle::Sleeping {
+                    if let Err(err) = self.delete_stream_gateway_policies(stream, false).await {
+                        summary.stream_errors = summary.stream_errors.saturating_add(1);
+                        if let Some(card) = self.status_cache.get(&stream.name) {
+                            preserved_cache.insert(stream.name.clone(), card);
+                        }
+                        tracing::warn!(
+                            event = "budget_absence_cleanup_failed",
+                            task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                            stream = stream.name.as_str(),
+                            stage = "delete_gateway_budget_policy",
+                            error_code = err.code(),
+                            detail = %err,
+                        );
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
                     continue;
                 }
                 if stream.lifecycle == Lifecycle::Detached {
                     let mut cleaned = false;
                     let mut stream_failed = false;
-                    if self.config.gateway.is_some() {
-                        match self
-                            .cluster
-                            .delete_gateway_budget_policy(&stream.name)
-                            .await
-                        {
-                            Ok(true) => cleaned = true,
-                            Ok(false) => {}
-                            Err(err) => {
-                                stream_failed = true;
-                                summary.stream_errors = summary.stream_errors.saturating_add(1);
-                                tracing::warn!(
-                                    event = "budget_absence_cleanup_failed",
-                                    task_id = LOCAL_OPERATIONAL_TASK_LABEL,
-                                    stream = stream.name.as_str(),
-                                    stage = "delete_gateway_budget_policy",
-                                    error_code = err.code(),
-                                    detail = %err,
-                                );
-                                if first_err.is_none() {
-                                    first_err = Some(err);
-                                }
+                    match self.delete_stream_gateway_policies(stream, true).await {
+                        Ok(true) => cleaned = true,
+                        Ok(false) => {}
+                        Err(err) => {
+                            stream_failed = true;
+                            summary.stream_errors = summary.stream_errors.saturating_add(1);
+                            tracing::warn!(
+                                event = "budget_absence_cleanup_failed",
+                                task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                                stream = stream.name.as_str(),
+                                stage = "delete_gateway_budget_policy",
+                                error_code = err.code(),
+                                detail = %err,
+                            );
+                            if first_err.is_none() {
+                                first_err = Some(err);
                             }
                         }
                     }
@@ -1988,12 +2442,7 @@ where
                     }
                     continue;
                 }
-                if self.config.gateway.is_some()
-                    && let Err(err) = self
-                        .cluster
-                        .delete_gateway_budget_policy(&stream.name)
-                        .await
-                {
+                if let Err(err) = self.delete_stream_gateway_policies(stream, false).await {
                     summary.stream_errors = summary.stream_errors.saturating_add(1);
                     if let Some(card) = self.status_cache.get(&stream.name) {
                         preserved_cache.insert(stream.name.clone(), card);
@@ -2068,12 +2517,20 @@ where
             self.spend_freshness(spend_snapshot.as_ref(), now_utc_secs, &now_utc_month);
 
         let streams = self.cluster.list_streams().await?;
+        let internal_gw_enabled = self
+            .config
+            .gateway
+            .as_ref()
+            .is_some_and(|g| g.internal_kernel_spiffe_id.is_some());
         let mut active_streams_per_epic: BTreeMap<u64, u64> = BTreeMap::new();
         let mut active_streams_per_allocation: BTreeMap<String, u64> = BTreeMap::new();
         for stream in &streams {
-            if matches!(stream.lifecycle, Lifecycle::Active | Lifecycle::Draining)
-                && let Some(item) = stream.board_item
-            {
+            let can_spend_via_gateway = !stream.is_push_broker
+                && (matches!(stream.lifecycle, Lifecycle::Active | Lifecycle::Draining)
+                    || (internal_gw_enabled
+                        && stream.lifecycle == Lifecycle::Sleeping
+                        && stream.uses_kernel));
+            if can_spend_via_gateway && let Some(item) = stream.board_item {
                 let entry = active_streams_per_epic.entry(item).or_insert(0);
                 *entry = entry.saturating_add(1);
                 if let Some(epic_entry) = budgets.epics.iter().find(|e| {
@@ -2164,6 +2621,7 @@ impl BudgetClusterOps for KubeBudgetClusterOps {
         let lifecycle_key = format!("{}/lifecycle", self.config.label_prefix);
         let uses_kernel_key = format!("{}/uses-kernel", self.config.label_prefix);
         let board_item_key = format!("{}/board-item", self.config.label_prefix);
+        let isolation_profile_key = format!("{}/isolation-profile", self.config.label_prefix);
         let tokens_ann_key = format!("{}/model-tokens-per-day", self.config.label_prefix);
         let hosted_ann_key = format!("{}/hosted-models-allowed", self.config.label_prefix);
 
@@ -2225,6 +2683,9 @@ impl BudgetClusterOps for KubeBudgetClusterOps {
                 .and_then(|anns| anns.get(&hosted_ann_key))
                 .is_some_and(|v| v == "true");
 
+            let is_push_broker = labels.get(&isolation_profile_key).map(String::as_str)
+                == Some("zero-egress-push-broker");
+
             out.push(BudgetStreamInfo {
                 name: stream_name,
                 namespace: ns_name.to_owned(),
@@ -2233,6 +2694,7 @@ impl BudgetClusterOps for KubeBudgetClusterOps {
                 board_item,
                 model_tokens_per_day,
                 hosted_models_allowed,
+                is_push_broker,
             });
         }
         out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -2423,12 +2885,77 @@ impl BudgetClusterOps for KubeBudgetClusterOps {
         let Some(ref gw) = self.config.gateway else {
             return Ok(false);
         };
+        self.delete_owned_agw_policy(
+            gw.gateway_namespace.as_str(),
+            &budget_gateway_policy_name(stream),
+        )
+        .await
+    }
+
+    async fn apply_internal_gateway_budget_policy(
+        &self,
+        stream: &StreamName,
+        hosted_models_allowed: bool,
+        mode: GatewayBudgetMode,
+    ) -> Result<(), BudgetError> {
+        let Some(ref gw) = self.config.gateway else {
+            return Ok(());
+        };
+        let Some(ref kernel_spiffe_id) = gw.internal_kernel_spiffe_id else {
+            return Ok(());
+        };
         let api = self.agw_policy_api(gw.gateway_namespace.as_str());
-        let policy_name = budget_gateway_policy_name(stream);
+        let internal_name = budget_internal_gateway_policy_name(stream);
+        let internal_manifest = build_internal_gateway_budget_policy_manifest(
+            stream,
+            self.config.installation_name.as_str(),
+            &self.config.label_prefix,
+            gw,
+            kernel_spiffe_id,
+            hosted_models_allowed,
+            mode,
+        );
+        api.patch(
+            &internal_name,
+            &PatchParams::apply("workspace-controller-budget").force(),
+            &Patch::Apply(&internal_manifest),
+        )
+        .await
+        .map_err(|err| BudgetError::ClusterFailed {
+            operation: "apply_internal_gateway_budget_policy",
+            detail: err.to_string(),
+        })?;
+        Ok(())
+    }
+
+    async fn delete_internal_gateway_budget_policy(
+        &self,
+        stream: &StreamName,
+    ) -> Result<bool, BudgetError> {
+        let Some(ref gw) = self.config.gateway else {
+            return Ok(false);
+        };
+        // Always attempt owned deletion even if `internalGatewayName` was later disabled so no
+        // `workspace-budget-internal-<stream>` orphans remain stranded (`SPEC.md` §8.7).
+        self.delete_owned_agw_policy(
+            gw.gateway_namespace.as_str(),
+            &budget_internal_gateway_policy_name(stream),
+        )
+        .await
+    }
+}
+
+impl KubeBudgetClusterOps {
+    async fn delete_owned_agw_policy(
+        &self,
+        gateway_namespace: &str,
+        policy_name: &str,
+    ) -> Result<bool, BudgetError> {
+        let api = self.agw_policy_api(gateway_namespace);
         // M9 label guard: verify ownership labels before deleting so we never touch any policy
         // outside `app.kubernetes.io/component: budget-enforcement`.
         let existing =
-            api.get_opt(&policy_name)
+            api.get_opt(policy_name)
                 .await
                 .map_err(|err| BudgetError::ClusterFailed {
                     operation: "get_gateway_budget_policy",
@@ -2454,7 +2981,7 @@ impl BudgetClusterOps for KubeBudgetClusterOps {
                 ),
             });
         }
-        match api.delete(&policy_name, &DeleteParams::default()).await {
+        match api.delete(policy_name, &DeleteParams::default()).await {
             Ok(_) => Ok(true),
             Err(kube::Error::Api(resp)) if resp.code == 404 => Ok(false),
             Err(err) => Err(BudgetError::ClusterFailed {

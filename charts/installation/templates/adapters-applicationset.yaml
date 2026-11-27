@@ -432,6 +432,33 @@ spec:
                     {{- end }}
                     nodeSelector: {{- $coreAdapters.nodeSelector | toYaml | nindent 18 }}
                     tolerations: {{- $adapterTols | toYaml | nindent 18 }}
+                  {{- $hasCoreSchedulers := false }}
+                  {{- $coreSchedCount := 0 }}
+                  {{- if hasKey $coreVal "schedulers" }}
+                    {{- $coreScheds := index $coreVal "schedulers" }}
+                    {{- if eq $coreScheds nil }}
+                      {{- fail "installation.core.schedulers must not be null" }}
+                    {{- end }}
+                    {{- if not (regexMatch "^\\[\\]" (printf "%T" $coreScheds)) }}
+                      {{- fail "installation.core.schedulers must be a list" }}
+                    {{- end }}
+                    {{- $coreSchedCount = len $coreScheds }}
+                    {{- if gt $coreSchedCount 32 }}
+                      {{- fail "installation.core.schedulers must contain at most 32 entries" }}
+                    {{- end }}
+                    {{- range $scIdx, $scItem := $coreScheds }}
+                      {{- if or (eq $scItem nil) (not (regexMatch "^map\\[" (printf "%T" $scItem))) (not (hasKey $scItem "name")) }}
+                        {{- fail (printf "installation.core.schedulers[%d] must be a mapping with name" $scIdx) }}
+                      {{- end }}
+                      {{- if or (ne (printf "%T" (index $scItem "name")) "string") (not (regexMatch "^[a-z]([a-z0-9-]{0,43}[a-z0-9])?$" (index $scItem "name"))) }}
+                        {{- fail (printf "installation.core.schedulers[%d].name must be a valid scheduler name" $scIdx) }}
+                      {{- end }}
+                    {{- end }}
+                    {{- if gt $coreSchedCount 0 }}
+                      {{- $hasCoreSchedulers = true }}
+                  schedulers: {{- $coreScheds | toYaml | nindent 20 }}
+                    {{- end }}
+                  {{- end }}
               adapter:
                 name: {{ .adapter.name | quote }}
                 lifecycle: {{ .adapter.lifecycle | quote }}
@@ -741,5 +768,13 @@ spec:
                   envKeys: []
                   {{- end }}
                   extraCallersCount: {{ len $extraCallers }}
+              {{- if $hasCoreSchedulers }}
+              _pinnedCoreSchedulers:
+                {{- range $scItem := index $coreVal "schedulers" }}
+                - {{ index $scItem "name" | quote }}
+                {{- end }}
+              {{- else }}
+              _pinnedCoreSchedulers: []
+              {{- end }}
 `}}
 {{- end }}

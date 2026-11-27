@@ -1,4 +1,4 @@
-{{- /* Feature: WS1c, WS-COST-6 */ -}}
+{{- /* Feature: WS1c, WS-COST-6, WS-ENT-4 */ -}}
 {{- /* SPEC.md sections 4.4 (item 1), 5.3, 9.8, and W1/W3/W37: single host Namespace per Stream. */ -}}
 {{- include "boundary.requireInputs" . -}}
 {{- if eq (include "boundary.includeStream" .) "true" }}
@@ -53,6 +53,9 @@ metadata:
     {{- end }}
     {{- if gt (len (index .Values.stream "applications" | default list)) 0 }}
     {{ $prefix }}/applications: "true"
+    {{- end }}
+    {{- if and (hasKey .Values.stream "pushBroker") (kindIs "map" (index .Values.stream "pushBroker")) (not (empty (index .Values.stream "pushBroker"))) }}
+    {{ $prefix }}/isolation-profile: zero-egress-push-broker
     {{- end }}
     pod-security.kubernetes.io/enforce: restricted
     pod-security.kubernetes.io/audit: restricted

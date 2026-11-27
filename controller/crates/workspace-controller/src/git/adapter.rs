@@ -451,6 +451,9 @@ pub struct DeclarationTreeSnapshot {
     /// Direct children of `adapters/` (`<adapter>/` subdirectories and their direct children,
     /// `SPEC.md` §8.5).
     pub adapters_entries: Vec<AdapterDirSnapshot>,
+    /// Direct children of `schedulers/` (`<name>/` subdirectories and their direct children,
+    /// `SPEC.md` §8.6).
+    pub schedulers_entries: Vec<AdapterDirSnapshot>,
 }
 
 impl DeclarationTreeSnapshot {
@@ -482,6 +485,7 @@ impl DeclarationTreeSnapshot {
             enterprise_entries: Vec::new(),
             kernel_entries: Vec::new(),
             adapters_entries: Vec::new(),
+            schedulers_entries: Vec::new(),
         }
     }
 
@@ -571,6 +575,38 @@ impl DeclarationTreeSnapshot {
         } else {
             self.adapters_entries.push(AdapterDirSnapshot {
                 entry: TreeFileEntry::directory(adapter_name),
+                children,
+            });
+        }
+        self
+    }
+
+    /// Attaches regular UTF-8 files under `schedulers/<scheduler_name>/` (ensuring `schedulers`
+    /// exists at root, `SPEC.md` §8.6).
+    #[must_use]
+    pub fn with_scheduler_files(
+        mut self,
+        scheduler_name: impl Into<String>,
+        files: impl IntoIterator<Item = (String, String)>,
+    ) -> Self {
+        let scheduler_name = scheduler_name.into();
+        if !self.root_entries.iter().any(|e| e.name == "schedulers") {
+            self.root_entries
+                .push(TreeFileEntry::directory("schedulers"));
+        }
+        let children: Vec<TreeFileEntry> = files
+            .into_iter()
+            .map(|(fname, body)| TreeFileEntry::regular_utf8(fname, body))
+            .collect();
+        if let Some(existing) = self
+            .schedulers_entries
+            .iter_mut()
+            .find(|s| s.entry.name == scheduler_name)
+        {
+            existing.children.extend(children);
+        } else {
+            self.schedulers_entries.push(AdapterDirSnapshot {
+                entry: TreeFileEntry::directory(scheduler_name),
                 children,
             });
         }

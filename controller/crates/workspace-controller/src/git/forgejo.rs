@@ -301,11 +301,13 @@ impl<T: TokenProvider> ForgejoGitAdapter<T> {
         let mut enterprise_entries = Vec::new();
         let mut kernel_entries = Vec::new();
         let mut adapters_entries = Vec::new();
+        let mut schedulers_entries = Vec::new();
         let mut seen_root_names = BTreeSet::new();
         let mut streams_tree_sha: Option<GitSha> = None;
         let mut enterprise_tree_sha: Option<GitSha> = None;
         let mut kernel_tree_sha: Option<GitSha> = None;
         let mut adapters_tree_sha: Option<GitSha> = None;
+        let mut schedulers_tree_sha: Option<GitSha> = None;
 
         for item in root_items {
             validate_tree_entry_name(&item.path)?;
@@ -402,6 +404,20 @@ impl<T: TokenProvider> ForgejoGitAdapter<T> {
                             reason: "adapters directory tree entry missing SHA",
                         })?;
                         adapters_tree_sha = Some(GitSha::parse(raw_sha, "adapters.tree.sha")?);
+                    }
+                }
+                "schedulers" => {
+                    root_entries.push(TreeFileEntry {
+                        name: "schedulers".to_owned(),
+                        kind,
+                        content: TreeEntryContent::None,
+                    });
+                    if kind == TreeEntryKind::Directory {
+                        let raw_sha = item.sha.as_deref().ok_or(GitError::MalformedResponse {
+                            operation: "get_git_tree",
+                            reason: "schedulers directory tree entry missing SHA",
+                        })?;
+                        schedulers_tree_sha = Some(GitSha::parse(raw_sha, "schedulers.tree.sha")?);
                     }
                 }
                 _ => {
@@ -656,12 +672,88 @@ impl<T: TokenProvider> ForgejoGitAdapter<T> {
             }
         }
 
+        if let Some(schedulers_sha) = schedulers_tree_sha {
+            let sched_items = self
+                .fetch_single_level_tree(schedulers_sha.as_str())
+                .await?;
+            let mut seen_scheds = BTreeSet::new();
+            for item in sched_items {
+                validate_tree_entry_name(&item.path)?;
+                if !seen_scheds.insert(item.path.clone()) {
+                    continue;
+                }
+                let kind = classify_git_tree_kind(item.mode.as_deref(), item.entry_type.as_deref());
+                let dir_entry = TreeFileEntry {
+                    name: item.path.clone(),
+                    kind,
+                    content: TreeEntryContent::None,
+                };
+                let mut children = Vec::new();
+                if kind == TreeEntryKind::Directory
+                    && !item.path.starts_with('.')
+                    && let Some(sub_sha) = item.sha.as_deref()
+                {
+                    let sub_sha = GitSha::parse(sub_sha, "schedulers.child.sha")?;
+                    let sub_items = self.fetch_single_level_tree(sub_sha.as_str()).await?;
+                    let mut seen_sub = BTreeSet::new();
+                    for child in sub_items {
+                        validate_tree_entry_name(&child.path)?;
+                        if !seen_sub.insert(child.path.clone()) {
+                            continue;
+                        }
+                        let ckind = classify_git_tree_kind(
+                            child.mode.as_deref(),
+                            child.entry_type.as_deref(),
+                        );
+                        if ckind != TreeEntryKind::File
+                            || child.path != workspace_model::scheduler::SCHEDULER_YAML_FILENAME
+                        {
+                            children.push(TreeFileEntry {
+                                name: child.path,
+                                kind: ckind,
+                                content: TreeEntryContent::None,
+                            });
+                            continue;
+                        }
+                        if child.size.is_some_and(|sz| sz > MAX_DECLARATION_FILE_BYTES) {
+                            children.push(TreeFileEntry {
+                                name: child.path,
+                                kind: TreeEntryKind::File,
+                                content: TreeEntryContent::TooLarge,
+                            });
+                        } else {
+                            let full_repo_path = format!("schedulers/{}/{}", item.path, child.path);
+                            let content = self
+                                .fetch_cached_raw_file(
+                                    commit_sha,
+                                    &full_repo_path,
+                                    child.sha.as_deref(),
+                                    MAX_DECLARATION_FILE_BYTES,
+                                    blob_cache,
+                                )
+                                .await?;
+                            children.push(TreeFileEntry {
+                                name: child.path,
+                                kind: TreeEntryKind::File,
+                                content,
+                            });
+                        }
+                    }
+                }
+                schedulers_entries.push(AdapterDirSnapshot {
+                    entry: dir_entry,
+                    children,
+                });
+            }
+        }
+
         Ok(DeclarationTreeSnapshot {
             root_entries,
             streams_entries,
             enterprise_entries,
             kernel_entries,
             adapters_entries,
+            schedulers_entries,
         })
     }
 

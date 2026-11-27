@@ -10,8 +10,8 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use workspace_controller::check::{run_check, write_report};
-use workspace_controller::cli::{Command, USAGE_TEXT, parse_args};
+use workspace_controller::check::{run_check, run_render_scheduler_overlay, write_report};
+use workspace_controller::cli::{Command, OutputFormat, USAGE_TEXT, parse_args};
 use workspace_controller::error::ControllerError;
 use workspace_controller::logging::init_stderr_json_logging;
 use workspace_controller::serve::run_serve_in_cluster;
@@ -79,6 +79,37 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Command::RenderSchedulerOverlay(args) => match run_render_scheduler_overlay(&args) {
+            Ok(Ok(overlay)) => {
+                let mut stdout = io::stdout().lock();
+                if serde_json::to_writer_pretty(&mut stdout, &overlay).is_err()
+                    || stdout.write_all(b"\n").is_err()
+                {
+                    init_stderr_json_logging(LogLevel::Error);
+                    tracing::error!(
+                        event = "scheduler_overlay_output_failed",
+                        error_code = "io-error",
+                    );
+                    return ExitCode::from(2);
+                }
+                ExitCode::SUCCESS
+            }
+            Ok(Err(report)) => {
+                let mut stderr = io::stderr().lock();
+                let _ = write_report(&report, OutputFormat::Json, &mut stderr);
+                ExitCode::FAILURE
+            }
+            Err(err) => {
+                init_stderr_json_logging(LogLevel::Error);
+                tracing::error!(
+                    event = "scheduler_overlay_failed",
+                    error_code = err.code(),
+                    error_class = err.class().as_str(),
+                    detail = %err,
+                );
+                ExitCode::from(2)
+            }
+        },
         Command::Serve(args) => {
             let yaml_content = match args.config {
                 Some(ref path) => match fs::read_to_string(path) {

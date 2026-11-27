@@ -241,6 +241,26 @@ spec:
             - name: ADAPTER_EXTRA_CALLER_SPIFFE_IDS
               value: {{ $extraCallerSids | quote }}
             {{- end }}
+            {{- $schedSpiffeIds := list }}
+            {{- if and (hasKey $inst.core "schedulers") (kindIs "slice" (index $inst.core "schedulers")) }}
+              {{- range $sc := (index $inst.core "schedulers") }}
+                {{- if and (kindIs "map" $sc) (eq (toString ($sc.lifecycle | default "active")) "active") (hasKey $sc "adapters") (kindIs "slice" $sc.adapters) }}
+                  {{- range $t := $sc.adapters }}
+                    {{- if and (kindIs "map" $t) (eq (toString $t.name) (toString $ad.name)) (eq (int64 $t.port) (int64 $ad.port)) }}
+                      {{- $schedSpiffeIds = append $schedSpiffeIds (printf "spiffe://%s/scheduler/%s" $inst.core.trustDomain (toString $sc.name)) }}
+                    {{- end }}
+                  {{- end }}
+                {{- end }}
+              {{- end }}
+            {{- end }}
+            {{- $schedSpiffeIds = uniq $schedSpiffeIds | sortAlpha }}
+            {{- if gt (len $schedSpiffeIds) 0 }}
+            # Companion nexus_v2 adapter binary upgrade required to consume this allowlist
+            # alongside the positional kernelSpiffeId arg (current pinned reference-pg enforces
+            # only kernelSpiffeId; see SPEC.md section 8.6).
+            - name: ADAPTER_ALLOWED_SCHEDULER_SPIFFE_IDS
+              value: {{ $schedSpiffeIds | toJson | quote }}
+            {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

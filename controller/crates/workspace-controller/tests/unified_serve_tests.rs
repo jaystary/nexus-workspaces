@@ -91,6 +91,7 @@ fn load_standalone_snapshot() -> DeclarationTreeSnapshot {
         enterprise_entries: Vec::new(),
         kernel_entries: Vec::new(),
         adapters_entries: Vec::new(),
+        schedulers_entries: Vec::new(),
     }
 }
 

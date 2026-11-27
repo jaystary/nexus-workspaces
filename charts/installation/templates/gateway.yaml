@@ -1,6 +1,6 @@
 {{- /*
-Feature: WS2c
-Installation-level agentgateway v1.7.0 policies and OIDC token proxy route (SPEC.md §§4.2, 5.2, 6, U21;
+Feature: WS2c, WS-ENT-4
+Installation-level agentgateway v1.7.0 policies and OIDC token proxy route (SPEC.md §§4.2, 5.2, 6, 8.7, U21;
 owner decisions 1B + 2A):
   1. AgentgatewayPolicy/workspace-gateway-prerouting (phase: PreRouting on Gateway/<gatewayName>
      sectionName: stream-mtls): strips spoofed caller identity headers (`x-workspace-stream`,
@@ -10,6 +10,15 @@ owner decisions 1B + 2A):
      exposes installation.identity.tokenProxyPath (POST) on the strict SPIFFE-only stream-mtls
      listener so Stream workloads can exchange short-lived projected ServiceAccount JWTs (RFC 7523)
      at the identity provider without direct NetworkPolicy egress to the identity service.
+  3. When installation.core.gateway.internalGatewayName is configured (SPEC.md §8.7):
+     - AgentgatewayPolicy/workspace-gateway-internal-prerouting (phase: PreRouting on
+       Gateway/<internalGatewayName> sectionName: kernel-mtls): verifies source.spiffeId ==
+       core.kernelSpiffeId before projecting kernel-signed attribution headers
+       (`x-nexus-stream`, `x-nexus-epic`, `x-nexus-task`, `x-nexus-data-class`) into verified
+       `x-agw-verified-*` headers (fail-closed empty string for non-kernel callers).
+     - AgentgatewayPolicy/workspace-gateway-internal-guards (Gateway/<internalGatewayName>
+       sectionName: kernel-mtls): strips provider credentials, enforces `<= 8 MiB` FailClosed
+       request buffer, and exports OTLP/HTTP structured metering access logs with zero PII.
 Rendered only when installation.core is present and core.gateway.gatewayName is configured
 (omitted completely in standalone mode).
 */ -}}
@@ -127,4 +136,216 @@ spec:
         set:
           - name: x-agw-verified-stream
             value: {{ printf "source.spiffeId.stripPrefix('%s')" $spiffePrefix | quote }}
+{{- if eq (include "installation.hasInternalGateway" .) "true" }}
+{{- $internalGwName := toString (index $gw "internalGatewayName") }}
+{{- $kernelSpiffeId := include "installation.validatedKernelSpiffeId" . }}
+{{- $maxReqBytes := int64 (include "installation.internalGatewayMaxRequestBytes" .) }}
+{{- $otlpOrigin := include "installation.internalGatewayAccessLogOrigin" . }}
+{{- $otlpPath := include "installation.internalGatewayAccessLogPath" . }}
+{{- $instName := required "installation.name is required" $inst.name }}
+{{- $selfHostedBackend := required "installation.core.gateway.selfHostedBackend is required when installation.core is present" $gw.selfHostedBackend }}
+{{- include "installation.validateRfc1035Label" (dict "name" "installation.core.gateway.selfHostedBackend" "value" $selfHostedBackend) }}
+{{- $hostedBackend := required "installation.core.gateway.hostedBackend is required when installation.core is present" $gw.hostedBackend }}
+{{- include "installation.validateRfc1035Label" (dict "name" "installation.core.gateway.hostedBackend" "value" $hostedBackend) }}
+{{- $kernelCheck := printf "has(source.spiffeId) && source.spiffeId == '%s'" $kernelSpiffeId }}
+{{- $streamExpr := printf "(%s) && ('x-nexus-stream' in request.headers) && request.headers['x-nexus-stream'].matches('^[a-z]([a-z0-9-]{0,33}[a-z0-9])?$') ? request.headers['x-nexus-stream'] : ''" $kernelCheck }}
+{{- $epicExpr := printf "(%s) && ('x-nexus-epic' in request.headers) && request.headers['x-nexus-epic'].matches('^[A-Za-z0-9._:/#-]{1,128}$') ? request.headers['x-nexus-epic'] : ''" $kernelCheck }}
+{{- $taskExpr := printf "(%s) && ('x-nexus-task' in request.headers) && request.headers['x-nexus-task'].matches('^[A-Za-z0-9._:/#-]{1,128}$') ? request.headers['x-nexus-task'] : ''" $kernelCheck }}
+{{- $dcExpr := printf "(%s) && ('x-nexus-data-class' in request.headers) && request.headers['x-nexus-data-class'].matches('^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$') ? request.headers['x-nexus-data-class'] : ''" $kernelCheck }}
+---
+# PreRouting attribution projection & HTTP Upgrade denial (SPEC.md section 8.7):
+# 1. Rejects UTF-8 HTTP Upgrade requests with 403 in PreRouting authorization AND strips raw
+#    `upgrade`/`connection` headers in transformation.request.remove before Buffer::apply_to_request
+#    so even non-UTF-8 Upgrade headers (dropped by CEL) can never bypass the <= 8 MiB FailClosed buffer.
+# 2. Captures verified attribution in gateway-owned CEL `metadata` (evaluated before header
+#    transforms and preserved across backend.transformation.request.remove for response echo and
+#    OTLP access-log metering) AND projects `x-agw-verified-*` headers for HTTPRoute matching.
+# 3. NEVER lists `x-agw-verified-*` in `remove:` because Agentgateway executes `set` before `remove`.
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: workspace-gateway-internal-prerouting
+  namespace: {{ $gatewayNs | quote }}
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway-settings
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: {{ $internalGwName | quote }}
+      sectionName: kernel-mtls
+  traffic:
+    phase: PreRouting
+    authorization:
+      action: Require
+      policy:
+        matchExpressions:
+          - "!('upgrade' in request.headers)"
+    transformation:
+      request:
+        metadata:
+          agw_verified_stream: {{ $streamExpr | quote }}
+          agw_verified_epic: {{ $epicExpr | quote }}
+          agw_verified_task: {{ $taskExpr | quote }}
+          agw_verified_data_class: {{ $dcExpr | quote }}
+        remove:
+          - upgrade
+          - connection
+          - x-workspace-stream
+          - x-forwarded-for
+          - x-forwarded-client-cert
+          - x-forwarded-host
+          - x-forwarded-proto
+          - forwarded
+        set:
+          - name: x-agw-verified-stream
+            value: {{ $streamExpr | quote }}
+          - name: x-agw-verified-epic
+            value: {{ $epicExpr | quote }}
+          - name: x-agw-verified-task
+            value: {{ $taskExpr | quote }}
+          - name: x-agw-verified-data-class
+            value: {{ $dcExpr | quote }}
+---
+# Authoritative traffic guards (SPEC.md section 8.7): traffic-only policy with strategy.inheritance: Override
+# strips caller credentials and enforces <= 8 MiB FailClosed request buffering.
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: workspace-gateway-internal-guards
+  namespace: {{ $gatewayNs | quote }}
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway-settings
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: {{ $internalGwName | quote }}
+      sectionName: kernel-mtls
+  strategy:
+    inheritance: Override
+  traffic:
+    headerModifiers:
+      request:
+        remove:
+          - authorization
+          - x-api-key
+          - api-key
+          - x-request-id
+    buffer:
+      request:
+        maxBytes: {{ printf "%d" $maxReqBytes }}
+        failureMode: FailClosed
+---
+# Backend-stage header sanitization (SPEC.md section 8.7): strips all internal attribution headers
+# strictly at backend egress so zero Stream/epic/task/data-class metadata leaks to upstream LLM
+# providers; response echo and OTLP access logs read gateway-owned `metadata['agw_verified_*']`.
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: workspace-gateway-internal-backend-sanitize
+  namespace: {{ $gatewayNs | quote }}
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway-settings
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: {{ $internalGwName | quote }}
+      sectionName: kernel-mtls
+  backend:
+    transformation:
+      request:
+        remove:
+          - x-nexus-stream
+          - x-nexus-epic
+          - x-nexus-task
+          - x-nexus-data-class
+          - x-agw-verified-stream
+          - x-agw-verified-epic
+          - x-agw-verified-task
+          - x-agw-verified-data-class
+{{- if not (empty $otlpOrigin) }}
+---
+# Per-call OTLP/HTTP access-log metering (SPEC.md section 8.7): frontend-only policy rendered ONLY
+# when installation.core.gateway.internalAccessLogCollector is explicitly configured (omitted cleanly
+# on cost-disabled installations without an OTLP :4321 receiver/egress rule), aligned with
+# Agentgateway v1.7.0 OTel semantic redaction (`server.address`, `server.port`, `endpoint`, `src.addr`)
+# and net non-cached `input_tokens` accounting reading gateway-owned `metadata['agw_verified_*']`.
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: workspace-gateway-internal-access-log
+  namespace: {{ $gatewayNs | quote }}
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway-settings
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: {{ $internalGwName | quote }}
+      sectionName: kernel-mtls
+  frontend:
+    accessLog:
+      otlp:
+        url: {{ $otlpOrigin | quote }}
+        protocol: HTTP
+        path: {{ $otlpPath | quote }}
+        filter: "has(llm.requestModel) || has(llm.responseModel) || has(llm.provider)"
+        attributes:
+          remove:
+            - http.path
+            - url.path
+            - url.full
+            - url.query
+            - source.address
+            - client.address
+            - src.addr
+            - user_agent.original
+            - http.user_agent
+            - source.port
+            - server.address
+            - server.port
+            - endpoint
+          add:
+            - name: installation
+              expression: {{ printf "'%s'" $instName | quote }}
+            - name: stream
+              expression: "('agw_verified_stream' in metadata && metadata['agw_verified_stream'] != '') ? metadata['agw_verified_stream'] : ('x-agw-verified-stream' in response.headers ? response.headers['x-agw-verified-stream'] : '')"
+            - name: epic
+              expression: "('agw_verified_epic' in metadata && metadata['agw_verified_epic'] != '') ? metadata['agw_verified_epic'] : ('x-agw-verified-epic' in response.headers ? response.headers['x-agw-verified-epic'] : '')"
+            - name: task
+              expression: "('agw_verified_task' in metadata && metadata['agw_verified_task'] != '') ? metadata['agw_verified_task'] : ('x-agw-verified-task' in response.headers ? response.headers['x-agw-verified-task'] : '')"
+            - name: data_class
+              expression: "('agw_verified_data_class' in metadata && metadata['agw_verified_data_class'] != '') ? metadata['agw_verified_data_class'] : ('x-agw-verified-data-class' in response.headers ? response.headers['x-agw-verified-data-class'] : '')"
+            - name: backend
+              expression: "has(backend.name) ? backend.name : ''"
+            - name: provider
+              expression: {{ printf "has(backend.name) && (backend.name == '%s' || backend.name.endsWith('/%s')) ? 'self-hosted' : (has(backend.name) && (backend.name == '%s' || backend.name.endsWith('/%s')) ? 'hosted' : (has(llm.provider) ? llm.provider : 'unknown'))" $selfHostedBackend $selfHostedBackend $hostedBackend $hostedBackend | quote }}
+            - name: model
+              expression: "has(llm.requestModel) ? llm.requestModel : ''"
+            - name: response_model
+              expression: "has(llm.responseModel) ? llm.responseModel : (has(llm.requestModel) ? llm.requestModel : '')"
+            - name: input_inclusive_tokens
+              expression: "has(llm.inputTokens) ? llm.inputTokens : 0"
+            - name: cached_input_tokens
+              expression: "has(llm.cachedInputTokens) ? llm.cachedInputTokens : 0"
+            - name: input_tokens
+              expression: "has(llm.inputTokens) ? (has(llm.cachedInputTokens) && llm.inputTokens >= llm.cachedInputTokens ? llm.inputTokens - llm.cachedInputTokens : llm.inputTokens) : 0"
+            - name: output_tokens
+              expression: "has(llm.outputTokens) ? llm.outputTokens : 0"
+            - name: tokens
+              expression: "(has(llm.inputTokens) ? llm.inputTokens : 0) + (has(llm.outputTokens) ? llm.outputTokens : 0)"
+            - name: streaming
+              expression: "has(llm.streaming) ? llm.streaming : false"
+            - name: http_status
+              expression: "has(response.code) ? response.code : 0"
+            - name: occurred_at
+              expression: "has(request.startTime) ? string(request.startTime) : ''"
+{{- end }}
+{{- end }}
 {{- end -}}

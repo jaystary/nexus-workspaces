@@ -1,5 +1,5 @@
-{{- /* Feature: WS1c */ -}}
-{{- /* SPEC.md section 5.2 and W7/W20/W32/U8/U9/U19: default deny-all and explicit allow-list NetworkPolicies + CiliumNetworkPolicy. */ -}}
+{{- /* Feature: WS1c, WS-ENT-4 */ -}}
+{{- /* SPEC.md sections 5.2, 8.7 and W7/W20/W32/U8/U9/U19: default deny-all and explicit allow-list NetworkPolicies + CiliumNetworkPolicy (including optional zero-egress sandboxed push-broker isolation profile). */ -}}
 {{- include "boundary.requireInputs" . -}}
 {{- if eq (include "boundary.includeStream" .) "true" }}
 {{- $inst := .Values.installation -}}
@@ -51,6 +51,19 @@
 {{- if and (not $hasIdentityCidrs) (not (and $hasIdentityService $hasIdentityPodSelector)) -}}
 {{- fail "installation.identity must specify either service+podSelector or egressCidrs" -}}
 {{- end -}}
+{{- $isZeroEgressPushBroker := false -}}
+{{- $isZeroEgressPushBroker := eq (include "boundary.validatePushBroker" .) "true" -}}
+{{- $pbCallerNs := "" -}}
+{{- $pbCallerSel := dict -}}
+{{- $pbIngressPort := int64 0 -}}
+{{- $pbSpiffeIds := list -}}
+{{- if $isZeroEgressPushBroker -}}
+  {{- $rawPb := index $stream "pushBroker" -}}
+  {{- $pbIngressPort = int64 (index $rawPb "ingressPort") -}}
+  {{- $pbCallerNs = toString (index $rawPb "allowedCallerNamespace") -}}
+  {{- $pbCallerSel = index $rawPb "allowedCallerPodSelector" -}}
+  {{- $pbSpiffeIds = (index $rawPb "allowedCallerSpiffeIds") | sortAlpha -}}
+{{- end -}}
 ---
 # 0. Default deny-all ingress and egress for every pod in stream-<name>.
 apiVersion: networking.k8s.io/v1
@@ -65,6 +78,77 @@ spec:
   policyTypes:
     - Ingress
     - Egress
+{{- if $isZeroEgressPushBroker }}
+---
+# 1. Zero-egress push-broker workload ingress strictly from authorized broker namespace/podSelector on single TCP ingressPort (SPEC.md section 8.7).
+# ZERO workload egress rules and ZERO workload DNS rules are rendered in this profile.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-push-broker-ingress
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: push-broker-isolation
+spec:
+  podSelector:
+    matchLabels:
+      vcluster.loft.sh/managed-by: {{ $release | quote }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $pbCallerNs | quote }}
+          podSelector:
+            matchLabels:
+              {{- range $k := keys $pbCallerSel | sortAlpha }}
+              {{ $k | quote }}: {{ index $pbCallerSel $k | quote }}
+              {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ printf "%d" $pbIngressPort }}
+---
+# 2. CiliumNetworkPolicy enforcing zero workload egress (empty egress list, zero DNS) and broker-only ingress (SPEC.md section 8.7).
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: allow-push-broker-isolation
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: push-broker-isolation
+spec:
+  endpointSelector:
+    matchLabels:
+      vcluster.loft.sh/managed-by: {{ $release | quote }}
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            "k8s:io.kubernetes.pod.namespace": {{ $pbCallerNs | quote }}
+            {{- range $k := keys $pbCallerSel | sortAlpha }}
+            {{ printf "k8s:%s" $k | quote }}: {{ index $pbCallerSel $k | quote }}
+            {{- end }}
+      toPorts:
+        - ports:
+            - port: {{ printf "%d" $pbIngressPort | quote }}
+              protocol: TCP
+  egress: []
+---
+# 3. SPIFFE ID allowlist ConfigMap for zero-egress push-broker mTLS caller verification (SPEC.md section 8.7).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: push-broker-authz
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: push-broker-isolation
+data:
+  allowed-caller-spiffe-ids.json: {{ $pbSpiffeIds | toJson | quote }}
+  profile.json: {{ dict "zeroEgress" true "ingressPort" $pbIngressPort "allowedCallerNamespace" $pbCallerNs "allowedCallerSpiffeIds" $pbSpiffeIds | toJson | quote }}
+{{- else }}
 ---
 # 1. Workload pods <-> workload pods within the same Stream.
 apiVersion: networking.k8s.io/v1
@@ -118,6 +202,7 @@ spec:
       ports:
         - protocol: TCP
           port: 8443
+{{- end }}
 ---
 # 3a. Control plane -> same-Stream workload pods (webhooks and aggregated APIs, U19).
 apiVersion: networking.k8s.io/v1
@@ -142,6 +227,7 @@ spec:
         - podSelector:
             matchLabels:
               vcluster.loft.sh/managed-by: {{ $release | quote }}
+{{- if not $isZeroEgressPushBroker }}
 ---
 # 3b. Workload pods <- own control plane (webhooks and aggregated APIs, U19).
 apiVersion: networking.k8s.io/v1
@@ -166,6 +252,8 @@ spec:
             matchExpressions:
               - key: vcluster.loft.sh/managed-by
                 operator: DoesNotExist
+{{- end }}
+{{- if not $isZeroEgressPushBroker }}
 ---
 # 4a. Workload pods -> own host-side CoreDNS (port 1053 UDP/TCP only, U9, U19).
 apiVersion: networking.k8s.io/v1
@@ -224,6 +312,7 @@ spec:
           port: 1053
         - protocol: TCP
           port: 1053
+{{- end }}
 ---
 # 5. Host-side CoreDNS -> own control plane API port and host.dns (solely to resolve vc-<name>.stream-<name>.svc, U9).
 apiVersion: networking.k8s.io/v1
@@ -267,7 +356,7 @@ spec:
           port: {{ $inst.host.dns.port }}
         - protocol: TCP
           port: {{ $inst.host.dns.port }}
-{{- if $hasCore }}
+{{- if and $hasCore (not $isZeroEgressPushBroker) }}
 {{- $gatewayNs := include "boundary.serviceNamespace" $inst.core.gateway.service }}
 {{- $telemetryNs := include "boundary.serviceNamespace" $inst.core.telemetry.service }}
 ---
@@ -320,6 +409,7 @@ spec:
           port: {{ $inst.core.kernel.port }}
     {{- end }}
 {{- end }}
+{{- if not $isZeroEgressPushBroker }}
 {{- range $offer := ($stream.offers | default list) }}
 ---
 # 9a. Cross-Stream offer ingress narrowed to vcluster.loft.sh/namespace: {{ $offer.namespace }} (U3).
@@ -352,7 +442,8 @@ spec:
         - protocol: TCP
           port: {{ $offer.port }}
 {{- end }}
-{{- if gt (len ($stream.reaches | default list)) 0 }}
+{{- end }}
+{{- if and (not $isZeroEgressPushBroker) (gt (len ($stream.reaches | default list)) 0) }}
 ---
 # 9b. Cross-Stream reaches egress from workload pods to declared target Streams and ports.
 apiVersion: networking.k8s.io/v1
@@ -571,9 +662,11 @@ spec:
     - Ingress
   ingress:
     - from:
+        {{- if not $isZeroEgressPushBroker }}
         - podSelector:
             matchLabels:
               vcluster.loft.sh/managed-by: {{ $release | quote }}
+        {{- end }}
         - podSelector:
             matchLabels:
               app.kubernetes.io/name: coredns

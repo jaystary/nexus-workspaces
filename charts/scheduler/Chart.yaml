@@ -1,0 +1,8 @@
+# Feature: WS-ENT-3
+apiVersion: v2
+name: scheduler
+description: Dedicated non-stream scheduler runtime chart with SPIFFE SVID and strict egress isolation (SPEC.md section 8.6).
+type: application
+version: 0.1.0
+appVersion: "1.0.0"
+dependencies: []

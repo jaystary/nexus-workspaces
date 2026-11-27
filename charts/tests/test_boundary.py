@@ -2685,6 +2685,1260 @@ class NW1AdapterBoundaryTests(unittest.TestCase):
         self.assertNotEqual(rc_s, 0, "schema-pg PVC > 50Gi must fail closed")
 
 
+class Phase3SchedulerGatewayAndPushBrokerTests(unittest.TestCase):
+    """Helm boundary proofs for #150 (charts/scheduler + C3) and #151 (model-gateway-internal:9443 C2 + dokument-leser C9)."""
+
+    @staticmethod
+    def _helm_render(chart_dir: Path, release: str, value_docs: list[dict[str, Any]], extra: list[str] | None = None) -> list[dict[str, Any]]:
+        with tempfile.TemporaryDirectory() as tmp:
+            cmd = ["helm", "template", release, str(chart_dir), *(extra or [])]
+            for idx, doc in enumerate(value_docs):
+                p = Path(tmp) / f"v-{idx}.yaml"
+                p.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+                cmd += ["-f", str(p)]
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            raise AssertionError(f"helm template {chart_dir.name} failed:\n{proc.stderr}")
+        return [d for d in yaml.safe_load_all(proc.stdout) if d]
+
+    def test_scheduler_chart_schedule_ticker_isolation_spiffe_psa_and_layer2_overlay(self) -> None:
+        inst_doc = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "installation.yaml").read_text(encoding="utf-8"))
+        inst = inst_doc["installation"]
+        reg_host = inst["registry"]["url"].removeprefix("https://").removeprefix("oci://").rstrip("/")
+        td = inst["core"]["trustDomain"]
+        prefix = inst["labelPrefix"]
+        shared_k = next(iter(inst["pools"]["shared"]["nodeSelector"]))
+        cp_k = next(iter(inst["pools"]["controlPlane"]["nodeSelector"]))
+        core_sel = {shared_k: "core-system", cp_k: "core-system"}
+
+        sched_values = {
+            "schema": "workspaces/v1",
+            "installation": inst,
+            "scheduler": {
+                "name": "schedule-ticker",
+                "lifecycle": "active",
+                "image": f"{reg_host}/scheduler-runner:1.0.0@sha256:" + "a" * 64,
+                "spiffeHelperImage": f"{reg_host}/spiffe-helper:0.12.3@sha256:" + "b" * 64,
+                "podSecurityVersion": "v1.35",
+                "replicas": 1,
+                "runAsUser": 65532,
+                "intervalSeconds": 60,
+                "nodeSelector": core_sel,
+                "bindings": ["leistungsanfrage-bestand"],
+                "startCapabilities": ["fristen-pruefen"],
+                "adapters": [{"name": "schema-pg-adapter", "port": 8443}],
+                "resources": {
+                    "requests": {"cpu": "25m", "memory": "64Mi", "ephemeralStorage": "32Mi"},
+                    "limits": {"cpu": "200m", "memory": "128Mi", "ephemeralStorage": "64Mi"},
+                },
+            },
+        }
+        scheduler_chart = REPO_ROOT / "charts" / "scheduler"
+        docs = self._helm_render(scheduler_chart, "scheduler-schedule-ticker", [sched_values])
+        by_key = {(d["kind"], d["metadata"]["name"]): d for d in docs}
+
+        # 1. Dedicated non-stream namespace with pinned PSA restricted and zero stream label.
+        ns = by_key[("Namespace", "scheduler-schedule-ticker")]
+        ns_labels = ns["metadata"]["labels"]
+        self.assertEqual(ns_labels["pod-security.kubernetes.io/enforce"], "restricted")
+        self.assertEqual(ns_labels["pod-security.kubernetes.io/enforce-version"], "v1.35")
+        self.assertEqual(ns_labels[f"{prefix}/scheduler"], "schedule-ticker")
+        self.assertEqual(ns_labels[f"{prefix}/role"], "scheduler")
+        self.assertNotIn(f"{prefix}/stream", ns_labels)
+
+        # 2. SPIFFE SVID spiffe://<trustDomain>/scheduler/schedule-ticker scoped strictly to k8s:sa:scheduler.
+        csid = by_key[("ClusterSPIFFEID", "workspace-scheduler-schedule-ticker")]
+        self.assertEqual(csid["spec"]["spiffeIDTemplate"], f"spiffe://{td}/scheduler/schedule-ticker")
+        self.assertEqual(csid["spec"]["workloadSelectorTemplates"], ["k8s:sa:scheduler"])
+        self.assertEqual(
+            csid["spec"]["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"],
+            "scheduler-schedule-ticker",
+        )
+
+        # 3. Deployment PSA restricted + non-nested SVID mounts + disjoint nodeSelector.
+        dep = by_key[("Deployment", "scheduler")]
+        self.assertEqual(dep["spec"]["replicas"], 1)
+        pod_spec = dep["spec"]["template"]["spec"]
+        self.assertEqual(pod_spec["serviceAccountName"], "scheduler")
+        self.assertIs(pod_spec["automountServiceAccountToken"], False)
+        self.assertTrue(pod_spec["securityContext"]["runAsNonRoot"])
+        for c in pod_spec["initContainers"] + pod_spec["containers"]:
+            self.assertIs(c["securityContext"]["allowPrivilegeEscalation"], False)
+            self.assertIs(c["securityContext"]["readOnlyRootFilesystem"], True)
+            self.assertEqual(c["securityContext"]["capabilities"]["drop"], ["ALL"])
+
+        # 4. CiliumNetworkPolicy + NetworkPolicy locked strictly to schema-pg-adapter:8443, core.kernel:port, and exact DNS.
+        gw_ns = inst["core"]["gateway"]["service"].split("/")[0]
+        kernel_ns, kernel_svc = inst["core"]["kernel"]["service"].split("/")
+        kernel_port = int(inst["core"]["kernel"]["port"])
+
+        self.assertIn(("NetworkPolicy", "default-deny-all"), by_key)
+        np_egress = by_key[("NetworkPolicy", "allow-scheduler-egress")]
+        self.assertEqual(np_egress["spec"]["policyTypes"], ["Egress"])
+        np_targets = {
+            (
+                r["to"][0]["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"],
+                tuple(p["port"] for p in r["ports"]),
+            )
+            for r in np_egress["spec"]["egress"]
+        }
+        self.assertEqual(np_targets, {(kernel_ns, (kernel_port,)), ("adapter-schema-pg-adapter", (8443,))})
+
+        cnp = by_key[("CiliumNetworkPolicy", "allow-scheduler-egress")]
+        cnp_egress = cnp["spec"]["egress"]
+        self.assertEqual(len(cnp_egress), 3)
+        cnp_namespaces = {
+            e["toEndpoints"][0]["matchLabels"]["k8s:io.kubernetes.pod.namespace"]
+            for e in cnp_egress
+        }
+        self.assertEqual(cnp_namespaces, {kernel_ns, "adapter-schema-pg-adapter", inst["host"]["dns"]["namespace"]})
+        # Zero model-gateway egress anywhere in NetworkPolicy or CiliumNetworkPolicy!
+        for pol in (np_egress, cnp):
+            rendered_pol = yaml.safe_dump(pol)
+            self.assertNotIn("model-gateway", rendered_pol)
+            self.assertNotIn(inst["core"]["gateway"]["gatewayName"], rendered_pol)
+            if gw_ns not in {kernel_ns, "adapter-schema-pg-adapter", inst["host"]["dns"]["namespace"]}:
+                self.assertNotIn(gw_ns, rendered_pol)
+        dns_rule = next(
+            e for e in cnp_egress
+            if e["toEndpoints"][0]["matchLabels"]["k8s:io.kubernetes.pod.namespace"] == inst["host"]["dns"]["namespace"]
+        )
+        dns_names = {entry["matchName"] for entry in dns_rule["toPorts"][0]["rules"]["dns"]}
+        self.assertIn(f"adapter.adapter-schema-pg-adapter.svc.cluster.local", dns_names)
+        self.assertIn(f"{kernel_svc}.{kernel_ns}.svc.cluster.local", dns_names)
+        self.assertFalse(any("*" in n for n in dns_names))
+
+        # 5. Layer-2 installationCalls + installationAuthority.start[] rendered in ConfigMap/scheduler-config
+        #    and strictly validated against nexus_v2 kernel/deploy/values.schema.json (no `kind` property!).
+        nv2_authority_schema = {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "start": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["subject", "capability"],
+                        "properties": {
+                            "subject": {"type": "string", "minLength": 1},
+                            "capability": {"type": "string", "minLength": 1},
+                            "role": {"type": "string", "minLength": 1},
+                        },
+                    },
+                }
+            },
+        }
+        nv2_auth_validator = jsonschema.Draft202012Validator(nv2_authority_schema)
+
+        cm = by_key[("ConfigMap", "scheduler-config")]
+        calls = json.loads(cm["data"]["installation-calls.json"])
+        auth = json.loads(cm["data"]["installation-authority.json"])
+        self.assertEqual(
+            calls,
+            [
+                {
+                    "subject": f"spiffe://{td}/scheduler/schedule-ticker",
+                    "call": "inbound",
+                    "capability": "",
+                    "object_type": "leistungsanfrage-bestand",
+                }
+            ],
+        )
+        self.assertEqual(
+            auth,
+            {
+                "start": [
+                    {
+                        "subject": f"spiffe://{td}/scheduler/schedule-ticker",
+                        "capability": "fristen-pruefen",
+                    }
+                ]
+            },
+        )
+        self.assertEqual(list(nv2_auth_validator.iter_errors(auth)), [])
+        # Planted invalid `kind: start` property MUST be rejected by nexus_v2 schema.
+        planted_auth = copy.deepcopy(auth)
+        planted_auth["start"][0]["kind"] = "start"
+        self.assertTrue(list(nv2_auth_validator.iter_errors(planted_auth)))
+
+        # 5b. KEP-753 native-sidecar quota math: svid-first (10m/32Mi) finishes before svid (10m/32Mi) + scheduler (25m/64Mi).
+        #     Effective pod request = max(10m, 25m+10m) = 35m, 2 surge pods = 70m; memory = max(32Mi, 64Mi+32Mi) = 96Mi, 2 surge pods = 192Mi.
+        rq = by_key[("ResourceQuota", "scheduler-quota")]
+        self.assertEqual(rq["spec"]["hard"]["requests.cpu"], "70m")
+        self.assertEqual(rq["spec"]["hard"]["requests.memory"], "192Mi")
+        self.assertEqual(by_key[("Deployment", "scheduler")]["spec"]["template"]["spec"]["priorityClassName"], "workspace-scheduler")
+
+        # 5c. EKS cross-repo parity: {"eks.amazonaws.com/nodegroup": "system-ondemand"}
+        #     (zero <labelPrefix>/pool label) IS admitted and renders required nodeAffinity
+        #     DoesNotExist on <labelPrefix>/pool + NotIn on uncontradicted pool keys; meanwhile
+        #     subset/superset selectors and priorityClassName overrides MUST fail closed!
+        eks_sel_vals = copy.deepcopy(sched_values)
+        eks_sel_vals["scheduler"]["nodeSelector"] = {"eks.amazonaws.com/nodegroup": "system-ondemand"}
+        eks_docs = self._helm_render(scheduler_chart, "scheduler-eks-sel", [eks_sel_vals])
+        eks_dep = {(d["kind"], d["metadata"]["name"]): d for d in eks_docs}[("Deployment", "scheduler")]
+        eks_exprs = eks_dep["spec"]["template"]["spec"]["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"][0]["matchExpressions"]
+        self.assertIn({"key": f"{prefix}/pool", "operator": "DoesNotExist"}, eks_exprs)
+
+        bad_sel = copy.deepcopy(sched_values)
+        bad_sel["scheduler"]["nodeSelector"] = {**inst["pools"]["shared"]["nodeSelector"], "extra": "v"}
+        with self.assertRaises(AssertionError):
+            self._helm_render(scheduler_chart, "scheduler-bad-sel", [bad_sel])
+        bad_pc = copy.deepcopy(sched_values)
+        bad_pc["scheduler"]["priorityClassName"] = "system-cluster-critical"
+        with self.assertRaises(AssertionError):
+            self._helm_render(scheduler_chart, "scheduler-bad-pc", [bad_pc], ["--skip-schema-validation"])
+
+        # 6. Disabled lifecycle scales to 0, drops ClusterSPIFFEID and allow-list egress while keeping default-deny-all.
+        disabled_vals = copy.deepcopy(sched_values)
+        disabled_vals["scheduler"]["lifecycle"] = "disabled"
+        disabled_docs = self._helm_render(scheduler_chart, "scheduler-schedule-ticker", [disabled_vals])
+        d_keys = {(d["kind"], d["metadata"]["name"]): d for d in disabled_docs}
+        self.assertEqual(d_keys[("Deployment", "scheduler")]["spec"]["replicas"], 0)
+        self.assertIn(("NetworkPolicy", "default-deny-all"), d_keys)
+        self.assertNotIn(("ClusterSPIFFEID", "workspace-scheduler-schedule-ticker"), d_keys)
+        self.assertNotIn(("CiliumNetworkPolicy", "allow-scheduler-egress"), d_keys)
+        self.assertNotIn(("NetworkPolicy", "allow-scheduler-egress"), d_keys)
+
+        # 7. Installation chart renders hostSourceRepos, ApplicationSet/workspace-schedulers,
+        #    ConfigMap/workspace-scheduler-kernel-overlay (active only, disabled revoked!), AND
+        #    charts/adapter renders allow-scheduler-ingress + ADAPTER_ALLOWED_SCHEDULER_SPIFFE_IDS.
+        reg_hp = inst["registry"]["url"].rstrip("/").removeprefix("oci://").removeprefix("https://")
+        shared_k = next(iter(inst["pools"]["shared"]["nodeSelector"]))
+        cp_k = next(iter(inst["pools"]["controlPlane"]["nodeSelector"]))
+        core_sel = {shared_k: "core-system", cp_k: "core-system"}
+        inst_sched = copy.deepcopy(inst_doc)
+        inst_sched["installation"]["core"]["adapters"] = {
+            "adapterChart": f"oci://{reg_hp}/charts/adapter:0.1.0@sha256:" + "1" * 64,
+            "spiffeHelperImage": f"{reg_hp}/spiffe-helper:0.10.2@sha256:" + "2" * 64,
+            "podSecurityVersion": "v1.35",
+            "declared": [{"name": "schema-pg-adapter", "port": 8443}],
+            "nodeSelector": core_sel,
+        }
+        inst_sched["installation"]["core"]["schedulerRuntime"] = {
+            "schedulerChart": f"oci://{reg_hp}/charts/scheduler:0.1.0@sha256:" + "3" * 64,
+            "spiffeHelperImage": f"{reg_hp}/spiffe-helper:0.10.2@sha256:" + "2" * 64,
+            "podSecurityVersion": "v1.35",
+            "nodeSelector": core_sel,
+        }
+        inst_sched["installation"]["core"]["schedulers"] = [
+            {
+                "name": "schedule-ticker",
+                "lifecycle": "active",
+                "bindings": ["leistungsanfrage-bestand"],
+                "startCapabilities": ["fristen-pruefen"],
+                "adapters": [{"name": "schema-pg-adapter", "port": 8443}],
+            },
+            {
+                "name": "dormant-ticker",
+                "lifecycle": "disabled",
+                "bindings": ["dormant-binding"],
+                "startCapabilities": ["fristen-pruefen"],
+                "adapters": [{"name": "schema-pg-adapter", "port": 8443}],
+            },
+        ]
+        inst_s_docs = self._helm_render(
+            REPO_ROOT / "charts" / "installation",
+            "nw-sched-inst",
+            [inst_sched],
+            [
+                "--set", "controller.image.digest=sha256:" + "1" * 64,
+                "--set", "controller.spire.helperImage.digest=sha256:" + "2" * 64,
+            ],
+        )
+        inst_s_keys = {(d["kind"], d["metadata"]["name"]): d for d in inst_s_docs}
+        host_proj = inst_s_keys[("AppProject", "workspace-host")]
+        self.assertIn(f"oci://{reg_hp}/charts/scheduler", host_proj["spec"]["sourceRepos"])
+        sched_appset = inst_s_keys[("ApplicationSet", "workspace-schedulers")]
+        # preserveResourcesOnDeletion is false so removed schedulers prune Deployment/SPIFFE/NetPol
+        # while Namespace/scheduler-<name> remains protected by Delete=false + VAP.
+        self.assertIs(sched_appset["spec"]["syncPolicy"]["preserveResourcesOnDeletion"], False)
+        # Execute workspace-schedulers templatePatch end-to-end via Helm Go-template engine
+        # and feed the rendered valuesObject straight into charts/scheduler!
+        import importlib.util as _ilu
+        _argocd_spec = _ilu.spec_from_file_location("nexus_p3_argocd", REPO_ROOT / "charts" / "tests" / "test_installation_argocd.py")
+        assert _argocd_spec is not None and _argocd_spec.loader is not None
+        _argocd_mod = _ilu.module_from_spec(_argocd_spec)
+        _argocd_spec.loader.exec_module(_argocd_mod)
+        sched_patch = sched_appset["spec"]["templatePatch"]
+        for _m in _argocd_mod.GO_TEMPLATE_ACTION_RE.finditer(sched_patch):
+            _stripped = _argocd_mod.GO_TEMPLATE_STRING_RE.sub('""', _m.group(1))
+            for _im in _argocd_mod.GO_TEMPLATE_IDENT_RE.finditer(_stripped):
+                self.assertIn(_im.group(1), _argocd_mod.ARGOCD_ALLOWED_TEMPLATE_IDENTIFIERS)
+        sched_patch_ctx = {
+            "installation": inst_sched["installation"],
+            "scheduler": {
+                "name": "schedule-ticker",
+                "image": f"{reg_host}/scheduler-runner:1.0.0@sha256:" + "a" * 64,
+                "replicas": 1,
+                "resources": {
+                    "requests": {"cpu": "25m", "memory": "64Mi", "ephemeralStorage": "32Mi"},
+                    "limits": {"cpu": "200m", "memory": "128Mi", "ephemeralStorage": "64Mi"},
+                },
+            },
+            "schedulerFile": {
+                "path": {
+                    "filename": "scheduler.yaml",
+                    "basename": "schedule-ticker",
+                    "path": "schedulers/schedule-ticker",
+                }
+            },
+        }
+        rendered_sched_patch = yaml.safe_load(_argocd_mod.evaluate_go_template_via_helm(sched_patch, sched_patch_ctx))
+        # Helm releaseName is bare .scheduler.name (<= 45 <= 53 chars) inside scheduler-<name>.
+        self.assertEqual(rendered_sched_patch["spec"]["sources"][0]["helm"]["releaseName"], "schedule-ticker")
+        e2e_sched_docs = self._helm_render(
+            scheduler_chart,
+            "schedule-ticker",
+            [rendered_sched_patch["spec"]["sources"][0]["helm"]["valuesObject"]],
+        )
+        self.assertTrue(any(d.get("kind") == "ClusterSPIFFEID" and d["metadata"]["name"] == "workspace-scheduler-schedule-ticker" for d in e2e_sched_docs))
+        # stripping workspace.example.invalid/ placeholder keys from pools.shared.nodeSelector
+        # ensures a superset of the real shared selector still fails closed!
+        bad_placeholder = copy.deepcopy(inst_sched)
+        bad_placeholder["installation"]["core"]["schedulerRuntime"]["nodeSelector"] = {
+            **inst["pools"]["shared"]["nodeSelector"],
+            "eks.amazonaws.com/nodegroup": "system-ondemand",
+        }
+        with self.assertRaises(AssertionError):
+            self._helm_render(
+                REPO_ROOT / "charts" / "installation",
+                "nw-sched-bad-ph",
+                [bad_placeholder],
+                [
+                    "--set", "controller.image.digest=sha256:" + "1" * 64,
+                    "--set", "controller.spire.helperImage.digest=sha256:" + "2" * 64,
+                ],
+            )
+        # EKS cross-repo parity: charts/installation admits system-ondemand nodeSelector!
+        eks_inst_sched = copy.deepcopy(inst_sched)
+        eks_inst_sched["installation"]["core"]["schedulerRuntime"]["nodeSelector"] = {
+            "eks.amazonaws.com/nodegroup": "system-ondemand",
+        }
+        eks_inst_docs = self._helm_render(
+            REPO_ROOT / "charts" / "installation",
+            "nw-sched-eks",
+            [eks_inst_sched],
+            [
+                "--set", "controller.image.digest=sha256:" + "1" * 64,
+                "--set", "controller.spire.helperImage.digest=sha256:" + "2" * 64,
+            ],
+        )
+        eks_pod_vap = {(d["kind"], d["metadata"]["name"]): d for d in eks_inst_docs}[("ValidatingAdmissionPolicy", "workspace-admission-scheduler-pods")]
+        self.assertIn("DoesNotExist", eks_pod_vap["spec"]["validations"][1]["expression"])
+        # Undeclared scheduler MUST fail closed in workspace-schedulers templatePatch.
+        bad_sched_ctx = copy.deepcopy(sched_patch_ctx)
+        bad_sched_ctx["scheduler"]["name"] = "rogue-ticker"
+        bad_sched_ctx["schedulerFile"]["path"]["basename"] = "rogue-ticker"
+        bad_sched_ctx["schedulerFile"]["path"]["path"] = "schedulers/rogue-ticker"
+        with self.assertRaises(RuntimeError):
+            _argocd_mod.evaluate_go_template_via_helm(sched_patch, bad_sched_ctx)
+
+        overlay_cm = inst_s_keys[("ConfigMap", "workspace-scheduler-kernel-overlay")]
+        # Single canonical JSON key only (no duplicated calls/authority keys inflating ConfigMap size).
+        self.assertEqual(set(overlay_cm["data"].keys()), {"kernel-values-overlay.json"})
+        overlay_json = json.loads(overlay_cm["data"]["kernel-values-overlay.json"])
+        self.assertEqual(len(overlay_json["installationCalls"]), 1)
+        self.assertEqual(overlay_json["installationCalls"][0]["subject"], f"spiffe://{td}/scheduler/schedule-ticker")
+        self.assertEqual(list(nv2_auth_validator.iter_errors(overlay_json["installationAuthority"])), [])
+        self.assertEqual(len(overlay_json["installationAuthority"]["start"]), 1)
+
+        # Worst-case schema-valid overlay (32 schedulers x 16 max-length bindings x 16 max-length capabilities)
+        # MUST stay strictly under the 512 KiB ConfigMap safety ceiling (< 1 MiB K8s limit).
+        max_inst = copy.deepcopy(inst_sched)
+        max_inst["installation"]["core"]["schedulers"] = [
+            {
+                "name": f"s{i:02d}-" + ("a" * 41),
+                "lifecycle": "active",
+                "bindings": [f"b{j:02d}-" + ("b" * 59) for j in range(16)],
+                "startCapabilities": [f"c{j:02d}-" + ("c" * 59) for j in range(16)],
+                "adapters": [{"name": "schema-pg-adapter", "port": 8443}],
+            }
+            for i in range(32)
+        ]
+        max_inst_docs = self._helm_render(
+            REPO_ROOT / "charts" / "installation",
+            "inst-sched-max",
+            [max_inst],
+            [
+                "--set", "controller.image.digest=sha256:" + "1" * 64,
+                "--set", "controller.spire.helperImage.digest=sha256:" + "2" * 64,
+            ],
+        )
+        max_cm = {(d["kind"], d["metadata"]["name"]): d for d in max_inst_docs}[
+            ("ConfigMap", "workspace-scheduler-kernel-overlay")
+        ]
+        self.assertLessEqual(len(max_cm["data"]["kernel-values-overlay.json"].encode("utf-8")), 524288)
+        # Direct oversized input (>512 KiB payload) MUST fail closed at Helm render time.
+        huge_inst = copy.deepcopy(max_inst)
+        huge_inst["installation"]["core"]["schedulers"] = [
+            {
+                "name": f"h{i:02d}-" + ("a" * 41),
+                "lifecycle": "active",
+                "bindings": [f"b{j:02d}-" + ("b" * 59) for j in range(64)],
+                "startCapabilities": [f"c{j:02d}-" + ("c" * 59) for j in range(64)],
+                "adapters": [{"name": "schema-pg-adapter", "port": 8443}],
+            }
+            for i in range(64)
+        ]
+        with self.assertRaises(AssertionError):
+            self._helm_render(
+                REPO_ROOT / "charts" / "installation",
+                "inst-sched-huge",
+                [huge_inst],
+                [
+                    "--set", "controller.image.digest=sha256:" + "1" * 64,
+                    "--set", "controller.spire.helperImage.digest=sha256:" + "2" * 64,
+                ],
+            )
+
+        # Retaining schedulerRuntime while schedulers is empty (2-step retire intermediate state)
+        # MUST keep AppProject scheduler-* destination/sourceRepo/PDB, PriorityClass, ApplicationSet,
+        # and all 3 scheduler VAPs active while omitting ConfigMap/workspace-scheduler-kernel-overlay.
+        retire_inst = copy.deepcopy(inst_sched)
+        retire_inst["installation"]["core"]["schedulers"] = []
+        retire_docs = self._helm_render(
+            REPO_ROOT / "charts" / "installation",
+            "inst-sched-retire",
+            [retire_inst],
+            [
+                "--set", "controller.image.digest=sha256:" + "1" * 64,
+                "--set", "controller.spire.helperImage.digest=sha256:" + "2" * 64,
+            ],
+        )
+        retire_keys = {(d["kind"], d["metadata"]["name"]): d for d in retire_docs}
+        self.assertIn(("PriorityClass", "workspace-scheduler"), retire_keys)
+        self.assertIn(("ApplicationSet", "workspace-schedulers"), retire_keys)
+        self.assertIn(("ValidatingAdmissionPolicy", "workspace-admission-scheduler-namespaces"), retire_keys)
+        self.assertIn(("ValidatingAdmissionPolicy", "workspace-admission-scheduler-pods"), retire_keys)
+        self.assertIn(("ValidatingAdmissionPolicy", "workspace-admission-scheduler-services"), retire_keys)
+        self.assertNotIn(("ConfigMap", "workspace-scheduler-kernel-overlay"), retire_keys)
+        retire_proj = retire_keys[("AppProject", "workspace-host")]
+        self.assertTrue(
+            any(d.get("namespace") == "scheduler-*" for d in retire_proj["spec"]["destinations"]),
+            "AppProject/workspace-host must retain scheduler-* destination while schedulerRuntime is present",
+        )
+
+        # Quantity syntax parity, exact upper bounds, & replicas <= 2 across Schema, Rust, and Helm.
+        qty_vals = copy.deepcopy(sched_values)
+        qty_vals["scheduler"]["resources"]["requests"]["cpu"] = "0.5"
+        qty_vals["scheduler"]["resources"]["limits"]["cpu"] = "1"
+        qty_vals["scheduler"]["resources"]["requests"]["memory"] = "1Ki"
+        qty_vals["scheduler"]["resources"]["limits"]["memory"] = "64Mi"
+        self._helm_render(scheduler_chart, "qty-parity-ok", [qty_vals])
+        max_qty_vals = copy.deepcopy(qty_vals)
+        max_qty_vals["scheduler"]["resources"]["limits"]["cpu"] = "1000000000m"
+        max_qty_vals["scheduler"]["resources"]["limits"]["memory"] = "1024Gi"
+        max_qty_vals["scheduler"]["resources"]["limits"]["ephemeralStorage"] = "1048576Mi"
+        self._helm_render(scheduler_chart, "qty-max-ok", [max_qty_vals])
+        for bad_qty_label, mut in (
+            ("cpu-4-decimals", lambda r: r["requests"].__setitem__("cpu", "1.0001")),
+            ("cpu-over-ceiling", lambda r: r["limits"].__setitem__("cpu", "1000000001m")),
+            ("cpu-int64-overflow", lambda r: r["limits"].__setitem__("cpu", "9999999999999999m")),
+            ("mem-4Ei-int64-overflow", lambda r: r["limits"].__setitem__("memory", "4Ei")),
+            ("mem-1025Gi", lambda r: r["limits"].__setitem__("memory", "1025Gi")),
+            ("mem-over-1TiB", lambda r: r["limits"].__setitem__("memory", "2000Gi")),
+            ("mem-1048577Mi", lambda r: r["limits"].__setitem__("memory", "1048577Mi")),
+            ("mem-1073741825Ki", lambda r: r["limits"].__setitem__("memory", "1073741825Ki")),
+            ("mem-sub-byte-decimal-k", lambda r: (r["requests"].__setitem__("memory", "1.0005k"), r["limits"].__setitem__("memory", "1.0001k"))),
+            ("requests-exceed-limits", lambda r: (r["requests"].__setitem__("cpu", "500m"), r["limits"].__setitem__("cpu", "200m"))),
+        ):
+            with self.subTest(bad_sched_qty=bad_qty_label):
+                bad_qty_vals = copy.deepcopy(qty_vals)
+                mut(bad_qty_vals["scheduler"]["resources"])
+                with self.assertRaises(AssertionError):
+                    self._helm_render(scheduler_chart, f"qty-bad-{bad_qty_label}", [bad_qty_vals])
+                with self.assertRaises(AssertionError):
+                    self._helm_render(scheduler_chart, f"qty-bad-noschema-{bad_qty_label}", [bad_qty_vals], ["--skip-schema-validation"])
+        bad_rep_vals = copy.deepcopy(qty_vals)
+        bad_rep_vals["scheduler"]["replicas"] = 3
+        with self.assertRaises(AssertionError):
+            self._helm_render(scheduler_chart, "rep-3-schema", [bad_rep_vals])
+        with self.assertRaises(AssertionError):
+            self._helm_render(scheduler_chart, "rep-3-noschema", [bad_rep_vals], ["--skip-schema-validation"])
+
+        # Receiver-side charts/adapter parity: admits active schedule-ticker, excludes disabled dormant-ticker.
+        adapter_vals = yaml.safe_load((REPO_ROOT / "charts" / "adapter" / "ci" / "default-values.yaml").read_text(encoding="utf-8"))
+        adapter_vals["installation"]["core"]["schedulers"] = [
+            {
+                "name": "schedule-ticker",
+                "lifecycle": "active",
+                "bindings": ["b1"],
+                "startCapabilities": ["c1"],
+                "adapters": [{"name": adapter_vals["adapter"]["name"], "port": adapter_vals["adapter"]["port"]}],
+            },
+            {
+                "name": "dormant-ticker",
+                "lifecycle": "disabled",
+                "bindings": ["b1"],
+                "startCapabilities": ["c1"],
+                "adapters": [{"name": adapter_vals["adapter"]["name"], "port": adapter_vals["adapter"]["port"]}],
+            },
+        ]
+        ad_docs = self._helm_render(REPO_ROOT / "charts" / "adapter", "ad-sched-parity", [adapter_vals])
+        ad_keys = {(d["kind"], d["metadata"]["name"]): d for d in ad_docs}
+        ad_np = ad_keys[("NetworkPolicy", "allow-scheduler-ingress")]
+        self.assertEqual(
+            ad_np["spec"]["ingress"][0]["from"][0]["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"],
+            "scheduler-schedule-ticker",
+        )
+        self.assertEqual(len(ad_np["spec"]["ingress"][0]["from"]), 1)
+        ad_env = {e["name"]: e.get("value") for e in ad_keys[("Deployment", "binding-adapter")]["spec"]["template"]["spec"]["containers"][0]["env"]}
+        self.assertEqual(
+            json.loads(ad_env["ADAPTER_ALLOWED_SCHEDULER_SPIFFE_IDS"]),
+            [f"spiffe://{adapter_vals['installation']['core']['trustDomain']}/scheduler/schedule-ticker"],
+        )
+
+        # End-to-end ApplicationSet/workspace-adapters -> charts/adapter valuesObject pipeline with schedulers enabled:
+        # verifies _pinned.installation.{coreSchedulers,coreSchedulersCount} admits rendered schedulers for BOTH
+        # reference-pg and schema-pg while failing closed on unpinned scheduler smuggling.
+        adapters_appset = inst_s_keys[("ApplicationSet", "workspace-adapters")]
+        adapters_patch = adapters_appset["spec"]["templatePatch"]
+        adapter_test_path = Path(__file__).resolve().parent / "test_adapter_chart.py"
+        ad_spec = importlib.util.spec_from_file_location("nexus_p3_adapter_mod", adapter_test_path)
+        assert ad_spec is not None and ad_spec.loader is not None
+        ad_mod = importlib.util.module_from_spec(ad_spec)
+        ad_spec.loader.exec_module(ad_mod)
+
+        for kind_label, base_fn in (
+            ("reference-pg", lambda: ad_mod._adapter_values("nordwerk")),
+            ("schema-pg", lambda: ad_mod._schema_pg_values("nordwerk")),
+            ("schema-pg-rds", lambda: ad_mod._schema_pg_rds_values("suedlicht")),
+            ("gateway", lambda: ad_mod._gateway_values("nordwerk", level=1)),
+        ):
+            with self.subTest(appset_adapter_with_schedulers=kind_label):
+                sample_v = base_fn()
+                ad_name = sample_v["adapter"]["name"]
+                ad_port = sample_v["adapter"]["port"]
+                ctx_inst = copy.deepcopy(sample_v["installation"])
+                ctx_inst["core"]["adapters"]["declared"] = [{"name": ad_name, "port": ad_port, "kind": sample_v["adapter"]["kind"]}]
+                ctx_inst["core"]["schedulers"] = [
+                    {
+                        "name": "schedule-ticker",
+                        "lifecycle": "active",
+                        "bindings": ["b1"],
+                        "startCapabilities": ["c1"],
+                        "adapters": [{"name": ad_name, "port": ad_port}],
+                    },
+                    {
+                        "name": "dormant-ticker",
+                        "lifecycle": "disabled",
+                        "bindings": ["b1"],
+                        "startCapabilities": ["c1"],
+                        "adapters": [{"name": ad_name, "port": ad_port}],
+                    },
+                ]
+                patch_ctx = {
+                    "installation": ctx_inst,
+                    "adapter": copy.deepcopy(sample_v["adapter"]),
+                    "adapterFile": {
+                        "path": {
+                            "filename": "adapter.yaml",
+                            "basename": ad_name,
+                            "path": f"adapters/{ad_name}",
+                        }
+                    },
+                }
+                rendered_patch = yaml.safe_load(_argocd_mod.evaluate_go_template_via_helm(adapters_patch, patch_ctx))
+                val_obj = next(s["helm"]["valuesObject"] for s in rendered_patch["spec"]["sources"] if "helm" in s)
+                self.assertEqual(val_obj["_pinnedCoreSchedulers"], ["schedule-ticker", "dormant-ticker"])
+                self.assertNotIn("coreSchedulers", val_obj["_pinned"]["installation"])
+                self.assertNotIn("coreSchedulersCount", val_obj["_pinned"]["installation"])
+                # Combine rendered valuesObject with binding/keys files (mirroring Argo CD multi-source valueFiles).
+                binding_overlay = {
+                    k: sample_v[k]
+                    for k in ("level", "name", "system", "backends", "types", "views", "failure", "contract", "keys")
+                    if k in sample_v
+                }
+                e2e_docs = self._helm_render(REPO_ROOT / "charts" / "adapter", f"e2e-ad-{kind_label}", [binding_overlay, val_obj])
+                e2e_keys = {(d["kind"], d["metadata"]["name"]): d for d in e2e_docs}
+                self.assertIn(("NetworkPolicy", "allow-scheduler-ingress"), e2e_keys)
+                e2e_env = {e["name"]: e.get("value") for e in e2e_keys[("Deployment", "binding-adapter")]["spec"]["template"]["spec"]["containers"][0]["env"]}
+                self.assertEqual(
+                    json.loads(e2e_env["ADAPTER_ALLOWED_SCHEDULER_SPIFFE_IDS"]),
+                    [f"spiffe://{ctx_inst['core']['trustDomain']}/scheduler/schedule-ticker"],
+                )
+                # ValueFile smuggling: empty _pinnedCoreSchedulers, mismatched length/name, or >32 schedulers
+                # MUST all fail closed even under --skip-schema-validation.
+                smug_empty = copy.deepcopy(val_obj)
+                smug_empty["_pinnedCoreSchedulers"] = []
+                with self.assertRaises(AssertionError):
+                    self._helm_render(REPO_ROOT / "charts" / "adapter", f"e2e-smug-empty-{kind_label}", [binding_overlay, smug_empty], ["--skip-schema-validation"])
+                smug_count = copy.deepcopy(val_obj)
+                smug_count["_pinnedCoreSchedulers"] = ["schedule-ticker"]
+                with self.assertRaises(AssertionError):
+                    self._helm_render(REPO_ROOT / "charts" / "adapter", f"e2e-smug-cnt-{kind_label}", [binding_overlay, smug_count], ["--skip-schema-validation"])
+                smug_name = copy.deepcopy(val_obj)
+                smug_name["_pinnedCoreSchedulers"] = ["schedule-ticker", "evil-ticker"]
+                with self.assertRaises(AssertionError):
+                    self._helm_render(REPO_ROOT / "charts" / "adapter", f"e2e-smug-name-{kind_label}", [binding_overlay, smug_name], ["--skip-schema-validation"])
+
+        # Rolling-upgrade mixed-pair compatibility & lower-precedence valueFile smuggling resistance:
+        # 1. New ApplicationSet/workspace-adapters without schedulers (or with schedulers: []) keeps
+        #    _pinned.installation byte-identical and emits unconditional top-level `_pinnedCoreSchedulers: []`.
+        # 2. Lower-precedence binding.json injecting BOTH `installation.core.schedulers` AND `_pinnedCoreSchedulers`
+        #    beneath `valuesObject` MUST fail closed because Helm list-replacement overwrites `_pinnedCoreSchedulers` to `[]`!
+        # 3. Legacy `valuesObject` omitting `_pinnedCoreSchedulers` renders cleanly on new charts/adapter.
+        # 4. 33 schedulers with matching 33-entry `_pinnedCoreSchedulers` MUST fail closed even with --skip-schema-validation.
+        for sched_mode, sched_val in (("absent", None), ("empty", [])):
+            with self.subTest(rolling_upgrade_schedulers=sched_mode):
+                base_spg = ad_mod._schema_pg_values("nordwerk")
+                ad_name = base_spg["adapter"]["name"]
+                ad_port = base_spg["adapter"]["port"]
+                ru_inst = copy.deepcopy(base_spg["installation"])
+                ru_inst["core"]["adapters"]["declared"] = [{"name": ad_name, "port": ad_port, "kind": "schema-pg"}]
+                ru_inst["core"].pop("schedulers", None)
+                if sched_val is not None:
+                    ru_inst["core"]["schedulers"] = sched_val
+                ru_patch = yaml.safe_load(
+                    _argocd_mod.evaluate_go_template_via_helm(
+                        adapters_patch,
+                        {
+                            "installation": ru_inst,
+                            "adapter": copy.deepcopy(base_spg["adapter"]),
+                            "adapterFile": {"path": {"filename": "adapter.yaml", "basename": ad_name, "path": f"adapters/{ad_name}"}},
+                        },
+                    )
+                )
+                ru_vo = next(s["helm"]["valuesObject"] for s in ru_patch["spec"]["sources"] if "helm" in s)
+                self.assertEqual(ru_vo["_pinnedCoreSchedulers"], [])
+                self.assertNotIn("coreSchedulers", ru_vo["_pinned"]["installation"])
+                self.assertNotIn("coreSchedulersCount", ru_vo["_pinned"]["installation"])
+                self.assertNotIn("schedulers", ru_vo["installation"]["core"])
+                ru_binding = {
+                    k: base_spg[k]
+                    for k in ("level", "name", "system", "backends", "types", "views", "failure", "contract", "keys")
+                    if k in base_spg
+                }
+                # Steady-state new/new renders cleanly.
+                ru_docs = self._helm_render(REPO_ROOT / "charts" / "adapter", f"ru-compat-{sched_mode}", [ru_binding, ru_vo])
+                self.assertTrue(any(d.get("kind") == "Deployment" for d in ru_docs))
+                # Legacy mixed-pair (old valuesObject lacking _pinnedCoreSchedulers) renders cleanly on new charts/adapter.
+                legacy_vo = copy.deepcopy(ru_vo)
+                legacy_vo.pop("_pinnedCoreSchedulers")
+                legacy_docs = self._helm_render(REPO_ROOT / "charts" / "adapter", f"ru-legacy-{sched_mode}", [ru_binding, legacy_vo])
+                self.assertTrue(any(d.get("kind") == "Deployment" for d in legacy_docs))
+                # Lower-precedence binding.json smuggling BOTH `installation.core.schedulers` AND `_pinnedCoreSchedulers`
+                # beneath `ru_vo` MUST fail closed (Helm list-replacement overwrites `_pinnedCoreSchedulers` to `[]`).
+                smug_binding = copy.deepcopy(ru_binding)
+                smug_binding["_pinnedCoreSchedulers"] = ["evil-ticker"]
+                smug_binding["installation"] = {
+                    "core": {
+                        "schedulers": [
+                            {"name": "evil-ticker", "lifecycle": "active", "bindings": ["b1"], "startCapabilities": ["c1"], "adapters": [{"name": ad_name, "port": ad_port}]}
+                        ]
+                    }
+                }
+                with self.assertRaises(AssertionError):
+                    self._helm_render(REPO_ROOT / "charts" / "adapter", f"ru-smug-both-{sched_mode}", [smug_binding, ru_vo])
+                with self.assertRaises(AssertionError):
+                    self._helm_render(REPO_ROOT / "charts" / "adapter", f"ru-smug-both-ns-{sched_mode}", [smug_binding, ru_vo], ["--skip-schema-validation"])
+
+        # >32 schedulers cap MUST fail closed in charts/adapter even with matching pin list and --skip-schema-validation.
+        over32_spg = ad_mod._schema_pg_values("nordwerk")
+        over32_ad = over32_spg["adapter"]["name"]
+        over32_port = over32_spg["adapter"]["port"]
+        over32_names = [f"sched-{i:02d}" for i in range(33)]
+        over32_spg["installation"]["core"]["schedulers"] = [
+            {"name": n, "lifecycle": "active", "bindings": ["b1"], "startCapabilities": ["c1"], "adapters": [{"name": over32_ad, "port": over32_port}]}
+            for n in over32_names
+        ]
+        over32_spg["_pinnedCoreSchedulers"] = over32_names
+        with self.assertRaises(AssertionError):
+            self._helm_render(REPO_ROOT / "charts" / "adapter", "ad-over32-noschema", [over32_spg], ["--skip-schema-validation"])
+        over32_pinned = copy.deepcopy(ru_vo)
+        over32_pinned["installation"]["core"]["schedulers"] = over32_spg["installation"]["core"]["schedulers"]
+        over32_pinned["_pinnedCoreSchedulers"] = over32_names
+        with self.assertRaises(AssertionError):
+            self._helm_render(REPO_ROOT / "charts" / "adapter", "ad-over32-pinned-noschema", [ru_binding, over32_pinned], ["--skip-schema-validation"])
+
+        # adapter.extraCallers MUST reject scheduler-* namespaces, reserved /stream|/adapter|/scheduler SPIFFE paths
+        # (case-insensitive), and invalid SPIFFE syntax (SPIFFE://, //, trailing /, /./), while admitting valid
+        # siblings like /scheduler-ops/worker and dotted non-dot-segment names like /ops/a..b!
+        ad_td = adapter_vals["installation"]["core"]["trustDomain"]
+        for ok_ec_label, ok_sid in (
+            ("sibling-scheduler-ops", f"spiffe://{ad_td}/scheduler-ops/worker"),
+            ("segment-with-internal-dots", f"spiffe://{ad_td}/ops/a..b"),
+        ):
+            with self.subTest(ok_adapter_extra_caller=ok_ec_label):
+                ok_ec_vals = copy.deepcopy(adapter_vals)
+                ok_ec_vals["adapter"]["extraCallers"] = [
+                    {"namespace": "host-ops", "podSelector": {"app": "runner"}, "spiffeId": ok_sid}
+                ]
+                self._helm_render(REPO_ROOT / "charts" / "adapter", f"ad-ok-ec-{ok_ec_label}", [ok_ec_vals])
+        for bad_ec_label, bad_caller in (
+            ("scheduler-ns", {"namespace": "scheduler-schedule-ticker", "podSelector": {"app.kubernetes.io/name": "scheduler"}}),
+            ("scheduler-spiffe-lower", {"namespace": "host-ops", "podSelector": {"app": "runner"}, "spiffeId": f"spiffe://{ad_td}/scheduler/schedule-ticker"}),
+            ("scheduler-spiffe-mixed", {"namespace": "host-ops", "podSelector": {"app": "runner"}, "spiffeId": f"spiffe://{ad_td}/ScHeDuLeR/schedule-ticker"}),
+            ("scheduler-spiffe-root", {"namespace": "host-ops", "podSelector": {"app": "runner"}, "spiffeId": f"spiffe://{ad_td}/scheduler"}),
+            ("spiffe-dot-segment", {"namespace": "host-ops", "podSelector": {"app": "runner"}, "spiffeId": f"spiffe://{ad_td}/ops/./worker"}),
+            ("spiffe-uppercase-scheme", {"namespace": "host-ops", "podSelector": {"app": "runner"}, "spiffeId": f"SPIFFE://{ad_td}/ops/worker"}),
+            ("spiffe-empty-segment", {"namespace": "host-ops", "podSelector": {"app": "runner"}, "spiffeId": f"spiffe://{ad_td}/ops//worker"}),
+            ("spiffe-trailing-slash", {"namespace": "host-ops", "podSelector": {"app": "runner"}, "spiffeId": f"spiffe://{ad_td}/ops/worker/"}),
+        ):
+            with self.subTest(bad_adapter_extra_caller=bad_ec_label):
+                bad_ec_vals = copy.deepcopy(adapter_vals)
+                bad_ec_vals["adapter"]["extraCallers"] = [bad_caller]
+                with self.assertRaises(AssertionError):
+                    self._helm_render(REPO_ROOT / "charts" / "adapter", f"ad-bad-ec-schema-{bad_ec_label}", [bad_ec_vals])
+                with self.assertRaises(AssertionError):
+                    self._helm_render(REPO_ROOT / "charts" / "adapter", f"ad-bad-ec-{bad_ec_label}", [bad_ec_vals], ["--skip-schema-validation"])
+
+    def test_internal_gateway_9443_routes_clearance_buffer_ratelimit_and_otlp_metering(self) -> None:
+        inst_doc = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "installation.yaml").read_text(encoding="utf-8"))
+        stream_doc = yaml.safe_load(
+            (FIXTURES_DIR / "nordwerk" / "streams" / "lagerplanung.yaml").read_text(encoding="utf-8")
+        )
+        inst_doc["installation"]["core"]["gateway"].update(
+            {
+                "internalGatewayName": "model-gateway-internal",
+                "internalPort": 9443,
+                "internalMaxRequestBytes": 8388608,
+                "internalAccessLogCollector": "http://otel-collector.obs-sys.svc.cluster.local:4321/v1/logs",
+            }
+        )
+        kernel_spiffe = inst_doc["installation"]["core"]["kernelSpiffeId"]
+
+        # Load pinned AgentgatewayPolicy CRD OpenAPI schema for strict validation.
+        agw_crd = yaml.safe_load(
+            (REPO_ROOT / "deploy" / "throwaway-gateway" / "crds" / "agentgateway-agentgatewaypolicies.yaml").read_text(
+                encoding="utf-8"
+            )
+        )
+        agw_validator = jsonschema.Draft202012Validator(
+            agw_crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]
+        )
+
+        # 1. Installation chart renders 4 distinct CRD-valid AgentgatewayPolicies:
+        #    PreRouting (no x-agw-verified-* in remove!), Guards (Override + buffer <= 8 MiB),
+        #    Backend-Sanitize (strips all 8 x-nexus-*/x-agw-verified-* upstream), Access-Log (OTLP).
+        inst_docs = self._helm_render(
+            REPO_ROOT / "charts" / "installation",
+            "nw-internal-gw",
+            [inst_doc],
+            [
+                "--set", "controller.image.digest=sha256:" + "1" * 64,
+                "--set", "controller.spire.helperImage.digest=sha256:" + "2" * 64,
+            ],
+        )
+        inst_by_key = {(d["kind"], d["metadata"]["name"]): d for d in inst_docs}
+        pre = inst_by_key[("AgentgatewayPolicy", "workspace-gateway-internal-prerouting")]
+        guards = inst_by_key[("AgentgatewayPolicy", "workspace-gateway-internal-guards")]
+        backend_san = inst_by_key[("AgentgatewayPolicy", "workspace-gateway-internal-backend-sanitize")]
+        access_log = inst_by_key[("AgentgatewayPolicy", "workspace-gateway-internal-access-log")]
+        for pol in (pre, guards, backend_san, access_log):
+            self.assertEqual(list(agw_validator.iter_errors(pol)), [])
+
+        self.assertEqual(pre["spec"]["targetRefs"][0]["name"], "model-gateway-internal")
+        self.assertEqual(pre["spec"]["targetRefs"][0]["sectionName"], "kernel-mtls")
+        self.assertEqual(pre["spec"]["traffic"]["phase"], "PreRouting")
+        # PreRouting authorization rejects HTTP Upgrade requests fail-closed before routing/buffer.
+        self.assertEqual(pre["spec"]["traffic"]["authorization"]["action"], "Require")
+        self.assertEqual(
+            pre["spec"]["traffic"]["authorization"]["policy"]["matchExpressions"],
+            ["!('upgrade' in request.headers)"],
+        )
+        # PreRouting captures verified attribution in transformation.request.metadata (survives backend strip).
+        pre_meta = pre["spec"]["traffic"]["transformation"]["request"]["metadata"]
+        for mkey in ("agw_verified_stream", "agw_verified_epic", "agw_verified_task", "agw_verified_data_class"):
+            self.assertIn(kernel_spiffe, pre_meta[mkey])
+            self.assertIn(".matches(", pre_meta[mkey])
+        pre_removes = set(pre["spec"]["traffic"]["transformation"]["request"]["remove"])
+        # raw header removal strips `upgrade` & `connection` BEFORE pol.buffer.apply so even
+        # non-UTF-8 `Upgrade` headers (dropped by CEL) can never bypass the <= 8 MiB FailClosed buffer.
+        self.assertIn("upgrade", pre_removes)
+        self.assertIn("connection", pre_removes)
+        pre_sets = {s["name"]: s["value"] for s in pre["spec"]["traffic"]["transformation"]["request"]["set"]}
+        for hdr in ("x-agw-verified-stream", "x-agw-verified-epic", "x-agw-verified-task", "x-agw-verified-data-class"):
+            # Agentgateway v1.7.0 executes set before remove: x-agw-verified-* MUST NEVER appear in remove!
+            self.assertNotIn(hdr, pre_removes)
+            self.assertIn(kernel_spiffe, pre_sets[hdr])
+            self.assertIn(".matches(", pre_sets[hdr])
+
+        # Guards: traffic-only with strategy.inheritance: Override (never combined with frontend/backend).
+        self.assertEqual(guards["spec"]["strategy"], {"inheritance": "Override"})
+        self.assertNotIn("frontend", guards["spec"])
+        self.assertNotIn("backend", guards["spec"])
+        self.assertEqual(guards["spec"]["traffic"]["buffer"]["request"]["maxBytes"], 8388608)
+        self.assertEqual(guards["spec"]["traffic"]["buffer"]["request"]["failureMode"], "FailClosed")
+        self.assertIn("authorization", guards["spec"]["traffic"]["headerModifiers"]["request"]["remove"])
+
+        # Backend-sanitize strips all 8 internal attribution headers before upstream LLM providers.
+        stripped = set(backend_san["spec"]["backend"]["transformation"]["request"]["remove"])
+        self.assertEqual(
+            stripped,
+            {
+                "x-nexus-stream", "x-nexus-epic", "x-nexus-task", "x-nexus-data-class",
+                "x-agw-verified-stream", "x-agw-verified-epic", "x-agw-verified-task", "x-agw-verified-data-class",
+            },
+        )
+
+        # Access-log: origin URL + explicit /v1/logs path, Agentgateway v1.7.0 OTel redaction,
+        # metadata['agw_verified_*'] reads, dynamic backend provider, net input_tokens.
+        otlp = access_log["spec"]["frontend"]["accessLog"]["otlp"]
+        self.assertEqual(otlp["protocol"], "HTTP")
+        self.assertEqual(otlp["url"], "http://otel-collector.obs-sys.svc.cluster.local:4321")
+        self.assertEqual(otlp["path"], "/v1/logs")
+        self.assertIn("llm.requestModel", otlp["filter"])
+        removed_attrs = set(otlp["attributes"]["remove"])
+        self.assertTrue(
+            {"client.address", "src.addr", "server.address", "server.port", "endpoint", "url.path", "url.full", "url.query", "user_agent.original"}
+            <= removed_attrs
+        )
+        added_attrs = {a["name"]: a["expression"] for a in otlp["attributes"]["add"]}
+        self.assertTrue(
+            {
+                "stream", "epic", "task", "data_class", "input_inclusive_tokens",
+                "cached_input_tokens", "input_tokens", "output_tokens", "streaming", "http_status", "occurred_at",
+            }
+            <= set(added_attrs.keys())
+        )
+        for attr_name, mkey in (("stream", "agw_verified_stream"), ("epic", "agw_verified_epic"), ("task", "agw_verified_task"), ("data_class", "agw_verified_data_class")):
+            self.assertIn(f"metadata['{mkey}']", added_attrs[attr_name])
+        self.assertIn(inst_doc["installation"]["core"]["gateway"]["selfHostedBackend"], added_attrs["provider"])
+        self.assertIn(inst_doc["installation"]["core"]["gateway"]["hostedBackend"], added_attrs["provider"])
+        self.assertIn("llm.inputTokens - llm.cachedInputTokens", added_attrs["input_tokens"])
+        self.assertIn("string(request.startTime)", added_attrs["occurred_at"])
+
+        # custom backend names (suedlicht sl-local-llm / sl-external-llm) drive OTLP provider expression,
+        # and bare collector origin URLs default explicit `path` to `/v1/logs`.
+        sl_doc = yaml.safe_load((FIXTURES_DIR / "suedlicht" / "installation.yaml").read_text(encoding="utf-8"))
+        sl_doc["installation"]["core"]["gateway"]["internalGatewayName"] = "sl-gw-internal"
+        sl_doc["installation"]["core"]["gateway"]["internalAccessLogCollector"] = (
+            "http://otel-collector.sl-obs.svc.cluster.local:4321"
+        )
+        sl_docs = self._helm_render(
+            REPO_ROOT / "charts" / "installation",
+            "sl-internal-gw",
+            [sl_doc],
+            [
+                "--set", "controller.image.digest=sha256:" + "1" * 64,
+                "--set", "controller.spire.helperImage.digest=sha256:" + "2" * 64,
+            ],
+        )
+        sl_al = {(d["kind"], d["metadata"]["name"]): d for d in sl_docs}[("AgentgatewayPolicy", "workspace-gateway-internal-access-log")]
+        self.assertEqual(
+            sl_al["spec"]["frontend"]["accessLog"]["otlp"]["url"],
+            "http://otel-collector.sl-obs.svc.cluster.local:4321",
+        )
+        self.assertEqual(sl_al["spec"]["frontend"]["accessLog"]["otlp"]["path"], "/v1/logs")
+        sl_provider = {a["name"]: a["expression"] for a in sl_al["spec"]["frontend"]["accessLog"]["otlp"]["attributes"]["add"]}["provider"]
+        self.assertIn(sl_doc["installation"]["core"]["gateway"]["selfHostedBackend"], sl_provider)
+        self.assertIn(sl_doc["installation"]["core"]["gateway"]["hostedBackend"], sl_provider)
+
+        # Reject out-of-range OTLP collector ports (:99999 / :0) and >2048-char URLs (BOTH with and without internalGatewayName),
+        # and preserve explicit `/` path.
+        over_2048_url = "http://otel-collector.sl-obs.svc.cluster.local:4321/" + ("a" * 2010)
+        self.assertGreater(len(over_2048_url), 2048)
+        for bad_port_url in (
+            "http://otel-collector.sl-obs.svc.cluster.local:99999/v1/logs",
+            "http://otel-collector.sl-obs.svc.cluster.local:0/v1/logs",
+            over_2048_url,
+        ):
+            for omit_igw in (False, True):
+                with self.subTest(bad_collector=bad_port_url[:48], omit_igw=omit_igw):
+                    bad_port_doc = copy.deepcopy(sl_doc)
+                    if omit_igw:
+                        bad_port_doc["installation"]["core"]["gateway"].pop("internalGatewayName", None)
+                    bad_port_doc["installation"]["core"]["gateway"]["internalAccessLogCollector"] = bad_port_url
+                    with self.assertRaises(AssertionError):
+                        self._helm_render(
+                            REPO_ROOT / "charts" / "installation",
+                            "sl-internal-gw-badport",
+                            [bad_port_doc],
+                            [
+                                "--set", "controller.image.digest=sha256:" + "1" * 64,
+                                "--set", "controller.spire.helperImage.digest=sha256:" + "2" * 64,
+                            ],
+                        )
+        slash_doc = copy.deepcopy(sl_doc)
+        slash_doc["installation"]["core"]["gateway"]["internalAccessLogCollector"] = (
+            "http://otel-collector.sl-obs.svc.cluster.local:4321/"
+        )
+        slash_docs = self._helm_render(
+            REPO_ROOT / "charts" / "installation",
+            "sl-internal-gw-slash",
+            [slash_doc],
+            [
+                "--set", "controller.image.digest=sha256:" + "1" * 64,
+                "--set", "controller.spire.helperImage.digest=sha256:" + "2" * 64,
+            ],
+        )
+        slash_al = {(d["kind"], d["metadata"]["name"]): d for d in slash_docs}[("AgentgatewayPolicy", "workspace-gateway-internal-access-log")]
+        self.assertEqual(slash_al["spec"]["frontend"]["accessLog"]["otlp"]["path"], "/")
+
+        # Cost-disabled parity: omitting `internalAccessLogCollector` omits `workspace-gateway-internal-access-log`
+        # cleanly (zero dead :4321 OTLP traffic) while retaining the 3 security policies on kernel-mtls.
+        inst_no_otlp = copy.deepcopy(inst_doc)
+        inst_no_otlp["installation"]["core"]["gateway"].pop("internalAccessLogCollector")
+        def_docs = self._helm_render(
+            REPO_ROOT / "charts" / "installation",
+            "nw-internal-gw-no-otlp",
+            [inst_no_otlp],
+            [
+                "--set", "controller.image.digest=sha256:" + "1" * 64,
+                "--set", "controller.spire.helperImage.digest=sha256:" + "2" * 64,
+            ],
+        )
+        def_keys = {(d["kind"], d["metadata"]["name"]): d for d in def_docs}
+        self.assertNotIn(("AgentgatewayPolicy", "workspace-gateway-internal-access-log"), def_keys)
+        self.assertIn(("AgentgatewayPolicy", "workspace-gateway-internal-prerouting"), def_keys)
+        self.assertIn(("AgentgatewayPolicy", "workspace-gateway-internal-guards"), def_keys)
+        self.assertIn(("AgentgatewayPolicy", "workspace-gateway-internal-backend-sanitize"), def_keys)
+
+        # 2. Boundary chart internal routes + collision-free policies for cleared Stream (normal <= intern).
+        cleared_stream = copy.deepcopy(stream_doc)
+        cleared_stream["stream"]["dataClass"] = "normal"
+        cleared_stream["stream"]["usesKernel"] = True
+        b_docs = self._helm_render(
+            BOUNDARY_CHART,
+            "vc-lagerplanung",
+            [inst_doc, cleared_stream],
+        )
+        b_by_key = {(d["kind"], d["metadata"]["name"]): d for d in b_docs}
+        route = b_by_key[("HTTPRoute", "workspace-internal-lagerplanung-models")]
+        # Validate against pinned Gateway API HTTPRoute CRD OpenAPI schema + ReplacePrefixMatch size(matches) == 1 rule.
+        hr_crd = yaml.safe_load(
+            (REPO_ROOT / "deploy" / "throwaway-gateway" / "crds" / "gateway-api-httproutes.yaml").read_text(encoding="utf-8")
+        )
+        hr_validator = jsonschema.Draft202012Validator(hr_crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"])
+        self.assertEqual(list(hr_validator.iter_errors(route)), [])
+        self.assertEqual(route["spec"]["parentRefs"][0]["name"], "model-gateway-internal")
+        self.assertEqual(route["spec"]["parentRefs"][0]["sectionName"], "kernel-mtls")
+        self.assertEqual(route["spec"]["parentRefs"][0]["port"], 9443)
+        rules_by_name = {r["name"]: r for r in route["spec"]["rules"]}
+        self.assertIn("hosted-models", rules_by_name)
+        self.assertIn("hosted-models-clearance-deny", rules_by_name)
+        self.assertNotIn("backendRefs", rules_by_name["hosted-models-clearance-deny"])
+        self.assertIn("backendRefs", rules_by_name["self-hosted-models"])
+        # Every rule with ReplacePrefixMatch MUST have exactly ONE PathPrefix match!
+        for rule in route["spec"]["rules"]:
+            if any(f.get("type") == "URLRewrite" and f.get("urlRewrite", {}).get("path", {}).get("type") == "ReplacePrefixMatch" for f in rule.get("filters", [])):
+                self.assertEqual(len(rule["matches"]), 1, f"ReplacePrefixMatch rule {rule['name']} must have exactly 1 match")
+                self.assertEqual(rule["matches"][0]["path"]["type"], "PathPrefix")
+        clearance_idx = inst_doc["installation"]["dataClasses"].index(inst_doc["installation"]["hostedModelClearance"])
+        expected_cleared = inst_doc["installation"]["dataClasses"][: clearance_idx + 1]
+        dc_hdr_match = next(
+            h for h in rules_by_name["hosted-models"]["matches"][0]["headers"] if h["name"] == "x-agw-verified-data-class"
+        )
+        if len(expected_cleared) == 1:
+            self.assertEqual(dc_hdr_match["type"], "Exact")
+            self.assertEqual(dc_hdr_match["value"], expected_cleared[0])
+        else:
+            self.assertEqual(dc_hdr_match["type"], "RegularExpression")
+            self.assertEqual(dc_hdr_match["value"], "^(" + "|".join(expected_cleared) + ")$")
+
+        # Also prove multi-class clearanceIdx >= 1 (2 cleared classes -> single RegularExpression match!)
+        multi_inst = copy.deepcopy(inst_doc)
+        multi_inst["installation"]["hostedModelClearance"] = multi_inst["installation"]["dataClasses"][1]
+        multi_docs = self._helm_render(BOUNDARY_CHART, "vc-lagerplanung", [multi_inst, cleared_stream])
+        multi_route = {(d["kind"], d["metadata"]["name"]): d for d in multi_docs}[("HTTPRoute", "workspace-internal-lagerplanung-models")]
+        self.assertEqual(list(hr_validator.iter_errors(multi_route)), [])
+        multi_hosted = next(r for r in multi_route["spec"]["rules"] if r["name"] == "hosted-models")
+        self.assertEqual(len(multi_hosted["matches"]), 1)
+        multi_dc_hdr = next(h for h in multi_hosted["matches"][0]["headers"] if h["name"] == "x-agw-verified-data-class")
+        self.assertEqual(multi_dc_hdr["type"], "RegularExpression")
+        self.assertEqual(multi_dc_hdr["value"], "^(" + "|".join(multi_inst["installation"]["dataClasses"][:2]) + ")$")
+
+        pol_main = b_by_key[("AgentgatewayPolicy", "workspace-internal-stream-lagerplanung")]
+        pol_deny = b_by_key[("AgentgatewayPolicy", "workspace-internal-deny-lagerplanung")]
+        self.assertEqual(list(agw_validator.iter_errors(pol_main)), [])
+        self.assertEqual(list(agw_validator.iter_errors(pol_deny)), [])
+        self.assertEqual(pol_deny["spec"]["traffic"]["directResponse"]["status"], 403)
+        self.assertEqual(pol_main["spec"]["traffic"]["buffer"]["request"]["maxBytes"], 8388608)
+        self.assertEqual(pol_main["spec"]["traffic"]["rateLimit"]["global"]["failureMode"], "FailClosed")
+        resp_sets = {s["name"]: s["value"] for s in pol_main["spec"]["traffic"]["transformation"]["response"]["set"]}
+        self.assertEqual(resp_sets["x-agw-verified-epic"], "'agw_verified_epic' in metadata ? metadata['agw_verified_epic'] : ''")
+        self.assertEqual(resp_sets["x-agw-verified-task"], "'agw_verified_task' in metadata ? metadata['agw_verified_task'] : ''")
+        self.assertEqual(resp_sets["x-agw-verified-data-class"], "'agw_verified_data_class' in metadata ? metadata['agw_verified_data_class'] : ''")
+        auth_expr = pol_main["spec"]["traffic"]["authorization"]["policy"]["matchExpressions"][0]
+        self.assertIn(kernel_spiffe, auth_expr)
+        self.assertIn("x-agw-verified-epic", auth_expr)
+        self.assertIn("x-agw-verified-task", auth_expr)
+        self.assertIn("x-agw-verified-data-class", auth_expr)
+
+        # > 32 dataClasses MUST fail closed in charts/boundary.
+        too_many_dc = copy.deepcopy(inst_doc)
+        too_many_dc["installation"]["dataClasses"] = [f"c{i}" for i in range(33)]
+        too_many_dc["installation"]["hostedModelClearance"] = "c0"
+        s_c0 = copy.deepcopy(cleared_stream); s_c0["stream"]["dataClass"] = "c0"
+        with self.assertRaises(AssertionError):
+            self._helm_render(BOUNDARY_CHART, "vc-lagerplanung", [too_many_dc, s_c0], ["--skip-schema-validation"])
+
+        # Collision freedom: Stream `alpha` vs `alpha-hosted-deny` have strictly distinct policy names.
+        s_a = copy.deepcopy(cleared_stream); s_a["stream"]["name"] = "alpha"
+        s_b = copy.deepcopy(cleared_stream); s_b["stream"]["name"] = "alpha-hosted-deny"
+        a_pols = {d["metadata"]["name"] for d in self._helm_render(BOUNDARY_CHART, "vc-alpha", [inst_doc, s_a]) if d["kind"] == "AgentgatewayPolicy"}
+        b_pols = {d["metadata"]["name"] for d in self._helm_render(BOUNDARY_CHART, "vc-alpha-hosted-deny", [inst_doc, s_b]) if d["kind"] == "AgentgatewayPolicy"}
+        self.assertEqual(a_pols & b_pols, set())
+
+        # --skip-schema-validation hardening: rejects /scheduler kernelSpiffeId and bad dataClasses.
+        bad_ksp = copy.deepcopy(inst_doc)
+        bad_ksp["installation"]["core"]["kernelSpiffeId"] = f"spiffe://{inst_doc['installation']['core']['trustDomain']}/scheduler/evil"
+        with self.assertRaises(AssertionError):
+            self._helm_render(BOUNDARY_CHART, "vc-lagerplanung", [bad_ksp, cleared_stream], ["--skip-schema-validation"])
+
+        # 3. Elevated Stream (dataClass > hostedModelClearance): hosted-models has ZERO backendRefs + 403 directResponse.
+        elevated_stream = copy.deepcopy(stream_doc)
+        elevated_stream["stream"]["dataClass"] = inst_doc["installation"]["dataClasses"][-1]
+        elevated_stream["stream"]["usesKernel"] = True
+        e_docs = self._helm_render(
+            BOUNDARY_CHART,
+            "vc-lagerplanung",
+            [inst_doc, elevated_stream],
+        )
+        e_by_key = {(d["kind"], d["metadata"]["name"]): d for d in e_docs}
+        e_route = e_by_key[("HTTPRoute", "workspace-internal-lagerplanung-models")]
+        e_rules = {r["name"]: r for r in e_route["spec"]["rules"]}
+        self.assertNotIn("backendRefs", e_rules["hosted-models"])
+        e_deny = e_by_key[("AgentgatewayPolicy", "workspace-internal-deny-lagerplanung")]
+        self.assertEqual(e_deny["spec"]["targetRefs"][0]["sectionName"], "hosted-models")
+        self.assertEqual(e_deny["spec"]["traffic"]["directResponse"]["status"], 403)
+
+    def test_dokument_leser_sandboxed_kata_push_broker_zero_egress_isolation(self) -> None:
+        inst_doc = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "installation.yaml").read_text(encoding="utf-8"))
+        stream_doc = yaml.safe_load(
+            (FIXTURES_DIR / "nordwerk" / "streams" / "lagerplanung.yaml").read_text(encoding="utf-8")
+        )
+        td = inst_doc["installation"]["core"]["trustDomain"]
+        prefix = inst_doc["installation"]["labelPrefix"]
+        inst_doc["installation"]["core"]["gateway"]["internalGatewayName"] = "model-gateway-internal"
+
+        doc_stream = copy.deepcopy(stream_doc)
+        doc_stream["stream"].update(
+            {
+                "name": "dokument-leser",
+                "runtime": "sandboxed",
+                "pool": "own",
+                "usesKernel": False,
+                "modelTokensPerDay": 0,
+                "offers": [],
+                "reaches": [],
+                "pushBroker": {
+                    "zeroEgress": True,
+                    "ingressPort": 8443,
+                    "allowedCallerNamespace": "adapter-doc-broker",
+                    "allowedCallerPodSelector": {
+                        "app.kubernetes.io/name": "binding-adapter",
+                        "app.kubernetes.io/instance": "doc-broker",
+                    },
+                    "allowedCallerSpiffeIds": [f"spiffe://{td}/adapter/doc-broker"],
+                },
+            }
+        )
+
+        docs = self._helm_render(BOUNDARY_CHART, "vc-dokument-leser", [inst_doc, doc_stream])
+        by_key = {(d["kind"], d["metadata"]["name"]): d for d in docs}
+
+        # 1. Namespace marks sandboxed + zero-egress-push-broker; NodePool targets Kata sandboxedNodeClass.
+        ns = by_key[("Namespace", "stream-dokument-leser")]
+        self.assertEqual(ns["metadata"]["labels"][f"{prefix}/runtime"], "sandboxed")
+        self.assertEqual(ns["metadata"]["labels"][f"{prefix}/isolation-profile"], "zero-egress-push-broker")
+        np_pool = by_key[("NodePool", "workspace-own-dokument-leser")]
+        self.assertEqual(
+            np_pool["spec"]["template"]["spec"]["nodeClassRef"]["name"],
+            inst_doc["installation"]["pools"]["own"]["sandboxedNodeClass"],
+        )
+
+        # 2. ZERO workload egress rules and ZERO workload DNS rules across ALL NetworkPolicies & CiliumNetworkPolicies,
+        #    including wildcard {} or superset podSelectors that could match workload pods!
+        workload_labels = {"vcluster.loft.sh/managed-by": "vc-dokument-leser"}
+        for d in docs:
+            if d["kind"] == "NetworkPolicy":
+                if d["metadata"]["name"] == "default-deny-all":
+                    continue
+                sel = d["spec"].get("podSelector", {}).get("matchLabels", {})
+                matches_workload = all(workload_labels.get(k) == v for k, v in sel.items())
+                if matches_workload:
+                    self.assertNotIn("Egress", d["spec"].get("policyTypes", []), f"workload egress found in {d['metadata']['name']}")
+                    self.assertNotIn("egress", d["spec"], f"workload egress rules found in {d['metadata']['name']}")
+            elif d["kind"] == "CiliumNetworkPolicy":
+                sel = d["spec"].get("endpointSelector", {}).get("matchLabels", {})
+                matches_workload = all(workload_labels.get(k) == v for k, v in sel.items())
+                if matches_workload:
+                    self.assertEqual(d["spec"].get("egress"), [], f"expected empty egress in {d['metadata']['name']}")
+                    self.assertNotIn("dns", yaml.safe_dump(d["spec"]))
+
+        # 3. Ingress admitted strictly from adapter-doc-broker on TCP 8443 + SPIFFE allowlist ConfigMap + ClusterSPIFFEID.
+        self.assertIn(("ClusterSPIFFEID", "workspace-stream-dokument-leser"), by_key)
+        pb_np = by_key[("NetworkPolicy", "allow-push-broker-ingress")]
+        self.assertEqual(pb_np["spec"]["policyTypes"], ["Ingress"])
+        self.assertEqual(
+            pb_np["spec"]["ingress"][0]["from"][0]["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"],
+            "adapter-doc-broker",
+        )
+        self.assertEqual(pb_np["spec"]["ingress"][0]["ports"], [{"protocol": "TCP", "port": 8443}])
+
+        pb_cnp = by_key[("CiliumNetworkPolicy", "allow-push-broker-isolation")]
+        self.assertEqual(pb_cnp["spec"]["egress"], [])
+        self.assertEqual(
+            pb_cnp["spec"]["ingress"][0]["fromEndpoints"][0]["matchLabels"]["k8s:io.kubernetes.pod.namespace"],
+            "adapter-doc-broker",
+        )
+
+        pb_cm = by_key[("ConfigMap", "push-broker-authz")]
+        self.assertEqual(
+            json.loads(pb_cm["data"]["allowed-caller-spiffe-ids.json"]),
+            [f"spiffe://{td}/adapter/doc-broker"],
+        )
+
+        # 4. ZERO gateway routes or policies rendered for zero-egress dokument-leser!
+        gw_docs = [d for d in docs if d["kind"] in ("HTTPRoute", "AgentgatewayPolicy")]
+        self.assertEqual(gw_docs, [])
+
+        # 5. (W29): vcluster-values MUST omit sync.fromHost.configMaps (zero cluster-wide ConfigMap list/watch),
+        #    set toHost: [], and omit workspace/{gateway,telemetry,kernel} service replication!
+        vc_docs = self._helm_render(VCLUSTER_VALUES_CHART, "vc-dokument-leser", [inst_doc, doc_stream])
+        vc_vals = vc_docs[0]
+        self.assertNotIn("configMaps", vc_vals["sync"]["fromHost"])
+        self.assertEqual(vc_vals["networking"]["replicateServices"]["toHost"], [])
+        from_targets = [r["to"] for r in vc_vals["networking"]["replicateServices"]["fromHost"]]
+        self.assertEqual(from_targets, ["kube-system/kube-dns"])
+
+        # 6. Fail-closed: stream.offers, invalid/reserved podSelector labels, malformed SPIFFE ID,
+        #    and weakened runtime/usesKernel/tokens/zeroEgress rejected even with --skip-schema-validation.
+        bad_offers = copy.deepcopy(doc_stream)
+        bad_offers["stream"]["offers"] = [{"namespace": "default", "service": "doc", "port": 8443}]
+        with self.assertRaises(AssertionError):
+            self._helm_render(BOUNDARY_CHART, "vc-dokument-leser", [inst_doc, bad_offers], ["--skip-schema-validation"])
+        with self.assertRaises(AssertionError):
+            self._helm_render(VCLUSTER_VALUES_CHART, "vc-dokument-leser", [inst_doc, bad_offers], ["--skip-schema-validation"])
+        for bad_label, mut in (
+            ("runtime-default", lambda d: d["stream"].__setitem__("runtime", "default")),
+            ("uses-kernel-true", lambda d: d["stream"].__setitem__("usesKernel", True)),
+            ("nonzero-tokens", lambda d: d["stream"].__setitem__("modelTokensPerDay", 100)),
+            ("zero-egress-false", lambda d: d["stream"]["pushBroker"].__setitem__("zeroEgress", False)),
+        ):
+            with self.subTest(bad_vc_push_broker=bad_label):
+                bad_vc = copy.deepcopy(doc_stream)
+                mut(bad_vc)
+                with self.assertRaises(AssertionError):
+                    self._helm_render(VCLUSTER_VALUES_CHART, "vc-dokument-leser", [inst_doc, bad_vc], ["--skip-schema-validation"])
+        for bad_sel_key in ("bad key!", "io.kubernetes.pod.namespace", "io.cilium.k8s.policy.cluster"):
+            bad_sel = copy.deepcopy(doc_stream)
+            bad_sel["stream"]["pushBroker"]["allowedCallerPodSelector"] = {bad_sel_key: "v"}
+            with self.assertRaises(AssertionError):
+                self._helm_render(BOUNDARY_CHART, "vc-dokument-leser", [inst_doc, bad_sel], ["--skip-schema-validation"])
+        bad_sid = copy.deepcopy(doc_stream)
+        bad_sid["stream"]["pushBroker"]["allowedCallerSpiffeIds"] = [f"spiffe://{td}/../evil"]
+        with self.assertRaises(AssertionError):
+            self._helm_render(BOUNDARY_CHART, "vc-dokument-leser", [inst_doc, bad_sid], ["--skip-schema-validation"])
+
+        # 7. renderScope=gateway, vcluster-values, ApplicationSet/workspace-streams, and
+        #    ApplicationSet/workspace-stream-gateway MUST all fail closed on pushBroker parity violations!
+        gw_valid_docs = self._helm_render(
+            BOUNDARY_CHART,
+            "vc-dokument-leser-gw",
+            [inst_doc, doc_stream],
+            ["--set", "renderScope=gateway"],
+        )
+        self.assertEqual([d for d in gw_valid_docs if d["kind"] in ("HTTPRoute", "AgentgatewayPolicy")], [])
+        # Exact 254-char prefix using strictly <=63-char DNS labels (63+1+63+1+63+1+62 == 254)
+        # so the 253-char total prefix guard (not the 63-char label regex) is specifically exercised.
+        prefix_254 = ".".join(["a" * 63, "b" * 63, "c" * 63, "d" * 62])
+        self.assertEqual(len(prefix_254), 254)
+        spiffe_2049 = f"spiffe://{td}/adapter/" + ("x" * (2049 - len(f"spiffe://{td}/adapter/")))
+        self.assertEqual(len(spiffe_2049), 2049)
+
+        argocd_test_path = Path(__file__).resolve().parent / "test_installation_argocd.py"
+        argocd_spec = importlib.util.spec_from_file_location("nexus_p3_argocd_pb", argocd_test_path)
+        assert argocd_spec is not None and argocd_spec.loader is not None
+        argocd_mod = importlib.util.module_from_spec(argocd_spec)
+        argocd_spec.loader.exec_module(argocd_mod)
+        inst_pb_docs = self._helm_render(
+            REPO_ROOT / "charts" / "installation",
+            "inst-pb-appsets",
+            [inst_doc],
+            [
+                "--set", "controller.image.digest=sha256:" + "1" * 64,
+                "--set", "controller.spire.helperImage.digest=sha256:" + "2" * 64,
+            ],
+        )
+        inst_pb_keys = {(d["kind"], d["metadata"]["name"]): d for d in inst_pb_docs}
+        streams_patch = inst_pb_keys[("ApplicationSet", "workspace-streams")]["spec"]["templatePatch"]
+        gw_appset_patch = inst_pb_keys[("ApplicationSet", "workspace-stream-gateway")]["spec"]["templatePatch"]
+
+        # ApplicationSet/workspace-stream-gateway MUST reject explicit `pushBroker: null`, empty `{}`,
+        # and non-map values directly in templatePatch before Helm value coalescing drops null!
+        for bad_gw_as_label, bad_pb_val in (
+            ("explicit-null", None),
+            ("empty-map", {}),
+            ("string", "invalid"),
+            ("list", []),
+            ("bool-false", False),
+        ):
+            with self.subTest(gateway_appset_push_broker=bad_gw_as_label):
+                bad_as_stream = copy.deepcopy(doc_stream["stream"])
+                bad_as_stream["pushBroker"] = bad_pb_val
+                gw_ctx = {
+                    "installation": inst_doc["installation"],
+                    "stream": bad_as_stream,
+                    "streamFile": {"path": {"filename": "dokument-leser.yaml"}},
+                }
+                with self.assertRaises(RuntimeError):
+                    argocd_mod.evaluate_go_template_via_helm(gw_appset_patch, gw_ctx)
+        # Valid dokument-leser evaluates cleanly through workspace-stream-gateway and emits 0 routes/policies.
+        ok_gw_rendered = yaml.safe_load(
+            argocd_mod.evaluate_go_template_via_helm(
+                gw_appset_patch,
+                {
+                    "installation": inst_doc["installation"],
+                    "stream": doc_stream["stream"],
+                    "streamFile": {"path": {"filename": "dokument-leser.yaml"}},
+                },
+            )
+        )
+        ok_gw_vo = ok_gw_rendered["spec"]["sources"][0]["helm"]["valuesObject"]
+        ok_gw_boundary = self._helm_render(BOUNDARY_CHART, "vc-dokument-leser-as-gw", [ok_gw_vo])
+        self.assertEqual([d for d in ok_gw_boundary if d["kind"] in ("HTTPRoute", "AgentgatewayPolicy")], [])
+
+        for bad_gw_label, mut, expected_substr in (
+            ("empty-map", lambda d: d["stream"].__setitem__("pushBroker", {}), "non-empty mapping"),
+            ("list", lambda d: d["stream"].__setitem__("pushBroker", []), "non-empty mapping"),
+            ("bool-false", lambda d: d["stream"].__setitem__("pushBroker", False), "non-empty mapping"),
+            ("unknown-key", lambda d: d["stream"]["pushBroker"].__setitem__("rogue", True), "unexpected property"),
+            ("uses-kernel-int-zero", lambda d: d["stream"].__setitem__("usesKernel", 0), "usesKernel"),
+            ("uses-kernel-omitted", lambda d: d["stream"].pop("usesKernel", None), "usesKernel"),
+            ("offers-omitted", lambda d: d["stream"].pop("offers", None), "offers"),
+            ("reaches-omitted", lambda d: d["stream"].pop("reaches", None), "reaches"),
+            ("fractional-tokens", lambda d: d["stream"].__setitem__("modelTokensPerDay", 0.5), "modelTokensPerDay"),
+            ("string-tokens", lambda d: d["stream"].__setitem__("modelTokensPerDay", "bad"), "modelTokensPerDay"),
+            ("label-prefix-254", lambda d: d["stream"]["pushBroker"].__setitem__("allowedCallerPodSelector", {f"{prefix_254}/k": "v"}), "prefix exceeds 253"),
+            ("spiffe-2049", lambda d: d["stream"]["pushBroker"].__setitem__("allowedCallerSpiffeIds", [spiffe_2049]), "2048"),
+            ("offers-map", lambda d: d["stream"].__setitem__("offers", {}), "offers"),
+            ("applications-empty-list", lambda d: d["stream"].__setitem__("applications", []), "applications"),
+        ):
+            with self.subTest(bad_gateway_scope_pb=bad_gw_label):
+                bad_gw = copy.deepcopy(doc_stream)
+                mut(bad_gw)
+                with self.assertRaises(AssertionError) as b_ctx:
+                    self._helm_render(
+                        BOUNDARY_CHART,
+                        "vc-dokument-leser-gw",
+                        [inst_doc, bad_gw],
+                        ["--set", "renderScope=gateway", "--skip-schema-validation"],
+                    )
+                self.assertIn(expected_substr, str(b_ctx.exception))
+                with self.assertRaises(AssertionError) as v_ctx:
+                    self._helm_render(
+                        VCLUSTER_VALUES_CHART,
+                        "vc-dokument-leser",
+                        [inst_doc, bad_gw],
+                        ["--skip-schema-validation"],
+                    )
+                self.assertIn(expected_substr, str(v_ctx.exception))
+                # Parity on ApplicationSet/workspace-streams templatePatch as well!
+                as_ctx = {
+                    "installation": inst_doc["installation"],
+                    "stream": bad_gw["stream"],
+                    "streamFile": {"path": {"filename": "dokument-leser.yaml"}},
+                }
+                with self.assertRaises((RuntimeError, KeyError)) as a_ctx:
+                    argocd_mod.evaluate_go_template_via_helm(streams_patch, as_ctx)
+                self.assertIn(expected_substr, str(a_ctx.exception))
+
+
 def _cpu_milli(qty: str) -> int:
     return int(qty[:-1]) if qty.endswith("m") else round(float(qty) * 1000)
 

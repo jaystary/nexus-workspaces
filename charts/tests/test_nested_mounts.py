@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Feature: WS-UX-2, WS-UX-1
+# Feature: WS-UX-2, WS-UX-1, WS-ENT-3
 """No container mounts a volume inside another of its mounts that is read-only (issues #132, #133).
 
 The container runtime creates each mount point in the container's root file system; inside a
@@ -26,6 +26,7 @@ FIXTURES_DIR = REPO_ROOT / "fixtures"
 BOUNDARY_CHART = REPO_ROOT / "charts" / "boundary"
 INSTALLATION_CHART = REPO_ROOT / "charts" / "installation"
 ADAPTER_CHART = REPO_ROOT / "charts" / "adapter"
+SCHEDULER_CHART = REPO_ROOT / "charts" / "scheduler"
 FIXTURE_SETS = ("nordwerk", "private-ca", "standalone", "suedlicht")
 CA_PEM = yaml.safe_load((FIXTURES_DIR / "private-ca" / "installation.yaml").read_text(encoding="utf-8"))["installation"][
     "identity"
@@ -164,6 +165,7 @@ class NestedMountTests(unittest.TestCase):
     def test_other_charts_mount_nothing_inside_a_read_only_mount(self) -> None:
         # charts/vcluster-values renders a values document and no pod; the others render pods.
         cases = [(ADAPTER_CHART, f) for f in sorted((ADAPTER_CHART / "ci").glob("*-values.yaml"))]
+        cases += [(SCHEDULER_CHART, f) for f in sorted((SCHEDULER_CHART / "ci").glob("*-values.yaml"))]
         cases += [(REPO_ROOT / "deploy" / name, None) for name in ("throwaway-host", "throwaway-gateway", "throwaway-snapshots")]
         seen: dict[str, set[str]] = {}
         for chart, values in cases:

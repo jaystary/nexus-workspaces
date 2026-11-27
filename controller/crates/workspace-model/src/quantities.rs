@@ -1775,6 +1775,12 @@ pub fn is_adapter_name(raw: &str) -> bool {
     validate_rfc1035_label(raw, MAX_ADAPTER_NAME_LEN).is_ok()
 }
 
+/// Validates a dedicated non-stream scheduler name (RFC 1035 DNS label, 1..=45 characters, `SPEC.md` §8.6).
+#[must_use]
+pub fn is_scheduler_name(raw: &str) -> bool {
+    validate_rfc1035_label(raw, crate::MAX_SCHEDULER_NAME_LEN).is_ok()
+}
+
 /// Validates a pinned Kubernetes Pod Security Admission version (`^v1\.(?:29|[3-9][0-9])$`,
 /// matching Kubernetes `>= 1.29` for native sidecars with no leading zeros, `SPEC.md` §8.5).
 #[must_use]

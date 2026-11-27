@@ -1,0 +1,21 @@
+{{- /* Feature: WS-ENT-3 */ -}}
+{{- /* Dedicated non-stream host Namespace scheduler-<name> with pinned restricted PSS and zero stream label (SPEC.md section 8.6). */ -}}
+{{- include "scheduler.requireInputs" . -}}
+{{- $ns := include "scheduler.namespace" . -}}
+{{- $prefix := .Values.installation.labelPrefix -}}
+{{- $psaVer := .Values.scheduler.podSecurityVersion -}}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $ns | quote }}
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+  labels:
+    {{- include "scheduler.commonLabels" . | nindent 4 }}
+    {{ printf "%s/role" $prefix | quote }}: scheduler
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: {{ $psaVer | quote }}
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/audit-version: {{ $psaVer | quote }}
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/warn-version: {{ $psaVer | quote }}

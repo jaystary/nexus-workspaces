@@ -203,6 +203,10 @@
           "minimum": 1,
           "maximum": 9007199254740991,
           "description": "Number of the one epic or task (an issue of installation.board.repo) the Stream's cost is referred to (SPEC.md sections 4.3 and 9, D24). Optional in this schema so a base without it is admitted; workspace-controller check requires it on head (stream-board-item-missing)."
+        },
+        "pushBroker": {
+          "$ref": "#/$defs/pushBrokerProfile",
+          "description": "Optional zero-egress, ingress-only sandboxed push-broker isolation profile (SPEC.md section 8.7)."
         }
       },
       "dependentRequired": {
@@ -264,6 +268,76 @@
       "pattern": "^/(?:[A-Za-z0-9_~-][A-Za-z0-9._~-]*/)*$",
       "not": {
         "pattern": "^/oauth2/"
+      }
+    },
+    "spiffeId": {
+      "type": "string",
+      "minLength": 12,
+      "maxLength": 2048,
+      "pattern": "^spiffe://[a-z0-9](?:[a-z0-9._-]{0,253}[a-z0-9])?(?:/(?:[A-Za-z0-9_-][A-Za-z0-9._-]*|\\.[A-Za-z0-9_-][A-Za-z0-9._-]*))+$"
+    },
+    "k8sLabelMap": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {
+        "type": "string",
+        "maxLength": 317
+      },
+      "patternProperties": {
+        "^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*/)?[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$": {
+          "type": "string",
+          "maxLength": 63,
+          "pattern": "^(?:[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?)?$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "pushBrokerProfile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "zeroEgress",
+        "ingressPort",
+        "allowedCallerNamespace",
+        "allowedCallerPodSelector",
+        "allowedCallerSpiffeIds"
+      ],
+      "properties": {
+        "zeroEgress": {
+          "type": "boolean",
+          "const": true,
+          "description": "Must be true: workload pods receive zero egress and zero DNS rules."
+        },
+        "ingressPort": {
+          "$ref": "#/$defs/portNumber",
+          "description": "Single TCP port admitted solely from the authorized push broker."
+        },
+        "allowedCallerNamespace": {
+          "$ref": "#/$defs/dnsLabel",
+          "not": {
+            "pattern": "^stream-"
+          },
+          "description": "Host namespace of the authorized push broker (never a Stream namespace)."
+        },
+        "allowedCallerPodSelector": {
+          "$ref": "#/$defs/k8sLabelMap",
+          "propertyNames": {
+            "not": {
+              "pattern": "^(?:io\\.kubernetes\\.|io\\.cilium\\.)"
+            }
+          },
+          "description": "Exact pod label selector of the authorized push broker (forbids reserved io.kubernetes.* and io.cilium.* Cilium identity keys)."
+        },
+        "allowedCallerSpiffeIds": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/spiffeId"
+          },
+          "description": "Exact SPIFFE IDs authorized to push payloads to this zero-egress sandboxed Stream."
+        }
       }
     }
   }

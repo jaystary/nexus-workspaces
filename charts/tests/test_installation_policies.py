@@ -920,8 +920,6 @@ def evaluate_admission(
             "namespaceObject": None,
             "request": req,
         }
-
-        # Evaluate matchConditions before variables/validations (Kubernetes spec semantics).
         skip = False
         for cond in policy["spec"].get("matchConditions", []):
             try:
@@ -2372,6 +2370,13 @@ class InstallationPoliciesTests(unittest.TestCase):
         unlabeled["metadata"]["labels"] = {}
         bypasses.append(("delete-unlabeled", "DELETE", None, unlabeled))
 
+        # 7b. Owned workspace-budget-internal-<stream> DELETE stays permitted when internalGatewayName is disabled
+        # (prevents stranded orphans on disable), while CREATE/UPDATE of internal policies remains denied!
+        internal_orphan = copy.deepcopy(p429_2)
+        internal_orphan["metadata"]["name"] = f"workspace-budget-internal-{stream}"
+        self.assertEqual(eval_gw("DELETE", obj=None, old_obj=internal_orphan), [])
+        bypasses.append(("create-internal-when-disabled", "CREATE", internal_orphan, None))
+
         for label, op, obj, old_obj in bypasses:
             with self.subTest(bypass=label):
                 denials = eval_gw(op, obj=obj, old_obj=old_obj)
@@ -2598,6 +2603,452 @@ class InstallationPoliciesTests(unittest.TestCase):
                 evaluate_admission(a9_policies, a9_bindings, resource=subres, operation="UPDATE", obj=spg_ns, old_obj=spg_ns),
                 [],
             )
+
+    def test_internal_gateway_budget_policy_vap_enforces_kernel_spiffe_and_blocks_bypasses(self) -> None:
+        cfg = copy.deepcopy(self.nordwerk_doc)
+        cfg["installation"]["budgets"] = {"required": True}
+        cfg["installation"]["core"]["gateway"]["internalGatewayName"] = "model-gateway-internal"
+        cfg["installation"]["core"]["gateway"]["internalPort"] = 9443
+        cfg["installation"]["core"]["gateway"]["internalMaxRequestBytes"] = 8388608
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8") as fh:
+            yaml.safe_dump(cfg, fh, sort_keys=False)
+            tmp_path = Path(fh.name)
+        try:
+            docs = render_chart(tmp_path, release_name="nw-internal-budget-vap")
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+        policies, bindings = split_policies_and_bindings(docs)
+        vap_name = "workspace-admission-gateway-budget-policies"
+        vap = policies[vap_name]
+        self.assertEqual(list(self.vap_validator.iter_errors(vap)), [])
+        for cond in vap["spec"].get("matchConditions", []):
+            parse_cel(cond["expression"])
+        for var in vap["spec"].get("variables", []):
+            parse_cel(var["expression"])
+        for val in vap["spec"]["validations"]:
+            parse_cel(val["expression"])
+
+        inst = cfg["installation"]
+        gw_ns_name = inst["core"]["gateway"]["service"].split("/")[0]
+        kernel_spiffe = inst["core"]["kernelSpiffeId"]
+        ctrl_user = f"system:serviceaccount:{inst['controller']['namespace']}:{inst['controller']['serviceAccount']}"
+        ns_gw = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": gw_ns_name, "labels": {}}}
+        stream = "lagerplanung"
+        kernel_expr = f"has(source.spiffeId) && source.spiffeId == '{kernel_spiffe}'"
+
+        valid_internal_429 = {
+            "apiVersion": "agentgateway.dev/v1alpha1",
+            "kind": "AgentgatewayPolicy",
+            "metadata": {
+                "name": f"workspace-budget-internal-{stream}",
+                "namespace": gw_ns_name,
+                "labels": {
+                    "app.kubernetes.io/managed-by": "workspace-controller",
+                    "app.kubernetes.io/component": "budget-enforcement",
+                },
+            },
+            "spec": {
+                "targetRefs": [
+                    {
+                        "group": "gateway.networking.k8s.io",
+                        "kind": "HTTPRoute",
+                        "name": f"workspace-internal-{stream}-models",
+                        "sectionName": "hosted-models",
+                    },
+                    {
+                        "group": "gateway.networking.k8s.io",
+                        "kind": "HTTPRoute",
+                        "name": f"workspace-internal-{stream}-models",
+                        "sectionName": "self-hosted-models",
+                    },
+                ],
+                "traffic": {
+                    "authorization": {"action": "Require", "policy": {"matchExpressions": [kernel_expr]}},
+                    "directResponse": {
+                        "status": 429,
+                        "headers": [
+                            {"name": "content-type", "value": "'application/json'"},
+                            {"name": "x-agw-verified-stream", "value": f"'{stream}'"},
+                        ],
+                        "body": '{"error":"epic_budget_exceeded"}',
+                    },
+                },
+            },
+        }
+        self.assertEqual(
+            evaluate_admission(
+                policies, bindings, resource="agentgatewaypolicies", operation="CREATE",
+                obj=valid_internal_429, namespace_obj=ns_gw, username=ctrl_user, request_namespace=gw_ns_name,
+            ),
+            [],
+        )
+        # Bypass: internal budget policy using wrong route name or stream SPIFFE ID MUST be denied.
+        wrong_route = copy.deepcopy(valid_internal_429)
+        wrong_route["spec"]["targetRefs"][0]["name"] = f"workspace-stream-{stream}-models"
+        self.assertIn(
+            vap_name,
+            [d[0] for d in evaluate_admission(
+                policies, bindings, resource="agentgatewaypolicies", operation="CREATE",
+                obj=wrong_route, namespace_obj=ns_gw, username=ctrl_user, request_namespace=gw_ns_name,
+            )],
+        )
+        wrong_spiffe = copy.deepcopy(valid_internal_429)
+        wrong_spiffe["spec"]["traffic"]["authorization"]["policy"]["matchExpressions"] = [
+            f"has(source.spiffeId) && source.spiffeId == 'spiffe://{inst['core']['trustDomain']}/stream/{stream}'"
+        ]
+        self.assertIn(
+            vap_name,
+            [d[0] for d in evaluate_admission(
+                policies, bindings, resource="agentgatewaypolicies", operation="CREATE",
+                obj=wrong_spiffe, namespace_obj=ns_gw, username=ctrl_user, request_namespace=gw_ns_name,
+            )],
+        )
+
+        # forged content-type header value on 429 directResponse MUST be denied!
+        bad_ct = copy.deepcopy(valid_internal_429)
+        bad_ct["spec"]["traffic"]["directResponse"]["headers"][0]["value"] = "'text/html'"
+        self.assertIn(
+            vap_name,
+            [d[0] for d in evaluate_admission(
+                policies, bindings, resource="agentgatewaypolicies", operation="CREATE",
+                obj=bad_ct, namespace_obj=ns_gw, username=ctrl_user, request_namespace=gw_ns_name,
+            )],
+        )
+
+        # Positive ProjectedTokenCap on internal route MUST preserve all 4 x-agw-verified-* response headers
+        # reading gateway-owned metadata['agw_verified_*'], and bound requestsPerUnit to u32::MAX.
+        rls = inst["core"]["gateway"]["tokenLimitService"]
+        valid_internal_cap = {
+            "apiVersion": "agentgateway.dev/v1alpha1",
+            "kind": "AgentgatewayPolicy",
+            "metadata": {
+                "name": f"workspace-budget-internal-{stream}",
+                "namespace": gw_ns_name,
+                "labels": {
+                    "app.kubernetes.io/managed-by": "workspace-controller",
+                    "app.kubernetes.io/component": "budget-enforcement",
+                },
+            },
+            "spec": {
+                "targetRefs": [
+                    {
+                        "group": "gateway.networking.k8s.io",
+                        "kind": "HTTPRoute",
+                        "name": f"workspace-internal-{stream}-models",
+                        "sectionName": "self-hosted-models",
+                    },
+                ],
+                "traffic": {
+                    "authorization": {"action": "Require", "policy": {"matchExpressions": [kernel_expr]}},
+                    "transformation": {
+                        "response": {
+                            "set": [
+                                {"name": "x-agw-verified-stream", "value": f"'{stream}'"},
+                                {"name": "x-agw-verified-epic", "value": "'agw_verified_epic' in metadata ? metadata['agw_verified_epic'] : ''"},
+                                {"name": "x-agw-verified-task", "value": "'agw_verified_task' in metadata ? metadata['agw_verified_task'] : ''"},
+                                {"name": "x-agw-verified-data-class", "value": "'agw_verified_data_class' in metadata ? metadata['agw_verified_data_class'] : ''"},
+                            ]
+                        }
+                    },
+                    "rateLimit": {
+                        "global": {
+                            "domain": rls["domain"],
+                            "failureMode": "FailClosed",
+                            "backendRef": {"group": "", "kind": "Service", "name": rls["name"], "port": rls["port"]},
+                            "descriptors": [
+                                {
+                                    "unit": "Tokens",
+                                    "entries": [{"name": "stream", "expression": f"'{stream}'"}],
+                                    "limitOverride": '{"unit":"day","requestsPerUnit":4294967295}',
+                                },
+                                {
+                                    "unit": "Tokens",
+                                    "entries": [{"name": "installation", "expression": "'all'"}],
+                                    "limitOverride": f'{{"unit":"day","requestsPerUnit":{inst["modelTokensPerDay"]}}}',
+                                },
+                            ],
+                        }
+                    },
+                },
+            },
+        }
+        self.assertEqual(
+            evaluate_admission(
+                policies, bindings, resource="agentgatewaypolicies", operation="CREATE",
+                obj=valid_internal_cap, namespace_obj=ns_gw, username=ctrl_user, request_namespace=gw_ns_name,
+            ),
+            [],
+        )
+        # requestsPerUnit > u32::MAX (4294967296, 9999999999) MUST be denied!
+        for overflow_val in (4294967296, 9999999999):
+            over_cap = copy.deepcopy(valid_internal_cap)
+            over_cap["spec"]["traffic"]["rateLimit"]["global"]["descriptors"][0]["limitOverride"] = (
+                f'{{"unit":"day","requestsPerUnit":{overflow_val}}}'
+            )
+            self.assertIn(
+                vap_name,
+                [d[0] for d in evaluate_admission(
+                    policies, bindings, resource="agentgatewaypolicies", operation="CREATE",
+                    obj=over_cap, namespace_obj=ns_gw, username=ctrl_user, request_namespace=gw_ns_name,
+                )],
+                f"expected u32 overflow {overflow_val} to be denied",
+            )
+        # Dropping epic/task/data-class echo headers on internal ProjectedTokenCap MUST be denied.
+        dropped_echo = copy.deepcopy(valid_internal_cap)
+        dropped_echo["spec"]["traffic"]["transformation"]["response"]["set"] = [
+            {"name": "x-agw-verified-stream", "value": f"'{stream}'"},
+        ]
+        self.assertIn(
+            vap_name,
+            [d[0] for d in evaluate_admission(
+                policies, bindings, resource="agentgatewaypolicies", operation="CREATE",
+                obj=dropped_echo, namespace_obj=ns_gw, username=ctrl_user, request_namespace=gw_ns_name,
+            )],
+        )
+
+    def test_scheduler_admission_vaps_enforce_namespace_pod_and_zero_service_isolation(self) -> None:
+        cfg = copy.deepcopy(self.nordwerk_doc)
+        inst = cfg["installation"]
+        prefix = inst["labelPrefix"]
+        reg = inst["registry"]["url"].rstrip("/")
+        reg_hp = reg.removeprefix("oci://").removeprefix("https://")
+        shared_k = next(iter(inst["pools"]["shared"]["nodeSelector"]))
+        cp_k = next(iter(inst["pools"]["controlPlane"]["nodeSelector"]))
+        core_sel = {shared_k: "core-system", cp_k: "core-system"}
+        inst["core"]["adapters"] = {
+            "adapterChart": f"oci://{reg_hp}/charts/adapter:0.1.0@sha256:" + "1" * 64,
+            "spiffeHelperImage": f"{reg_hp}/spiffe-helper:0.10.2@sha256:" + "2" * 64,
+            "podSecurityVersion": "v1.35",
+            "declared": [{"name": "schema-pg-adapter", "port": 8443}],
+            "nodeSelector": core_sel,
+        }
+        inst["core"]["schedulerRuntime"] = {
+            "schedulerChart": f"oci://{reg_hp}/charts/scheduler:0.1.0@sha256:" + "3" * 64,
+            "spiffeHelperImage": f"{reg_hp}/spiffe-helper:0.10.2@sha256:" + "2" * 64,
+            "podSecurityVersion": "v1.35",
+            "nodeSelector": core_sel,
+        }
+        inst["core"]["schedulers"] = [
+            {
+                "name": "schedule-ticker",
+                "lifecycle": "active",
+                "bindings": ["leistungsanfrage-bestand"],
+                "startCapabilities": ["fristen-pruefen"],
+                "adapters": [{"name": "schema-pg-adapter", "port": 8443}],
+            }
+        ]
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8") as fh:
+            yaml.safe_dump(cfg, fh, sort_keys=False)
+            tmp_path = Path(fh.name)
+        try:
+            docs = render_chart(tmp_path, release_name="nw-sched-vap")
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+        policies, bindings = split_policies_and_bindings(docs)
+        for vname in (
+            "workspace-admission-scheduler-namespaces",
+            "workspace-admission-scheduler-pods",
+            "workspace-admission-scheduler-services",
+        ):
+            self.assertIn(vname, policies)
+            self.assertIn(vname, bindings)
+            self.assertEqual(list(self.vap_validator.iter_errors(policies[vname])), [])
+            for cond in policies[vname]["spec"].get("matchConditions", []):
+                parse_cel(cond["expression"])
+            for var in policies[vname]["spec"].get("variables", []):
+                parse_cel(var["expression"])
+            for val in policies[vname]["spec"]["validations"]:
+                parse_cel(val["expression"])
+
+        sched_ns = {
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": {
+                "name": "scheduler-schedule-ticker",
+                "labels": {
+                    f"{prefix}/scheduler": "schedule-ticker",
+                    f"{prefix}/role": "scheduler",
+                    "pod-security.kubernetes.io/enforce": "restricted",
+                    "pod-security.kubernetes.io/enforce-version": "v1.35",
+                },
+            },
+        }
+        self.assertEqual(
+            evaluate_admission(policies, bindings, resource="namespaces", operation="CREATE", obj=sched_ns, namespace_obj=sched_ns),
+            [],
+        )
+        bad_ns = copy.deepcopy(sched_ns)
+        bad_ns["metadata"]["labels"][f"{prefix}/stream"] = "evil"
+        self.assertIn(
+            "workspace-admission-scheduler-namespaces",
+            [d[0] for d in evaluate_admission(policies, bindings, resource="namespaces", operation="CREATE", obj=bad_ns, namespace_obj=bad_ns)],
+        )
+        # Zero Services allowed in scheduler-* namespaces.
+        svc = {"apiVersion": "v1", "kind": "Service", "metadata": {"name": "s", "namespace": "scheduler-schedule-ticker"}, "spec": {"type": "ClusterIP"}}
+        self.assertIn(
+            "workspace-admission-scheduler-services",
+            [d[0] for d in evaluate_admission(policies, bindings, resource="services", operation="CREATE", obj=svc, namespace_obj=sched_ns)],
+        )
+        # Valid scheduler pod admitted; wrong priorityClassName or secret volume denied.
+        valid_pod = {
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": "scheduler-0",
+                "namespace": "scheduler-schedule-ticker",
+                "labels": {f"{prefix}/scheduler": "schedule-ticker", f"{prefix}/task": "betrieb"},
+            },
+            "spec": {
+                "serviceAccountName": "scheduler",
+                "automountServiceAccountToken": False,
+                "enableServiceLinks": False,
+                "priorityClassName": "workspace-scheduler",
+                "nodeSelector": core_sel,
+                "affinity": {
+                    "nodeAffinity": {
+                        "requiredDuringSchedulingIgnoredDuringExecution": {
+                            "nodeSelectorTerms": [
+                                {
+                                    "matchExpressions": [
+                                        {"key": f"{prefix}/pool", "operator": "DoesNotExist"},
+                                    ]
+                                }
+                            ]
+                        }
+                    }
+                },
+                "securityContext": {"runAsNonRoot": True, "runAsUser": 65532, "seccompProfile": {"type": "RuntimeDefault"}},
+                "initContainers": [
+                    {
+                        "name": "svid",
+                        "image": f"{reg_hp}/spiffe-helper:0.10.2@sha256:" + "2" * 64,
+                        "securityContext": {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True, "capabilities": {"drop": ["ALL"]}},
+                        "volumeMounts": [{"name": "spiffe-workload-socket", "mountPath": "/spiffe-workload-api", "readOnly": True}],
+                    }
+                ],
+                "containers": [
+                    {
+                        "name": "scheduler",
+                        "image": f"{reg_hp}/schedule-ticker:1.0.0@sha256:" + "4" * 64,
+                        "securityContext": {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True, "capabilities": {"drop": ["ALL"]}},
+                    }
+                ],
+                "volumes": [
+                    {"name": "spiffe-workload-socket", "csi": {"driver": "csi.spiffe.io", "readOnly": True}},
+                    {"name": "cfg", "configMap": {"name": "scheduler-config"}},
+                ],
+            },
+        }
+        self.assertEqual(
+            evaluate_admission(policies, bindings, resource="pods", operation="CREATE", obj=valid_pod, namespace_obj=sched_ns),
+            [],
+        )
+        bad_pc = copy.deepcopy(valid_pod)
+        bad_pc["spec"]["priorityClassName"] = "system-cluster-critical"
+        self.assertIn(
+            "workspace-admission-scheduler-pods",
+            [d[0] for d in evaluate_admission(policies, bindings, resource="pods", operation="CREATE", obj=bad_pc, namespace_obj=sched_ns)],
+        )
+        bad_secret_vol = copy.deepcopy(valid_pod)
+        bad_secret_vol["spec"]["volumes"].append({"name": "stolen", "secret": {"secretName": "x"}})
+        self.assertIn(
+            "workspace-admission-scheduler-pods",
+            [d[0] for d in evaluate_admission(policies, bindings, resource="pods", operation="CREATE", obj=bad_secret_vol, namespace_obj=sched_ns)],
+        )
+        # Stripping mutable <prefix>/scheduler label on UPDATE (including
+        # namespaces/status and namespaces/finalize) MUST be denied; unlabeled scheduler-*
+        # namespaces MUST enforce scheduler-pods and scheduler-services via request.namespace
+        # without dereferencing nil namespaceObject in matchConditions (and unrelated namespaces
+        # like kube-system MUST pass unaffected!).
+        stripped_ns = copy.deepcopy(sched_ns)
+        del stripped_ns["metadata"]["labels"][f"{prefix}/scheduler"]
+        for ns_res in ("namespaces", "namespaces/status", "namespaces/finalize"):
+            self.assertIn(
+                "workspace-admission-scheduler-namespaces",
+                [d[0] for d in evaluate_admission(
+                    policies, bindings, resource=ns_res, operation="UPDATE",
+                    obj=stripped_ns, old_obj=sched_ns, namespace_obj=stripped_ns,
+                )],
+                f"expected label strip via {ns_res} to be denied",
+            )
+        unrelated_ns = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "kube-system", "labels": {}}}
+        self.assertEqual(
+            evaluate_admission(
+                policies, bindings, resource="pods", operation="CREATE",
+                obj={"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "coredns", "namespace": "kube-system"}, "spec": {}},
+                namespace_obj=unrelated_ns,
+            ),
+            [],
+        )
+        unlabeled_sched_ns = {
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": {"name": "scheduler-rogue", "labels": {}},
+        }
+        self.assertIn(
+            "workspace-admission-scheduler-pods",
+            [d[0] for d in evaluate_admission(
+                policies, bindings, resource="pods", operation="CREATE",
+                obj=valid_pod, namespace_obj=unlabeled_sched_ns,
+            )],
+        )
+        self.assertIn(
+            "workspace-admission-scheduler-services",
+            [d[0] for d in evaluate_admission(
+                policies, bindings, resource="services", operation="CREATE",
+                obj=svc, namespace_obj=unlabeled_sched_ns,
+            )],
+        )
+
+        # EKS cross-repo parity: {"eks.amazonaws.com/nodegroup": "system-ondemand"}
+        # enforces required nodeAffinity DoesNotExist on <prefix>/pool + NotIn on uncontradicted
+        # pool keys; a pod omitting that anti-affinity MUST be denied!
+        eks_cfg = copy.deepcopy(cfg)
+        eks_cfg["installation"]["core"]["schedulerRuntime"]["nodeSelector"] = {
+            "eks.amazonaws.com/nodegroup": "system-ondemand",
+        }
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8") as fh:
+            yaml.safe_dump(eks_cfg, fh, sort_keys=False)
+            eks_path = Path(fh.name)
+        try:
+            eks_docs = render_chart(eks_path, release_name="nw-sched-eks-vap")
+        finally:
+            eks_path.unlink(missing_ok=True)
+        eks_pols, eks_binds = split_policies_and_bindings(eks_docs)
+        for val in eks_pols["workspace-admission-scheduler-pods"]["spec"]["validations"]:
+            parse_cel(val["expression"])
+        eks_pod = copy.deepcopy(valid_pod)
+        eks_pod["spec"]["nodeSelector"] = {"eks.amazonaws.com/nodegroup": "system-ondemand"}
+        # Missing nodeAffinity MUST be denied!
+        self.assertIn(
+            "workspace-admission-scheduler-pods",
+            [d[0] for d in evaluate_admission(eks_pols, eks_binds, resource="pods", operation="CREATE", obj=eks_pod, namespace_obj=sched_ns)],
+        )
+        # Adding required DoesNotExist + NotIn anti-affinity MUST be admitted!
+        req_exprs: list[dict[str, Any]] = [{"key": f"{prefix}/pool", "operator": "DoesNotExist"}]
+        for pkey, pval in (
+            (shared_k, inst["pools"]["shared"]["nodeSelector"][shared_k]),
+            (cp_k, inst["pools"]["controlPlane"]["nodeSelector"][cp_k]),
+        ):
+            if pkey != f"{prefix}/pool":
+                existing = next((e for e in req_exprs if e["key"] == pkey), None)
+                if existing is None:
+                    req_exprs.append({"key": pkey, "operator": "NotIn", "values": [pval]})
+                elif pval not in existing["values"]:
+                    existing["values"].append(pval)
+        eks_pod["spec"]["affinity"] = {
+            "nodeAffinity": {
+                "requiredDuringSchedulingIgnoredDuringExecution": {
+                    "nodeSelectorTerms": [{"matchExpressions": req_exprs}]
+                }
+            }
+        }
+        self.assertEqual(
+            evaluate_admission(eks_pols, eks_binds, resource="pods", operation="CREATE", obj=eks_pod, namespace_obj=sched_ns),
+            [],
+        )
 
 
 if __name__ == "__main__":

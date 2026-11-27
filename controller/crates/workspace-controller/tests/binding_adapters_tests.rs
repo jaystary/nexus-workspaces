@@ -1643,10 +1643,10 @@ fn valid_nordwerk_schema_pg_yaml(name: &str, port: u16, lifecycle: &str) -> Stri
          \x20     memory: 256Mi\n\
          \x20     ephemeralStorage: 256Mi\n\
          \x20 extraCallers:\n\
-         \x20   - namespace: scheduler-core\n\
+         \x20   - namespace: ops-bridge\n\
          \x20     podSelector:\n\
-         \x20       app.kubernetes.io/name: schedule-ticker\n\
-         \x20     spiffeId: spiffe://trust.nordwerk.example.org/core/schedule-ticker\n\
+         \x20       app.kubernetes.io/name: ops-bridge\n\
+         \x20     spiffeId: spiffe://trust.nordwerk.example.org/core/ops-bridge\n\
          \x20 databaseImage: \"registry.nordwerk.example.org/mirror/library/postgres:18.0-alpine@sha256:6666666666666666666666666666666666666666666666666666666666666666\"\n\
          \x20 databaseTarget:\n\
          \x20   service: adapter-{name}/postgres\n\
@@ -1925,23 +1925,23 @@ fn nw1_schema_pg_rds_and_gateway_admit_and_refuse_matrix_with_webhook_parity() {
             "adapter-privileged-secret-forbidden",
         ),
         (
-            "namespace: scheduler-core",
+            "namespace: ops-bridge",
             "namespace: stream-versand",
             "adapter-extra-caller-forbidden-namespace",
         ),
         (
-            "namespace: scheduler-core",
+            "namespace: ops-bridge",
             "namespace: ws-ctrl",
             "adapter-extra-caller-forbidden-namespace",
         ),
         (
-            "spiffe://trust.nordwerk.example.org/core/schedule-ticker",
+            "spiffe://trust.nordwerk.example.org/core/ops-bridge",
             "spiffe://trust.nordwerk.example.org/stream/versand",
             "adapter-extra-caller-reserved-spiffe-id",
         ),
         (
-            "spiffe://trust.nordwerk.example.org/core/schedule-ticker",
-            "spiffe://foreign.example.net/core/schedule-ticker",
+            "spiffe://trust.nordwerk.example.org/core/ops-bridge",
+            "spiffe://foreign.example.net/core/ops-bridge",
             "adapter-extra-caller-foreign-spiffe-id",
         ),
         (

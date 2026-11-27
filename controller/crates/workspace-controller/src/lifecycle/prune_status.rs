@@ -1,6 +1,6 @@
 //! Read-only detached prune-status reporter (`SPEC.md` §§4.6, 5.6; `W36`).
 //!
-//! Feature: WS7
+//! Feature: WS7, WS-ENT-4
 //!
 //! Before a `detached` Stream's deletion pull request can pass Gate (`WS8a`/`WS8b`), every
 //! cluster-scoped, cross-namespace, and external object belonging to the Stream (`NodePool`,
@@ -19,7 +19,7 @@ use core::future::Future;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::api::core::v1::{Namespace, Pod};
 use k8s_openapi::api::flowcontrol::v1::FlowSchema;
 use k8s_openapi::api::rbac::v1::{ClusterRole, ClusterRoleBinding};
 use kube::Api;
@@ -29,7 +29,9 @@ use opentelemetry::{KeyValue, global};
 use serde::{Deserialize, Serialize};
 use workspace_model::domain::{Lifecycle, StreamName};
 use workspace_model::quantities::is_adapter_name;
-use workspace_model::{ADAPTER_NAMESPACE_PREFIX, LOCAL_OPERATIONAL_TASK_LABEL};
+use workspace_model::{
+    ADAPTER_NAMESPACE_PREFIX, LOCAL_OPERATIONAL_TASK_LABEL, SCHEDULER_NAMESPACE_PREFIX,
+};
 
 use crate::lifecycle::cleanup::{
     LifecycleConfig, LifecycleError, LifecycleStreamDiscovery, LifecycleStreamSnapshot,
@@ -124,6 +126,15 @@ pub struct AdapterPruneReport {
     pub remaining_objects: Vec<ObjectRef>,
 }
 
+/// Read-only deletion readiness report for removing `installation.core.schedulerRuntime`
+/// (`SPEC.md` §8.6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SchedulerRuntimePruneReport {
+    pub ready_for_deletion: bool,
+    pub remaining_objects: Vec<ObjectRef>,
+}
+
 /// Optional custom-resource descriptor for declarative gateway settings inspected during detached
 /// prune verification (`SPEC.md` §§4.4 item 6, 4.6; `WS2c`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,6 +210,23 @@ pub trait DetachedPruneInspector: Send + Sync {
                 remaining_objects: vec![ObjectRef::cluster(
                     "AdapterPruneUnverified",
                     format!("{ADAPTER_NAMESPACE_PREFIX}{adapter}"),
+                )],
+            })
+        }
+    }
+
+    /// Inspects whether `installation.core.schedulerRuntime` can be safely removed (`SPEC.md` §8.6):
+    /// zero live `Application/scheduler-*`, zero `ClusterSPIFFEID/workspace-scheduler-*`, and zero
+    /// `Pod`s in any `scheduler-*` namespace may remain. Defaults to failing closed.
+    fn inspect_scheduler_runtime(
+        &self,
+    ) -> impl Future<Output = Result<SchedulerRuntimePruneReport, LifecycleError>> + Send {
+        async move {
+            Ok(SchedulerRuntimePruneReport {
+                ready_for_deletion: false,
+                remaining_objects: vec![ObjectRef::cluster(
+                    "SchedulerPruneUnverified",
+                    "scheduler-runtime",
                 )],
             })
         }
@@ -660,27 +688,45 @@ impl DetachedPruneInspector for KubeDetachedPruneInspector {
         //    (`spire_enabled() == false`, no `installation.core`), no gateway exists to prune.
         if !self.gateway_resources.is_empty() {
             let gw_route_name = format!("workspace-stream-{}-models", stream.as_str());
+            let gw_internal_route_name = format!("workspace-internal-{}-models", stream.as_str());
             let gw_policy_name = format!("workspace-stream-{}", stream.as_str());
+            let gw_internal_policy_name = format!("workspace-internal-stream-{}", stream.as_str());
             let gw_hosted_deny_name = format!("workspace-{}-hosted-deny", stream.as_str());
+            let gw_internal_hosted_deny_name =
+                format!("workspace-internal-deny-{}", stream.as_str());
             let gw_budget_policy_name = format!("workspace-budget-stream-{}", stream.as_str());
+            let gw_internal_budget_policy_name =
+                format!("workspace-budget-internal-{}", stream.as_str());
             for gw in &self.gateway_resources {
                 let gw_gvk = GroupVersionKind::gvk(&gw.group, &gw.version, &gw.kind);
                 let candidate_names: Vec<&str> = match gw.kind.as_str() {
                     "HTTPRoute" => {
-                        vec![gw_route_name.as_str(), stream_ns.as_str(), stream.as_str()]
+                        vec![
+                            gw_route_name.as_str(),
+                            gw_internal_route_name.as_str(),
+                            stream_ns.as_str(),
+                            stream.as_str(),
+                        ]
                     }
                     "AgentgatewayPolicy" => vec![
                         gw_policy_name.as_str(),
+                        gw_internal_policy_name.as_str(),
                         gw_hosted_deny_name.as_str(),
+                        gw_internal_hosted_deny_name.as_str(),
                         gw_budget_policy_name.as_str(),
+                        gw_internal_budget_policy_name.as_str(),
                         stream_ns.as_str(),
                         stream.as_str(),
                     ],
                     _ => vec![
                         gw_route_name.as_str(),
+                        gw_internal_route_name.as_str(),
                         gw_policy_name.as_str(),
+                        gw_internal_policy_name.as_str(),
                         gw_hosted_deny_name.as_str(),
+                        gw_internal_hosted_deny_name.as_str(),
                         gw_budget_policy_name.as_str(),
+                        gw_internal_budget_policy_name.as_str(),
                         stream_ns.as_str(),
                         stream.as_str(),
                     ],
@@ -828,6 +874,125 @@ impl DetachedPruneInspector for KubeDetachedPruneInspector {
         let ready_for_deletion = remaining_objects.is_empty();
         Ok(AdapterPruneReport {
             adapter: adapter.to_owned(),
+            ready_for_deletion,
+            remaining_objects,
+        })
+    }
+
+    async fn inspect_scheduler_runtime(
+        &self,
+    ) -> Result<SchedulerRuntimePruneReport, LifecycleError> {
+        if !self.config.spire_enabled() {
+            return Ok(SchedulerRuntimePruneReport {
+                ready_for_deletion: false,
+                remaining_objects: vec![ObjectRef::cluster(
+                    "ClusterSPIFFEID",
+                    "workspace-scheduler-*",
+                )],
+            });
+        }
+
+        let mut remaining = BTreeSet::new();
+        let sched_label_key = format!("{}/scheduler", self.config.label_prefix());
+
+        // 1. Live Argo CD `Application/scheduler-*` (or `<labelPrefix>/scheduler`-labeled Applications)
+        //    in `delivery.namespace` so wave -1 AppProject never drops `scheduler-*` mid-finalization.
+        let delivery_ns = self.config.delivery_namespace().as_str();
+        let app_gvk = GroupVersionKind::gvk("argoproj.io", "v1alpha1", "Application");
+        let mut app_ar = ApiResource::from_gvk(&app_gvk);
+        app_ar.plural = "applications".to_owned();
+        let app_api: Api<DynamicObject> =
+            Api::namespaced_with(self.client.clone(), delivery_ns, &app_ar);
+        match app_api.list(&ListParams::default()).await {
+            Ok(list) => {
+                for item in list.items {
+                    let name = item.metadata.name.unwrap_or_default();
+                    let has_sched_label = item
+                        .metadata
+                        .labels
+                        .as_ref()
+                        .is_some_and(|l| l.contains_key(&sched_label_key));
+                    if name.starts_with(SCHEDULER_NAMESPACE_PREFIX) || has_sched_label {
+                        remaining.insert(ObjectRef::namespaced("Application", delivery_ns, name));
+                    }
+                }
+            }
+            Err(kube::Error::Api(status))
+                if status.is_not_found() && self.config.allow_missing_crds() => {}
+            Err(err) => {
+                return Err(classify_lifecycle_kube_error(
+                    "list_scheduler_applications",
+                    &err,
+                ));
+            }
+        }
+
+        // 2. Live `ClusterSPIFFEID/workspace-scheduler-*` (or `<labelPrefix>/scheduler`-labeled).
+        let spiffe_gvk = GroupVersionKind::gvk("spire.spiffe.io", "v1alpha1", "ClusterSPIFFEID");
+        let mut spiffe_ar = ApiResource::from_gvk(&spiffe_gvk);
+        spiffe_ar.plural = "clusterspiffeids".to_owned();
+        let spiffe_api: Api<DynamicObject> = Api::all_with(self.client.clone(), &spiffe_ar);
+        match spiffe_api.list(&ListParams::default()).await {
+            Ok(list) => {
+                for item in list.items {
+                    let name = item.metadata.name.unwrap_or_default();
+                    let has_sched_label = item
+                        .metadata
+                        .labels
+                        .as_ref()
+                        .is_some_and(|l| l.contains_key(&sched_label_key));
+                    if name.starts_with("workspace-scheduler-") || has_sched_label {
+                        remaining.insert(ObjectRef::cluster("ClusterSPIFFEID", name));
+                    }
+                }
+            }
+            Err(kube::Error::Api(status))
+                if status.is_not_found() && self.config.allow_missing_crds() => {}
+            Err(err) => {
+                return Err(classify_lifecycle_kube_error(
+                    "list_scheduler_clusterspiffeids",
+                    &err,
+                ));
+            }
+        }
+
+        // 3. All live Pods inside any `scheduler-*` namespace (or `<labelPrefix>/scheduler`-labeled namespace).
+        let ns_api: Api<Namespace> = Api::all(self.client.clone());
+        let namespaces = ns_api
+            .list(&ListParams::default())
+            .await
+            .map_err(|err| classify_lifecycle_kube_error("list_scheduler_namespaces", &err))?;
+        for ns in namespaces.items {
+            let ns_name = ns.metadata.name.unwrap_or_default();
+            let has_sched_label = ns
+                .metadata
+                .labels
+                .as_ref()
+                .is_some_and(|l| l.contains_key(&sched_label_key));
+            if !ns_name.starts_with(SCHEDULER_NAMESPACE_PREFIX) && !has_sched_label {
+                continue;
+            }
+            let pods: Api<Pod> = Api::namespaced(self.client.clone(), &ns_name);
+            match pods.list(&ListParams::default()).await {
+                Ok(list) => {
+                    for pod in list.items {
+                        let pod_name = pod
+                            .metadata
+                            .name
+                            .unwrap_or_else(|| "<unnamed-pod>".to_owned());
+                        remaining.insert(ObjectRef::namespaced("Pod", &ns_name, pod_name));
+                    }
+                }
+                Err(kube::Error::Api(status)) if status.is_not_found() => {}
+                Err(err) => {
+                    return Err(classify_lifecycle_kube_error("list_scheduler_pods", &err));
+                }
+            }
+        }
+
+        let remaining_objects: Vec<ObjectRef> = remaining.into_iter().collect();
+        let ready_for_deletion = remaining_objects.is_empty();
+        Ok(SchedulerRuntimePruneReport {
             ready_for_deletion,
             remaining_objects,
         })
@@ -1045,6 +1210,65 @@ where
             event = "adapter_prune_status",
             task_id = LOCAL_OPERATIONAL_TASK_LABEL,
             adapter = %report.adapter,
+            ready_for_deletion = report.ready_for_deletion,
+            remaining_count = report.remaining_objects.len(),
+            remaining_objects = %remaining_json,
+            trace_id = %trace_id,
+            span_id = %span_id,
+        );
+        span.end();
+        Ok(report)
+    }
+
+    /// Evaluates whether `installation.core.schedulerRuntime` can be safely removed (`SPEC.md` §8.6).
+    ///
+    /// Fails closed whenever any `Application/scheduler-*`, `ClusterSPIFFEID/workspace-scheduler-*`,
+    /// or `Pod` in any `scheduler-*` namespace remains, or when Kubernetes API inspection fails.
+    pub async fn report_scheduler_runtime_deletion(
+        &self,
+    ) -> Result<SchedulerRuntimePruneReport, LifecycleError> {
+        let tracer = global::tracer("workspace-controller");
+        let mut span = tracer
+            .span_builder("lifecycle.scheduler_prune_status")
+            .with_kind(SpanKind::Internal)
+            .with_attributes(vec![KeyValue::new(
+                "workspace.task_id",
+                LOCAL_OPERATIONAL_TASK_LABEL,
+            )])
+            .start(&tracer);
+        let (trace_id, span_id) = span_ids(&span);
+
+        let report = match self.inspector.inspect_scheduler_runtime().await {
+            Ok(rep) => rep,
+            Err(err) => {
+                span.set_attribute(KeyValue::new("workspace.error_code", err.code()));
+                tracing::error!(
+                    event = "scheduler_prune_status_failed",
+                    task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                    error_code = err.code(),
+                    error_class = err.class().as_str(),
+                    detail = %err,
+                    trace_id = %trace_id,
+                    span_id = %span_id,
+                );
+                span.end();
+                return Err(err);
+            }
+        };
+
+        span.set_attribute(KeyValue::new(
+            "workspace.prune.ready_for_deletion",
+            report.ready_for_deletion,
+        ));
+        span.set_attribute(KeyValue::new(
+            "workspace.prune.remaining_count",
+            i64::try_from(report.remaining_objects.len()).unwrap_or(i64::MAX),
+        ));
+        let remaining_json =
+            serde_json::to_string(&report.remaining_objects).unwrap_or_else(|_| "[]".to_owned());
+        tracing::info!(
+            event = "scheduler_prune_status",
+            task_id = LOCAL_OPERATIONAL_TASK_LABEL,
             ready_for_deletion = report.ready_for_deletion,
             remaining_count = report.remaining_objects.len(),
             remaining_objects = %remaining_json,

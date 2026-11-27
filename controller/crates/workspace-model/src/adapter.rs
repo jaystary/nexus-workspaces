@@ -1229,13 +1229,14 @@ fn validate_extra_callers(ctx: &mut AdapterCtx<'_>, val: &Value) -> Option<Vec<E
             if s == "default"
                 || s.starts_with(STREAM_NAMESPACE_PREFIX)
                 || s.starts_with(ADAPTER_NAMESPACE_PREFIX)
+                || s.starts_with(crate::SCHEDULER_NAMESPACE_PREFIX)
                 || s.starts_with("kube-")
             {
                 ctx.err_val(
                     &np,
                     "adapter-extra-caller-forbidden-namespace",
                     "W9",
-                    format!("`{np}` (`{s}`) targets a forbidden stream/adapter/system namespace (`SPEC.md` §8.5)"),
+                    format!("`{np}` (`{s}`) targets a forbidden stream/adapter/scheduler/system namespace (`SPEC.md` §8.5)"),
                 );
                 return None;
             }
@@ -1249,7 +1250,34 @@ fn validate_extra_callers(ctx: &mut AdapterCtx<'_>, val: &Value) -> Option<Vec<E
             Some(sv) => {
                 let sp = join_pointer(&ip, "spiffeId");
                 match sv.as_str() {
-                    Some(s) if is_spiffe_id(s) => Some(s.to_owned()),
+                    Some(s) if is_spiffe_id(s) => {
+                        let reserved = s
+                            .strip_prefix("spiffe://")
+                            .and_then(|rest| rest.find('/').map(|i| &rest[i..]))
+                            .is_some_and(|p| {
+                                let pl = p.to_ascii_lowercase();
+                                pl == "/stream"
+                                    || pl.starts_with("/stream/")
+                                    || pl == "/adapter"
+                                    || pl.starts_with("/adapter/")
+                                    || pl == "/scheduler"
+                                    || pl.starts_with("/scheduler/")
+                            });
+                        if reserved {
+                            ctx.err_val(
+                                &sp,
+                                "adapter-extra-caller-reserved-spiffe-id",
+                                "W31",
+                                format!(
+                                    "`{sp}` must not use reserved `/stream`, `/adapter`, or `/scheduler` paths (`SPEC.md` §8.5)"
+                                ),
+                            );
+                            sid_ok = false;
+                            None
+                        } else {
+                            Some(s.to_owned())
+                        }
+                    }
                     Some(_) => {
                         ctx.err_val(
                             &sp,

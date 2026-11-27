@@ -1,0 +1,28 @@
+{{- /* Feature: WS-ENT-3 */ -}}
+{{- /* Active-only ClusterSPIFFEID issuing spiffe://<trustDomain>/scheduler/<name> strictly to k8s:sa:scheduler in scheduler-<name> (SPEC.md section 8.6). */ -}}
+{{- include "scheduler.requireInputs" . -}}
+{{- if eq .Values.scheduler.lifecycle "active" }}
+{{- $ns := include "scheduler.namespace" . -}}
+{{- $sc := .Values.scheduler -}}
+{{- $prefix := .Values.installation.labelPrefix -}}
+apiVersion: spire.spiffe.io/v1alpha1
+kind: ClusterSPIFFEID
+metadata:
+  name: {{ printf "workspace-scheduler-%s" $sc.name | quote }}
+  labels:
+    {{- include "scheduler.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: scheduler
+spec:
+  spiffeIDTemplate: {{ include "scheduler.spiffeId" . | quote }}
+  workloadSelectorTemplates:
+    - "k8s:sa:scheduler"
+  namespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: {{ $ns | quote }}
+      {{ printf "%s/scheduler" $prefix | quote }}: {{ $sc.name | quote }}
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: scheduler
+      app.kubernetes.io/instance: {{ $sc.name | quote }}
+      {{ printf "%s/scheduler" $prefix | quote }}: {{ $sc.name | quote }}
+{{- end }}

@@ -159,9 +159,9 @@ def _schema_pg_values(
     if with_extra_caller:
         ad["extraCallers"] = [
             {
-                "namespace": "scheduler-core",
-                "podSelector": {"app.kubernetes.io/name": "schedule-ticker"},
-                "spiffeId": f"spiffe://{td}/core/schedule-ticker",
+                "namespace": "ops-bridge",
+                "podSelector": {"app.kubernetes.io/name": "ops-bridge"},
+                "spiffeId": f"spiffe://{td}/core/ops-bridge",
             }
         ]
     vals: dict[str, Any] = {"installation": inst["installation"], "adapter": ad}
@@ -1259,11 +1259,11 @@ class AdapterAndInstallationW1ChartTest(unittest.TestCase):
         self.assertEqual(spg_env["ADAPTER_ASSERTION_KEYS_FILE"]["value"], "/etc/adapter-assertion-keys/keys.json")
         self.assertEqual(
             spg_env["ADAPTER_EXTRA_CALLER_SPIFFE_IDS"]["value"],
-            "spiffe://trust.nordwerk.example.org/core/schedule-ticker",
+            "spiffe://trust.nordwerk.example.org/core/ops-bridge",
         )
         ing_from = spg_kn[("NetworkPolicy", "allow-kernel-ingress")]["spec"]["ingress"][0]["from"]
         self.assertEqual(len(ing_from), 2)
-        self.assertEqual(ing_from[1]["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"], "scheduler-core")
+        self.assertEqual(ing_from[1]["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"], "ops-bridge")
 
         # ResourceQuota & LimitRange sizing for schema-pg (SF3)
         spg_rq = spg_kn[("ResourceQuota", "adapter-quota")]["spec"]["hard"]

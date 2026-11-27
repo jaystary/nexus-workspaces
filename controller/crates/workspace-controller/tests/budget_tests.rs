@@ -1036,6 +1036,7 @@ fn test_budget_config() -> BudgetConfig {
             rls_service_port: 8081,
             rls_domain: "workspace-models".to_owned(),
             installation_tokens_per_day: 50_000_000,
+            internal_kernel_spiffe_id: None,
         }),
     }
 }
@@ -1126,6 +1127,7 @@ async fn reconciler_enforces_79_80_idempotent_100_quiesce_projection_lift_and_mo
                 board_item: Some(17),
                 model_tokens_per_day: Some(10_000_000),
                 hosted_models_allowed: true,
+                is_push_broker: false,
             },
             BudgetStreamInfo {
                 name: StreamName::parse("sleeper").unwrap(),
@@ -1135,6 +1137,7 @@ async fn reconciler_enforces_79_80_idempotent_100_quiesce_projection_lift_and_mo
                 board_item: Some(17),
                 model_tokens_per_day: Some(10_000_000),
                 hosted_models_allowed: true,
+                is_push_broker: false,
             },
             BudgetStreamInfo {
                 name: StreamName::parse("beta").unwrap(),
@@ -1144,6 +1147,7 @@ async fn reconciler_enforces_79_80_idempotent_100_quiesce_projection_lift_and_mo
                 board_item: Some(18),
                 model_tokens_per_day: Some(10_000_000),
                 hosted_models_allowed: false,
+                is_push_broker: false,
             },
         ],
         spend_cm_json: Some(spend_json("nordwerk-eu", "2026-11", 79_000, 10_000)),
@@ -1399,6 +1403,7 @@ async fn reconciler_fails_closed_on_missing_stale_or_unbudgeted_and_standby_refr
             board_item: Some(17),
             model_tokens_per_day: Some(10_000_000),
             hosted_models_allowed: true,
+            is_push_broker: false,
         }],
         spend_cm_json: Some(spend_json("nordwerk-eu", "2026-11", 100_000, 0)),
         synced_pods: BTreeMap::from([("alpha".to_owned(), 1)]),
@@ -1579,6 +1584,7 @@ async fn reconciler_fails_closed_on_missing_stale_or_unbudgeted_and_standby_refr
             board_item: Some(18),
             model_tokens_per_day: Some(1_000_000),
             hosted_models_allowed: false,
+            is_push_broker: false,
         });
     cluster_state
         .lock()
@@ -1592,6 +1598,7 @@ async fn reconciler_fails_closed_on_missing_stale_or_unbudgeted_and_standby_refr
             board_item: Some(999),
             model_tokens_per_day: Some(1_000_000),
             hosted_models_allowed: true,
+            is_push_broker: false,
         });
     cluster_state
         .lock()
@@ -1751,6 +1758,7 @@ fn rendered_suspend_quota_and_gateway_budget_policy_manifests_match_spec() {
         rls_service_port: 8081,
         rls_domain: "workspace-models".to_owned(),
         installation_tokens_per_day: 50_000_000,
+        internal_kernel_spiffe_id: None,
     };
     assert_eq!(
         budget_gateway_policy_name(&alpha),
@@ -2004,6 +2012,7 @@ async fn reconciler_day1_month_turn_refreshed_annotations_and_optional_detached_
                 board_item: Some(17),
                 model_tokens_per_day: Some(10_000_000),
                 hosted_models_allowed: true,
+                is_push_broker: false,
             },
             BudgetStreamInfo {
                 name: StreamName::parse("beta").unwrap(),
@@ -2013,6 +2022,7 @@ async fn reconciler_day1_month_turn_refreshed_annotations_and_optional_detached_
                 board_item: Some(18),
                 model_tokens_per_day: Some(10_000_000),
                 hosted_models_allowed: true,
+                is_push_broker: false,
             },
         ],
         spend_cm_json: Some(spend_json("nordwerk-eu", "2026-11", 100_000, 199_000)),
@@ -2162,6 +2172,7 @@ async fn reconciler_day1_month_turn_refreshed_annotations_and_optional_detached_
                 board_item: Some(17),
                 model_tokens_per_day: Some(10_000_000),
                 hosted_models_allowed: true,
+                is_push_broker: false,
             },
             BudgetStreamInfo {
                 name: StreamName::parse("zzz").unwrap(),
@@ -2171,6 +2182,7 @@ async fn reconciler_day1_month_turn_refreshed_annotations_and_optional_detached_
                 board_item: Some(17),
                 model_tokens_per_day: Some(10_000_000),
                 hosted_models_allowed: true,
+                is_push_broker: false,
             },
         ],
         suspend_quotas: BTreeMap::from([
@@ -2313,6 +2325,7 @@ async fn reconciler_day1_month_turn_refreshed_annotations_and_optional_detached_
                     board_item: Some(17),
                     model_tokens_per_day: Some(10_000_000),
                     hosted_models_allowed: true,
+                    is_push_broker: false,
                 },
                 BudgetStreamInfo {
                     name: StreamName::parse("beta").unwrap(),
@@ -2322,6 +2335,7 @@ async fn reconciler_day1_month_turn_refreshed_annotations_and_optional_detached_
                     board_item: Some(18),
                     model_tokens_per_day: Some(10_000_000),
                     hosted_models_allowed: true,
+                    is_push_broker: false,
                 },
             ],
             // Real `publish.py` golden JSON payload shape (`workspace-epic-spend/v1`):
@@ -2724,6 +2738,7 @@ async fn coupled_budget_and_quiesce_reconcilers_never_oscillate_during_suspensio
             namespace: "stream-alpha".to_owned(),
             lifecycle: Lifecycle::Active,
             uses_kernel: true,
+            is_push_broker: false,
             board_item: Some(17),
             model_tokens_per_day: Some(10_000_000),
             hosted_models_allowed: true,
@@ -3141,6 +3156,7 @@ async fn concurrent_budget_suspend_and_quiesce_active_never_leave_suspended_stre
                 namespace: "stream-alpha".to_owned(),
                 lifecycle: Lifecycle::Active,
                 uses_kernel: true,
+                is_push_broker: false,
                 board_item: Some(17),
                 model_tokens_per_day: Some(10_000_000),
                 hosted_models_allowed: true,
@@ -3255,6 +3271,7 @@ async fn concurrent_budget_suspend_and_quiesce_active_never_leave_suspended_stre
                 namespace: "stream-alpha".to_owned(),
                 lifecycle: Lifecycle::Active,
                 uses_kernel: true,
+                is_push_broker: false,
                 board_item: Some(17),
                 model_tokens_per_day: Some(10_000_000),
                 hosted_models_allowed: true,
@@ -3438,6 +3455,7 @@ async fn budgets_absent_cleanup_propagates_quota_delete_failure_and_recovers_on_
             namespace: "stream-alpha".to_owned(),
             lifecycle: Lifecycle::Active,
             uses_kernel: true,
+            is_push_broker: false,
             board_item: Some(17),
             model_tokens_per_day: Some(10_000_000),
             hosted_models_allowed: true,

@@ -126,6 +126,7 @@ REQUIRED_GATE_CLASS_FLOORS: dict[str, int] = {
     "adapters/*/adapter.yaml": 3,
     "adapters/*/binding.json": 2,
     "adapters/*/keys.json": 2,
+    "schedulers/*/scheduler.yaml": 3,
 }
 
 # Layer-1 enterprise keys that Layer-2 `valuesObject` MUST NEVER set (`SPEC.md` §8.4).
