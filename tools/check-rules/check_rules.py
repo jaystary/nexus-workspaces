@@ -5210,6 +5210,8 @@ EXCLUDED_MAKE_TARGETS = frozenset({
     "deny-install",
     "helm-install",
     "ontology-deps-install",
+    "kani-install",
+    "controller-image-install",
     "throwaway-base-up",
     "throwaway-base-down",
     "throwaway-core-up",

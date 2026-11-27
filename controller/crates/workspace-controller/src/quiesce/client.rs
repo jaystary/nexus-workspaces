@@ -623,9 +623,26 @@ fn validate_timeout(timeout: Duration) -> Result<(), QuiesceError> {
 }
 
 fn is_valid_wire_ident(raw: &str) -> bool {
-    !raw.trim().is_empty()
-        && raw.len() <= MAX_WIRE_IDENT_LEN
-        && !raw.bytes().any(|b| b.is_ascii_control())
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_WIRE_IDENT_LEN {
+        return false;
+    }
+    // Kernel wire identifiers (`chain`, `hold`, `run`) must be bounded, non-blank printable ASCII
+    // (0x20..=0x7e with at least one non-space byte), rejecting control bytes and non-ASCII
+    // whitespace/homoglyphs fail-closed.
+    let mut has_non_space = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !(0x20..=0x7e).contains(&b) {
+            return false;
+        }
+        if b != b' ' {
+            has_non_space = true;
+        }
+        i += 1;
+    }
+    has_non_space
 }
 
 pub(crate) fn map_config_transport_err(err: KernelTransportError) -> QuiesceError {
@@ -869,5 +886,24 @@ mod tests {
                 status_code: Some(503),
             }
         );
+    }
+
+    #[test]
+    fn wire_ident_validation_handles_ascii_control_and_non_ascii_fail_closed() {
+        assert!(is_valid_wire_ident("r1"));
+        assert!(is_valid_wire_ident("stream/acme/harbor"));
+        assert!(is_valid_wire_ident(" r1 "));
+
+        assert!(!is_valid_wire_ident(""));
+        assert!(!is_valid_wire_ident("   "));
+        assert!(!is_valid_wire_ident("\t"));
+        assert!(!is_valid_wire_ident("r1\n"));
+        assert!(!is_valid_wire_ident("r1\x0b"));
+        assert!(!is_valid_wire_ident("r1\x7f"));
+        assert!(!is_valid_wire_ident("\u{00A0}"));
+        assert!(!is_valid_wire_ident("\u{2003}"));
+        assert!(!is_valid_wire_ident("ä"));
+        assert!(!is_valid_wire_ident(&"a".repeat(MAX_WIRE_IDENT_LEN + 1)));
+        assert!(is_valid_wire_ident(&"a".repeat(MAX_WIRE_IDENT_LEN)));
     }
 }

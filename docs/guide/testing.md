@@ -2,25 +2,29 @@
 
 This document explains how `nexus-workspaces` is checked, what each method can and cannot prove, where it runs, and what remains unproven. The harness internals stay in [`harness/README.md`](../../harness/README.md); requirement and proof matrices stay in [`SPEC.md`](../../SPEC.md).
 
-Nothing runs on a developer's laptop. `make pre-ci` and the manual `kernel-live` workflow (`verify-kernel-live`, with optional `e2e-sandbox`) run on the CI runner `nexus-workspaces-runner`, manual slot runs (`harness/README.md`) run on the build server, live host probes run on a throwaway host, and cloud probes run on AWS from `nexus_iac`.
+Nothing runs on a developer's laptop. `make pre-ci`, path-filtered `kani.yml` (`make kani-proofs`), `kernel-contract.yml` (calling `kernel-live.yml` with `run_e2e_sandbox: false` for `make verify-kernel-live`), `controller-image.yml` (two-build OCI digest comparison via `make controller-image`), and manual `kernel-live.yml` (`workflow_dispatch`, with optional `e2e-sandbox`) run on the CI runner `nexus-workspaces-runner`. Manual slot runs (`harness/README.md`) run on the build server, live host probes run on a throwaway host, and cloud probes run on AWS from `nexus_iac`.
 
 ## Two kinds of proof
 
 This file groups checks into offline checks (kept offline by [`AGENTS.md`](../../AGENTS.md) and the `Makefile`) and live runs, using the claim levels of the kernel's `REPORT.md` sections 4.1 to 4.3 (`proved`, `checked on the code within bounds`, `decided`, `tested`):
 
-- **Offline checks (`make pre-ci`):** tested on cases and static rules against declarations, schemas, Helm renders and controller unit/integration logic, plus bounded model checking on compiled Rust (`make kani-proofs`, checked on the code within bounds, not yet wired in CI). By `AGENTS.md` (no cluster or cloud access without the owner's word) and `Makefile`, `make pre-ci` performs no cluster or cloud calls.
-- **Live runs:** tested on cases against real k3s, vCluster, Keycloak, Forgejo, SPIRE, Prometheus and pinned `nexus_v2` handover binaries. Live runs show that the assembled components work on the tested scenario and commit; they do not prove arbitrary schedules or untested configurations.
+- **Offline checks (`make pre-ci` and `kani.yml`):** tested on cases and static rules against declarations, schemas, Helm renders and controller unit/integration logic, plus bounded model checking on compiled Rust (`make kani-proofs`, checked on the code within bounds, run automatically by `kani.yml` when crates carrying harnesses change). By `AGENTS.md` (no cluster or cloud access without the owner's word) and `Makefile`, `make pre-ci` performs no cluster or cloud calls.
+- **Live and build-host runs:** tested on cases against real handed-over `nexus_v2` binaries (`kernel-contract.yml` calling `kernel-live.yml` on kernel-contract changes), two-build Docker BuildKit OCI digest comparison (`controller-image.yml` on controller changes), and manual owner-approved runs against real k3s, vCluster, Keycloak, Forgejo, SPIRE, and Prometheus. Live runs show that the assembled components work on the tested scenario and commit; they do not prove arbitrary schedules or untested configurations.
 
 ## Where each runs
 
 ```
-┌────────────────────────────────────────────────────────────────────────────────────────┐
-│ CI runner pod: nexus-workspaces-runner (4 GiB limit)                                   │
-│   make pre-ci (check-rules, check-tests, check-ontology, check-helm, check-rust, deny) │
-│   kernel-live.yml: verify-kernel-live (manual / workflow_call)                         │
-│     make verify-kernel-live (all 5 controller calls over SPIFFE mTLS)                  │
-│     optional make e2e-sandbox (k3s + vCluster in e2e-* ns)                             │
-└────────────────────────────────────────────────────────────────────────────────────────┘
+┌─────────────────────────────────────────────────────────────────────────┐
+│ CI runner: nexus-workspaces-runner                                      │
+│   pre-ci.yml:           make pre-ci (check-rules, check-tests,          │
+│                         check-ontology, check-helm, check-rust, deny)   │
+│   kani.yml:             make kani-proofs (path-filtered: controller)    │
+│   kernel-contract.yml:  calls kernel-live.yml (run_e2e_sandbox: false)  │
+│                         -> make verify-kernel-live (SPIFFE mTLS wire)   │
+│   controller-image.yml: make controller-image (2x BuildKit digest diff) │
+│   kernel-live.yml:      manual workflow_dispatch -> verify-kernel-live  │
+│                         + optional make e2e-sandbox (k3s + vCluster)    │
+└─────────────────────────────────────────────────────────────────────────┘
 
 ┌─────────────────────────────────────────────────────────────────────────┐
 │ Build server (manual slot runs, harness/README.md)                      │
@@ -56,7 +60,7 @@ Fixtures under `fixtures/` separate valid declarations (`nordwerk`, `suedlicht`,
 | Controller tests | Tested: reconcile, Gate pipeline, identity, metering, quiesce, kernel wire contract (live tests `#[ignore]`) | `controller/crates/*/tests` and unit tests | `make check-rust` (in `make pre-ci`) | `pre-ci` | `nexus-workspaces-runner` |
 | Supply chain | Tested: RustSec advisories, licences, sources, bans | `deny.toml` | `make deny` (in `make pre-ci`) | `pre-ci` | `nexus-workspaces-runner` |
 | Budget differential check (WS-COST-6) | Tested: pinned IaC ledger publisher vs workspace budget validator/evaluator/freshness/operational-state and exact rational reference (rounding, multi-workspace epics, thresholds, isolated/shared `allocationKey` caps, credits, refusals, UTC/offset month & year turns, freshness/stale/prior-suspension, integer bounds, raise approvals, `--plant`) | `harness/budget_differential.py`, `controller/crates/workspace-controller/examples/budget_differential.rs` | `python3 harness/budget_differential.py --iac-repo <path>` | none (unit tests in `pre-ci`) | offline host with local `nexus_iac` checkout |
-| Bounded model check (Kani) | Checked on the code within bounds: bounded invariants of model and controller | `controller/crates/*/src/kani_proofs.rs` | `make kani-proofs` | none | host with Kani installed |
+| Bounded model check (Kani) | Checked on the code within bounds: bounded invariants of model and controller | `controller/crates/*/src/kani_proofs.rs` | `make kani-proofs` | `kani-proofs` (`kani.yml`, path-filtered) | `nexus-workspaces-runner` |
 
 ## Live runs
 
@@ -64,8 +68,8 @@ Live runs need more than the repository: handed-over kernel binaries pinned in `
 
 | Method | Claim | Where | Command | CI job | Runs on |
 |---|---|---|---|---|---|
-| Kernel wire, live | Tested: all 5 controller calls and refusals over SPIFFE mTLS against pinned kernel binaries | `controller/crates/workspace-controller/tests/kernel_wire_contract.rs` | `make verify-kernel-live` | `verify-kernel-live` (manual or `workflow_call` in `kernel-live.yml`) | `nexus-workspaces-runner` (with handover dir) |
-| Dual-plane e2e | Tested: standalone track and 9-phase kernel track, Phase F Gate on real Forgejo | `harness/probes/e2e_kernel` | `make e2e-sandbox` | `verify-kernel-live` (with `run_e2e_sandbox: true`) | `nexus-workspaces-runner` (`e2e-*` ns) or build-server slot (`agent1..4` ns) |
+| Kernel wire, live | Tested: all 5 controller calls and refusals over SPIFFE mTLS against pinned kernel binaries | `controller/crates/workspace-controller/tests/kernel_wire_contract.rs` | `make verify-kernel-live` | `verify-kernel-live` (called by `kernel-contract` in `kernel-contract.yml` on kernel-contract changes, or manual `workflow_dispatch` in `kernel-live.yml`) | `nexus-workspaces-runner` (with handover dir) |
+| Dual-plane e2e | Tested: standalone track and 9-phase kernel track, Phase F Gate on real Forgejo | `harness/probes/e2e_kernel` | `make e2e-sandbox` | `verify-kernel-live` (manual `workflow_dispatch` with `run_e2e_sandbox: true`; requires an explicit `e2e-*` k3s sandbox namespace) | `nexus-workspaces-runner` (`e2e-*` ns) or build-server slot (`agent1..4` ns) |
 | Identity, live | Tested: Keycloak register, rotate, remove, foreign assertion refused | `controller/crates/workspace-controller/tests/identity_tests.rs` | `make verify-identity-live` | none | throwaway Keycloak container |
 | Identity host probe | Tested: own Keycloak realm, two Streams, planted faults (`reuse-off`, `two-step-rotation`) caught; the person step (connect page kubeconfig and namespaces for a member, 404 and 403 for an outsider) added, not yet run | `harness/probes/identity_host` | `make probe-identity-host` | none | throwaway host |
 | Live host probe (WS8a–c) | Tested: Gate via webhook, quiesce cycle with open Hold, metering, planted faults caught | `harness/probes/live_host` | `python3 -m harness.probes.live_host --host <file>` | none | throwaway host |
@@ -76,7 +80,7 @@ Live runs need more than the repository: handed-over kernel binaries pinned in `
 | Binding adapter probe (U26) | Tested: isolated `reference-pg` adapter SPIFFE-mTLS and egress denial (dry-run or live) | `harness/probes/adapters` | `python3 -m harness.probes.adapters.u26_binding_adapter` | none | throwaway host (or offline dry-run) |
 | Live WS2a/WS5/WS7 runner | Tested: opt-in live k3s + vCluster verification for WS2a, WS5 and WS7 | `harness/probes/live_ws2a_ws5_ws7.py` | `python3 harness/probes/live_ws2a_ws5_ws7.py` | none | throwaway host |
 | Host preflight | Tested: read-only check that a host cluster meets prerequisites | `harness/preflight.py`, `harness/preflight-checks.yaml` | `python3 harness/preflight.py` | none | any host, read-only |
-| Controller image build | Built (reproducibility not verified): single distroless OCI archive built with `SOURCE_DATE_EPOCH` and `rewrite-timestamp=true`; nothing compares two builds | `controller/Containerfile` | `make controller-image` | none | build host with BuildKit |
+| Controller image build | Tested (reproducible by two-build OCI digest comparison): builds the distroless OCI archive twice with `--no-cache`, `SOURCE_DATE_EPOCH`, and `rewrite-timestamp=true` from `git archive HEAD controller`, and compares index, manifest, config, and layer digests fail-closed (`CONTROLLER_IMAGE_PLANT_NONDETERMINISTIC=1` proves refusal) | `controller/Containerfile`, `controller/scripts/oci_digests.py` | `make controller-image` | `controller-image` (`controller-image.yml`, path-filtered) | `nexus-workspaces-runner` (Docker + pinned BuildKit) |
 
 To count current tests, charts, Kani harnesses, and preflight checks from the repository root:
 
@@ -99,15 +103,18 @@ pull request opened
   ├──► pre-ci (check-rules, check-tests, check-ontology, check-helm, check-rust, deny)
   │      └──► review by non-author ──► coordinator merges to main
   │
-  ├──► [kernel pin bump]  ──► kernel-live (manual / workflow_call)
-  │                             └──► verify-kernel-live (+ optional e2e-sandbox)
+  ├──► [controller crate change]   ──► kani.yml -> kani-proofs (10 harnesses)
   │
-  ├──► [host-level change] ──► owner's word ──► live probe on throwaway host
-  │                                               └──► docs/probe-results/*.md
+  ├──► [kernel contract / pin]     ──► kernel-contract.yml -> kernel-live.yml
+  │                                      └──► verify-kernel-live (wire only)
   │
-  └─── - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - ┐
-       : per-PR Stream matrix on a dev host (SPEC 13): specified, not wired :
-       └ - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -┘
+  ├──► [controller / Containerfile]──► controller-image.yml -> controller-image
+  │                                      └──► 2x BuildKit + OCI digest diff
+  │
+  ├──► [sandbox e2e]               ──► kernel-live.yml (manual dispatch, e2e-* ns)
+  │
+  └──► [host-level change]         ──► owner's word ──► live probe on throwaway host
+                                                          └──► docs/probe-results/*.md
 ```
 
 ## Requirement ids to proofs
@@ -116,13 +123,10 @@ Requirements in [`SPEC.md` section 12](../../SPEC.md#12-requirements) carry `U`,
 
 ## What this does not prove
 
-- **Per-PR Stream matrix (`SPEC.md` section 13):** `harness/runner` exists for per-PR `pr<n>-<fixture>` rollouts under Lease `workspace-dev-host`, but no workflow in `.github/workflows/` runs it; `pre-ci` is offline only.
-- **Kani harnesses not in CI:** `make kani-proofs` (`controller/crates/*/src/kani_proofs.rs`) runs in no workflow in `.github/workflows/`.
-- **Manual live probes and unpinned evidence:** every live run is manual (`kernel-live.yml` is `workflow_dispatch`/`workflow_call` only; all other probes have no workflow), and probe results in `docs/probe-results/` are Markdown records, not automated checks tied to the current commit.
+- **Standing dev-host Stream matrix (`SPEC.md` section 13):** `harness/runner` implements the 6-Stream `pr<n>-<fixture>` rollout classifier, matrix generator, `workspace-dev-host` Lease serializer, and leak auditor (unit-tested offline in `harness/tests/` inside `pre-ci`), but automatic CI runs zero cluster or cloud mutations without the owner's approval (`AGENTS.md`); live cluster/host probes (`make e2e-sandbox`, `make throwaway-acceptance-up`, `harness/probes/*`) are triggered manually on an approved throwaway host or build-server slot rather than per pull request.
+- **Manual cluster/host probes and unpinned evidence:** cluster-level live runs (`kernel-live.yml` with `run_e2e_sandbox: true`, `verify-identity-live`, `probe-identity-host`, `live_host`, early/full/snapshot/admission/scale/adapter probes) are manual because they require a container runtime, k3s sandbox namespace, or owner-approved throwaway host, and probe results in `docs/probe-results/` are Markdown records tied to the commit recorded in each report rather than re-run on every pull request.
 - **Unverified specification items:** [`SPEC.md` section 15](../../SPEC.md#15-not-in-scope-and-not-checked) keeps AWS/EKS-only items, `W2` (`U25`), `W1` (`U26`) and `WS-UX-1` (`U27`) as *(unverified)*.
-- **Single-build controller image:** `make controller-image` builds once and does not compare two builds for byte reproducibility.
-- **Runner host unspecified:** `.github/workflows/pre-ci.yml` and `.github/workflows/kernel-live.yml` target `nexus-workspaces-runner` (4 GiB pod limit), and the repository does not record which host runs that pod.
-- **No branch protection on `main`:** waiting on green `pre-ci` and independent review is a coordinator rule, not enforced by GitHub.
+- **No branch protection on `main`:** waiting on green CI checks and independent review is a coordinator rule, not enforced by GitHub.
 
 ## Kept in step
 

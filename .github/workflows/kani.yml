@@ -1,0 +1,51 @@
+# Feature: WS4b, WS7, WS8b, WS8c. Bounded Kani model checking for workspace-model and workspace-controller.
+name: kani
+
+on:
+  pull_request:
+    paths:
+      - 'controller/crates/workspace-model/**'
+      - 'controller/crates/workspace-controller/**'
+      - 'controller/Cargo.toml'
+      - 'controller/Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'Makefile'
+      - '.github/workflows/kani.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'controller/crates/workspace-model/**'
+      - 'controller/crates/workspace-controller/**'
+      - 'controller/Cargo.toml'
+      - 'controller/Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'Makefile'
+      - '.github/workflows/kani.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kani-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  kani-proofs:
+    runs-on: nexus-workspaces-runner
+    timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Ensure cargo bin is on PATH
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Install pinned Kani verifier
+        run: make kani-install
+
+      - name: Run all bounded Kani harnesses
+        run: make kani-proofs
