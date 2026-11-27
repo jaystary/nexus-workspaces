@@ -54,6 +54,7 @@ Fixtures under `fixtures/` separate valid declarations (`nordwerk`, `suedlicht`,
 | Harness unit tests | Tested: preflight, runner and probe logic against mocks (including mock Forgejo paging) | `harness/tests` | `make check-tests` (in `make pre-ci`) | `pre-ci` | `nexus-workspaces-runner` |
 | Controller tests | Tested: reconcile, Gate pipeline, identity, metering, quiesce, kernel wire contract (live tests `#[ignore]`) | `controller/crates/*/tests` and unit tests | `make check-rust` (in `make pre-ci`) | `pre-ci` | `nexus-workspaces-runner` |
 | Supply chain | Tested: RustSec advisories, licences, sources, bans | `deny.toml` | `make deny` (in `make pre-ci`) | `pre-ci` | `nexus-workspaces-runner` |
+| Budget differential check (WS-COST-6) | Tested: pinned IaC ledger publisher vs workspace budget validator/evaluator/freshness/operational-state and exact rational reference (rounding, multi-workspace epics, thresholds, isolated/shared `allocationKey` caps, credits, refusals, UTC/offset month & year turns, freshness/stale/prior-suspension, integer bounds, raise approvals, `--plant`) | `harness/budget_differential.py`, `controller/crates/workspace-controller/examples/budget_differential.rs` | `python3 harness/budget_differential.py --iac-repo <path>` | none (unit tests in `pre-ci`) | offline host with local `nexus_iac` checkout |
 | Bounded model check (Kani) | Checked on the code within bounds: bounded invariants of model and controller | `controller/crates/*/src/kani_proofs.rs` | `make kani-proofs` | none | host with Kani installed |
 
 ## Live runs
