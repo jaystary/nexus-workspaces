@@ -101,6 +101,9 @@ spire:
 forgejo:
   storageSize: 2Gi
   webhookAllowedHosts: "*.svc,*.svc.cluster.local,private"
+  # Allowed HTTPS OIDC issuer domains for Forgejo 17.0.1+ native Authorized Integrations (U24).
+  # When empty, forgejo.yaml defaults to `keycloak.<namespaces.identity>.svc.cluster.local,keycloak.<namespaces.identity>.svc`.
+  authorizedIntegrationAllowedDomains: ""
   resources:
     requests:
       cpu: 100m

@@ -653,6 +653,23 @@ class ThrowawayBaseCompositionTest(unittest.TestCase):
         self.assertIn("deploy/throwaway-host/scripts/up.sh", text)
         self.assertIn("deploy/throwaway-host/scripts/down.sh", text)
 
+    def test_forgejo_enables_native_authorized_integration_for_identity_ns(self) -> None:
+        fg = next(
+            d
+            for d in self.docs
+            if d.get("kind") == "StatefulSet" and d["metadata"]["name"] == "forgejo"
+        )
+        envs = {
+            e["name"]: e.get("value")
+            for e in fg["spec"]["template"]["spec"]["containers"][0]["env"]
+        }
+        self.assertEqual(envs.get("SSL_CERT_FILE"), "/etc/git-ca/ca.pem")
+        self.assertEqual(envs.get("FORGEJO__authorized_integration__ALLOW_LOCALNETWORKS"), "true")
+        self.assertEqual(
+            envs.get("FORGEJO__authorized_integration__ALLOWED_DOMAINS"),
+            "keycloak.id-sys.svc.cluster.local,keycloak.id-sys.svc",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

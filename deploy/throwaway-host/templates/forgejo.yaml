@@ -120,6 +120,10 @@ spec:
               value: "true"
             - name: FORGEJO__oauth2__ACCESS_TOKEN_EXPIRATION_TIME
               value: "900"
+            - name: FORGEJO__authorized_integration__ALLOW_LOCALNETWORKS
+              value: "true"
+            - name: FORGEJO__authorized_integration__ALLOWED_DOMAINS
+              value: {{ (.Values.forgejo.authorizedIntegrationAllowedDomains | default (printf "keycloak.%s.svc.cluster.local,keycloak.%s.svc" .Values.namespaces.identity .Values.namespaces.identity)) | quote }}
           securityContext:
             allowPrivilegeEscalation: false
             runAsNonRoot: true

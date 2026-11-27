@@ -658,11 +658,12 @@ pub struct BoardIssue {
 
 /// Outbound Git API bearer token source (`SPEC.md` §7.2, `U24`).
 ///
-/// The target contract (`schemas/contracts/git.schema.json`, `staticTokenAllowed: false`) uses
+/// The primary contract (`schemas/contracts/git.schema.json`, `staticTokenAllowed: false`) uses
 /// short-lived OIDC/identity-service tokens (`OidcClientAssertionTokenProvider` /
-/// [`FileTokenProvider`]); see [`GitTokenFileProvider`] for the temporary `U24` Option B
-/// `shortcut:` supporting mounted Kubernetes Secret technical tokens on stock Forgejo until `#92`
-/// lands. All implementations must wrap returned tokens in [`Redacted`].
+/// [`FileTokenProvider`]) against native Forgejo `17.0.1+` `AuthorizedIntegration` (`#92`,
+/// `docs/git-auth-selection.md`). [`GitTokenFileProvider`] remains an explicit opt-in fallback
+/// for Git servers without external OIDC Bearer support. All implementations must wrap returned
+/// tokens in [`Redacted`].
 pub trait TokenProvider: Send + Sync {
     /// Returns a fresh short-lived bearer token for authenticating a Git API request.
     fn fetch_bearer_token(&self)
@@ -750,11 +751,8 @@ impl FileTokenProvider {
 /// Re-reads the mounted file on every request (following Kubernetes Secret volume atomic symlinks)
 /// so Secret rotation or pod restart takes effect without caching credentials on disk. Accepts
 /// either a short-lived projected JWT (`exp - iat <= 900s`) or a single-line printable technical
-/// account token mounted from a Kubernetes Secret (`controller.gitTokenSecret`).
-///
-/// shortcut: accepts mounted opaque technical Git API tokens in
-/// `WORKSPACE_CONTROLLER_GIT_TOKEN_FILE` for stock Forgejo under U24 Option B, replace with
-/// RFC 7523 OIDC Bearer JWT exchange once #92 lands.
+/// account token mounted from a Kubernetes Secret (`controller.gitTokenSecret`) as an explicit
+/// opt-in fallback when targeting a Git API without external OIDC Bearer JWT support.
 #[derive(Debug, Clone)]
 pub struct GitTokenFileProvider {
     path: PathBuf,

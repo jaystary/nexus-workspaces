@@ -194,10 +194,31 @@ monthly epic budget enforcement env wiring when `installation.budgets` is presen
     {{- $oidcTokenEndpointRaw = $rawOidc -}}
   {{- end -}}
 {{- end -}}
+{{- $oidcScopeRaw := "" -}}
+{{- if hasKey $ctrlVals "oidcScope" -}}
+  {{- $rawOidcScope := index $ctrlVals "oidcScope" -}}
+  {{- if not (kindIs "invalid" $rawOidcScope) -}}
+    {{- if not (kindIs "string" $rawOidcScope) -}}
+      {{- fail (printf "controller.oidcScope must be a string, got %v (%T)" $rawOidcScope $rawOidcScope) -}}
+    {{- end -}}
+    {{- $oidcScopeRaw = $rawOidcScope -}}
+  {{- end -}}
+{{- end -}}
+{{- if not (empty $oidcScopeRaw) -}}
+  {{- if or (gt (len $oidcScopeRaw) 256) (not (regexMatch "^[A-Za-z0-9._:/-]+(?: [A-Za-z0-9._:/-]+)*$" $oidcScopeRaw)) -}}
+    {{- fail (printf "controller.oidcScope must be space-separated OAuth2 scope tokens matching ^[A-Za-z0-9._:/-]+(?: [A-Za-z0-9._:/-]+)*$ (<= 256 chars), got %q" $oidcScopeRaw) -}}
+  {{- end -}}
+  {{- range $_, $scopeTok := splitList " " $oidcScopeRaw -}}
+    {{- if eq $scopeTok "kc-admin-api" -}}
+      {{- fail "controller.oidcScope must never include reserved Keycloak admin scope `kc-admin-api` (least-privilege Git token isolation)" -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
 {{- /*
-shortcut: optional controller.gitTokenSecret mounts a scoped technical Git API token Secret to
-WORKSPACE_CONTROLLER_GIT_TOKEN_FILE for stock Forgejo under U24 Option B; replace with RFC 7523
-OIDC Bearer JWT exchange once #92 lands.
+Optional legacy fallback controller.gitTokenSecret mounts a scoped technical Git API token Secret
+to WORKSPACE_CONTROLLER_GIT_TOKEN_FILE for Git forges lacking external OIDC Bearer JWT verification;
+native RFC 7523 OIDC Bearer JWT exchange (with optional controller.oidcScope targeting Forgejo
+17.0.1+ Authorized Integrations) is the default U24 path (SPEC.md §7.2).
 */ -}}
 {{- $gitTokenSecretCfg := dict -}}
 {{- if hasKey $ctrlVals "gitTokenSecret" -}}
@@ -245,6 +266,9 @@ OIDC Bearer JWT exchange once #92 lands.
   {{- end -}}
   {{- if not (empty $oidcTokenEndpointRaw) -}}
     {{- fail "controller.gitTokenSecret.name and controller.oidcTokenEndpoint cannot both be set (ambiguous Git API authentication mode)" -}}
+  {{- end -}}
+  {{- if not (empty $oidcScopeRaw) -}}
+    {{- fail "controller.gitTokenSecret.name and controller.oidcScope cannot both be set (ambiguous Git API authentication mode)" -}}
   {{- end -}}
 {{- end -}}
 {{- $oidcTokenEndpoint := "" -}}
@@ -558,6 +582,10 @@ spec:
             {{- if empty $gitTokenSecretName }}
             - name: WORKSPACE_CONTROLLER_OIDC_TOKEN_ENDPOINT
               value: {{ $oidcTokenEndpoint | quote }}
+            {{- if not (empty $oidcScopeRaw) }}
+            - name: WORKSPACE_CONTROLLER_OIDC_SCOPE
+              value: {{ $oidcScopeRaw | quote }}
+            {{- end }}
             {{- else }}
             - name: WORKSPACE_CONTROLLER_GIT_TOKEN_FILE
               value: /var/run/nexus/git-token/token

@@ -4052,3 +4052,418 @@ async fn board_issue_read_works_with_the_token_file_and_the_identity_service_tok
     token_srv.await.unwrap();
     case.git_srv.shutdown().await;
 }
+
+#[test]
+fn oidc_scope_refuses_kc_admin_api_and_accepts_forgejo_scope() {
+    let ctrl_cfg =
+        workspace_model::config::ControllerConfig::from_yaml_and_env(None, |k| match k {
+            "WORKSPACE_CONTROLLER_NAMESPACE" => Some("ws-ctrl".to_owned()),
+            "WORKSPACE_CONTROLLER_HOLDER_IDENTITY" => Some("ctrl-0".to_owned()),
+            "WORKSPACE_CONTROLLER_WEBHOOK_HMAC_SECRET" => Some("unit-hmac-secret".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+
+    let parse_with_scope = |scope_val: Option<&str>| {
+        workspace_controller::gate::GitGateRuntimeConfig::from_controller_config_and_env(
+            &ctrl_cfg,
+            |k| match k {
+                "WORKSPACE_CONTROLLER_WEBHOOK_LISTEN_ADDR" => Some("127.0.0.1:0".to_owned()),
+                "WORKSPACE_CONTROLLER_GIT_API_URL" => {
+                    Some("https://git.example.org/api/v1".to_owned())
+                }
+                "WORKSPACE_CONTROLLER_GIT_DECLARATION_REPO" => {
+                    Some("https://git.example.org/org/decl.git".to_owned())
+                }
+                "WORKSPACE_CONTROLLER_GIT_STATUS_CONTEXT" => Some("workspace".to_owned()),
+                "WORKSPACE_CONTROLLER_OIDC_TOKEN_ENDPOINT" => {
+                    Some("https://id.example.org/realms/r/protocol/openid-connect/token".to_owned())
+                }
+                "WORKSPACE_CONTROLLER_IDENTITY_CLIENT_ID" => Some("ctrl-client".to_owned()),
+                "WORKSPACE_CONTROLLER_SA_TOKEN_FILE" => Some("/var/run/sa/jwt".to_owned()),
+                "WORKSPACE_CONTROLLER_OIDC_SCOPE" => scope_val.map(str::to_owned),
+                _ => None,
+            },
+        )
+    };
+
+    let ok_cfg = parse_with_scope(Some("forgejo-api")).unwrap().unwrap();
+    match ok_cfg.token_source {
+        workspace_controller::gate::GitTokenSourceConfig::OidcClientAssertion { scope, .. } => {
+            assert_eq!(scope.as_deref(), Some("forgejo-api"));
+        }
+        _ => panic!("expected OidcClientAssertion"),
+    }
+
+    let overlong = "a".repeat(257);
+    for bad_scope in [
+        "kc-admin-api",
+        "forgejo-api kc-admin-api",
+        "forgejo-api\nkc-admin-api",
+        "forgejo-api\tbad",
+        overlong.as_str(),
+    ] {
+        let err = parse_with_scope(Some(bad_scope));
+        assert!(
+            matches!(
+                err,
+                Err(workspace_controller::gate::PipelineError::InvalidConfig {
+                    field: "oidcScope",
+                    ..
+                })
+            ),
+            "expected InvalidConfig(oidcScope) for {bad_scope:?}"
+        );
+    }
+}
+
+/// Live U24 integration test (`#92`, `make verify-git-jwt-live`): proves end-to-end RFC 7523
+/// (`federated-jwt`) Bearer JWT authentication from `workspace-controller`'s real
+/// `OidcClientAssertionTokenProvider` + `ForgejoGitAdapter` to digest-pinned Forgejo `17.0.1`
+/// `AuthorizedIntegration` backed by digest-pinned Keycloak `26.8.2` over strict HTTPS with zero
+/// static PATs or static OIDC client secrets, plus all 5 fail-closed negative controls.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires live Keycloak + Forgejo containers via `make verify-git-jwt-live`"]
+async fn forgejo_keycloak_live_rfc7523_bearer_jwt_reads_repo_and_posts_statuses() {
+    use rustls::pki_types::ServerName;
+    use workspace_controller::gate::mtls::{
+        build_http1_request, build_https_client_config_from_ca_bundle, http1_roundtrip_tls,
+    };
+    use workspace_controller::git::{CommitStatusWrite, GitAdapter, GitError, ParsedHttpUrl};
+
+    let env_req = |name: &str| {
+        std::env::var(name).unwrap_or_else(|_| {
+            panic!("missing required live test env var {name}; run via `make verify-git-jwt-live`")
+        })
+    };
+
+    let token_endpoint = env_req("WS_GIT_JWT_LIVE_TOKEN_ENDPOINT");
+    let kc_admin_url = env_req("WS_GIT_JWT_LIVE_KEYCLOAK_ADMIN_URL");
+    let forgejo_api_url = env_req("WS_GIT_JWT_LIVE_FORGEJO_API_URL");
+    let ca_bundle = PathBuf::from(env_req("WS_GIT_JWT_LIVE_CA_BUNDLE"));
+    let sa_jwt_file = PathBuf::from(env_req("WS_GIT_JWT_LIVE_SA_JWT_FILE"));
+    let wrong_sa_jwt_file = PathBuf::from(env_req("WS_GIT_JWT_LIVE_WRONG_SA_JWT_FILE"));
+    let client_id = env_req("WS_GIT_JWT_LIVE_CLIENT_ID");
+    let wrong_client_id = env_req("WS_GIT_JWT_LIVE_WRONG_CLIENT_ID");
+    let oidc_scope = env_req("WS_GIT_JWT_LIVE_OIDC_SCOPE");
+    let repo_slug = env_req("WS_GIT_JWT_LIVE_REPO");
+    let forbidden_repo_slug = env_req("WS_GIT_JWT_LIVE_FORBIDDEN_REPO");
+    let expected_head_sha = GitSha::parse(&env_req("WS_GIT_JWT_LIVE_HEAD_SHA"), "head").unwrap();
+    let pr_number: u64 = env_req("WS_GIT_JWT_LIVE_PR_NUMBER").parse().unwrap();
+    let issue_number: u64 = env_req("WS_GIT_JWT_LIVE_ISSUE_NUMBER").parse().unwrap();
+
+    let api_base = forgejo_api_url
+        .strip_suffix("/api/v1")
+        .unwrap_or(&forgejo_api_url);
+    let decl_repo_url = format!("{api_base}/{repo_slug}.git");
+    let forbidden_repo_url = format!("{api_base}/{forbidden_repo_slug}.git");
+    let status_ctx = StatusContext::parse("workspace").unwrap();
+
+    // 1. Positive path: real OidcClientAssertionTokenProvider (strict HTTPS, zero static PAT/secret)
+    //    + real ForgejoGitAdapter.
+    let provider = OidcClientAssertionTokenProvider::new(
+        &token_endpoint,
+        &client_id,
+        Some(oidc_scope.clone()),
+        sa_jwt_file.clone(),
+        Some(ca_bundle.clone()),
+        false,
+    )
+    .unwrap();
+    let fg_cfg = ForgejoConfig::new(
+        &forgejo_api_url,
+        &decl_repo_url,
+        status_ctx.clone(),
+        Some(ca_bundle.clone()),
+    )
+    .unwrap();
+    let adapter = ForgejoGitAdapter::new(fg_cfg, provider);
+
+    let pr_meta = adapter
+        .fetch_pull_request_metadata(pr_number)
+        .await
+        .unwrap();
+    assert_eq!(pr_meta.pr_number, pr_number);
+    assert_eq!(pr_meta.head_sha, expected_head_sha);
+
+    let (base_tree, head_tree) = adapter
+        .fetch_pull_request_trees(&pr_meta.base_sha, &pr_meta.head_sha)
+        .await
+        .unwrap();
+    assert!(
+        base_tree
+            .root_entries
+            .iter()
+            .any(|e| e.name == "installation.yaml"),
+        "base tree must read installation.yaml over OIDC Bearer JWT"
+    );
+    assert!(
+        head_tree
+            .streams_entries
+            .iter()
+            .any(|e| e.name == "harbor.yaml"),
+        "head tree must read streams/harbor.yaml over OIDC Bearer JWT"
+    );
+
+    let board_issue = adapter
+        .fetch_board_issue(&repo_slug, issue_number)
+        .await
+        .unwrap()
+        .expect("board issue must exist");
+    assert!(!board_issue.closed && !board_issue.is_pull_request);
+    assert!(board_issue.labels.iter().any(|l| l == "kind/task"));
+
+    adapter
+        .publish_commit_status(
+            &pr_meta.head_sha,
+            &CommitStatusWrite::new(
+                status_ctx.check_context(),
+                CommitStatusState::Success,
+                "live U24 OIDC Bearer JWT check passed",
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+    adapter
+        .publish_commit_status(
+            &pr_meta.head_sha,
+            &CommitStatusWrite::new(
+                status_ctx.gate_context(),
+                CommitStatusState::Success,
+                "live U24 OIDC Bearer JWT gate passed",
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+
+    // Verify both posted commit statuses read back from Forgejo using the same OIDC Bearer JWT.
+    let readback_provider = OidcClientAssertionTokenProvider::new(
+        &token_endpoint,
+        &client_id,
+        Some(oidc_scope.clone()),
+        sa_jwt_file.clone(),
+        Some(ca_bundle.clone()),
+        false,
+    )
+    .unwrap();
+    let fg_jwt = readback_provider.fetch_bearer_token().await.unwrap();
+    let tls_cfg = build_https_client_config_from_ca_bundle(&ca_bundle).unwrap();
+    let parsed_fg = ParsedHttpUrl::parse(&forgejo_api_url, "apiUrl", false).unwrap();
+    let status_path = format!(
+        "{}/repos/{}/commits/{}/statuses",
+        parsed_fg.base_path, repo_slug, pr_meta.head_sha
+    );
+    let auth_hdr = format!("Bearer {}", fg_jwt.expose());
+    let req_bytes = build_http1_request(
+        "GET",
+        &status_path,
+        &parsed_fg.host_header(),
+        &[
+            ("Authorization", auth_hdr.as_str()),
+            ("Accept", "application/json"),
+        ],
+        None,
+    )
+    .unwrap();
+    let status_resp = http1_roundtrip_tls(
+        &parsed_fg.connect_addr(),
+        Arc::clone(&tls_cfg),
+        ServerName::try_from(parsed_fg.host.clone()).unwrap(),
+        &req_bytes,
+        Duration::from_secs(10),
+        256 * 1024,
+    )
+    .await
+    .unwrap();
+    assert_eq!(status_resp.status_code, 200);
+    let statuses_json: Vec<Value> = serde_json::from_slice(&status_resp.body).unwrap();
+    let ctx_states: BTreeMap<String, String> = statuses_json
+        .iter()
+        .filter_map(|s| {
+            Some((
+                s.get("context")?.as_str()?.to_owned(),
+                s.get("status")?.as_str()?.to_owned(),
+            ))
+        })
+        .collect();
+    assert_eq!(
+        ctx_states.get("workspace/check").map(String::as_str),
+        Some("success")
+    );
+    assert_eq!(
+        ctx_states.get("workspace/gate").map(String::as_str),
+        Some("success")
+    );
+
+    // 2. Negative 1: unscoped token (missing `forgejo-api` audience) -> Forgejo 401.
+    let unscoped_provider = OidcClientAssertionTokenProvider::new(
+        &token_endpoint,
+        &client_id,
+        None,
+        sa_jwt_file.clone(),
+        Some(ca_bundle.clone()),
+        false,
+    )
+    .unwrap();
+    let unscoped_adapter = ForgejoGitAdapter::new(
+        ForgejoConfig::new(
+            &forgejo_api_url,
+            &decl_repo_url,
+            status_ctx.clone(),
+            Some(ca_bundle.clone()),
+        )
+        .unwrap(),
+        unscoped_provider,
+    );
+    let err_unscoped = unscoped_adapter
+        .fetch_pull_request_metadata(pr_number)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err_unscoped,
+            GitError::HttpStatus {
+                status_code: 401,
+                ..
+            }
+        ),
+        "unscoped JWT without Forgejo aud must fail with 401, got {err_unscoped:?}"
+    );
+
+    // 3. Negative 2: wrong client (`azp=wrong-client`) WITH valid `forgejo-api` audience -> Forgejo 401.
+    let wrong_azp_provider = OidcClientAssertionTokenProvider::new(
+        &token_endpoint,
+        &wrong_client_id,
+        Some(oidc_scope.clone()),
+        wrong_sa_jwt_file,
+        Some(ca_bundle.clone()),
+        false,
+    )
+    .unwrap();
+    let wrong_azp_adapter = ForgejoGitAdapter::new(
+        ForgejoConfig::new(
+            &forgejo_api_url,
+            &decl_repo_url,
+            status_ctx.clone(),
+            Some(ca_bundle.clone()),
+        )
+        .unwrap(),
+        wrong_azp_provider,
+    );
+    let err_wrong_azp = wrong_azp_adapter
+        .fetch_pull_request_metadata(pr_number)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err_wrong_azp,
+            GitError::HttpStatus {
+                status_code: 401,
+                ..
+            }
+        ),
+        "wrong azp claim must fail with 401 even with valid aud, got {err_wrong_azp:?}"
+    );
+
+    // 4. Negative 3: valid `workspace-controller` `forgejo-api` JWT targeting sibling private repo
+    //    (where `ws-controller` IS a collaborator) -> Forgejo `--repo` confinement returns 404.
+    let forbidden_provider = OidcClientAssertionTokenProvider::new(
+        &token_endpoint,
+        &client_id,
+        Some(oidc_scope.clone()),
+        sa_jwt_file.clone(),
+        Some(ca_bundle.clone()),
+        false,
+    )
+    .unwrap();
+    let forbidden_adapter = ForgejoGitAdapter::new(
+        ForgejoConfig::new(
+            &forgejo_api_url,
+            &forbidden_repo_url,
+            status_ctx.clone(),
+            Some(ca_bundle.clone()),
+        )
+        .unwrap(),
+        forbidden_provider,
+    );
+    let err_cross_repo = forbidden_adapter
+        .list_all_open_pull_requests()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err_cross_repo,
+            GitError::HttpStatus {
+                status_code: 404,
+                ..
+            }
+        ),
+        "sibling repo outside AuthorizedIntegration --repo must fail with 404, got {err_cross_repo:?}"
+    );
+
+    // 5. Negative 4: `kc-admin-api` token presented to Forgejo -> Forgejo 401 (strict scope separation).
+    let kc_admin_provider = OidcClientAssertionTokenProvider::new(
+        &token_endpoint,
+        &client_id,
+        Some("kc-admin-api".to_owned()),
+        sa_jwt_file.clone(),
+        Some(ca_bundle.clone()),
+        false,
+    )
+    .unwrap();
+    let kc_admin_on_fg = ForgejoGitAdapter::new(
+        ForgejoConfig::new(
+            &forgejo_api_url,
+            &decl_repo_url,
+            status_ctx,
+            Some(ca_bundle.clone()),
+        )
+        .unwrap(),
+        kc_admin_provider,
+    );
+    let err_admin_on_fg = kc_admin_on_fg
+        .fetch_pull_request_metadata(pr_number)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err_admin_on_fg,
+            GitError::HttpStatus {
+                status_code: 401,
+                ..
+            }
+        ),
+        "kc-admin-api token must be rejected by Forgejo with 401, got {err_admin_on_fg:?}"
+    );
+
+    // 6. Negative 5: `forgejo-api` token presented to Keycloak Admin API -> 401/403 (strict scope separation).
+    let parsed_kc_admin = ParsedHttpUrl::parse(&kc_admin_url, "adminUrl", false).unwrap();
+    let kc_req = build_http1_request(
+        "GET",
+        &parsed_kc_admin.base_path,
+        &parsed_kc_admin.host_header(),
+        &[
+            ("Authorization", auth_hdr.as_str()),
+            ("Accept", "application/json"),
+        ],
+        None,
+    )
+    .unwrap();
+    let kc_resp = http1_roundtrip_tls(
+        &parsed_kc_admin.connect_addr(),
+        Arc::clone(&tls_cfg),
+        ServerName::try_from(parsed_kc_admin.host.clone()).unwrap(),
+        &kc_req,
+        Duration::from_secs(10),
+        256 * 1024,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(kc_resp.status_code, 401 | 403),
+        "forgejo-api token must be rejected by Keycloak Admin API (401/403), got {}",
+        kc_resp.status_code
+    );
+}

@@ -134,9 +134,13 @@ controller:
   logLevel: info
   # Optional explicit OIDC token endpoint override; defaults to `<installation.identity.issuer>/protocol/openid-connect/token`.
   oidcTokenEndpoint: ""
-  # Optional Secret in `installation.controller.namespace` holding a scoped technical Git API token
-  # (U24 Option B for stock Forgejo until OIDC-proxy or native external-OIDC support lands in #92).
-  # Mutually exclusive with `controller.oidcTokenEndpoint`.
+  # Optional OAuth2 scope requested on the RFC 7523 Git API token exchange (e.g. `forgejo-api`
+  # emitting the single `aud` claim required by Forgejo 17.0.1+ Authorized Integrations; SPEC.md §7.2, U24).
+  # Must never contain `kc-admin-api` and is mutually exclusive with `controller.gitTokenSecret.name`.
+  oidcScope: ""
+  # Optional legacy fallback Secret in `installation.controller.namespace` holding a scoped technical
+  # Git API token (for Git forges without native external OIDC Bearer JWT support).
+  # Mutually exclusive with `controller.oidcTokenEndpoint` and `controller.oidcScope`.
   gitTokenSecret:
     name: ""
     key: token

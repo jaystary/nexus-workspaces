@@ -59,6 +59,7 @@ SNAPSHOT_CLASS="${THROWAWAY_SNAPSHOT_CLASS:-}"
 ENABLE_VIEWS_KEY="${THROWAWAY_ENABLE_VIEWS_KEY:-0}"
 FORGE_TOKEN_FILE="${THROWAWAY_FORGE_TOKEN_FILE:-}"
 CONTROLLER_GIT_TOKEN_FILE="${THROWAWAY_CONTROLLER_GIT_TOKEN_FILE:-}"
+CONTROLLER_OIDC_SCOPE="${THROWAWAY_CONTROLLER_OIDC_SCOPE:-}"
 # Never default to CONTROLLER_GIT_TOKEN_FILE: the controller identity must not be a repo admin
 # that could bypass branch protection or delete the rule.
 FORGEJO_ADMIN_TOKEN_FILE="${THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE:-}"
@@ -788,6 +789,7 @@ RENDER_ARGS=(
   --views-key-secret "$VIEWS_KEY_SECRET"
   --forge-token-secret "$FORGE_TOKEN_SECRET"
   --controller-git-token-secret "$CTRL_GIT_TOKEN_SECRET"
+  --controller-oidc-scope "$CONTROLLER_OIDC_SCOPE"
   --extra-gate-rules-file "$EXTRA_GATE_RULES_FILE"
   --extra-gate-classes-json "$EXTRA_GATE_CLASSES_JSON"
   --extra-keys-file "$EXTRA_KEYS_FILE"

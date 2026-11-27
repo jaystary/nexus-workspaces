@@ -3002,6 +3002,41 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
         )
         self.assertIn('os.environ.get("KERNEL_IMAGE_DIR")', stack_src)
 
+    def test_controller_oidc_scope_overlay_and_fail_closed(self) -> None:
+        render_mod = _load_script_module("throwaway_render_core", SCRIPTS_DIR / "render-core.py")
+        base_kv = yaml.safe_load((DEPLOY_DIR / "kernel-values.yaml").read_text(encoding="utf-8"))
+        base_inst = yaml.safe_load(
+            (DEPLOY_DIR / "installation-kernel.yaml").read_text(encoding="utf-8")
+        )
+        common = dict(
+            base_kernel_values=base_kv,
+            base_installation_doc=base_inst,
+            pub_hex="ab" * 32,
+            chart_digest="sha256:" + "1" * 64,
+            controller_digest="sha256:" + "2" * 64,
+            boundary_chart_digest="sha256:" + "3" * 64,
+            vcluster_chart_digest="sha256:" + "4" * 64,
+            vcluster_ring1_chart_digest="sha256:" + "5" * 64,
+        )
+        _, _, overlay, _ = render_mod.build_core_artifacts(
+            **common,
+            controller_oidc_scope="forgejo-api",
+        )
+        self.assertEqual(overlay["controller"].get("oidcScope"), "forgejo-api")
+        self.assertNotIn("gitTokenSecret", overlay["controller"])
+
+        for bad_kwargs in (
+            {"controller_oidc_scope": "kc-admin-api"},
+            {"controller_oidc_scope": "forgejo-api kc-admin-api"},
+            {
+                "controller_oidc_scope": "forgejo-api",
+                "controller_git_token_secret": "git-api-token",
+            },
+        ):
+            with self.subTest(bad_kwargs=bad_kwargs):
+                with self.assertRaises(ValueError):
+                    render_mod.build_core_artifacts(**common, **bad_kwargs)
+
 
 if __name__ == "__main__":
     unittest.main()

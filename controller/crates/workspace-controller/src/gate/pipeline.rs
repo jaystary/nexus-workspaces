@@ -3862,6 +3862,21 @@ impl GitGateRuntimeConfig {
                     )?,
                 );
                 let scope = non_empty("WORKSPACE_CONTROLLER_OIDC_SCOPE");
+                if let Some(ref scope_val) = scope {
+                    if scope_val.len() > 256
+                        || scope_val
+                            .bytes()
+                            .any(|b| b.is_ascii_control() || (b != b' ' && !b.is_ascii_graphic()))
+                        || scope_val
+                            .split_whitespace()
+                            .any(|tok| tok == "kc-admin-api")
+                    {
+                        return Err(PipelineError::InvalidConfig {
+                            field: "oidcScope",
+                            reason: "WORKSPACE_CONTROLLER_OIDC_SCOPE must contain printable ASCII OAuth2 scope tokens (<= 256 chars) and never include `kc-admin-api`",
+                        });
+                    }
+                }
                 let oidc_ca = non_empty("WORKSPACE_CONTROLLER_OIDC_CA_BUNDLE_FILE")
                     .map(PathBuf::from)
                     .or(git_ca_bundle);
