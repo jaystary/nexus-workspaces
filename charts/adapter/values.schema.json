@@ -316,7 +316,11 @@
               "spiffeId": {
                 "type": "string",
                 "minLength": 12,
-                "maxLength": 2048
+                "maxLength": 2048,
+                "pattern": "^spiffe://[a-z0-9](?:[a-z0-9._-]{0,253}[a-z0-9])?(?:/(?:[A-Za-z0-9_-][A-Za-z0-9._-]*|\\.[A-Za-z0-9_-][A-Za-z0-9._-]*))+$",
+                "not": {
+                  "pattern": "^spiffe://[^/]+/(?:[Ss][Tt][Rr][Ee][Aa][Mm]|[Aa][Dd][Aa][Pp][Tt][Ee][Rr]|[Ss][Cc][Hh][Ee][Dd][Uu][Ll][Ee][Rr])(?:/|$)"
+                }
               }
             }
           }
@@ -842,8 +846,6 @@
             "coreGateway",
             "coreTelemetry",
             "spiffeTrustBundleConfigMap",
-            "coreSchedulers",
-            "coreSchedulersCount",
             "credentialGateway",
             "credentialGatewaySpiffeId",
             "dnsPodSelectorKeys",
@@ -862,8 +864,6 @@
             "coreGateway": { "type": "boolean" },
             "coreTelemetry": { "type": "boolean" },
             "spiffeTrustBundleConfigMap": { "type": "boolean" },
-            "coreSchedulers": { "type": "boolean" },
-            "coreSchedulersCount": { "type": "integer", "minimum": 0, "maximum": 32 },
             "credentialGateway": { "type": "boolean" },
             "credentialGatewaySpiffeId": { "type": "boolean" },
             "dnsPodSelectorKeys": { "type": "array", "items": { "type": "string" } },
@@ -906,6 +906,17 @@
             "extraCallersCount": { "type": "integer", "minimum": 0, "maximum": 8 }
           }
         }
+      }
+    },
+    "_pinnedCoreSchedulers": {
+      "type": "array",
+      "maxItems": 32,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 45,
+        "pattern": "^[a-z](?:[a-z0-9-]{0,43}[a-z0-9])?$"
       }
     }
   },

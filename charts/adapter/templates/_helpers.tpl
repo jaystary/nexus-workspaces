@@ -791,7 +791,7 @@ EOF
     {{- fail "_pinned.installation and _pinned.adapter must be objects" -}}
   {{- end -}}
   {{- range $pik, $_ := $pinInst -}}
-    {{- if not (has $pik (list "controller" "delivery" "entryGateway" "entryDataPlane" "identity" "coreGateway" "coreTelemetry" "spiffeTrustBundleConfigMap" "coreSchedulers" "coreSchedulersCount" "credentialGateway" "credentialGatewaySpiffeId" "dnsPodSelectorKeys" "controlPlaneNodeSelectorKeys" "sharedNodeSelectorKeys" "kernelPodSelectorKeys" "adapterNodeSelectorKeys" "credentialGatewayPodSelectorKeys")) -}}
+    {{- if not (has $pik (list "controller" "delivery" "entryGateway" "entryDataPlane" "identity" "coreGateway" "coreTelemetry" "spiffeTrustBundleConfigMap" "credentialGateway" "credentialGatewaySpiffeId" "dnsPodSelectorKeys" "controlPlaneNodeSelectorKeys" "sharedNodeSelectorKeys" "kernelPodSelectorKeys" "adapterNodeSelectorKeys" "credentialGatewayPodSelectorKeys")) -}}
       {{- fail (printf "unexpected key _pinned.installation.%s" $pik) -}}
     {{- end -}}
   {{- end -}}
@@ -825,25 +825,46 @@ EOF
   {{- if index $pinInst "coreGateway" -}}{{- $allowedCoreKeys = append $allowedCoreKeys "gateway" -}}{{- end -}}
   {{- if index $pinInst "coreTelemetry" -}}{{- $allowedCoreKeys = append $allowedCoreKeys "telemetry" -}}{{- end -}}
   {{- if index $pinInst "spiffeTrustBundleConfigMap" -}}{{- $allowedCoreKeys = append $allowedCoreKeys "spiffeTrustBundleConfigMap" -}}{{- end -}}
-  {{- if index $pinInst "coreSchedulers" -}}{{- $allowedCoreKeys = append $allowedCoreKeys "schedulers" -}}{{- end -}}
+  {{- $pinSchedNames := list -}}
+  {{- if hasKey .Values "_pinnedCoreSchedulers" -}}
+    {{- $rawPinScheds := index .Values "_pinnedCoreSchedulers" -}}
+    {{- if not (kindIs "slice" $rawPinScheds) -}}
+      {{- fail "_pinnedCoreSchedulers must be a list of scheduler names" -}}
+    {{- end -}}
+    {{- if gt (len $rawPinScheds) 32 -}}
+      {{- fail "_pinnedCoreSchedulers must contain at most 32 entries" -}}
+    {{- end -}}
+    {{- $seenPinSched := dict -}}
+    {{- range $psIdx, $psName := $rawPinScheds -}}
+      {{- if or (not (kindIs "string" $psName)) (not (regexMatch "^[a-z]([a-z0-9-]{0,43}[a-z0-9])?$" $psName)) -}}
+        {{- fail (printf "_pinnedCoreSchedulers[%d] must be a valid scheduler name, got %v" $psIdx $psName) -}}
+      {{- end -}}
+      {{- if hasKey $seenPinSched $psName -}}
+        {{- fail (printf "_pinnedCoreSchedulers contains duplicate entry %q" $psName) -}}
+      {{- end -}}
+      {{- $_ := set $seenPinSched $psName true -}}
+      {{- $pinSchedNames = append $pinSchedNames $psName -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if gt (len $pinSchedNames) 0 -}}{{- $allowedCoreKeys = append $allowedCoreKeys "schedulers" -}}{{- end -}}
   {{- range $ck, $_ := $core -}}
     {{- if not (has $ck $allowedCoreKeys) -}}
       {{- fail (printf "unpinned installation.core.%s detected (valueFile smuggling forbidden)" $ck) -}}
     {{- end -}}
   {{- end -}}
-  {{- if not (hasKey $pinInst "coreSchedulersCount") -}}
-    {{- fail "_pinned.installation.coreSchedulersCount is required when _pinned is present" -}}
-  {{- end -}}
-  {{- $pinSchedCount := int64 (index $pinInst "coreSchedulersCount") -}}
-  {{- $actualSchedCount := int64 0 -}}
-  {{- if hasKey $core "schedulers" -}}
-    {{- if not (kindIs "slice" (index $core "schedulers")) -}}
-      {{- fail "installation.core.schedulers must be a list when present" -}}
+  {{- if gt (len $pinSchedNames) 0 -}}
+    {{- if or (not (hasKey $core "schedulers")) (not (kindIs "slice" (index $core "schedulers"))) -}}
+      {{- fail "installation.core.schedulers must be a non-empty list when _pinnedCoreSchedulers is non-empty" -}}
     {{- end -}}
-    {{- $actualSchedCount = int64 (len (index $core "schedulers")) -}}
-  {{- end -}}
-  {{- if ne $actualSchedCount $pinSchedCount -}}
-    {{- fail "unpinned installation.core.schedulers length mismatch (valueFile smuggling forbidden)" -}}
+    {{- $actualScheds := index $core "schedulers" -}}
+    {{- if or (gt (len $actualScheds) 32) (ne (len $actualScheds) (len $pinSchedNames)) -}}
+      {{- fail "unpinned installation.core.schedulers length mismatch or exceeds 32 entries (valueFile smuggling forbidden)" -}}
+    {{- end -}}
+    {{- range $sIdx, $sc := $actualScheds -}}
+      {{- if or (not (kindIs "map" $sc)) (not (hasKey $sc "name")) (ne (toString (index $sc "name")) (index $pinSchedNames $sIdx)) -}}
+        {{- fail (printf "unpinned installation.core.schedulers[%d] does not match _pinnedCoreSchedulers (valueFile smuggling forbidden)" $sIdx) -}}
+      {{- end -}}
+    {{- end -}}
   {{- end -}}
   {{- $allowedCoreAdKeys := list "adapterChart" "spiffeHelperImage" "podSecurityVersion" "declared" "nodeSelector" "tolerations" -}}
   {{- if index $pinInst "credentialGateway" -}}{{- $allowedCoreAdKeys = append $allowedCoreAdKeys "credentialGateway" -}}{{- end -}}
@@ -912,6 +933,16 @@ EOF
   {{- include "adapter.assertExactPinnedMapKeys" (dict "pinObj" $pinAd "pinPrefix" "_pinned.adapter" "pinKey" "envKeys" "field" "adapter.env" "target" $envSel) -}}
   {{- if ne (int64 (len ($ad.extraCallers | default list))) (int64 (index $pinAd "extraCallersCount")) -}}
     {{- fail "unpinned adapter.extraCallers length mismatch (valueFile smuggling forbidden)" -}}
+  {{- end -}}
+{{- end -}}
+
+{{- if hasKey $core "schedulers" -}}
+  {{- $rawCoreScheds := index $core "schedulers" -}}
+  {{- if not (kindIs "slice" $rawCoreScheds) -}}
+    {{- fail "installation.core.schedulers must be a list when present" -}}
+  {{- end -}}
+  {{- if gt (len $rawCoreScheds) 32 -}}
+    {{- fail "installation.core.schedulers must contain at most 32 entries" -}}
   {{- end -}}
 {{- end -}}
 
@@ -989,8 +1020,12 @@ EOF
     {{- end -}}
     {{- include "adapter.validateLabelMap" (dict "field" (printf "adapter.extraCallers[%d].podSelector" $cIdx) "value" $caller.podSelector) -}}
     {{- if hasKey $caller "spiffeId" -}}
-      {{- $cSid := toString $caller.spiffeId -}}
-      {{- if or (not (regexMatch "^spiffe://[a-z0-9._-]+(/[A-Za-z0-9._-]+)+$" $cSid)) (gt (len $cSid) 2048) (not (hasPrefix $tdPrefix $cSid)) (contains ".." $cSid) (eq $cSid $kid) (and (ne $ctrlSid "") (eq $cSid $ctrlSid)) -}}
+      {{- $rawSid := index $caller "spiffeId" -}}
+      {{- if not (kindIs "string" $rawSid) -}}
+        {{- fail (printf "adapter.extraCallers[%d].spiffeId must be a string, got %T" $cIdx $rawSid) -}}
+      {{- end -}}
+      {{- $cSid := $rawSid -}}
+      {{- if or (not (regexMatch "^spiffe://[a-z0-9]([a-z0-9._-]{0,253}[a-z0-9])?(/([A-Za-z0-9_-][A-Za-z0-9._-]*|\\.[A-Za-z0-9_-][A-Za-z0-9._-]*))+$" $cSid)) (gt (len $cSid) 2048) (not (hasPrefix $tdPrefix $cSid)) (eq $cSid $kid) (and (ne $ctrlSid "") (eq $cSid $ctrlSid)) -}}
         {{- fail (printf "adapter.extraCallers[%d].spiffeId %q must be a valid SPIFFE ID under %s and must not equal kernel/controller SPIFFE IDs" $cIdx $cSid $tdPrefix) -}}
       {{- end -}}
       {{- $cSidPath := trimPrefix $tdPrefix $cSid -}}

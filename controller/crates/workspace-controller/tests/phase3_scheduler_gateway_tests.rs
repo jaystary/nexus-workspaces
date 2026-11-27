@@ -2731,11 +2731,34 @@ fn adapter_extra_callers_forbid_scheduler_namespace_and_spiffe_path() {
         "expected adapter-extra-caller-forbidden-namespace for scheduler-* namespace, got {ad_findings:?}"
     );
 
-    // 2. `adapter.extraCallers[].spiffeId` under `/scheduler` or `/scheduler/*` (case-insensitive) is rejected in cross-file validation.
+    // 2. `adapter.extraCallers[].spiffeId` under `/stream`, `/adapter`, or `/scheduler` (case-insensitive)
+    //    is rejected directly by standalone `validate_adapter_yaml_value`, while sibling `/scheduler-ops` is admitted!
+    let mut sibling_ad = sample_adapter_yaml(&inst, "schema-pg-adapter", 8443);
+    sibling_ad["adapter"]["extraCallers"] = json!([{
+        "namespace": "host-ops",
+        "podSelector": {"app": "runner"},
+        "spiffeId": format!("spiffe://{td}/scheduler-ops/worker")
+    }]);
+    let sib_y = serde_json::to_string_pretty(&sibling_ad).unwrap();
+    let (sib_v, sib_spans) = parse_strict_yaml_with_spans(&sib_y).unwrap();
+    let (sib_doc, sib_f) = validate_adapter_yaml_value(
+        "schema-pg-adapter",
+        &sib_v,
+        &sib_spans,
+        "adapters/schema-pg-adapter/adapter.yaml",
+        TreeSide::Head,
+    );
+    assert!(
+        sib_doc.is_some() && sib_f.is_empty(),
+        "sibling /scheduler-ops SPIFFE path must be admitted: {sib_f:?}"
+    );
+
     for bad_sid in [
         format!("spiffe://{td}/scheduler"),
         format!("spiffe://{td}/scheduler/schedule-ticker"),
-        format!("spiffe://{td}/Scheduler/schedule-ticker"),
+        format!("spiffe://{td}/ScHeDuLeR/schedule-ticker"),
+        format!("spiffe://{td}/StReAm/versand"),
+        format!("spiffe://{td}/AdApTeR/foo"),
     ] {
         let mut bad_sid_ad = sample_adapter_yaml(&inst, "schema-pg-adapter", 8443);
         bad_sid_ad["adapter"]["extraCallers"] = json!([{
@@ -2743,17 +2766,9 @@ fn adapter_extra_callers_forbid_scheduler_namespace_and_spiffe_path() {
             "podSelector": {"app": "runner"},
             "spiffeId": bad_sid
         }]);
-        let (mut head, hf) = validate_set(
-            &inst,
-            &tomb,
-            &[("lagerplanung", stream.clone())],
-            None,
-            None,
-        );
-        assert!(hf.is_empty(), "{hf:?}");
         let ay = serde_json::to_string_pretty(&bad_sid_ad).unwrap();
         let (av, aspans) = parse_strict_yaml_with_spans(&ay).unwrap();
-        let (adoc, af) = validate_adapter_yaml_value(
+        let (_adoc, af) = validate_adapter_yaml_value(
             "schema-pg-adapter",
             &av,
             &aspans,
@@ -2761,33 +2776,60 @@ fn adapter_extra_callers_forbid_scheduler_namespace_and_spiffe_path() {
             TreeSide::Head,
         );
         assert!(
-            af.is_empty(),
-            "single-doc parse expected ok for {bad_sid}: {af:?}"
-        );
-        head.has_adapters_entries = true;
-        head.present_adapter_dirs
-            .insert("schema-pg-adapter".to_owned());
-        head.adapters.insert(
-            "schema-pg-adapter".to_owned(),
-            LoadedAdapterSlot {
-                has_adapter_yaml: true,
-                adapter_yaml: adoc.map(|doc| LoadedDoc {
-                    path: "adapters/schema-pg-adapter/adapter.yaml".to_owned(),
-                    doc,
-                    spans: aspans,
-                }),
-                has_binding_json: false,
-                binding_json: None,
-                has_keys_json: false,
-                keys_json: None,
-            },
-        );
-        let findings = validate_declaration_pr(&head, &head, &ValidationOptions::default());
-        assert!(
-            findings
-                .iter()
+            af.iter()
                 .any(|f| f.code == "adapter-extra-caller-reserved-spiffe-id"),
-            "expected adapter-extra-caller-reserved-spiffe-id for {bad_sid}, got {findings:?}"
+            "standalone validate_adapter_yaml_value must reject {bad_sid} with adapter-extra-caller-reserved-spiffe-id, got {af:?}"
         );
     }
+
+    // 3. Cross-file validation also rejects `kernelSpiffeId` / `controllerSpiffeId` in `extraCallers[].spiffeId`.
+    let mut k_sid_ad = sample_adapter_yaml(&inst, "schema-pg-adapter", 8443);
+    k_sid_ad["adapter"]["extraCallers"] = json!([{
+        "namespace": "host-ops",
+        "podSelector": {"app": "runner"},
+        "spiffeId": inst["installation"]["core"]["kernelSpiffeId"]
+    }]);
+    let (mut head, hf) = validate_set(
+        &inst,
+        &tomb,
+        &[("lagerplanung", stream.clone())],
+        None,
+        None,
+    );
+    assert!(hf.is_empty(), "{hf:?}");
+    let ay = serde_json::to_string_pretty(&k_sid_ad).unwrap();
+    let (av, aspans) = parse_strict_yaml_with_spans(&ay).unwrap();
+    let (adoc, af) = validate_adapter_yaml_value(
+        "schema-pg-adapter",
+        &av,
+        &aspans,
+        "adapters/schema-pg-adapter/adapter.yaml",
+        TreeSide::Head,
+    );
+    assert!(af.is_empty(), "{af:?}");
+    head.has_adapters_entries = true;
+    head.present_adapter_dirs
+        .insert("schema-pg-adapter".to_owned());
+    head.adapters.insert(
+        "schema-pg-adapter".to_owned(),
+        LoadedAdapterSlot {
+            has_adapter_yaml: true,
+            adapter_yaml: adoc.map(|doc| LoadedDoc {
+                path: "adapters/schema-pg-adapter/adapter.yaml".to_owned(),
+                doc,
+                spans: aspans,
+            }),
+            has_binding_json: false,
+            binding_json: None,
+            has_keys_json: false,
+            keys_json: None,
+        },
+    );
+    let findings = validate_declaration_pr(&head, &head, &ValidationOptions::default());
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.code == "adapter-extra-caller-reserved-spiffe-id"),
+        "expected adapter-extra-caller-reserved-spiffe-id for kernelSpiffeId, got {findings:?}"
+    );
 }

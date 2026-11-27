@@ -3018,9 +3018,10 @@ class SchemaSuiteTest(unittest.TestCase):
                 mutate(bad)
                 self.assertTrue(list(sched_chart_validator.iter_errors(bad)), f"charts/scheduler schema accepted {label}")
 
-        # schemas/adapter.schema.json forbids scheduler-* namespaces in extraCallers.
+        # schemas/adapter.schema.json & charts/adapter/values.schema.json forbid scheduler-* namespaces and
+        # case-insensitive /stream, /adapter, /scheduler SPIFFE paths in extraCallers while admitting /scheduler-ops!
         adapter_validator = Ecma262Draft202012Validator(load_json(SCHEMAS_DIR / "adapter.schema.json"))
-        bad_ad_extra = {
+        base_ad_extra = {
             "schema": "workspaces/v1",
             "adapter": {
                 "name": "schema-pg-adapter",
@@ -3041,16 +3042,32 @@ class SchemaSuiteTest(unittest.TestCase):
                 "databaseCaConfigMap": {"name": "adapter-db-ca", "key": "ca.pem"},
                 "extraCallers": [
                     {
-                        "namespace": "scheduler-schedule-ticker",
-                        "podSelector": {"app.kubernetes.io/name": "scheduler"},
+                        "namespace": "host-ops",
+                        "podSelector": {"app.kubernetes.io/name": "ops-worker"},
+                        "spiffeId": "spiffe://trust.nordwerk.example.org/scheduler-ops/worker",
                     }
                 ],
             },
         }
-        self.assertTrue(
-            list(adapter_validator.iter_errors(bad_ad_extra)),
-            "schemas/adapter.schema.json must reject scheduler-* namespace in extraCallers",
+        self.assertEqual(
+            list(adapter_validator.iter_errors(base_ad_extra)),
+            [],
+            "valid sibling /scheduler-ops SPIFFE path must be admitted",
         )
+        for bad_label, mut in (
+            ("scheduler-ns", lambda ec: ec.__setitem__("namespace", "scheduler-schedule-ticker")),
+            ("spiffe-scheduler-root", lambda ec: ec.__setitem__("spiffeId", "spiffe://trust.nordwerk.example.org/scheduler")),
+            ("spiffe-scheduler-mixed", lambda ec: ec.__setitem__("spiffeId", "spiffe://trust.nordwerk.example.org/ScHeDuLeR/ticker")),
+            ("spiffe-stream-mixed", lambda ec: ec.__setitem__("spiffeId", "spiffe://trust.nordwerk.example.org/StReAm/foo")),
+            ("spiffe-adapter-mixed", lambda ec: ec.__setitem__("spiffeId", "spiffe://trust.nordwerk.example.org/AdApTeR/foo")),
+        ):
+            with self.subTest(bad_adapter_extra_caller_schema=bad_label):
+                bad_doc = copy.deepcopy(base_ad_extra)
+                mut(bad_doc["adapter"]["extraCallers"][0])
+                self.assertTrue(
+                    list(adapter_validator.iter_errors(bad_doc)),
+                    f"schemas/adapter.schema.json must reject {bad_label}",
+                )
 
 
 if __name__ == "__main__":

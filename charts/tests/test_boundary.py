@@ -3242,8 +3242,9 @@ class Phase3SchedulerGatewayAndPushBrokerTests(unittest.TestCase):
                 }
                 rendered_patch = yaml.safe_load(_argocd_mod.evaluate_go_template_via_helm(adapters_patch, patch_ctx))
                 val_obj = next(s["helm"]["valuesObject"] for s in rendered_patch["spec"]["sources"] if "helm" in s)
-                self.assertTrue(val_obj["_pinned"]["installation"]["coreSchedulers"])
-                self.assertEqual(val_obj["_pinned"]["installation"]["coreSchedulersCount"], 2)
+                self.assertEqual(val_obj["_pinnedCoreSchedulers"], ["schedule-ticker", "dormant-ticker"])
+                self.assertNotIn("coreSchedulers", val_obj["_pinned"]["installation"])
+                self.assertNotIn("coreSchedulersCount", val_obj["_pinned"]["installation"])
                 # Combine rendered valuesObject with binding/keys files (mirroring Argo CD multi-source valueFiles).
                 binding_overlay = {
                     k: sample_v[k]
@@ -3258,27 +3259,129 @@ class Phase3SchedulerGatewayAndPushBrokerTests(unittest.TestCase):
                     json.loads(e2e_env["ADAPTER_ALLOWED_SCHEDULER_SPIFFE_IDS"]),
                     [f"spiffe://{ctx_inst['core']['trustDomain']}/scheduler/schedule-ticker"],
                 )
-                # ValueFile smuggling: toggling coreSchedulers=false or mismatching coreSchedulersCount MUST fail closed.
-                smug_flag = copy.deepcopy(val_obj)
-                smug_flag["_pinned"]["installation"]["coreSchedulers"] = False
+                # ValueFile smuggling: empty _pinnedCoreSchedulers, mismatched length/name, or >32 schedulers
+                # MUST all fail closed even under --skip-schema-validation.
+                smug_empty = copy.deepcopy(val_obj)
+                smug_empty["_pinnedCoreSchedulers"] = []
                 with self.assertRaises(AssertionError):
-                    self._helm_render(REPO_ROOT / "charts" / "adapter", f"e2e-smug-flag-{kind_label}", [binding_overlay, smug_flag], ["--skip-schema-validation"])
+                    self._helm_render(REPO_ROOT / "charts" / "adapter", f"e2e-smug-empty-{kind_label}", [binding_overlay, smug_empty], ["--skip-schema-validation"])
                 smug_count = copy.deepcopy(val_obj)
-                smug_count["_pinned"]["installation"]["coreSchedulersCount"] = 1
+                smug_count["_pinnedCoreSchedulers"] = ["schedule-ticker"]
                 with self.assertRaises(AssertionError):
                     self._helm_render(REPO_ROOT / "charts" / "adapter", f"e2e-smug-cnt-{kind_label}", [binding_overlay, smug_count], ["--skip-schema-validation"])
+                smug_name = copy.deepcopy(val_obj)
+                smug_name["_pinnedCoreSchedulers"] = ["schedule-ticker", "evil-ticker"]
+                with self.assertRaises(AssertionError):
+                    self._helm_render(REPO_ROOT / "charts" / "adapter", f"e2e-smug-name-{kind_label}", [binding_overlay, smug_name], ["--skip-schema-validation"])
 
-        # adapter.extraCallers MUST reject scheduler-* namespaces and /scheduler/* SPIFFE IDs (case-insensitive).
+        # Rolling-upgrade mixed-pair compatibility & lower-precedence valueFile smuggling resistance:
+        # 1. New ApplicationSet/workspace-adapters without schedulers (or with schedulers: []) keeps
+        #    _pinned.installation byte-identical and emits unconditional top-level `_pinnedCoreSchedulers: []`.
+        # 2. Lower-precedence binding.json injecting BOTH `installation.core.schedulers` AND `_pinnedCoreSchedulers`
+        #    beneath `valuesObject` MUST fail closed because Helm list-replacement overwrites `_pinnedCoreSchedulers` to `[]`!
+        # 3. Legacy `valuesObject` omitting `_pinnedCoreSchedulers` renders cleanly on new charts/adapter.
+        # 4. 33 schedulers with matching 33-entry `_pinnedCoreSchedulers` MUST fail closed even with --skip-schema-validation.
+        for sched_mode, sched_val in (("absent", None), ("empty", [])):
+            with self.subTest(rolling_upgrade_schedulers=sched_mode):
+                base_spg = ad_mod._schema_pg_values("nordwerk")
+                ad_name = base_spg["adapter"]["name"]
+                ad_port = base_spg["adapter"]["port"]
+                ru_inst = copy.deepcopy(base_spg["installation"])
+                ru_inst["core"]["adapters"]["declared"] = [{"name": ad_name, "port": ad_port, "kind": "schema-pg"}]
+                ru_inst["core"].pop("schedulers", None)
+                if sched_val is not None:
+                    ru_inst["core"]["schedulers"] = sched_val
+                ru_patch = yaml.safe_load(
+                    _argocd_mod.evaluate_go_template_via_helm(
+                        adapters_patch,
+                        {
+                            "installation": ru_inst,
+                            "adapter": copy.deepcopy(base_spg["adapter"]),
+                            "adapterFile": {"path": {"filename": "adapter.yaml", "basename": ad_name, "path": f"adapters/{ad_name}"}},
+                        },
+                    )
+                )
+                ru_vo = next(s["helm"]["valuesObject"] for s in ru_patch["spec"]["sources"] if "helm" in s)
+                self.assertEqual(ru_vo["_pinnedCoreSchedulers"], [])
+                self.assertNotIn("coreSchedulers", ru_vo["_pinned"]["installation"])
+                self.assertNotIn("coreSchedulersCount", ru_vo["_pinned"]["installation"])
+                self.assertNotIn("schedulers", ru_vo["installation"]["core"])
+                ru_binding = {
+                    k: base_spg[k]
+                    for k in ("level", "name", "system", "backends", "types", "views", "failure", "contract", "keys")
+                    if k in base_spg
+                }
+                # Steady-state new/new renders cleanly.
+                ru_docs = self._helm_render(REPO_ROOT / "charts" / "adapter", f"ru-compat-{sched_mode}", [ru_binding, ru_vo])
+                self.assertTrue(any(d.get("kind") == "Deployment" for d in ru_docs))
+                # Legacy mixed-pair (old valuesObject lacking _pinnedCoreSchedulers) renders cleanly on new charts/adapter.
+                legacy_vo = copy.deepcopy(ru_vo)
+                legacy_vo.pop("_pinnedCoreSchedulers")
+                legacy_docs = self._helm_render(REPO_ROOT / "charts" / "adapter", f"ru-legacy-{sched_mode}", [ru_binding, legacy_vo])
+                self.assertTrue(any(d.get("kind") == "Deployment" for d in legacy_docs))
+                # Lower-precedence binding.json smuggling BOTH `installation.core.schedulers` AND `_pinnedCoreSchedulers`
+                # beneath `ru_vo` MUST fail closed (Helm list-replacement overwrites `_pinnedCoreSchedulers` to `[]`).
+                smug_binding = copy.deepcopy(ru_binding)
+                smug_binding["_pinnedCoreSchedulers"] = ["evil-ticker"]
+                smug_binding["installation"] = {
+                    "core": {
+                        "schedulers": [
+                            {"name": "evil-ticker", "lifecycle": "active", "bindings": ["b1"], "startCapabilities": ["c1"], "adapters": [{"name": ad_name, "port": ad_port}]}
+                        ]
+                    }
+                }
+                with self.assertRaises(AssertionError):
+                    self._helm_render(REPO_ROOT / "charts" / "adapter", f"ru-smug-both-{sched_mode}", [smug_binding, ru_vo])
+                with self.assertRaises(AssertionError):
+                    self._helm_render(REPO_ROOT / "charts" / "adapter", f"ru-smug-both-ns-{sched_mode}", [smug_binding, ru_vo], ["--skip-schema-validation"])
+
+        # >32 schedulers cap MUST fail closed in charts/adapter even with matching pin list and --skip-schema-validation.
+        over32_spg = ad_mod._schema_pg_values("nordwerk")
+        over32_ad = over32_spg["adapter"]["name"]
+        over32_port = over32_spg["adapter"]["port"]
+        over32_names = [f"sched-{i:02d}" for i in range(33)]
+        over32_spg["installation"]["core"]["schedulers"] = [
+            {"name": n, "lifecycle": "active", "bindings": ["b1"], "startCapabilities": ["c1"], "adapters": [{"name": over32_ad, "port": over32_port}]}
+            for n in over32_names
+        ]
+        over32_spg["_pinnedCoreSchedulers"] = over32_names
+        with self.assertRaises(AssertionError):
+            self._helm_render(REPO_ROOT / "charts" / "adapter", "ad-over32-noschema", [over32_spg], ["--skip-schema-validation"])
+        over32_pinned = copy.deepcopy(ru_vo)
+        over32_pinned["installation"]["core"]["schedulers"] = over32_spg["installation"]["core"]["schedulers"]
+        over32_pinned["_pinnedCoreSchedulers"] = over32_names
+        with self.assertRaises(AssertionError):
+            self._helm_render(REPO_ROOT / "charts" / "adapter", "ad-over32-pinned-noschema", [ru_binding, over32_pinned], ["--skip-schema-validation"])
+
+        # adapter.extraCallers MUST reject scheduler-* namespaces, reserved /stream|/adapter|/scheduler SPIFFE paths
+        # (case-insensitive), and invalid SPIFFE syntax (SPIFFE://, //, trailing /, /./), while admitting valid
+        # siblings like /scheduler-ops/worker and dotted non-dot-segment names like /ops/a..b!
         ad_td = adapter_vals["installation"]["core"]["trustDomain"]
+        for ok_ec_label, ok_sid in (
+            ("sibling-scheduler-ops", f"spiffe://{ad_td}/scheduler-ops/worker"),
+            ("segment-with-internal-dots", f"spiffe://{ad_td}/ops/a..b"),
+        ):
+            with self.subTest(ok_adapter_extra_caller=ok_ec_label):
+                ok_ec_vals = copy.deepcopy(adapter_vals)
+                ok_ec_vals["adapter"]["extraCallers"] = [
+                    {"namespace": "host-ops", "podSelector": {"app": "runner"}, "spiffeId": ok_sid}
+                ]
+                self._helm_render(REPO_ROOT / "charts" / "adapter", f"ad-ok-ec-{ok_ec_label}", [ok_ec_vals])
         for bad_ec_label, bad_caller in (
             ("scheduler-ns", {"namespace": "scheduler-schedule-ticker", "podSelector": {"app.kubernetes.io/name": "scheduler"}}),
             ("scheduler-spiffe-lower", {"namespace": "host-ops", "podSelector": {"app": "runner"}, "spiffeId": f"spiffe://{ad_td}/scheduler/schedule-ticker"}),
-            ("scheduler-spiffe-mixed", {"namespace": "host-ops", "podSelector": {"app": "runner"}, "spiffeId": f"spiffe://{ad_td}/Scheduler/schedule-ticker"}),
+            ("scheduler-spiffe-mixed", {"namespace": "host-ops", "podSelector": {"app": "runner"}, "spiffeId": f"spiffe://{ad_td}/ScHeDuLeR/schedule-ticker"}),
             ("scheduler-spiffe-root", {"namespace": "host-ops", "podSelector": {"app": "runner"}, "spiffeId": f"spiffe://{ad_td}/scheduler"}),
+            ("spiffe-dot-segment", {"namespace": "host-ops", "podSelector": {"app": "runner"}, "spiffeId": f"spiffe://{ad_td}/ops/./worker"}),
+            ("spiffe-uppercase-scheme", {"namespace": "host-ops", "podSelector": {"app": "runner"}, "spiffeId": f"SPIFFE://{ad_td}/ops/worker"}),
+            ("spiffe-empty-segment", {"namespace": "host-ops", "podSelector": {"app": "runner"}, "spiffeId": f"spiffe://{ad_td}/ops//worker"}),
+            ("spiffe-trailing-slash", {"namespace": "host-ops", "podSelector": {"app": "runner"}, "spiffeId": f"spiffe://{ad_td}/ops/worker/"}),
         ):
             with self.subTest(bad_adapter_extra_caller=bad_ec_label):
                 bad_ec_vals = copy.deepcopy(adapter_vals)
                 bad_ec_vals["adapter"]["extraCallers"] = [bad_caller]
+                with self.assertRaises(AssertionError):
+                    self._helm_render(REPO_ROOT / "charts" / "adapter", f"ad-bad-ec-schema-{bad_ec_label}", [bad_ec_vals])
                 with self.assertRaises(AssertionError):
                     self._helm_render(REPO_ROOT / "charts" / "adapter", f"ad-bad-ec-{bad_ec_label}", [bad_ec_vals], ["--skip-schema-validation"])
 
