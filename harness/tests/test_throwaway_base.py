@@ -670,7 +670,14 @@ class ThrowawayBaseCompositionTest(unittest.TestCase):
             envs.get("FORGEJO__authorized_integration__ALLOWED_DOMAINS"),
             "keycloak.id-sys.svc.cluster.local,keycloak.id-sys.svc",
         )
-        for bad_domains in (" ", "*.svc", "keycloak.id-sys.svc,", ",keycloak.id-sys.svc", "keycloak.id-sys.svc extra"):
+        for bad_domains in (
+            " ",
+            "*.svc",
+            "keycloak.id-sys.svc,",
+            ",keycloak.id-sys.svc",
+            "keycloak.id-sys.svc extra",
+            ".".join(["a" * 63] * 4),
+        ):
             with self.subTest(bad_domains=bad_domains):
                 with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8") as vf:
                     vf.write(f"forgejo:\n  authorizedIntegrationAllowedDomains: {json.dumps(bad_domains)}\n")

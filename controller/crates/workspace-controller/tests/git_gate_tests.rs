@@ -141,10 +141,13 @@ fn base64url_encode(data: &[u8]) -> String {
     out
 }
 
-/// Builds a synthetic 3-segment short-lived JWT (`iat`, `exp = iat + ttl_secs`) for U24 tests.
+/// Builds a synthetic 3-segment short-lived JWT (`iat = now`, `exp = iat + ttl_secs`) for U24 tests.
 fn make_short_lived_test_jwt(sub: &str, ttl_secs: u64, tag: &str) -> String {
     let hdr = base64url_encode(br#"{"alg":"RS256","typ":"JWT"}"#);
-    let iat = 1_760_000_000u64;
+    let iat = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
     let exp = iat + ttl_secs;
     let payload_json = format!(r#"{{"sub":"{sub}","iat":{iat},"exp":{exp},"jti":"{tag}"}}"#);
     let payload = base64url_encode(payload_json.as_bytes());
@@ -2587,6 +2590,9 @@ async fn oidc_client_assertion_token_provider_exchanges_sa_jwt_and_u24_rejects_s
     let call_count = Arc::new(AtomicUsize::new(0));
     let call_count_srv = Arc::clone(&call_count);
 
+    let expected_exchanged = make_short_lived_test_jwt("ctrl-oidc-client", 300, "oidc-exch-001");
+    let expected_exchanged_srv = expected_exchanged.clone();
+
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (stop_tx, mut stop_rx) = watch::channel(false);
@@ -2603,6 +2609,7 @@ async fn oidc_client_assertion_token_provider_exchanges_sa_jwt_and_u24_rejects_s
                 accepted = listener.accept() => {
                     let Ok((mut tcp, _)) = accepted else { continue; };
                     let cnt = Arc::clone(&call_count_srv);
+                    let exchanged = expected_exchanged_srv.clone();
                     tokio::spawn(async move {
                         let Ok((_line, _hdrs, body)) = read_plain_http_request(&mut tcp).await else {
                             return;
@@ -2614,7 +2621,6 @@ async fn oidc_client_assertion_token_provider_exchanges_sa_jwt_and_u24_rejects_s
                         assert!(form.contains("client_assertion="));
                         assert!(!form.contains("client_secret"));
                         cnt.fetch_add(1, Ordering::SeqCst);
-                        let exchanged = make_short_lived_test_jwt("ctrl-oidc-client", 300, "oidc-exch-001");
                         let resp_body = format!(r#"{{"access_token":"{exchanged}","expires_in":300}}"#);
                         let wire = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
@@ -2638,7 +2644,6 @@ async fn oidc_client_assertion_token_provider_exchanges_sa_jwt_and_u24_rejects_s
     )
     .unwrap();
 
-    let expected_exchanged = make_short_lived_test_jwt("ctrl-oidc-client", 300, "oidc-exch-001");
     let tok1 = provider.fetch_bearer_token().await.unwrap();
     assert_eq!(tok1.expose(), &expected_exchanged);
     let tok2 = provider.fetch_bearer_token().await.unwrap();
@@ -4210,7 +4215,21 @@ async fn oidc_client_assertion_rejects_opaque_long_lived_and_admin_privileged_jw
     )
     .unwrap();
 
-    let iat = 1_760_000_000u64;
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let padded_hdr = format!("{}=", base64url_encode(br#"{"alg":"RS256"}"#));
+    let valid_payload = base64url_encode(
+        format!(
+            r#"{{"sub":"ctrl","iat":{now_unix},"exp":{}}}"#,
+            now_unix + 300
+        )
+        .as_bytes(),
+    );
+    let valid_sig = base64url_encode(b"sig-ok");
+    let non_obj_hdr = base64url_encode(br#"["RS256"]"#);
+
     let bad_tokens = [
         ("opaque-non-jwt", "static-opaque-token-123".to_owned()),
         (
@@ -4218,15 +4237,39 @@ async fn oidc_client_assertion_rejects_opaque_long_lived_and_admin_privileged_jw
             make_short_lived_test_jwt("ctrl", 901, "too-long"),
         ),
         (
+            "already-expired-jwt",
+            make_test_jwt_with_claims(
+                &serde_json::json!({
+                    "sub": "ctrl",
+                    "iat": now_unix.saturating_sub(600),
+                    "exp": now_unix.saturating_sub(10),
+                    "scope": "basic forgejo-api",
+                }),
+                "expired",
+            ),
+        ),
+        (
             "kc-admin-api-scope",
             make_test_jwt_with_claims(
                 &serde_json::json!({
                     "sub": "ctrl",
-                    "iat": iat,
-                    "exp": iat + 300,
+                    "iat": now_unix,
+                    "exp": now_unix + 300,
                     "scope": "basic kc-admin-api",
                 }),
                 "admin-scope",
+            ),
+        ),
+        (
+            "non-string-scope-array",
+            make_test_jwt_with_claims(
+                &serde_json::json!({
+                    "sub": "ctrl",
+                    "iat": now_unix,
+                    "exp": now_unix + 300,
+                    "scope": ["kc-admin-api"],
+                }),
+                "scope-arr",
             ),
         ),
         (
@@ -4234,8 +4277,8 @@ async fn oidc_client_assertion_rejects_opaque_long_lived_and_admin_privileged_jw
             make_test_jwt_with_claims(
                 &serde_json::json!({
                     "sub": "ctrl",
-                    "iat": iat,
-                    "exp": iat + 300,
+                    "iat": now_unix,
+                    "exp": now_unix + 300,
                     "scope": "basic forgejo-api",
                     "resource_access": {
                         "realm-management": { "roles": ["manage-clients"] }
@@ -4244,7 +4287,45 @@ async fn oidc_client_assertion_rejects_opaque_long_lived_and_admin_privileged_jw
                 "realm-mgmt",
             ),
         ),
+        (
+            "non-object-resource-access",
+            make_test_jwt_with_claims(
+                &serde_json::json!({
+                    "sub": "ctrl",
+                    "iat": now_unix,
+                    "exp": now_unix + 300,
+                    "scope": "basic forgejo-api",
+                    "resource_access": ["realm-management"],
+                }),
+                "ra-arr",
+            ),
+        ),
+        (
+            "padded-base64url-segment",
+            format!("{padded_hdr}.{valid_payload}.{valid_sig}"),
+        ),
+        (
+            "non-object-jwt-header",
+            format!("{non_obj_hdr}.{valid_payload}.{valid_sig}"),
+        ),
     ];
+
+    // Mounted Git token files must also enforce `validate_exchanged_git_jwt` for 3-segment JWTs
+    // while keeping opaque fallback tokens accepted.
+    assert!(
+        workspace_controller::git::validate_mounted_git_token(
+            "0123456789abcdef0123456789abcdef01234567"
+        )
+        .is_ok()
+    );
+    for (label, tok) in &bad_tokens {
+        if tok.split('.').count() == 3 && *label != "already-expired-jwt" {
+            assert!(
+                workspace_controller::git::validate_mounted_git_token(tok).is_err(),
+                "validate_mounted_git_token must reject 3-segment JWT case `{label}`"
+            );
+        }
+    }
 
     for (label, returned_token) in bad_tokens {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4276,6 +4357,52 @@ async fn oidc_client_assertion_rejects_opaque_long_lived_and_admin_privileged_jw
         );
         token_srv.await.unwrap();
     }
+
+    // Cache TTL must clamp against the JWT's own remaining `exp - now` even when `expires_in`
+    // is inflated (e.g. `expires_in: 900` on a JWT with only 25s remaining -> never cached).
+    let short_exp_jwt = make_test_jwt_with_claims(
+        &serde_json::json!({
+            "sub": "ctrl",
+            "iat": now_unix.saturating_sub(35),
+            "exp": now_unix + 25,
+            "scope": "basic forgejo-api",
+        }),
+        "short-remaining",
+    );
+    let hit_count = Arc::new(AtomicUsize::new(0));
+    let hit_count_srv = Arc::clone(&hit_count);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let short_srv = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let _ = read_plain_http_request(&mut tcp).await.unwrap();
+            hit_count_srv.fetch_add(1, Ordering::SeqCst);
+            let body = format!(r#"{{"access_token":"{short_exp_jwt}","expires_in":900}}"#);
+            let wire = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            tcp.write_all(wire.as_bytes()).await.unwrap();
+        }
+    });
+    let clamp_provider = OidcClientAssertionTokenProvider::new(
+        &format!("http://127.0.0.1:{}/token", addr.port()),
+        "ctrl-oidc-client",
+        Some("forgejo-api".to_owned()),
+        sa_jwt_path,
+        None,
+        true,
+    )
+    .unwrap();
+    let _ = clamp_provider.fetch_bearer_token().await.unwrap();
+    let _ = clamp_provider.fetch_bearer_token().await.unwrap();
+    assert_eq!(
+        hit_count.load(Ordering::SeqCst),
+        2,
+        "JWT with <= 30s remaining must NOT be cached even when response declares expires_in=900"
+    );
+    short_srv.await.unwrap();
 }
 
 /// Live U24 integration test (`#92`, `make verify-git-jwt-live`): proves end-to-end RFC 7523
@@ -4471,7 +4598,7 @@ async fn forgejo_keycloak_live_rfc7523_bearer_jwt_reads_repo_and_posts_statuses(
         Some("success")
     );
 
-    // 2. Negative 1: unscoped token (missing `forgejo-api` audience) -> Forgejo 401.
+    // 2. Negative 1: unscoped token (verified missing `forgejo-api` audience) -> Forgejo 401.
     let unscoped_provider = OidcClientAssertionTokenProvider::new(
         &token_endpoint,
         &client_id,
@@ -4481,6 +4608,19 @@ async fn forgejo_keycloak_live_rfc7523_bearer_jwt_reads_repo_and_posts_statuses(
         false,
     )
     .unwrap();
+    let unscoped_jwt = unscoped_provider.fetch_bearer_token().await.unwrap();
+    let unscoped_claims = decode_jwt_payload_claims(unscoped_jwt.expose());
+    let unscoped_has_aud = match unscoped_claims.get("aud") {
+        Some(Value::String(s)) => s == &expected_aud,
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .any(|v| v.as_str() == Some(expected_aud.as_str())),
+        _ => false,
+    };
+    assert!(
+        !unscoped_has_aud,
+        "unscoped JWT must NOT carry expected AuthorizedIntegration aud {expected_aud}, got {unscoped_claims}"
+    );
     let unscoped_adapter = ForgejoGitAdapter::new(
         ForgejoConfig::new(
             &forgejo_api_url,
@@ -4584,6 +4724,11 @@ async fn forgejo_keycloak_live_rfc7523_bearer_jwt_reads_repo_and_posts_statuses(
         "out-of-scope same-repo call (/notifications) must be rejected with 403 by --scope, got {}",
         notif_resp.status_code
     );
+    let notif_body = String::from_utf8_lossy(&notif_resp.body).to_ascii_lowercase();
+    assert!(
+        notif_body.contains("scope") || notif_body.contains("notification"),
+        "expected Forgejo 403 body to indicate missing token scope, got: {notif_body:?}"
+    );
 
     // 5. Negative 4: valid `workspace-controller` `forgejo-api` JWT targeting sibling private repo
     //    (where `ws-controller` IS a collaborator) -> Forgejo `--repo` confinement returns 404.
@@ -4635,8 +4780,12 @@ async fn forgejo_keycloak_live_rfc7523_bearer_jwt_reads_repo_and_posts_statuses(
     .unwrap();
     let err_local_admin_refusal = kc_admin_provider.fetch_bearer_token().await.unwrap_err();
     assert!(
-        matches!(err_local_admin_refusal, GitError::TokenUnavailable { .. }),
-        "Git OidcClientAssertionTokenProvider must refuse kc-admin-api/realm-management JWT locally, got {err_local_admin_refusal:?}"
+        matches!(
+            err_local_admin_refusal,
+            GitError::TokenUnavailable { reason }
+                if reason.contains("kc-admin-api") || reason.contains("realm-management")
+        ),
+        "Git OidcClientAssertionTokenProvider must refuse kc-admin-api/realm-management JWT with explicit privilege reason, got {err_local_admin_refusal:?}"
     );
 
     //    (b) Exchange `kc-admin-api` directly against Keycloak's token endpoint and prove:

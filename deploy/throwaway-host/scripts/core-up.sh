@@ -140,7 +140,16 @@ if [ -n "$CONTROLLER_GIT_TOKEN_FILE" ] && [ -n "$CONTROLLER_OIDC_SCOPE" ]; then
   exit 1
 fi
 if [ -n "$CONTROLLER_OIDC_SCOPE" ]; then
-  if [ "${#CONTROLLER_OIDC_SCOPE}" -gt 256 ] || ! printf '%s' "$CONTROLLER_OIDC_SCOPE" | grep -Eq '^[A-Za-z0-9._:/-]+( [A-Za-z0-9._:/-]+)*$' || printf ' %s ' "$CONTROLLER_OIDC_SCOPE" | grep -Fq ' kc-admin-api '; then
+  if ! CONTROLLER_OIDC_SCOPE="$CONTROLLER_OIDC_SCOPE" python3 -c '
+import os, re, sys
+val = os.environ["CONTROLLER_OIDC_SCOPE"]
+ok = (
+    len(val) <= 256
+    and "kc-admin-api" not in val.split(" ")
+    and re.fullmatch(r"[A-Za-z0-9._:/-]+(?: [A-Za-z0-9._:/-]+)*", val) is not None
+)
+sys.exit(0 if ok else 1)
+'; then
     printf 'error: invalid THROWAWAY_CONTROLLER_OIDC_SCOPE=%q (must match ^[A-Za-z0-9._:/-]+(?: [A-Za-z0-9._:/-]+)*$, <= 256 chars, excluding kc-admin-api)\n' "$CONTROLLER_OIDC_SCOPE" >&2
     exit 1
   fi
@@ -799,7 +808,7 @@ RENDER_ARGS=(
   --views-key-secret "$VIEWS_KEY_SECRET"
   --forge-token-secret "$FORGE_TOKEN_SECRET"
   --controller-git-token-secret "$CTRL_GIT_TOKEN_SECRET"
-  --controller-oidc-scope "$CONTROLLER_OIDC_SCOPE"
+  "--controller-oidc-scope=${CONTROLLER_OIDC_SCOPE}"
   --extra-gate-rules-file "$EXTRA_GATE_RULES_FILE"
   --extra-gate-classes-json "$EXTRA_GATE_CLASSES_JSON"
   --extra-keys-file "$EXTRA_KEYS_FILE"

@@ -47,15 +47,13 @@ if ! cargo test --manifest-path controller/Cargo.toml --locked -p workspace-cont
 fi
 
 RUN_ID="$(python3 -c 'import secrets; print(secrets.token_hex(6))')"
+RUN_LABEL="ws-git-jwt-run=${RUN_ID}"
 NET="ws-git-jwt-net-${RUN_ID}"
 KC_CTR="ws-git-jwt-kc-${RUN_ID}"
 FG_CTR="ws-git-jwt-fg-${RUN_ID}"
 TMP="$(mktemp -d)"
 chmod 0700 "$TMP"
 
-NET_CREATED=0
-KC_CREATED=0
-FG_CREATED=0
 CLEANUP_DONE=0
 
 cleanup() {
@@ -64,24 +62,21 @@ cleanup() {
   fi
   CLEANUP_DONE=1
   local rc=0
-  if [ "$FG_CREATED" -eq 1 ]; then
-    if ! docker rm -fv "$FG_CTR" >/dev/null; then
-      printf 'warning: failed to remove Forgejo container %s\n' "$FG_CTR" >&2
+  local cids nids cid nid
+  cids="$(docker ps -aq --filter "label=${RUN_LABEL}" 2>/dev/null || true)"
+  for cid in $cids; do
+    if ! docker rm -fv "$cid" >/dev/null 2>&1; then
+      printf 'warning: failed to remove container %s (label %s)\n' "$cid" "$RUN_LABEL" >&2
       rc=1
     fi
-  fi
-  if [ "$KC_CREATED" -eq 1 ]; then
-    if ! docker rm -fv "$KC_CTR" >/dev/null; then
-      printf 'warning: failed to remove Keycloak container %s\n' "$KC_CTR" >&2
+  done
+  nids="$(docker network ls -q --filter "label=${RUN_LABEL}" 2>/dev/null || true)"
+  for nid in $nids; do
+    if ! docker network rm "$nid" >/dev/null 2>&1; then
+      printf 'warning: failed to remove Docker network %s (label %s)\n' "$nid" "$RUN_LABEL" >&2
       rc=1
     fi
-  fi
-  if [ "$NET_CREATED" -eq 1 ]; then
-    if ! docker network rm "$NET" >/dev/null; then
-      printf 'warning: failed to remove Docker network %s\n' "$NET" >&2
-      rc=1
-    fi
-  fi
+  done
   if [ -d "$TMP" ]; then
     rm -rf "$TMP" || rc=1
   fi
@@ -91,37 +86,44 @@ trap 'cleanup' EXIT
 trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
 
-mkdir -p "$TMP/ca-private" "$TMP/tls"
-chmod 0700 "$TMP/ca-private" "$TMP/tls"
+mkdir -p "$TMP/ca-private" "$TMP/tls-kc" "$TMP/tls-fg"
+chmod 0700 "$TMP/ca-private" "$TMP/tls-kc" "$TMP/tls-fg"
 
 # 1. Generate ephemeral CA (private key kept strictly inside unmounted 0700 ca-private/) +
-#    server TLS cert covering both container DNS names and loopback 127.0.0.1.
+#    separate leaf TLS keypairs/certs for Keycloak and Forgejo.
 openssl genrsa -out "$TMP/ca-private/ca.key" 2048 >/dev/null 2>&1
 chmod 0600 "$TMP/ca-private/ca.key"
 openssl req -x509 -new -nodes -key "$TMP/ca-private/ca.key" -sha256 -days 2 \
-  -subj "/CN=ws-git-jwt-live-ca" -out "$TMP/tls/ca.pem" >/dev/null 2>&1
-openssl genrsa -out "$TMP/tls/server.key" 2048 >/dev/null 2>&1
-openssl req -new -key "$TMP/tls/server.key" -subj "/CN=keycloak" -out "$TMP/ca-private/server.csr" >/dev/null 2>&1
-cat > "$TMP/ca-private/ext.cnf" <<'EOF'
+  -subj "/CN=ws-git-jwt-live-ca" -out "$TMP/ca.pem" >/dev/null 2>&1
+chmod 0644 "$TMP/ca.pem"
+
+issue_leaf_cert() {
+  local name="$1"
+  local out_dir="$2"
+  local san="$3"
+  openssl genrsa -out "${out_dir}/${name}.key" 2048 >/dev/null 2>&1
+  openssl req -new -key "${out_dir}/${name}.key" -subj "/CN=${name}" -out "$TMP/ca-private/${name}.csr" >/dev/null 2>&1
+  cat > "$TMP/ca-private/${name}.ext" <<EOF
 basicConstraints=CA:FALSE
 keyUsage=digitalSignature,keyEncipherment
 extendedKeyUsage=serverAuth
-subjectAltName=DNS:keycloak,DNS:forgejo,DNS:localhost,IP:127.0.0.1
+subjectAltName=${san}
 EOF
-openssl x509 -req -in "$TMP/ca-private/server.csr" -CA "$TMP/tls/ca.pem" -CAkey "$TMP/ca-private/ca.key" \
-  -CAcreateserial -out "$TMP/tls/server.pem" -days 2 -sha256 -extfile "$TMP/ca-private/ext.cnf" >/dev/null 2>&1
-# Keep parent $TMP and $TMP/tls strictly 0700 so no other local user can traverse them; match UID 1000
-# container processes (Keycloak/Forgejo rootless) with 0600 when running as UID 1000, else 0644 on
-# the mounted leaf files inside 0700 $TMP/tls (ca.key is never mounted).
-chmod 0644 "$TMP/tls/ca.pem" "$TMP/tls/server.pem"
-if [ "$(id -u)" = "1000" ]; then
-  chmod 0600 "$TMP/tls/server.key"
-else
-  chmod 0644 "$TMP/tls/server.key"
-fi
+  openssl x509 -req -in "$TMP/ca-private/${name}.csr" -CA "$TMP/ca.pem" -CAkey "$TMP/ca-private/ca.key" \
+    -CAcreateserial -out "${out_dir}/${name}.pem" -days 2 -sha256 -extfile "$TMP/ca-private/${name}.ext" >/dev/null 2>&1
+  chmod 0644 "${out_dir}/${name}.pem"
+  if [ "$(id -u)" = "1000" ]; then
+    chmod 0600 "${out_dir}/${name}.key"
+  else
+    chmod 0644 "${out_dir}/${name}.key"
+  fi
+}
 
-# 2. Generate ephemeral RSA-2048 signing keypair for the simulated host Kubernetes SA issuer
-#    and mint two short-lived RS256 client-assertion JWTs (workspace-controller and wrong-client).
+issue_leaf_cert keycloak "$TMP/tls-kc" "DNS:keycloak,DNS:localhost,IP:127.0.0.1"
+issue_leaf_cert forgejo "$TMP/tls-fg" "DNS:forgejo,DNS:localhost,IP:127.0.0.1"
+
+# 2. Generate ephemeral RSA-2048 signing keypair + public JWKS for the simulated host Kubernetes SA issuer.
+#    The short-lived RS256 client-assertion JWTs are minted right before step 7 so cold pulls cannot expire them.
 openssl genrsa -out "$TMP/sa-issuer.key" 2048 >/dev/null 2>&1
 chmod 0600 "$TMP/sa-issuer.key"
 python3 - "$TMP" <<'PY'
@@ -130,8 +132,6 @@ import json
 import pathlib
 import subprocess
 import sys
-import time
-import uuid
 
 tmp = pathlib.Path(sys.argv[1])
 key_path = tmp / "sa-issuer.key"
@@ -158,65 +158,38 @@ jwks = {
     ]
 }
 (tmp / "sa-jwks.json").write_text(json.dumps(jwks), encoding="utf-8")
-
-def sign_jwt(sub: str, aud: str) -> str:
-    now = int(time.time())
-    hdr = b64u(json.dumps({"alg": "RS256", "typ": "JWT", "kid": "host-sa-key-1"}, separators=(",", ":")).encode())
-    payload = b64u(
-        json.dumps(
-            {
-                "iss": "https://k8s-issuer.example.invalid",
-                "sub": sub,
-                "aud": aud,
-                "iat": now - 5,
-                "nbf": now - 5,
-                "exp": now + 580,
-                "jti": str(uuid.uuid4()),
-            },
-            separators=(",", ":"),
-        ).encode()
-    )
-    signing_input = f"{hdr}.{payload}".encode("ascii")
-    sig = subprocess.check_output(
-        ["openssl", "dgst", "-sha256", "-sign", str(key_path)],
-        input=signing_input,
-    )
-    return f"{hdr}.{payload}.{b64u(sig)}"
-
-realm_iss = "https://keycloak:8443/realms/ws-live"
-(tmp / "sa.jwt").write_text(sign_jwt("system:serviceaccount:ws-ctrl:workspace-controller-sa", realm_iss), encoding="utf-8")
-(tmp / "wrong-sa.jwt").write_text(sign_jwt("system:serviceaccount:ws-ctrl:wrong-client-sa", realm_iss), encoding="utf-8")
 PY
-chmod 0600 "$TMP/sa.jwt" "$TMP/wrong-sa.jwt" "$TMP/sa-jwks.json"
+chmod 0600 "$TMP/sa-jwks.json"
 
 # 3. Start digest-pinned Keycloak 26.8.2 and Forgejo 17.0.1-rootless over strict HTTPS.
-docker network create "$NET" >/dev/null
-NET_CREATED=1
+#    Tag network and containers with RUN_LABEL so cleanup() removes all run resources even on mid-run failure.
+docker network create --label "$RUN_LABEL" "$NET" >/dev/null
 
 KC_ADMIN_USER="kc-live-admin"
 KC_ADMIN_PASS="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
-FG_ADMIN_PASS="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
+KC_ENV_FILE="$TMP/kc-bootstrap.env"
+install -m 0600 /dev/null "$KC_ENV_FILE"
+printf 'KC_BOOTSTRAP_ADMIN_USERNAME=%s\nKC_BOOTSTRAP_ADMIN_PASSWORD=%s\n' "$KC_ADMIN_USER" "$KC_ADMIN_PASS" > "$KC_ENV_FILE"
 
-# Mount ONLY individual leaf cert/key files into each container (never ca.key).
-docker run -d --name "$KC_CTR" --network "$NET" --network-alias keycloak \
+# Mount ONLY individual Keycloak leaf cert/key files (never ca.key or Forgejo's key); pass bootstrap credentials via 0600 --env-file.
+docker run -d --label "$RUN_LABEL" --name "$KC_CTR" --network "$NET" --network-alias keycloak \
   -p 127.0.0.1::8443 \
-  -v "$TMP/tls/server.pem:/certs/server.pem:ro" \
-  -v "$TMP/tls/server.key:/certs/server.key:ro" \
-  -e "KC_BOOTSTRAP_ADMIN_USERNAME=${KC_ADMIN_USER}" \
-  -e "KC_BOOTSTRAP_ADMIN_PASSWORD=${KC_ADMIN_PASS}" \
+  -v "$TMP/tls-kc/keycloak.pem:/certs/server.pem:ro" \
+  -v "$TMP/tls-kc/keycloak.key:/certs/server.key:ro" \
+  --env-file "$KC_ENV_FILE" \
   "$KC_IMAGE" start-dev \
   --hostname=https://keycloak:8443 \
   --https-certificate-file=/certs/server.pem \
   --https-certificate-key-file=/certs/server.key >/dev/null
-KC_CREATED=1
+rm -f "$KC_ENV_FILE"
 
 # Omit host bind-mount for /var/lib/gitea so Forgejo uses an anonymous volume deleted by `docker rm -fv`.
 # Keep ALLOW_LOCALNETWORKS=false so ALLOWED_DOMAINS=keycloak explicitly gates only the pinned Keycloak host.
-docker run -d --name "$FG_CTR" --network "$NET" --network-alias forgejo \
+docker run -d --label "$RUN_LABEL" --name "$FG_CTR" --network "$NET" --network-alias forgejo \
   -p 127.0.0.1::3000 \
-  -v "$TMP/tls/ca.pem:/certs/ca.pem:ro" \
-  -v "$TMP/tls/server.pem:/certs/server.pem:ro" \
-  -v "$TMP/tls/server.key:/certs/server.key:ro" \
+  -v "$TMP/ca.pem:/certs/ca.pem:ro" \
+  -v "$TMP/tls-fg/forgejo.pem:/certs/server.pem:ro" \
+  -v "$TMP/tls-fg/forgejo.key:/certs/server.key:ro" \
   -e "FORGEJO__security__INSTALL_LOCK=true" \
   -e "FORGEJO__database__DB_TYPE=sqlite3" \
   -e "FORGEJO__server__PROTOCOL=https" \
@@ -228,14 +201,13 @@ docker run -d --name "$FG_CTR" --network "$NET" --network-alias forgejo \
   -e "FORGEJO__authorized_integration__ALLOWED_DOMAINS=keycloak" \
   -e "SSL_CERT_FILE=/certs/ca.pem" \
   "$FG_IMAGE" >/dev/null
-FG_CREATED=1
 
 KC_ADDR="$(docker port "$KC_CTR" 8443/tcp | head -n 1)"
 FG_ADDR="$(docker port "$FG_CTR" 3000/tcp | head -n 1)"
 KC_URL="https://${KC_ADDR}"
 FG_URL="https://${FG_ADDR}"
 
-python3 - "$KC_URL" "$FG_URL" "$TMP/tls/ca.pem" <<'PY'
+python3 - "$KC_URL" "$FG_URL" "$TMP/ca.pem" <<'PY'
 import ssl
 import sys
 import time
@@ -258,13 +230,18 @@ for label, url in (("Keycloak", f"{kc_url}/realms/master"), ("Forgejo", f"{fg_ur
 PY
 printf 'Keycloak (%s) ready at %s; Forgejo (%s) ready at %s\n' "$KC_IMAGE" "$KC_URL" "$FG_IMAGE" "$FG_URL"
 
-# 4. Bootstrap Forgejo users/repos/issue/PR (passing admin password via stdin, never host CLI argv;
-#    ws-controller uses --random-password with ZERO PAT created) and Keycloak realm + federated-jwt clients.
-printf '%s\n' "$FG_ADMIN_PASS" | docker exec -i "$FG_CTR" sh -c '
-  IFS= read -r pass
-  forgejo admin user create \
-    --username fg-admin --password "$pass" --email fg-admin@example.invalid --admin --must-change-password=false >/dev/null
-'
+# 4. Bootstrap Forgejo users/repos/issue/PR using --random-password (zero passwords on host or container CLI argv;
+#    ws-controller also uses --random-password with ZERO PAT created) and Keycloak realm + federated-jwt clients.
+FG_ADMIN_OUT="$(docker exec "$FG_CTR" forgejo admin user create \
+  --username fg-admin --random-password --email fg-admin@example.invalid --admin --must-change-password=false)"
+FG_ADMIN_PASS="$(FG_ADMIN_OUT="$FG_ADMIN_OUT" python3 -c '
+import os, re, sys
+m = re.search(r"generated random password is '\''([^'\'']+)'\''", os.environ["FG_ADMIN_OUT"])
+if not m:
+    raise SystemExit("error: Forgejo did not report generated random password for fg-admin")
+print(m.group(1), end="")
+')"
+unset FG_ADMIN_OUT
 docker exec "$FG_CTR" forgejo admin user create \
   --username ws-controller --random-password --email ws-controller@example.invalid --must-change-password=false >/dev/null
 
@@ -276,7 +253,7 @@ install -m 0600 /dev/null "$KC_TOKEN_FILE"
 KC_ADMIN_USER="$KC_ADMIN_USER" \
 KC_ADMIN_PASS="$KC_ADMIN_PASS" \
 FG_ADMIN_PASS="$FG_ADMIN_PASS" \
-python3 - "$KC_URL" "$FG_URL" "$TMP/tls/ca.pem" "$TMP/sa-jwks.json" "$SETUP_JSON" "$KC_TOKEN_FILE" <<'PY'
+python3 - "$KC_URL" "$FG_URL" "$TMP/ca.pem" "$TMP/sa-jwks.json" "$SETUP_JSON" "$KC_TOKEN_FILE" <<'PY'
 import base64
 import json
 import os
@@ -481,7 +458,7 @@ AI_OUTPUT="$(docker exec "$FG_CTR" forgejo admin user create-authorized-integrat
 
 # 6. Wire the returned single-value audience `u:<uid>:<uuid>` onto optional Keycloak client scope `forgejo-api`
 #    for BOTH `workspace-controller` and `wrong-client` (proving Forgejo enforces `--claim-eq azp`).
-EXPECTED_AUD="$(python3 - "$KC_URL" "$TMP/tls/ca.pem" "$SETUP_JSON" "$KC_TOKEN_FILE" "$AI_OUTPUT" <<'PY'
+EXPECTED_AUD="$(python3 - "$KC_URL" "$TMP/ca.pem" "$SETUP_JSON" "$KC_TOKEN_FILE" "$AI_OUTPUT" <<'PY'
 import json
 import pathlib
 import re
@@ -538,11 +515,58 @@ HEAD_SHA="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["he
 PR_NUMBER="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["pr_number"])' "$SETUP_JSON")"
 ISSUE_NUMBER="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["issue_number"])' "$SETUP_JSON")"
 
-# 7. Run the real workspace-controller Rust integration test with ZERO static PATs or client secrets.
+# 7. Mint fresh short-lived RS256 SA client-assertion JWTs right before running `cargo test`
+#    so slow cold image pulls or container startup can never expire them mid-setup.
+python3 - "$TMP" <<'PY'
+import base64
+import json
+import pathlib
+import subprocess
+import sys
+import time
+import uuid
+
+tmp = pathlib.Path(sys.argv[1])
+key_path = tmp / "sa-issuer.key"
+
+def b64u(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+def sign_jwt(sub: str, aud: str) -> str:
+    now = int(time.time())
+    hdr = b64u(json.dumps({"alg": "RS256", "typ": "JWT", "kid": "host-sa-key-1"}, separators=(",", ":")).encode())
+    payload = b64u(
+        json.dumps(
+            {
+                "iss": "https://k8s-issuer.example.invalid",
+                "sub": sub,
+                "aud": aud,
+                "iat": now - 5,
+                "nbf": now - 5,
+                "exp": now + 580,
+                "jti": str(uuid.uuid4()),
+            },
+            separators=(",", ":"),
+        ).encode()
+    )
+    signing_input = f"{hdr}.{payload}".encode("ascii")
+    sig = subprocess.check_output(
+        ["openssl", "dgst", "-sha256", "-sign", str(key_path)],
+        input=signing_input,
+    )
+    return f"{hdr}.{payload}.{b64u(sig)}"
+
+realm_iss = "https://keycloak:8443/realms/ws-live"
+(tmp / "sa.jwt").write_text(sign_jwt("system:serviceaccount:ws-ctrl:workspace-controller-sa", realm_iss), encoding="utf-8")
+(tmp / "wrong-sa.jwt").write_text(sign_jwt("system:serviceaccount:ws-ctrl:wrong-client-sa", realm_iss), encoding="utf-8")
+PY
+chmod 0600 "$TMP/sa.jwt" "$TMP/wrong-sa.jwt"
+
+# 8. Run the real workspace-controller Rust integration test with ZERO static PATs or client secrets.
 WS_GIT_JWT_LIVE_TOKEN_ENDPOINT="${KC_URL}/realms/ws-live/protocol/openid-connect/token" \
 WS_GIT_JWT_LIVE_KEYCLOAK_ADMIN_URL="${KC_URL}/admin/realms/ws-live/clients" \
 WS_GIT_JWT_LIVE_FORGEJO_API_URL="${FG_URL}/api/v1" \
-WS_GIT_JWT_LIVE_CA_BUNDLE="${TMP}/tls/ca.pem" \
+WS_GIT_JWT_LIVE_CA_BUNDLE="${TMP}/ca.pem" \
 WS_GIT_JWT_LIVE_SA_JWT_FILE="${TMP}/sa.jwt" \
 WS_GIT_JWT_LIVE_WRONG_SA_JWT_FILE="${TMP}/wrong-sa.jwt" \
 WS_GIT_JWT_LIVE_CLIENT_ID="workspace-controller" \

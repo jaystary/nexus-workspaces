@@ -37,8 +37,8 @@ Verified in Forgejo `v17.0.1` source and live container execution (`make verify-
    - On Keycloak `26.8.2`, configuring the controller client with `fullScopeAllowed: false`, `defaultClientScopes: ["basic"]`, and an optional client scope (e.g. `forgejo-api`) carrying an `oidc-audience-mapper` (`included.custom.audience = u:<uid>:<uuid>`, `access.token.claim = true`) emits an access token whose `aud` claim is that single exact string — strictly disjoint from `kc-admin-api` (which carries `realm-management` roles and no Forgejo audience).
 3. **Claim equality & least-privilege repository/scope confinement:**
    - `--claim-eq azp=<controller.identityClientId>` pins the integration to the exact OIDC client (`azp` claim), refusing tokens minted for any other client even if they carry the Forgejo audience.
-   - `--scope write:repository,read:issue,write:issue` restricts the token strictly to repository tree/status operations and board issue checks (no org/admin/user-management rights).
-   - `--repo <owner>/<declaration-repo>` (plus the board repository when `installation.board.repo` differs from `git.declarationRepo`) confines the Bearer JWT to the named repositories; Forgejo rejects calls to any other repository with `HTTP 404` even if the underlying Forgejo technical user is a collaborator there.
+   - `--scope write:repository,read:issue,write:issue` limits the token to repository and issue API scopes (excluding organization, admin, notification, package, and user-management scopes; note `write:repository` permits repository writes allowed to the technical user, not exclusively tree/status operations).
+   - `--repo <owner>/<declaration-repo>` (plus the board repository when `installation.board.repo` differs from `git.declarationRepo`) confines the Bearer JWT to the named private repositories; under Forgejo v17 token-scope semantics, Forgejo rejects calls to unlisted **private** repositories with `HTTP 404` even if the underlying Forgejo technical user is a collaborator there (unlisted public repositories retain read-only access).
 
 ## 3. Reverse-Proxy Candidate Survey (`D8` Maintenance Gate)
 
@@ -76,8 +76,8 @@ and trusts the standing identity CA bundle so Forgejo can validate `https://keyc
 `make verify-git-jwt-live` runs `harness/verify-git-jwt-live.sh` against digest-pinned `quay.io/keycloak/keycloak:26.8.2` and `codeberg.org/forgejo/forgejo:17.0.1-rootless` over strict HTTPS with an ephemeral CA and zero static PATs or static client secrets, executing the Rust integration test `forgejo_keycloak_live_rfc7523_bearer_jwt_reads_repo_and_posts_statuses`:
 
 - **Positive controls (real `OidcClientAssertionTokenProvider` + real `ForgejoGitAdapter`):**
-  - Exchanges a projected RS256 SA JWT at Keycloak `26.8.2` (`federated-jwt`, `scope=forgejo-api`, zero client secret) for a short-lived Bearer JWT carrying single `aud = u:<uid>:<uuid>` and `azp = workspace-controller`.
-  - Reads authoritative PR metadata (`fetch_pull_request`), non-recursive declaration trees (`fetch_declaration_tree`), and board issue labels (`fetch_board_issue`).
+  - Exchanges an ephemeral RS256 SA client-assertion JWT at Keycloak `26.8.2` (`federated-jwt`, `scope=forgejo-api`, zero client secret) for a short-lived Bearer JWT carrying single `aud = u:<uid>:<uuid>` and `azp = workspace-controller`.
+  - Reads authoritative PR metadata (`fetch_pull_request_metadata`), non-recursive declaration trees (`fetch_pull_request_trees`), and board issue labels (`fetch_board_issue`).
   - Publishes `<git.statusContext>/check` (`success`) and `<git.statusContext>/gate` (`success`) commit statuses (`HTTP 200/201`) and verifies both read back from Forgejo `/api/v1`.
 - **Negative controls (all fail closed):**
   - Token minted without `forgejo-api` scope (missing `aud`) -> Forgejo `HTTP 401`.

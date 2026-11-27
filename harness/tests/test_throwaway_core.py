@@ -10,6 +10,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import py_compile
 import re
@@ -3025,12 +3026,66 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
         self.assertEqual(overlay["controller"].get("oidcScope"), "forgejo-api")
         self.assertNotIn("gitTokenSecret", overlay["controller"])
 
+        _, _, overlay_dash, _ = render_mod.build_core_artifacts(
+            **common,
+            controller_oidc_scope="-forgejo",
+        )
+        self.assertEqual(overlay_dash["controller"].get("oidcScope"), "-forgejo")
+
+        # Verify `core-up.sh` passes `--controller-oidc-scope=` as a single joined token (so leading `-`
+        # never breaks argparse) and fails closed on multi-line scopes BEFORE any cluster mutations.
+        core_up_path = SCRIPTS_DIR / "core-up.sh"
+        core_up_src = core_up_path.read_text(encoding="utf-8")
+        self.assertIn('"--controller-oidc-scope=${CONTROLLER_OIDC_SCOPE}"', core_up_src)
+        for bad_env_scope in (
+            "forgejo-api\nkc-admin-api",
+            "forgejo-api\nbad!!",
+            " forgejo-api",
+            "kc-admin-api",
+        ):
+            with self.subTest(core_up_bad_scope=bad_env_scope), tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                fake_chart = td_path / "kernel-chart"
+                fake_chart.mkdir()
+                (fake_chart / "Chart.yaml").write_text("apiVersion: v2\nname: kernel\nversion: 0.1.0\n", encoding="utf-8")
+                fake_bin = td_path / "bin"
+                fake_bin.mkdir()
+                kubectl_log = td_path / "kubectl.log"
+                fake_kubectl = fake_bin / "kubectl"
+                fake_kubectl.write_text(
+                    f"#!/bin/sh\necho \"$@\" >> {kubectl_log}\nexit 99\n",
+                    encoding="utf-8",
+                )
+                fake_kubectl.chmod(0o755)
+                env = os.environ.copy()
+                env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+                env["KUBECONFIG"] = str(td_path / "kubeconfig")
+                env["CONTROLLER_IMAGE_DIGEST"] = "sha256:" + ("a" * 64)
+                env["KEY_STAND_IN_DIGEST"] = "sha256:" + ("b" * 64)
+                env["KERNEL_CHART_DIR"] = str(fake_chart)
+                env["THROWAWAY_CONTROLLER_OIDC_SCOPE"] = bad_env_scope
+                proc = subprocess.run(
+                    ["bash", str(core_up_path)],
+                    cwd=REPO_ROOT,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(proc.returncode, 0, msg=f"core-up.sh must reject {bad_env_scope!r}")
+                self.assertIn("THROWAWAY_CONTROLLER_OIDC_SCOPE", proc.stderr)
+                self.assertFalse(
+                    kubectl_log.exists(),
+                    msg=f"core-up.sh mutated or called kubectl before rejecting {bad_env_scope!r}",
+                )
+
         for bad_kwargs in (
             {"controller_oidc_scope": "kc-admin-api"},
             {"controller_oidc_scope": "forgejo-api kc-admin-api"},
             {"controller_oidc_scope": "   "},
             {"controller_oidc_scope": "forgejo-api  extra"},
             {"controller_oidc_scope": "forgejo-api\r\n"},
+            {"controller_oidc_scope": "forgejo-api\nkc-admin-api"},
             {"controller_oidc_scope": "forgejo%api"},
             {"controller_oidc_scope": "forgejo=api"},
             {"controller_oidc_scope": "forgejo;api"},
