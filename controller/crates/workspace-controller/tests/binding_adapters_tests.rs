@@ -1656,7 +1656,6 @@ fn valid_nordwerk_schema_pg_yaml(name: &str, port: u16, lifecycle: &str) -> Stri
          \x20 databaseSecret:\n\
          \x20   name: {name}-api-db\n\
          \x20   key: url\n\
-         \x20   passwordKey: password\n\
          \x20 databaseTlsSecret:\n\
          \x20   name: {name}-tls\n\
          \x20 databaseCaConfigMap:\n\
@@ -1677,6 +1676,7 @@ fn valid_nordwerk_schema_pg_yaml(name: &str, port: u16, lifecycle: &str) -> Stri
          \x20 migrationSecret:\n\
          \x20   name: {name}-owner-db\n\
          \x20   key: url\n\
+         \x20   passwordKey: password\n\
          \x20 catalogSecret:\n\
          \x20   name: {name}-catalog-writer-db\n\
          \x20   key: url\n\
@@ -1885,13 +1885,43 @@ fn nw1_schema_pg_rds_and_gateway_admit_and_refuse_matrix_with_webhook_parity() {
     for (needle, repl, code) in [
         ("size: 20Gi", "size: 51Gi", "adapter-storage-exceeds-limit"),
         (
+            "name: records-pg-api-db\n    key: url",
+            "name: records-pg-api-db\n    key: url\n    passwordKey: pw",
+            "schema-unknown-field",
+        ),
+        (
+            "name: records-pg-owner-db\n    key: url\n    passwordKey: password",
+            "name: records-pg-owner-db\n    key: url",
+            "schema-missing-field",
+        ),
+        (
             "name: records-pg-api-db",
             "name: enterprise-owner-db",
             "adapter-privileged-secret-forbidden",
         ),
         (
+            "name: records-pg-api-db",
+            "name: records-pg-db",
+            "adapter-privileged-secret-forbidden",
+        ),
+        (
+            "name: records-pg-tls",
+            "name: pg-cert",
+            "adapter-privileged-secret-forbidden",
+        ),
+        (
             "name: records-pg-seal-key",
             "name: records-pg-owner-db",
+            "adapter-privileged-secret-forbidden",
+        ),
+        (
+            "name: records-pg-owner-db",
+            "name: db-mig",
+            "adapter-privileged-secret-forbidden",
+        ),
+        (
+            "name: records-pg-catalog-writer-db",
+            "name: records-pg-cat",
             "adapter-privileged-secret-forbidden",
         ),
         (
@@ -1938,6 +1968,26 @@ fn nw1_schema_pg_rds_and_gateway_admit_and_refuse_matrix_with_webhook_parity() {
             "adapter-egress-wildcard-cidr",
         ),
         ("- 10.77.0.0/16", "- ::/0", "adapter-egress-wildcard-cidr"),
+        (
+            "- 10.77.0.0/16",
+            "- 0.0.0.0/1",
+            "adapter-egress-wildcard-cidr",
+        ),
+        (
+            "- 10.77.0.0/16",
+            "- 128.0.0.0/1",
+            "adapter-egress-wildcard-cidr",
+        ),
+        (
+            "- 10.77.0.0/16",
+            "- 8.8.8.8/32",
+            "adapter-egress-wildcard-cidr",
+        ),
+        (
+            "- 10.77.0.0/16",
+            "- 2001:db8::/32",
+            "adapter-egress-wildcard-cidr",
+        ),
         ("port: 5432", "port: 5433", "schema-invalid-const"),
         (
             "host: db.rds.suedlicht.example.net",
@@ -1954,6 +2004,16 @@ fn nw1_schema_pg_rds_and_gateway_admit_and_refuse_matrix_with_webhook_parity() {
             "name: enterprise-api-db\n    key: url\n    passwordKey: pw",
             "schema-unknown-field",
         ),
+        (
+            "name: records-rds-assertion-keys\n    key: keys.json\n",
+            "name: records-rds-assertion-keys\n    key: keys.json\n  hooks:\n    enabled: true\n",
+            "schema-missing-field",
+        ),
+        (
+            "name: records-rds-assertion-keys\n    key: keys.json\n",
+            "name: records-rds-assertion-keys\n    key: keys.json\n  migrationSecret:\n    name: records-owner-db\n    key: url\n    passwordKey: pw\n",
+            "schema-unknown-field",
+        ),
     ] {
         let fx = W1Fixture::from_vocab("suedlicht");
         fx.write_base("installation.yaml", &sl_empty_inst);
@@ -1964,6 +2024,30 @@ fn nw1_schema_pg_rds_and_gateway_admit_and_refuse_matrix_with_webhook_parity() {
         );
         assert_has_code(&fx.run_with_webhook_parity(), code);
     }
+
+    // In-place `adapter.kind` change (base vs head) MUST be refused fail-closed (`SF2`).
+    let fx_kc = W1Fixture::from_vocab("nordwerk");
+    let kc_base_decl = "      declared:\n        - name: records-pg\n          port: 8444\n          kind: schema-pg\n";
+    let kc_head_decl = "      declared:\n        - name: records-pg\n          port: 8444\n          kind: gateway\n";
+    let kc_base_inst = inject_core_adapters(
+        &nw_base,
+        &nordwerk_core_adapters_block(kc_base_decl, cgw_block),
+    );
+    let kc_head_inst = inject_core_adapters(
+        &nw_base,
+        &nordwerk_core_adapters_block(kc_head_decl, cgw_block),
+    );
+    fx_kc.write_base("installation.yaml", &kc_base_inst);
+    fx_kc.write_base("adapters/records-pg/adapter.yaml", &spg_yaml);
+    fx_kc.write_head("installation.yaml", &kc_head_inst);
+    fx_kc.write_head(
+        "adapters/records-pg/adapter.yaml",
+        &valid_nordwerk_gateway_yaml("records-pg", 8444, "disabled"),
+    );
+    assert_has_code(
+        &fx_kc.run_with_webhook_parity(),
+        "adapter-kind-change-forbidden",
+    );
 
     // `declared[].kind` mismatch refused fail-closed.
     let fx_km = W1Fixture::from_vocab("suedlicht");

@@ -3077,6 +3077,28 @@ fn check_binding_adapters_slots(
         }
         for name in base_names {
             if head.present_adapter_dirs.contains(name) || head.adapters.contains_key(name) {
+                if let (Some(base_ad), Some(head_ad)) = (
+                    base.adapters
+                        .get(name)
+                        .and_then(|s| s.adapter_yaml.as_ref()),
+                    head.adapters
+                        .get(name)
+                        .and_then(|s| s.adapter_yaml.as_ref()),
+                ) && base_ad.doc.adapter.kind != head_ad.doc.adapter.kind
+                {
+                    push_head(
+                        findings,
+                        head_ad,
+                        "/adapter/kind",
+                        "adapter-kind-change-forbidden",
+                        "W6",
+                        format!(
+                            "binding adapter `{name}` cannot mutate `adapter.kind` in place (`{}` -> `{}`); disable and delete it before creating a replacement (`SPEC.md` §8.5, `A9`)",
+                            base_ad.doc.adapter.kind.as_str(),
+                            head_ad.doc.adapter.kind.as_str()
+                        ),
+                    );
+                }
                 continue;
             }
             let was_disabled_at_base = base

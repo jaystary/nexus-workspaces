@@ -26,6 +26,10 @@ kind: Deployment
 metadata:
   name: binding-adapter
   namespace: {{ $ns | quote }}
+  {{- if and $active (eq (include "adapter.hooksEnabled" .) "true") }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "3"
+  {{- end }}
   labels:
     {{- include "adapter.commonLabels" . | nindent 4 }}
     app.kubernetes.io/component: binding-adapter
@@ -222,7 +226,7 @@ spec:
             - name: ADAPTER_CREDENTIAL_GATEWAY_SPIFFE_ID
               value: {{ $cgw.spiffeId | quote }}
             {{- end }}
-            {{- if hasKey $ad "env" }}
+            {{- if and (hasKey $ad "env") (kindIs "map" $ad.env) }}
             {{- range $ek := keys $ad.env | sortAlpha }}
             - name: {{ $ek | quote }}
               value: {{ index $ad.env $ek | quote }}

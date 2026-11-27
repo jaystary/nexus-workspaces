@@ -67,13 +67,16 @@
 {{- end -}}
 {{- end -}}
 
-{{- define "adapter.validateNonWildcardCidr" -}}
+{{- define "adapter.validatePrivateVpcCidr" -}}
 {{- $field := .field -}}
 {{- $val := .value -}}
-{{- $ipv4 := "^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/(3[0-2]|[12][0-9]|[1-9])$" -}}
-{{- $ipv6 := "^(([0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,7}:|([0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,5}(:[0-9a-fA-F]{1,4}){1,2}|([0-9a-fA-F]{1,4}:){1,4}(:[0-9a-fA-F]{1,4}){1,3}|([0-9a-fA-F]{1,4}:){1,3}(:[0-9a-fA-F]{1,4}){1,4}|([0-9a-fA-F]{1,4}:){1,2}(:[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:(:[0-9a-fA-F]{1,4}){1,6}|:((:[0-9a-fA-F]{1,4}){1,7}|:))/(12[0-8]|1[01][0-9]|[1-9][0-9]|[1-9])$" -}}
-{{- if or (not (kindIs "string" $val)) (not (or (regexMatch $ipv4 $val) (regexMatch $ipv6 $val))) -}}
-  {{- fail (printf "%s must be a strict non-wildcard IPv4/IPv6 CIDR (prefix >= /1; 0.0.0.0/0 and ::/0 are forbidden), got %q" $field $val) -}}
+{{- $p10 := "^10\\.((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){2}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/(3[0-2]|[12][0-9]|[89])$" -}}
+{{- $p172 := "^172\\.(1[6-9]|2[0-9]|3[01])\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/(3[0-2]|2[0-9]|1[2-9])$" -}}
+{{- $p192 := "^192\\.168\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/(3[0-2]|2[0-9]|1[6-9])$" -}}
+{{- $p100 := "^100\\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/(3[0-2]|[12][0-9])$" -}}
+{{- $pUla := "^[fF][cCdD][0-9a-fA-F]{2}:(([0-9a-fA-F]{1,4}:){6}[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){0,6}:|([0-9a-fA-F]{1,4}:){0,5}:[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){0,4}:([0-9a-fA-F]{1,4}:)[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){0,3}:([0-9a-fA-F]{1,4}:){2}[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){0,2}:([0-9a-fA-F]{1,4}:){3}[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){0,1}:([0-9a-fA-F]{1,4}:){4}[0-9a-fA-F]{1,4}|:([0-9a-fA-F]{1,4}:){5}[0-9a-fA-F]{1,4})/(12[0-8]|1[01][0-9]|[1-9][0-9]|[7-9])$" -}}
+{{- if or (not (kindIs "string" $val)) (not (or (regexMatch $p10 $val) (regexMatch $p172 $val) (regexMatch $p192 $val) (regexMatch $p100 $val) (regexMatch $pUla $val))) -}}
+  {{- fail (printf "%s must be a private VPC CIDR strictly within 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, or fc00::/7, got %q" $field $val) -}}
 {{- end -}}
 {{- end -}}
 
@@ -139,7 +142,7 @@
 {{- end -}}
 {{- end -}}
 
-{{- /* Parses a byte quantity (e.g. "64Mi", "1Gi", "500M") into positive integer bytes. */ -}}
+{{- /* Parses a byte quantity (e.g. "64Mi", "1Gi", "500M") into exact positive int64 bytes using pure integer arithmetic (zero float64 rounding or unchecked int64 overflow). */ -}}
 {{- define "adapter.bytesToInt" -}}
 {{- $field := .field -}}
 {{- $raw := .value -}}
@@ -162,12 +165,42 @@
 {{- else if eq $unit "P" -}}{{- $mult = int64 1000000000000000 -}}
 {{- else if eq $unit "E" -}}{{- $mult = int64 1000000000000000000 -}}
 {{- end -}}
-{{- if contains "." $numStr -}}
-  {{- $val := float64 $numStr -}}
-  {{- printf "%d" (int64 (ceil (mulf $val (float64 $mult)))) -}}
-{{- else -}}
-  {{- printf "%d" (mul (int64 $numStr) $mult) -}}
+{{- $maxInt64 := int64 9223372036854775807 -}}
+{{- $maxWhole := div $maxInt64 $mult -}}
+{{- $parts := splitList "." $numStr -}}
+{{- $wholeStr := regexReplaceAll "^0+" (index $parts 0) "" | default "0" -}}
+{{- if gt (len $wholeStr) 18 -}}
+  {{- fail (printf "%s (%q) overflows int64 byte range" $field $raw) -}}
 {{- end -}}
+{{- $whole := int64 $wholeStr -}}
+{{- if gt $whole $maxWhole -}}
+  {{- fail (printf "%s (%q) overflows int64 byte range" $field $raw) -}}
+{{- end -}}
+{{- $wholeBytes := mul $whole $mult -}}
+{{- $fracCeil := int64 0 -}}
+{{- if gt (len $parts) 1 -}}
+  {{- $fracTrim := regexReplaceAll "0+$" (index $parts 1) "" -}}
+  {{- if gt (len $fracTrim) 0 -}}
+    {{- $mQuot := div $mult 10 -}}
+    {{- $mRem := mod $mult 10 -}}
+    {{- $q := int64 0 -}}
+    {{- $hasRem := false -}}
+    {{- $flen := len $fracTrim -}}
+    {{- range $rev := until $flen -}}
+      {{- $idx := sub (sub $flen 1) $rev -}}
+      {{- $d := int64 (substr $idx (add $idx 1) $fracTrim) -}}
+      {{- $t := add (mul $d $mRem) $q -}}
+      {{- if gt (mod $t 10) 0 -}}{{- $hasRem = true -}}{{- end -}}
+      {{- $q = add (mul $d $mQuot) (div $t 10) -}}
+    {{- end -}}
+    {{- $fracCeil = $q -}}
+    {{- if $hasRem -}}{{- $fracCeil = add $fracCeil 1 -}}{{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- if gt $fracCeil (sub $maxInt64 $wholeBytes) -}}
+  {{- fail (printf "%s (%q) overflows int64 byte range" $field $raw) -}}
+{{- end -}}
+{{- printf "%d" (add $wholeBytes $fracCeil) -}}
 {{- end -}}
 
 {{- define "adapter.formatBytes" -}}
@@ -608,7 +641,7 @@ EOF
   {{- fail "adapter.resources.requests.ephemeralStorage must not exceed adapter.resources.limits.ephemeralStorage" -}}
 {{- end -}}
 
-{{- /* Optional extraCallers[] validation (non-stream, non-system host callers). */ -}}
+{{- /* Optional extraCallers[] validation (non-stream, non-system host callers; full parity with workspace-model). */ -}}
 {{- if hasKey $ad "extraCallers" -}}
   {{- $callers := index $ad "extraCallers" -}}
   {{- if not (kindIs "slice" $callers) -}}
@@ -616,6 +649,33 @@ EOF
   {{- end -}}
   {{- if gt (len $callers) 8 -}}
     {{- fail "adapter.extraCallers must contain at most 8 entries" -}}
+  {{- end -}}
+  {{- $forbiddenCallerNs := dict "default" true $dnsNs true -}}
+  {{- if and (hasKey $inst "controller") (kindIs "map" $inst.controller) (hasKey $inst.controller "namespace") -}}
+    {{- $_ := set $forbiddenCallerNs (toString $inst.controller.namespace) true -}}
+  {{- end -}}
+  {{- if and (hasKey $inst "delivery") (kindIs "map" $inst.delivery) (hasKey $inst.delivery "namespace") -}}
+    {{- $_ := set $forbiddenCallerNs (toString $inst.delivery.namespace) true -}}
+  {{- end -}}
+  {{- if and (hasKey $inst "entry") (kindIs "map" $inst.entry) -}}
+    {{- if hasKey $inst.entry "gateway" -}}
+      {{- $_ := set $forbiddenCallerNs (index (splitList "/" (toString $inst.entry.gateway)) 0) true -}}
+    {{- end -}}
+    {{- if hasKey $inst.entry "dataPlaneNamespace" -}}
+      {{- $_ := set $forbiddenCallerNs (toString $inst.entry.dataPlaneNamespace) true -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if and (hasKey $inst "identity") (kindIs "map" $inst.identity) (hasKey $inst.identity "service") -}}
+    {{- $_ := set $forbiddenCallerNs (index (splitList "/" (toString $inst.identity.service)) 0) true -}}
+  {{- end -}}
+  {{- if and (hasKey $core "gateway") (kindIs "map" $core.gateway) (hasKey $core.gateway "service") -}}
+    {{- $_ := set $forbiddenCallerNs (index (splitList "/" (toString $core.gateway.service)) 0) true -}}
+  {{- end -}}
+  {{- if and (hasKey $core "telemetry") (kindIs "map" $core.telemetry) (hasKey $core.telemetry "service") -}}
+    {{- $_ := set $forbiddenCallerNs (index (splitList "/" (toString $core.telemetry.service)) 0) true -}}
+  {{- end -}}
+  {{- if hasKey $core "spiffeTrustBundleConfigMap" -}}
+    {{- $_ := set $forbiddenCallerNs (index (splitList "/" (toString $core.spiffeTrustBundleConfigMap)) 0) true -}}
   {{- end -}}
   {{- $ctrlSid := toString ($core.controllerSpiffeId | default "") -}}
   {{- range $cIdx, $caller := $callers -}}
@@ -631,14 +691,14 @@ EOF
     {{- if or (not (kindIs "string" $cNs)) (not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" $cNs)) -}}
       {{- fail (printf "adapter.extraCallers[%d].namespace must be an RFC 1123 DNS label, got %q" $cIdx $cNs) -}}
     {{- end -}}
-    {{- if or (eq $cNs "default") (hasPrefix "stream-" $cNs) (hasPrefix "adapter-" $cNs) (hasPrefix "kube-" $cNs) (eq $cNs $dnsNs) -}}
+    {{- if or (hasPrefix "stream-" $cNs) (hasPrefix "adapter-" $cNs) (hasPrefix "kube-" $cNs) (hasKey $forbiddenCallerNs $cNs) -}}
       {{- fail (printf "adapter.extraCallers[%d].namespace %q targets a forbidden stream/adapter/system namespace" $cIdx $cNs) -}}
     {{- end -}}
     {{- include "adapter.validateLabelMap" (dict "field" (printf "adapter.extraCallers[%d].podSelector" $cIdx) "value" $caller.podSelector) -}}
     {{- if hasKey $caller "spiffeId" -}}
       {{- $cSid := toString $caller.spiffeId -}}
-      {{- if or (not (hasPrefix $tdPrefix $cSid)) (contains "*" $cSid) (contains ".." $cSid) (eq $cSid $kid) (and (ne $ctrlSid "") (eq $cSid $ctrlSid)) -}}
-        {{- fail (printf "adapter.extraCallers[%d].spiffeId %q must lie under %s and must not equal kernel/controller SPIFFE IDs" $cIdx $cSid $tdPrefix) -}}
+      {{- if or (not (regexMatch "^spiffe://[a-z0-9._-]+(/[A-Za-z0-9._-]+)+$" $cSid)) (gt (len $cSid) 2048) (not (hasPrefix $tdPrefix $cSid)) (contains ".." $cSid) (eq $cSid $kid) (and (ne $ctrlSid "") (eq $cSid $ctrlSid)) -}}
+        {{- fail (printf "adapter.extraCallers[%d].spiffeId %q must be a valid SPIFFE ID under %s and must not equal kernel/controller SPIFFE IDs" $cIdx $cSid $tdPrefix) -}}
       {{- end -}}
       {{- $cSidPath := trimPrefix $tdPrefix $cSid -}}
       {{- if or (eq $cSidPath "") (hasPrefix "/" $cSidPath) (hasSuffix "/" $cSidPath) (contains "//" $cSidPath) (eq $cSidPath "stream") (hasPrefix "stream/" $cSidPath) (eq $cSidPath "adapter") (hasPrefix "adapter/" $cSidPath) -}}
@@ -682,6 +742,9 @@ EOF
     {{- fail "adapter.databaseSecret is required for kind: reference-pg" -}}
   {{- end -}}
   {{- include "adapter.validateDnsSubdomain" (dict "field" "adapter.databaseSecret.name" "value" $ad.databaseSecret.name) -}}
+  {{- if or (hasSuffix "-tls" $ad.databaseSecret.name) (hasSuffix "-owner-db" $ad.databaseSecret.name) (hasSuffix "-migration-db" $ad.databaseSecret.name) (eq $ad.databaseSecret.name "catalog-writer-db") (hasSuffix "-catalog-writer-db" $ad.databaseSecret.name) (hasSuffix "-catalog-db" $ad.databaseSecret.name) (hasSuffix "-seal-key" $ad.databaseSecret.name) (hasSuffix "-assertion-keys" $ad.databaseSecret.name) -}}
+    {{- fail (printf "adapter.databaseSecret.name %q must not use a reserved TLS, migration, catalog, seal, or assertion-keys Secret suffix" $ad.databaseSecret.name) -}}
+  {{- end -}}
   {{- include "adapter.validateSecretKey" (dict "field" "adapter.databaseSecret.key" "value" $ad.databaseSecret.key) -}}
   {{- include "adapter.validateSecretKey" (dict "field" "adapter.databaseSecret.passwordKey" "value" $ad.databaseSecret.passwordKey) -}}
   {{- if eq $ad.databaseSecret.key $ad.databaseSecret.passwordKey -}}
@@ -692,6 +755,9 @@ EOF
     {{- fail "adapter.databaseTlsSecret is required for kind: reference-pg" -}}
   {{- end -}}
   {{- include "adapter.validateDnsSubdomain" (dict "field" "adapter.databaseTlsSecret.name" "value" $ad.databaseTlsSecret.name) -}}
+  {{- if not (regexMatch "^[a-z0-9].*-tls$" $ad.databaseTlsSecret.name) -}}
+    {{- fail (printf "adapter.databaseTlsSecret.name %q must end with \"-tls\" (SPEC.md section 8.5, A9)" $ad.databaseTlsSecret.name) -}}
+  {{- end -}}
   {{- if eq $ad.databaseTlsSecret.name $ad.databaseSecret.name -}}
     {{- fail "adapter.databaseTlsSecret.name must be distinct from adapter.databaseSecret.name" -}}
   {{- end -}}
@@ -739,23 +805,50 @@ EOF
   {{- if or (not (hasKey $ad "databaseSecret")) (not (kindIs "map" $ad.databaseSecret)) -}}
     {{- fail "adapter.databaseSecret is required for kind: schema-pg" -}}
   {{- end -}}
-  {{- include "adapter.validateDnsSubdomain" (dict "field" "adapter.databaseSecret.name" "value" $ad.databaseSecret.name) -}}
-  {{- include "adapter.validateSecretKey" (dict "field" "adapter.databaseSecret.key" "value" $ad.databaseSecret.key) -}}
-  {{- include "adapter.validateSecretKey" (dict "field" "adapter.databaseSecret.passwordKey" "value" $ad.databaseSecret.passwordKey) -}}
-  {{- if eq $ad.databaseSecret.key $ad.databaseSecret.passwordKey -}}
-    {{- fail "adapter.databaseSecret.key and adapter.databaseSecret.passwordKey must be distinct" -}}
+  {{- if hasKey $ad.databaseSecret "passwordKey" -}}
+    {{- fail "adapter.databaseSecret.passwordKey is forbidden for kind: schema-pg (superuser password belongs on adapter.migrationSecret.passwordKey; SPEC.md section 8.5)" -}}
+  {{- end -}}
+  {{- include "adapter.validateSecretKeyRefObj" (dict "field" "adapter.databaseSecret" "value" $ad.databaseSecret) -}}
+  {{- if not (regexMatch "^[a-z0-9].*-api-db$" $ad.databaseSecret.name) -}}
+    {{- fail (printf "adapter.databaseSecret.name %q must end with \"-api-db\" for kind: schema-pg (SPEC.md section 8.5, A9)" $ad.databaseSecret.name) -}}
   {{- end -}}
 
   {{- if or (not (hasKey $ad "databaseTlsSecret")) (not (kindIs "map" $ad.databaseTlsSecret)) -}}
     {{- fail "adapter.databaseTlsSecret is required for kind: schema-pg" -}}
   {{- end -}}
   {{- include "adapter.validateDnsSubdomain" (dict "field" "adapter.databaseTlsSecret.name" "value" $ad.databaseTlsSecret.name) -}}
+  {{- if not (regexMatch "^[a-z0-9].*-tls$" $ad.databaseTlsSecret.name) -}}
+    {{- fail (printf "adapter.databaseTlsSecret.name %q must end with \"-tls\" (SPEC.md section 8.5, A9)" $ad.databaseTlsSecret.name) -}}
+  {{- end -}}
 
   {{- include "adapter.validateConfigMapKeyRefObj" (dict "field" "adapter.databaseCaConfigMap" "value" $ad.databaseCaConfigMap) -}}
   {{- include "adapter.validateConfigMapKeyRefObj" (dict "field" "adapter.schemaBundleConfigMap" "value" $ad.schemaBundleConfigMap) -}}
   {{- include "adapter.validateSecretKeyRefObj" (dict "field" "adapter.sealSecret" "value" $ad.sealSecret) -}}
+  {{- if not (regexMatch "^[a-z0-9].*-seal-key$" $ad.sealSecret.name) -}}
+    {{- fail (printf "adapter.sealSecret.name %q must end with \"-seal-key\" (SPEC.md section 8.5, A9)" $ad.sealSecret.name) -}}
+  {{- end -}}
   {{- include "adapter.validateSecretKeyRefObj" (dict "field" "adapter.assertionKeysSecret" "value" $ad.assertionKeysSecret) -}}
-  {{- include "adapter.validateSecretKeyRefObj" (dict "field" "adapter.migrationSecret" "value" $ad.migrationSecret) -}}
+  {{- if not (regexMatch "^[a-z0-9].*-assertion-keys$" $ad.assertionKeysSecret.name) -}}
+    {{- fail (printf "adapter.assertionKeysSecret.name %q must end with \"-assertion-keys\" (SPEC.md section 8.5, A9)" $ad.assertionKeysSecret.name) -}}
+  {{- end -}}
+
+  {{- if or (not (hasKey $ad "migrationSecret")) (not (kindIs "map" $ad.migrationSecret)) -}}
+    {{- fail "adapter.migrationSecret is required for kind: schema-pg" -}}
+  {{- end -}}
+  {{- range $mk, $_ := $ad.migrationSecret -}}
+    {{- if not (has $mk (list "name" "key" "passwordKey")) -}}
+      {{- fail (printf "unexpected key adapter.migrationSecret.%s" $mk) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- include "adapter.validateDnsSubdomain" (dict "field" "adapter.migrationSecret.name" "value" $ad.migrationSecret.name) -}}
+  {{- if not (regexMatch "^[a-z0-9].*-(owner|migration)-db$" $ad.migrationSecret.name) -}}
+    {{- fail (printf "adapter.migrationSecret.name %q must end with \"-owner-db\" or \"-migration-db\" (SPEC.md section 8.5, A9)" $ad.migrationSecret.name) -}}
+  {{- end -}}
+  {{- include "adapter.validateSecretKey" (dict "field" "adapter.migrationSecret.key" "value" $ad.migrationSecret.key) -}}
+  {{- include "adapter.validateSecretKey" (dict "field" "adapter.migrationSecret.passwordKey" "value" $ad.migrationSecret.passwordKey) -}}
+  {{- if eq $ad.migrationSecret.key $ad.migrationSecret.passwordKey -}}
+    {{- fail "adapter.migrationSecret.key and adapter.migrationSecret.passwordKey must be distinct" -}}
+  {{- end -}}
 
   {{- $hasCatCm := and (hasKey $ad "catalogBundleConfigMap") (not (kindIs "invalid" $ad.catalogBundleConfigMap)) -}}
   {{- $hasCatSec := and (hasKey $ad "catalogSecret") (not (kindIs "invalid" $ad.catalogSecret)) -}}
@@ -765,6 +858,9 @@ EOF
   {{- if $hasCatCm -}}
     {{- include "adapter.validateConfigMapKeyRefObj" (dict "field" "adapter.catalogBundleConfigMap" "value" $ad.catalogBundleConfigMap) -}}
     {{- include "adapter.validateSecretKeyRefObj" (dict "field" "adapter.catalogSecret" "value" $ad.catalogSecret) -}}
+    {{- if not (regexMatch "^(catalog-writer-db|[a-z0-9].*-(catalog-writer|catalog)-db)$" $ad.catalogSecret.name) -}}
+      {{- fail (printf "adapter.catalogSecret.name %q must equal \"catalog-writer-db\" or end with \"-catalog-writer-db\" / \"-catalog-db\" (SPEC.md section 8.5, A9)" $ad.catalogSecret.name) -}}
+    {{- end -}}
   {{- end -}}
 
   {{- /* Enforce pairwise distinct Secret names so runtime, TLS, seal, assertion, migration, and catalog credentials never share a Secret. */ -}}
@@ -784,15 +880,6 @@ EOF
       {{- fail (printf "adapter.%s.name (%q) collides with adapter.%s.name (Secrets must be pairwise distinct)" $sp.field $sp.name (index $secretNames $sp.name)) -}}
     {{- end -}}
     {{- $_ := set $secretNames $sp.name $sp.field -}}
-  {{- end -}}
-  {{- if or (hasSuffix "-owner-db" $ad.databaseSecret.name) (hasSuffix "-migration-db" $ad.databaseSecret.name) (hasSuffix "-catalog-writer-db" $ad.databaseSecret.name) (hasSuffix "-catalog-db" $ad.databaseSecret.name) (eq $ad.databaseSecret.name "enterprise-owner-db") (eq $ad.databaseSecret.name "catalog-writer-db") -}}
-    {{- fail (printf "adapter.databaseSecret.name %q must not reference a privileged migration or catalog-writer Secret" $ad.databaseSecret.name) -}}
-  {{- end -}}
-  {{- range $volField := list "sealSecret" "assertionKeysSecret" -}}
-    {{- $vn := (index $ad $volField).name -}}
-    {{- if or (hasSuffix "-owner-db" $vn) (hasSuffix "-migration-db" $vn) (hasSuffix "-catalog-writer-db" $vn) (hasSuffix "-catalog-db" $vn) (hasSuffix "-tls" $vn) (hasSuffix "-db" $vn) (eq $vn "enterprise-owner-db") (eq $vn "catalog-writer-db") -}}
-      {{- fail (printf "adapter.%s.name %q must not use a privileged DB or TLS Secret suffix" $volField $vn) -}}
-    {{- end -}}
   {{- end -}}
   {{- $hooksEn := include "adapter.hooksEnabled" . -}}
   {{- $migD := int64 (include "adapter.migrationDeadline" .) -}}
@@ -816,11 +903,11 @@ EOF
     {{- fail (printf "adapter.rdsTarget.port must be 5432, got %d" $rdsPort) -}}
   {{- end -}}
   {{- if or (not (hasKey $ad.rdsTarget "cidrs")) (not (kindIs "slice" $ad.rdsTarget.cidrs)) (lt (len $ad.rdsTarget.cidrs) 1) (gt (len $ad.rdsTarget.cidrs) 8) -}}
-    {{- fail "adapter.rdsTarget.cidrs must be a non-empty list of 1..=8 non-wildcard CIDRs" -}}
+    {{- fail "adapter.rdsTarget.cidrs must be a non-empty list of 1..=8 private VPC CIDRs" -}}
   {{- end -}}
   {{- $seenCidrs := dict -}}
   {{- range $ci, $cidr := $ad.rdsTarget.cidrs -}}
-    {{- include "adapter.validateNonWildcardCidr" (dict "field" (printf "adapter.rdsTarget.cidrs[%d]" $ci) "value" $cidr) -}}
+    {{- include "adapter.validatePrivateVpcCidr" (dict "field" (printf "adapter.rdsTarget.cidrs[%d]" $ci) "value" $cidr) -}}
     {{- if hasKey $seenCidrs $cidr -}}
       {{- fail (printf "adapter.rdsTarget.cidrs[%d] duplicates CIDR %q" $ci $cidr) -}}
     {{- end -}}
@@ -834,10 +921,19 @@ EOF
     {{- fail "adapter.databaseSecret.passwordKey is forbidden for kind: schema-pg-rds (no in-namespace DB pod)" -}}
   {{- end -}}
   {{- include "adapter.validateSecretKeyRefObj" (dict "field" "adapter.databaseSecret" "value" $ad.databaseSecret) -}}
+  {{- if not (regexMatch "^[a-z0-9].*-api-db$" $ad.databaseSecret.name) -}}
+    {{- fail (printf "adapter.databaseSecret.name %q must end with \"-api-db\" for kind: schema-pg-rds (SPEC.md section 8.5, A9)" $ad.databaseSecret.name) -}}
+  {{- end -}}
   {{- include "adapter.validateConfigMapKeyRefObj" (dict "field" "adapter.databaseCaConfigMap" "value" $ad.databaseCaConfigMap) -}}
   {{- include "adapter.validateConfigMapKeyRefObj" (dict "field" "adapter.schemaBundleConfigMap" "value" $ad.schemaBundleConfigMap) -}}
   {{- include "adapter.validateSecretKeyRefObj" (dict "field" "adapter.sealSecret" "value" $ad.sealSecret) -}}
+  {{- if not (regexMatch "^[a-z0-9].*-seal-key$" $ad.sealSecret.name) -}}
+    {{- fail (printf "adapter.sealSecret.name %q must end with \"-seal-key\" (SPEC.md section 8.5, A9)" $ad.sealSecret.name) -}}
+  {{- end -}}
   {{- include "adapter.validateSecretKeyRefObj" (dict "field" "adapter.assertionKeysSecret" "value" $ad.assertionKeysSecret) -}}
+  {{- if not (regexMatch "^[a-z0-9].*-assertion-keys$" $ad.assertionKeysSecret.name) -}}
+    {{- fail (printf "adapter.assertionKeysSecret.name %q must end with \"-assertion-keys\" (SPEC.md section 8.5, A9)" $ad.assertionKeysSecret.name) -}}
+  {{- end -}}
 
   {{- $hooksEn := include "adapter.hooksEnabled" . -}}
   {{- $hasMigSec := and (hasKey $ad "migrationSecret") (not (kindIs "invalid" $ad.migrationSecret)) -}}
@@ -845,7 +941,13 @@ EOF
     {{- fail "adapter.migrationSecret is required when adapter.hooks.enabled is true for kind: schema-pg-rds" -}}
   {{- end -}}
   {{- if $hasMigSec -}}
+    {{- if hasKey $ad.migrationSecret "passwordKey" -}}
+      {{- fail "adapter.migrationSecret.passwordKey is forbidden for kind: schema-pg-rds (no in-namespace DB pod)" -}}
+    {{- end -}}
     {{- include "adapter.validateSecretKeyRefObj" (dict "field" "adapter.migrationSecret" "value" $ad.migrationSecret) -}}
+    {{- if not (regexMatch "^[a-z0-9].*-(owner|migration)-db$" $ad.migrationSecret.name) -}}
+      {{- fail (printf "adapter.migrationSecret.name %q must end with \"-owner-db\" or \"-migration-db\" (SPEC.md section 8.5, A9)" $ad.migrationSecret.name) -}}
+    {{- end -}}
   {{- end -}}
   {{- $hasCatCm := and (hasKey $ad "catalogBundleConfigMap") (not (kindIs "invalid" $ad.catalogBundleConfigMap)) -}}
   {{- $hasCatSec := and (hasKey $ad "catalogSecret") (not (kindIs "invalid" $ad.catalogSecret)) -}}
@@ -855,6 +957,9 @@ EOF
   {{- if $hasCatCm -}}
     {{- include "adapter.validateConfigMapKeyRefObj" (dict "field" "adapter.catalogBundleConfigMap" "value" $ad.catalogBundleConfigMap) -}}
     {{- include "adapter.validateSecretKeyRefObj" (dict "field" "adapter.catalogSecret" "value" $ad.catalogSecret) -}}
+    {{- if not (regexMatch "^(catalog-writer-db|[a-z0-9].*-(catalog-writer|catalog)-db)$" $ad.catalogSecret.name) -}}
+      {{- fail (printf "adapter.catalogSecret.name %q must equal \"catalog-writer-db\" or end with \"-catalog-writer-db\" / \"-catalog-db\" (SPEC.md section 8.5, A9)" $ad.catalogSecret.name) -}}
+    {{- end -}}
   {{- end -}}
 
   {{- $secretNames := dict -}}
@@ -874,15 +979,6 @@ EOF
       {{- fail (printf "adapter.%s.name (%q) collides with adapter.%s.name (Secrets must be pairwise distinct)" $sp.field $sp.name (index $secretNames $sp.name)) -}}
     {{- end -}}
     {{- $_ := set $secretNames $sp.name $sp.field -}}
-  {{- end -}}
-  {{- if or (hasSuffix "-owner-db" $ad.databaseSecret.name) (hasSuffix "-migration-db" $ad.databaseSecret.name) (hasSuffix "-catalog-writer-db" $ad.databaseSecret.name) (hasSuffix "-catalog-db" $ad.databaseSecret.name) (eq $ad.databaseSecret.name "enterprise-owner-db") (eq $ad.databaseSecret.name "catalog-writer-db") -}}
-    {{- fail (printf "adapter.databaseSecret.name %q must not reference a privileged migration or catalog-writer Secret" $ad.databaseSecret.name) -}}
-  {{- end -}}
-  {{- range $volField := list "sealSecret" "assertionKeysSecret" -}}
-    {{- $vn := (index $ad $volField).name -}}
-    {{- if or (hasSuffix "-owner-db" $vn) (hasSuffix "-migration-db" $vn) (hasSuffix "-catalog-writer-db" $vn) (hasSuffix "-catalog-db" $vn) (hasSuffix "-tls" $vn) (hasSuffix "-db" $vn) (eq $vn "enterprise-owner-db") (eq $vn "catalog-writer-db") -}}
-      {{- fail (printf "adapter.%s.name %q must not use a privileged DB or TLS Secret suffix" $volField $vn) -}}
-    {{- end -}}
   {{- end -}}
   {{- $migD := int64 (include "adapter.migrationDeadline" .) -}}
   {{- $catD := int64 (include "adapter.catalogSyncDeadline" .) -}}
@@ -915,13 +1011,13 @@ EOF
       {{- fail (printf "installation.core.adapters.credentialGateway.spiffeId %q must not use reserved /stream or /adapter paths" $cgwSid) -}}
     {{- end -}}
   {{- end -}}
-  {{- if hasKey $ad "env" -}}
+  {{- if and (hasKey $ad "env") (not (kindIs "invalid" $ad.env)) -}}
     {{- $envMap := index $ad "env" -}}
     {{- if not (kindIs "map" $envMap) -}}
       {{- fail "adapter.env must be a map of plain strings" -}}
     {{- end -}}
-    {{- if gt (len $envMap) 16 -}}
-      {{- fail "adapter.env must contain at most 16 entries" -}}
+    {{- if or (lt (len $envMap) 1) (gt (len $envMap) 16) -}}
+      {{- fail "adapter.env must contain between 1 and 16 entries" -}}
     {{- end -}}
     {{- range $ek, $ev := $envMap -}}
       {{- if or (not (regexMatch "^[A-Z][A-Z0-9_]{0,63}$" $ek)) (hasPrefix "ADAPTER_" $ek) (hasPrefix "PG" $ek) (regexMatch "(SECRET|PASSWORD|PASSWD|TOKEN|PRIVATE|CREDENTIAL|API_KEY|AUTH_KEY)" $ek) -}}

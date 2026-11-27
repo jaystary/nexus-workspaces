@@ -20,7 +20,7 @@ metadata:
     {{- include "adapter.commonLabels" . | nindent 4 }}
     app.kubernetes.io/component: schema-migrate
   annotations:
-    helm.sh/hook: pre-upgrade
+    helm.sh/hook: post-install,post-upgrade
     helm.sh/hook-weight: "1"
     helm.sh/hook-delete-policy: before-hook-creation
     argocd.argoproj.io/hook: Sync
@@ -130,7 +130,7 @@ metadata:
     {{- include "adapter.commonLabels" . | nindent 4 }}
     app.kubernetes.io/component: catalog-sync
   annotations:
-    helm.sh/hook: pre-upgrade
+    helm.sh/hook: post-install,post-upgrade
     helm.sh/hook-weight: "2"
     helm.sh/hook-delete-policy: before-hook-creation
     argocd.argoproj.io/hook: Sync

@@ -1465,10 +1465,36 @@ pub fn spiffe_path(raw: &str) -> Option<&str> {
     Some(&rest[idx..])
 }
 
-/// Validates a non-wildcard IPv4 or IPv6 CIDR (prefix >= /1; forbids `0.0.0.0/0` and `::/0`).
+/// Validates a private/non-routable VPC IPv4 or IPv6 CIDR strictly contained within:
+/// - RFC 1918 `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`
+/// - RFC 6598 `100.64.0.0/10`
+/// - RFC 4193 IPv6 ULA `fc00::/7`
+///
+/// Rejects `/0` catch-alls as well as public ranges and public-internet splits such as
+/// `0.0.0.0/1` + `128.0.0.0/1`.
 #[must_use]
-pub fn is_non_wildcard_cidr(raw: &str) -> bool {
-    is_cidr(raw) && !raw.ends_with("/0")
+pub fn is_private_vpc_cidr(raw: &str) -> bool {
+    if !is_cidr(raw) {
+        return false;
+    }
+    let Some((addr, prefix_str)) = raw.split_once('/') else {
+        return false;
+    };
+    let Ok(prefix) = prefix_str.parse::<u8>() else {
+        return false;
+    };
+    if let Ok(v4) = addr.parse::<std::net::Ipv4Addr>() {
+        let oct = v4.octets();
+        (oct[0] == 10 && prefix >= 8)
+            || (oct[0] == 172 && (16..=31).contains(&oct[1]) && prefix >= 12)
+            || (oct[0] == 192 && oct[1] == 168 && prefix >= 16)
+            || (oct[0] == 100 && (64..=127).contains(&oct[1]) && prefix >= 10)
+    } else if let Ok(v6) = addr.parse::<std::net::Ipv6Addr>() {
+        let seg0 = v6.segments()[0];
+        (seg0 & 0xfe00) == 0xfc00 && prefix >= 7
+    } else {
+        false
+    }
 }
 
 /// Validates an IPv4 or IPv6 CIDR matching `installation.schema.json` `$defs/cidr`.

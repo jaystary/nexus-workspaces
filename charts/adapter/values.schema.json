@@ -48,7 +48,7 @@
                   }
                 },
                 "credentialGateway": {
-                  "type": "object",
+                  "type": ["object", "null"],
                   "additionalProperties": false,
                   "required": [
                     "service",
@@ -380,10 +380,19 @@
                 "type": "string",
                 "oneOf": [
                   {
-                    "pattern": "^(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/(?:3[0-2]|[12][0-9]|[1-9])$"
+                    "pattern": "^10\\.(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){2}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/(?:3[0-2]|[12][0-9]|[89])$"
                   },
                   {
-                    "pattern": "^(?:(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,7}:|(?:[0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,5}(?::[0-9a-fA-F]{1,4}){1,2}|(?:[0-9a-fA-F]{1,4}:){1,4}(?::[0-9a-fA-F]{1,4}){1,3}|(?:[0-9a-fA-F]{1,4}:){1,3}(?::[0-9a-fA-F]{1,4}){1,4}|(?:[0-9a-fA-F]{1,4}:){1,2}(?::[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:(?::[0-9a-fA-F]{1,4}){1,6}|:(?:(?::[0-9a-fA-F]{1,4}){1,7}|:))/(?:12[0-8]|1[01][0-9]|[1-9][0-9]|[1-9])$"
+                    "pattern": "^172\\.(?:1[6-9]|2[0-9]|3[01])\\.(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/(?:3[0-2]|2[0-9]|1[2-9])$"
+                  },
+                  {
+                    "pattern": "^192\\.168\\.(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/(?:3[0-2]|2[0-9]|1[6-9])$"
+                  },
+                  {
+                    "pattern": "^100\\.(?:6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\\.(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/(?:3[0-2]|[12][0-9])$"
+                  },
+                  {
+                    "pattern": "^[fF][cCdD][0-9a-fA-F]{2}:(?:(?:[0-9a-fA-F]{1,4}:){6}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){0,6}:|(?:[0-9a-fA-F]{1,4}:){0,5}:[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){0,4}:(?:[0-9a-fA-F]{1,4}:)[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){0,3}:(?:[0-9a-fA-F]{1,4}:){2}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){0,2}:(?:[0-9a-fA-F]{1,4}:){3}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){0,1}:(?:[0-9a-fA-F]{1,4}:){4}[0-9a-fA-F]{1,4}|:(?:[0-9a-fA-F]{1,4}:){5}[0-9a-fA-F]{1,4})/(?:12[0-8]|1[01][0-9]|[1-9][0-9]|[7-9])$"
                   }
                 ]
               }
@@ -422,7 +431,7 @@
             "name"
           ],
           "properties": {
-            "name": { "type": "string", "minLength": 1, "maxLength": 253 }
+            "name": { "type": "string", "minLength": 5, "maxLength": 253, "pattern": "^[a-z0-9].*-tls$" }
           }
         },
         "databaseCaConfigMap": {
@@ -488,7 +497,7 @@
           }
         },
         "catalogBundleConfigMap": {
-          "type": "object",
+          "type": ["object", "null"],
           "additionalProperties": false,
           "required": [
             "name",
@@ -526,7 +535,7 @@
             "key"
           ],
           "properties": {
-            "name": { "type": "string", "minLength": 1, "maxLength": 253 },
+            "name": { "type": "string", "minLength": 10, "maxLength": 253, "pattern": "^[a-z0-9].*-seal-key$" },
             "key": {
               "type": "string",
               "minLength": 1,
@@ -544,7 +553,7 @@
             "key"
           ],
           "properties": {
-            "name": { "type": "string", "minLength": 1, "maxLength": 253 },
+            "name": { "type": "string", "minLength": 16, "maxLength": 253, "pattern": "^[a-z0-9].*-assertion-keys$" },
             "key": {
               "type": "string",
               "minLength": 1,
@@ -555,15 +564,22 @@
           }
         },
         "migrationSecret": {
-          "type": "object",
+          "type": ["object", "null"],
           "additionalProperties": false,
           "required": [
             "name",
             "key"
           ],
           "properties": {
-            "name": { "type": "string", "minLength": 1, "maxLength": 253 },
+            "name": { "type": "string", "minLength": 10, "maxLength": 253, "pattern": "^[a-z0-9].*-(?:owner|migration)-db$" },
             "key": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 253,
+              "pattern": "^[A-Za-z0-9._-]+$",
+              "not": { "anyOf": [{ "const": "." }, { "pattern": "^\\.\\." }] }
+            },
+            "passwordKey": {
               "type": "string",
               "minLength": 1,
               "maxLength": 253,
@@ -573,14 +589,14 @@
           }
         },
         "catalogSecret": {
-          "type": "object",
+          "type": ["object", "null"],
           "additionalProperties": false,
           "required": [
             "name",
             "key"
           ],
           "properties": {
-            "name": { "type": "string", "minLength": 1, "maxLength": 253 },
+            "name": { "type": "string", "minLength": 12, "maxLength": 253, "pattern": "^(?:catalog-writer-db|[a-z0-9].*-(?:catalog-writer|catalog)-db)$" },
             "key": {
               "type": "string",
               "minLength": 1,
@@ -600,7 +616,8 @@
           }
         },
         "env": {
-          "type": "object",
+          "type": ["object", "null"],
+          "minProperties": 1,
           "maxProperties": 16,
           "additionalProperties": false,
           "patternProperties": {
@@ -673,7 +690,11 @@
               "migrationSecret"
             ],
             "properties": {
-              "databaseSecret": { "required": ["name", "key", "passwordKey"] }
+              "databaseSecret": {
+                "properties": { "name": { "pattern": "^[a-z0-9].*-api-db$" } },
+                "not": { "required": ["passwordKey"] }
+              },
+              "migrationSecret": { "type": "object", "required": ["name", "key", "passwordKey"] }
             },
             "not": {
               "anyOf": [
@@ -703,7 +724,29 @@
               "assertionKeysSecret"
             ],
             "properties": {
-              "databaseSecret": { "not": { "required": ["passwordKey"] } }
+              "databaseSecret": {
+                "properties": { "name": { "pattern": "^[a-z0-9].*-api-db$" } },
+                "not": { "required": ["passwordKey"] }
+              },
+              "migrationSecret": {
+                "if": { "type": "object" },
+                "then": { "not": { "required": ["passwordKey"] } }
+              }
+            },
+            "if": {
+              "properties": {
+                "hooks": {
+                  "properties": { "enabled": { "const": true } },
+                  "required": ["enabled"]
+                }
+              },
+              "required": ["hooks"]
+            },
+            "then": {
+              "required": ["migrationSecret"],
+              "properties": {
+                "migrationSecret": { "type": "object" }
+              }
             },
             "not": {
               "anyOf": [

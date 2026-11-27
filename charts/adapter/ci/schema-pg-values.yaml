@@ -68,7 +68,6 @@ adapter:
   databaseSecret:
     name: sample-api-db
     key: url
-    passwordKey: password
   databaseTlsSecret:
     name: sample-db-tls
   databaseCaConfigMap:
@@ -89,6 +88,7 @@ adapter:
   migrationSecret:
     name: sample-owner-db
     key: url
+    passwordKey: password
   catalogSecret:
     name: sample-catalog-writer-db
     key: url

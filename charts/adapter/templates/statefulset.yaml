@@ -130,8 +130,8 @@ spec:
             - name: POSTGRES_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: {{ $ad.databaseSecret.name | quote }}
-                  key: {{ $ad.databaseSecret.passwordKey | quote }}
+                  name: {{ $ad.migrationSecret.name | quote }}
+                  key: {{ $ad.migrationSecret.passwordKey | quote }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

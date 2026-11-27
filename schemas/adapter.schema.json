@@ -107,11 +107,11 @@
         },
         "rdsTarget": {
           "$ref": "#/$defs/rdsTarget",
-          "description": "Strictly scoped managed PostgreSQL RDS endpoint (FQDN, port 5432, non-wildcard VPC CIDRs) for kind: schema-pg-rds only."
+          "description": "Strictly scoped managed PostgreSQL RDS endpoint (FQDN, port 5432, private VPC CIDRs only) for kind: schema-pg-rds only."
         },
         "databaseSecret": {
           "$ref": "#/$defs/databaseSecret",
-          "description": "Host-provisioned runtime DB Secret in adapter-<name> supplying ADAPTER_PG (key) and, for in-namespace PG kinds, POSTGRES_PASSWORD (passwordKey)."
+          "description": "Host-provisioned runtime DB Secret in adapter-<name> supplying ADAPTER_PG (key) and, for kind: reference-pg, POSTGRES_PASSWORD (passwordKey); for schema-pg and schema-pg-rds must end with -api-db and omit passwordKey."
         },
         "databaseTlsSecret": {
           "$ref": "#/$defs/databaseTlsSecret",
@@ -130,20 +130,20 @@
           "description": "Optional ConfigMap in adapter-<name> supplying catalog.json for catalog-sync hook Job (kinds schema-pg and schema-pg-rds only)."
         },
         "sealSecret": {
-          "$ref": "#/$defs/secretKeyRef",
-          "description": "Host/ESO-provisioned Secret in adapter-<name> holding the 64 lower-hex transaction seal key mounted read-only as ADAPTER_SEAL_KEY_FILE (kinds schema-pg and schema-pg-rds only)."
+          "$ref": "#/$defs/sealSecret",
+          "description": "Host/ESO-provisioned Secret in adapter-<name> (*-seal-key) holding the 64 lower-hex transaction seal key mounted read-only as ADAPTER_SEAL_KEY_FILE (kinds schema-pg and schema-pg-rds only)."
         },
         "assertionKeysSecret": {
-          "$ref": "#/$defs/secretKeyRef",
-          "description": "Host/ESO-provisioned Secret in adapter-<name> holding the HMAC-SHA-256 request-assertion keyring mounted read-only as ADAPTER_ASSERTION_KEYS_FILE (kinds schema-pg and schema-pg-rds only)."
+          "$ref": "#/$defs/assertionKeysSecret",
+          "description": "Host/ESO-provisioned Secret in adapter-<name> (*-assertion-keys) holding the HMAC-SHA-256 request-assertion keyring mounted read-only as ADAPTER_ASSERTION_KEYS_FILE (kinds schema-pg and schema-pg-rds only)."
         },
         "migrationSecret": {
-          "$ref": "#/$defs/secretKeyRef",
-          "description": "Host/ESO-provisioned owner DB Secret in adapter-<name> supplying ADAPTER_PG strictly to the schema-migrate hook Job (never binding-adapter; kinds schema-pg and schema-pg-rds only)."
+          "$ref": "#/$defs/migrationSecret",
+          "description": "Host/ESO-provisioned owner DB Secret in adapter-<name> (*-owner-db or *-migration-db) supplying ADAPTER_PG strictly to schema-migrate (and POSTGRES_PASSWORD via passwordKey to schema-pg-db; never binding-adapter; kinds schema-pg and schema-pg-rds only)."
         },
         "catalogSecret": {
-          "$ref": "#/$defs/secretKeyRef",
-          "description": "Optional host/ESO-provisioned catalog-writer DB Secret in adapter-<name> supplying ADAPTER_PG strictly to the catalog-sync hook Job (never binding-adapter; kinds schema-pg and schema-pg-rds only)."
+          "$ref": "#/$defs/catalogSecret",
+          "description": "Optional host/ESO-provisioned catalog-writer DB Secret in adapter-<name> (catalog-writer-db, *-catalog-writer-db, or *-catalog-db) supplying ADAPTER_PG strictly to catalog-sync (never binding-adapter; kinds schema-pg and schema-pg-rds only)."
         },
         "hooks": {
           "$ref": "#/$defs/adapterHooks",
@@ -226,6 +226,9 @@
             ],
             "properties": {
               "databaseSecret": {
+                "$ref": "#/$defs/apiDatabaseSecret"
+              },
+              "migrationSecret": {
                 "required": [
                   "name",
                   "key",
@@ -268,12 +271,40 @@
             ],
             "properties": {
               "databaseSecret": {
+                "$ref": "#/$defs/apiDatabaseSecret"
+              },
+              "migrationSecret": {
                 "not": {
                   "required": [
                     "passwordKey"
                   ]
                 }
               }
+            },
+            "if": {
+              "properties": {
+                "hooks": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "enabled": {
+                      "const": true
+                    },
+                    "migrationDeadlineSeconds": {},
+                    "catalogSyncDeadlineSeconds": {}
+                  },
+                  "required": [
+                    "enabled"
+                  ]
+                }
+              },
+              "required": [
+                "hooks"
+              ]
+            },
+            "then": {
+              "required": [
+                "migrationSecret"
+              ]
             },
             "not": {
               "anyOf": [
@@ -357,14 +388,25 @@
       "maxLength": 253,
       "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
     },
-    "nonWildcardCidr": {
+    "privateVpcCidr": {
       "type": "string",
+      "minLength": 7,
+      "maxLength": 43,
       "oneOf": [
         {
-          "pattern": "^(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/(?:3[0-2]|[12][0-9]|[1-9])$"
+          "pattern": "^10\\.(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){2}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/(?:3[0-2]|[12][0-9]|[89])$"
         },
         {
-          "pattern": "^(?:(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,7}:|(?:[0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,5}(?::[0-9a-fA-F]{1,4}){1,2}|(?:[0-9a-fA-F]{1,4}:){1,4}(?::[0-9a-fA-F]{1,4}){1,3}|(?:[0-9a-fA-F]{1,4}:){1,3}(?::[0-9a-fA-F]{1,4}){1,4}|(?:[0-9a-fA-F]{1,4}:){1,2}(?::[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:(?::[0-9a-fA-F]{1,4}){1,6}|:(?:(?::[0-9a-fA-F]{1,4}){1,7}|:))/(?:12[0-8]|1[01][0-9]|[1-9][0-9]|[1-9])$"
+          "pattern": "^172\\.(?:1[6-9]|2[0-9]|3[01])\\.(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/(?:3[0-2]|2[0-9]|1[2-9])$"
+        },
+        {
+          "pattern": "^192\\.168\\.(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/(?:3[0-2]|2[0-9]|1[6-9])$"
+        },
+        {
+          "pattern": "^100\\.(?:6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\\.(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/(?:3[0-2]|[12][0-9])$"
+        },
+        {
+          "pattern": "^[fF][cCdD][0-9a-fA-F]{2}:(?:(?:[0-9a-fA-F]{1,4}:){6}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){0,6}:|(?:[0-9a-fA-F]{1,4}:){0,5}:[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){0,4}:(?:[0-9a-fA-F]{1,4}:)[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){0,3}:(?:[0-9a-fA-F]{1,4}:){2}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){0,2}:(?:[0-9a-fA-F]{1,4}:){3}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){0,1}:(?:[0-9a-fA-F]{1,4}:){4}[0-9a-fA-F]{1,4}|:(?:[0-9a-fA-F]{1,4}:){5}[0-9a-fA-F]{1,4})/(?:12[0-8]|1[01][0-9]|[1-9][0-9]|[7-9])$"
         }
       ]
     },
@@ -559,9 +601,9 @@
           "maxItems": 8,
           "uniqueItems": true,
           "items": {
-            "$ref": "#/$defs/nonWildcardCidr"
+            "$ref": "#/$defs/privateVpcCidr"
           },
-          "description": "Strictly scoped RDS subnet or installation VPC CIDR blocks (1..=8 entries; forbids /0 catch-all CIDRs such as 0.0.0.0/0 or ::/0)."
+          "description": "Strictly scoped private VPC CIDR blocks (1..=8 entries strictly inside 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, or fc00::/7)."
         }
       }
     },
@@ -584,19 +626,7 @@
         }
       }
     },
-    "databaseTlsSecret": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "name"
-      ],
-      "properties": {
-        "name": {
-          "$ref": "#/$defs/dnsSubdomain"
-        }
-      }
-    },
-    "secretKeyRef": {
+    "apiDatabaseSecret": {
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -605,7 +635,104 @@
       ],
       "properties": {
         "name": {
-          "$ref": "#/$defs/dnsSubdomain"
+          "allOf": [
+            { "$ref": "#/$defs/dnsSubdomain" },
+            { "pattern": "^[a-z0-9].*-api-db$" }
+          ]
+        },
+        "key": {
+          "$ref": "#/$defs/secretKey"
+        }
+      }
+    },
+    "databaseTlsSecret": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name"
+      ],
+      "properties": {
+        "name": {
+          "allOf": [
+            { "$ref": "#/$defs/dnsSubdomain" },
+            { "pattern": "^[a-z0-9].*-tls$" }
+          ]
+        }
+      }
+    },
+    "sealSecret": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "key"
+      ],
+      "properties": {
+        "name": {
+          "allOf": [
+            { "$ref": "#/$defs/dnsSubdomain" },
+            { "pattern": "^[a-z0-9].*-seal-key$" }
+          ]
+        },
+        "key": {
+          "$ref": "#/$defs/secretKey"
+        }
+      }
+    },
+    "assertionKeysSecret": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "key"
+      ],
+      "properties": {
+        "name": {
+          "allOf": [
+            { "$ref": "#/$defs/dnsSubdomain" },
+            { "pattern": "^[a-z0-9].*-assertion-keys$" }
+          ]
+        },
+        "key": {
+          "$ref": "#/$defs/secretKey"
+        }
+      }
+    },
+    "migrationSecret": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "key"
+      ],
+      "properties": {
+        "name": {
+          "allOf": [
+            { "$ref": "#/$defs/dnsSubdomain" },
+            { "pattern": "^[a-z0-9].*-(?:owner|migration)-db$" }
+          ]
+        },
+        "key": {
+          "$ref": "#/$defs/secretKey"
+        },
+        "passwordKey": {
+          "$ref": "#/$defs/secretKey"
+        }
+      }
+    },
+    "catalogSecret": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "key"
+      ],
+      "properties": {
+        "name": {
+          "allOf": [
+            { "$ref": "#/$defs/dnsSubdomain" },
+            { "pattern": "^(?:catalog-writer-db|[a-z0-9].*-(?:catalog-writer|catalog)-db)$" }
+          ]
         },
         "key": {
           "$ref": "#/$defs/secretKey"

@@ -46,7 +46,7 @@
 {{- $cmQuota := "5" -}}
 {{- $secQuota := "0" -}}
 {{- $podMaxEph := max (add $adLimEph $helperLimEph) (int64 67108864) -}}
-{{- $ctrMaxEph := $adLimEph -}}
+{{- $ctrMaxEph := max $adLimEph $helperLimEph -}}
 
 {{- if eq $kind "reference-pg" -}}
   {{- $extraPods = int64 1 -}}
@@ -114,6 +114,8 @@ spec:
     {{- if eq $kind "schema-pg" }}
     requests.storage: {{ $ad.databaseStorage.size | quote }}
     {{- end }}
+    count/statefulsets.apps: {{ if eq $kind "schema-pg" }}"1"{{ else }}"0"{{ end }}
+    count/jobs.batch: {{ if and $active (or (eq $kind "schema-pg") (eq $kind "schema-pg-rds")) }}"2"{{ else }}"0"{{ end }}
     services: {{ $svcQuota | quote }}
     services.loadbalancers: "0"
     services.nodeports: "0"
@@ -133,5 +135,9 @@ spec:
       max:
         ephemeral-storage: {{ include "adapter.formatBytes" $podMaxEph | quote }}
     - type: Container
+      default:
+        ephemeral-storage: 32Mi
+      defaultRequest:
+        ephemeral-storage: 16Mi
       max:
         ephemeral-storage: {{ include "adapter.formatBytes" $ctrMaxEph | quote }}

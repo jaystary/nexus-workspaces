@@ -3,8 +3,8 @@
 //! Feature: WS-ENT-1
 //!
 //! Pure offline parsers and validators for:
-//! - `adapters/<adapter>/adapter.yaml` (`schemas/adapter.schema.json`; `kind: reference-pg` ONLY
-//!   in `#104` — `kind: gateway` refused fail-closed),
+//! - `adapters/<adapter>/adapter.yaml` (`schemas/adapter.schema.json`; admits `reference-pg`,
+//!   `schema-pg`, `schema-pg-rds`, and `gateway` per `SPEC.md` §8.5, `NW-1` `#149`),
 //! - `adapters/<adapter>/binding.json` (`nexus_v2` `kernel-load/src/binding.rs` `SystemBinding`),
 //! - `adapters/<adapter>/keys.json` (`nexus_v2` `kernel-keys` `CellKeyList`, `<= 256 KiB`, `1..=64`
 //!   keys, non-weak Ed25519 public keys, RFC 3339 validity windows, at least one `"gate"` key).
@@ -16,10 +16,10 @@ use serde_json::{Map, Value};
 use crate::canonical::{canonical_json_bytes, parse_canonical_json};
 use crate::declarations::{TreeSide, ValidationFinding};
 use crate::quantities::{
-    CpuMillicores, ExactBytes, has_non_zero_sha256_digest, is_adapter_name, is_dns_label,
+    CpuMillicores, ExactBytes, has_non_zero_sha256_digest, is_adapter_name, is_cidr, is_dns_label,
     is_dns_subdomain, is_ipv4_literal_host, is_k8s_label_key, is_k8s_label_value,
-    is_k8s_secret_key, is_namespaced_service_name, is_non_wildcard_cidr, is_pg_schema_name,
-    is_pinned_image_ref, is_qualified_dns_name, is_spiffe_id,
+    is_k8s_secret_key, is_namespaced_service_name, is_pg_schema_name, is_pinned_image_ref,
+    is_private_vpc_cidr, is_qualified_dns_name, is_spiffe_id,
 };
 use crate::strict_yaml::{SpanMap, join_index, join_pointer};
 use crate::{ADAPTER_NAMESPACE_PREFIX, STREAM_NAMESPACE_PREFIX, WORKSPACE_SCHEMA_VERSION};
@@ -274,7 +274,7 @@ pub struct AdapterSpec {
     pub catalog_bundle_config_map: Option<ConfigMapKeyRefSpec>,
     pub seal_secret: Option<SecretKeyRefSpec>,
     pub assertion_keys_secret: Option<SecretKeyRefSpec>,
-    pub migration_secret: Option<SecretKeyRefSpec>,
+    pub migration_secret: Option<DatabaseSecretSpec>,
     pub catalog_secret: Option<SecretKeyRefSpec>,
     pub hooks: Option<AdapterHooksSpec>,
     pub env: BTreeMap<String, String>,
@@ -973,7 +973,14 @@ pub fn validate_adapter_yaml_value(
                 .and_then(|v| validate_database_storage(&mut ctx, v));
             database_secret = ctx
                 .require_field(ad, "/adapter", "databaseSecret")
-                .and_then(|v| validate_database_secret(&mut ctx, v, true));
+                .and_then(|v| {
+                    validate_secret_with_optional_password(
+                        &mut ctx,
+                        v,
+                        "/adapter/databaseSecret",
+                        false,
+                    )
+                });
             database_tls_secret = ctx
                 .require_field(ad, "/adapter", "databaseTlsSecret")
                 .and_then(|v| {
@@ -999,7 +1006,14 @@ pub fn validate_adapter_yaml_value(
                 .and_then(|v| validate_secret_key_ref(&mut ctx, v, "/adapter/assertionKeysSecret"));
             migration_secret = ctx
                 .require_field(ad, "/adapter", "migrationSecret")
-                .and_then(|v| validate_secret_key_ref(&mut ctx, v, "/adapter/migrationSecret"));
+                .and_then(|v| {
+                    validate_secret_with_optional_password(
+                        &mut ctx,
+                        v,
+                        "/adapter/migrationSecret",
+                        true,
+                    )
+                });
 
             let (cat_cm, cat_sec) = validate_optional_catalog_pair(&mut ctx, ad);
             catalog_bundle_config_map = cat_cm;
@@ -1031,7 +1045,14 @@ pub fn validate_adapter_yaml_value(
                 .and_then(|v| validate_rds_target(&mut ctx, v));
             database_secret = ctx
                 .require_field(ad, "/adapter", "databaseSecret")
-                .and_then(|v| validate_database_secret(&mut ctx, v, false));
+                .and_then(|v| {
+                    validate_secret_with_optional_password(
+                        &mut ctx,
+                        v,
+                        "/adapter/databaseSecret",
+                        false,
+                    )
+                });
             database_ca_config_map = ctx
                 .require_field(ad, "/adapter", "databaseCaConfigMap")
                 .and_then(|v| validate_database_ca_config_map(&mut ctx, v));
@@ -1048,8 +1069,12 @@ pub fn validate_adapter_yaml_value(
                 .and_then(|v| validate_secret_key_ref(&mut ctx, v, "/adapter/assertionKeysSecret"));
 
             if let Some(mv) = ad.get("migrationSecret") {
-                migration_secret =
-                    validate_secret_key_ref(&mut ctx, mv, "/adapter/migrationSecret");
+                migration_secret = validate_secret_with_optional_password(
+                    &mut ctx,
+                    mv,
+                    "/adapter/migrationSecret",
+                    false,
+                );
             }
             let (cat_cm, cat_sec) = validate_optional_catalog_pair(&mut ctx, ad);
             catalog_bundle_config_map = cat_cm;
@@ -1453,7 +1478,7 @@ fn validate_rds_target(ctx: &mut AdapterCtx<'_>, val: &Value) -> Option<RdsTarge
         for (idx, item) in arr.iter().enumerate() {
             let ip = join_index(cp, idx);
             match item.as_str() {
-                Some(s) if is_non_wildcard_cidr(s) => {
+                Some(s) if is_private_vpc_cidr(s) => {
                     if !seen.insert(s.to_owned()) {
                         ctx.err_val(&ip, "schema-duplicate-item", "schema", format!("duplicate CIDR `{s}` at `{ip}`"));
                         ok = false;
@@ -1461,12 +1486,12 @@ fn validate_rds_target(ctx: &mut AdapterCtx<'_>, val: &Value) -> Option<RdsTarge
                         out.push(s.to_owned());
                     }
                 }
-                Some(s) if s.ends_with("/0") => {
+                Some(s) if is_cidr(s) => {
                     ctx.err_val(
                         &ip,
                         "adapter-egress-wildcard-cidr",
                         "W9",
-                        format!("`{ip}` (`{s}`) forbids wildcard `/0` arbitrary egress (`SPEC.md` §8.5)"),
+                        format!("`{ip}` (`{s}`) must lie strictly within private VPC ranges (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, or fc00::/7; `SPEC.md` §8.5)"),
                     );
                     ok = false;
                 }
@@ -1475,7 +1500,7 @@ fn validate_rds_target(ctx: &mut AdapterCtx<'_>, val: &Value) -> Option<RdsTarge
                         &ip,
                         "schema-invalid-format",
                         "W9",
-                        format!("`{ip}` (`{s}`) must be a valid non-wildcard IPv4/IPv6 CIDR"),
+                        format!("`{ip}` (`{s}`) must be a valid private VPC IPv4/IPv6 CIDR"),
                     );
                     ok = false;
                 }
@@ -1673,12 +1698,19 @@ fn validate_adapter_hooks(ctx: &mut AdapterCtx<'_>, val: &Value) -> Option<Adapt
     })
 }
 
-fn is_privileged_db_secret_name(name: &str) -> bool {
-    matches!(name, "enterprise-owner-db" | "catalog-writer-db")
-        || name.ends_with("-owner-db")
-        || name.ends_with("-migration-db")
-        || name.ends_with("-catalog-writer-db")
-        || name.ends_with("-catalog-db")
+fn has_role_suffix(name: &str, suffix: &str) -> bool {
+    name.len() > suffix.len() && name.ends_with(suffix)
+}
+
+fn is_reserved_non_ref_pg_secret_name(name: &str) -> bool {
+    name == "catalog-writer-db"
+        || has_role_suffix(name, "-tls")
+        || has_role_suffix(name, "-owner-db")
+        || has_role_suffix(name, "-migration-db")
+        || has_role_suffix(name, "-catalog-writer-db")
+        || has_role_suffix(name, "-catalog-db")
+        || has_role_suffix(name, "-seal-key")
+        || has_role_suffix(name, "-assertion-keys")
 }
 
 fn validate_schema_pg_secret_confinement(
@@ -1691,29 +1723,56 @@ fn validate_schema_pg_secret_confinement(
     cat_sec: Option<&str>,
 ) {
     if let Some(s) = db_sec
-        && is_privileged_db_secret_name(s)
+        && !has_role_suffix(s, "-api-db")
     {
         ctx.err_val(
             "/adapter/databaseSecret/name",
             "adapter-privileged-secret-forbidden",
             "W9",
-            format!("`/adapter/databaseSecret/name` (`{s}`) must not reference a privileged migration or catalog-writer Secret (`SPEC.md` §8.5, `A9`)"),
+            format!("`/adapter/databaseSecret/name` (`{s}`) must end with `-api-db` (`SPEC.md` §8.5, `A9`)"),
         );
     }
-    for (ptr, sec_opt) in [
-        ("/adapter/sealSecret/name", seal_sec),
-        ("/adapter/assertionKeysSecret/name", assert_sec),
-    ] {
-        if let Some(s) = sec_opt
-            && (is_privileged_db_secret_name(s) || s.ends_with("-tls") || s.ends_with("-db"))
-        {
-            ctx.err_val(
-                ptr,
-                "adapter-privileged-secret-forbidden",
-                "W9",
-                format!("`{ptr}` (`{s}`) must not use a privileged DB or TLS Secret suffix (`SPEC.md` §8.5, `A9`)"),
-            );
-        }
+    if let Some(s) = seal_sec
+        && !has_role_suffix(s, "-seal-key")
+    {
+        ctx.err_val(
+            "/adapter/sealSecret/name",
+            "adapter-privileged-secret-forbidden",
+            "W9",
+            format!("`/adapter/sealSecret/name` (`{s}`) must end with `-seal-key` (`SPEC.md` §8.5, `A9`)"),
+        );
+    }
+    if let Some(s) = assert_sec
+        && !has_role_suffix(s, "-assertion-keys")
+    {
+        ctx.err_val(
+            "/adapter/assertionKeysSecret/name",
+            "adapter-privileged-secret-forbidden",
+            "W9",
+            format!("`/adapter/assertionKeysSecret/name` (`{s}`) must end with `-assertion-keys` (`SPEC.md` §8.5, `A9`)"),
+        );
+    }
+    if let Some(s) = mig_sec
+        && !(has_role_suffix(s, "-owner-db") || has_role_suffix(s, "-migration-db"))
+    {
+        ctx.err_val(
+            "/adapter/migrationSecret/name",
+            "adapter-privileged-secret-forbidden",
+            "W9",
+            format!("`/adapter/migrationSecret/name` (`{s}`) must end with `-owner-db` or `-migration-db` (`SPEC.md` §8.5, `A9`)"),
+        );
+    }
+    if let Some(s) = cat_sec
+        && !(s == "catalog-writer-db"
+            || has_role_suffix(s, "-catalog-writer-db")
+            || has_role_suffix(s, "-catalog-db"))
+    {
+        ctx.err_val(
+            "/adapter/catalogSecret/name",
+            "adapter-privileged-secret-forbidden",
+            "W9",
+            format!("`/adapter/catalogSecret/name` (`{s}`) must equal `catalog-writer-db` or end with `-catalog-writer-db` / `-catalog-db` (`SPEC.md` §8.5, `A9`)"),
+        );
     }
 
     let mut seen: BTreeMap<&str, &str> = BTreeMap::new();
@@ -2009,20 +2068,49 @@ fn validate_database_secret(
     val: &Value,
     require_password_key: bool,
 ) -> Option<DatabaseSecretSpec> {
-    let p = "/adapter/databaseSecret";
+    let spec = validate_secret_with_optional_password(
+        ctx,
+        val,
+        "/adapter/databaseSecret",
+        require_password_key,
+    )?;
+    if require_password_key && is_reserved_non_ref_pg_secret_name(&spec.name) {
+        ctx.err_val(
+            "/adapter/databaseSecret/name",
+            "adapter-privileged-secret-forbidden",
+            "W9",
+            format!(
+                "`/adapter/databaseSecret/name` (`{}`) must not use a reserved TLS, migration, catalog, seal, or assertion-keys suffix (`SPEC.md` §8.5, `A9`)",
+                spec.name
+            ),
+        );
+        return None;
+    }
+    Some(spec)
+}
+
+fn validate_secret_with_optional_password(
+    ctx: &mut AdapterCtx<'_>,
+    val: &Value,
+    p: &str,
+    require_password_key: bool,
+) -> Option<DatabaseSecretSpec> {
     let obj = ctx.require_object(val, p)?;
     if require_password_key {
         ctx.check_closed_keys(obj, p, &["name", "key", "passwordKey"]);
     } else {
         ctx.check_closed_keys(obj, p, &["name", "key"]);
     }
+    let name_ptr = join_pointer(p, "name");
+    let key_ptr = join_pointer(p, "key");
+    let pw_ptr = join_pointer(p, "passwordKey");
     let name = ctx.require_string(obj, p, "name").and_then(|s| {
         if !is_dns_subdomain(&s) {
             ctx.err_val(
-                "/adapter/databaseSecret/name",
+                &name_ptr,
                 "schema-invalid-format",
                 "schema",
-                "`/adapter/databaseSecret/name` must be a valid DNS subdomain (1..=253)",
+                format!("`{name_ptr}` must be a valid DNS subdomain (1..=253)"),
             );
             None
         } else {
@@ -2032,10 +2120,10 @@ fn validate_database_secret(
     let key = ctx.require_string(obj, p, "key").and_then(|s| {
         if !is_k8s_secret_key(&s) {
             ctx.err_val(
-                "/adapter/databaseSecret/key",
+                &key_ptr,
                 "schema-invalid-format",
                 "schema",
-                "`/adapter/databaseSecret/key` must match `^[A-Za-z0-9._-]+$` (1..=253, not `.` or starting with `..`)",
+                format!("`{key_ptr}` must match `^[A-Za-z0-9._-]+$` (1..=253, not `.` or starting with `..`)"),
             );
             None
         } else {
@@ -2046,10 +2134,10 @@ fn validate_database_secret(
         let pk = ctx.require_string(obj, p, "passwordKey").and_then(|s| {
             if !is_k8s_secret_key(&s) {
                 ctx.err_val(
-                    "/adapter/databaseSecret/passwordKey",
+                    &pw_ptr,
                     "schema-invalid-format",
                     "schema",
-                    "`/adapter/databaseSecret/passwordKey` must match `^[A-Za-z0-9._-]+$` (1..=253, not `.` or starting with `..`)",
+                    format!("`{pw_ptr}` must match `^[A-Za-z0-9._-]+$` (1..=253, not `.` or starting with `..`)"),
                 );
                 None
             } else {
@@ -2060,10 +2148,10 @@ fn validate_database_secret(
             && k == pk_str
         {
             ctx.err_val(
-                "/adapter/databaseSecret/passwordKey",
+                &pw_ptr,
                 "adapter-database-secret-key-collision",
                 "W6",
-                "`/adapter/databaseSecret/key` and `/adapter/databaseSecret/passwordKey` must be distinct (`SPEC.md` §8.5)",
+                format!("`{key_ptr}` and `{pw_ptr}` must be distinct (`SPEC.md` §8.5)"),
             );
             return None;
         }
@@ -2102,6 +2190,17 @@ fn validate_database_tls_secret(
                 "adapter-database-tls-secret-collision",
                 "W6",
                 "`/adapter/databaseTlsSecret/name` must be distinct from `/adapter/databaseSecret/name` (`SPEC.md` §8.5)",
+            );
+            return None;
+        }
+        if !has_role_suffix(&s, "-tls") {
+            ctx.err_val(
+                "/adapter/databaseTlsSecret/name",
+                "adapter-privileged-secret-forbidden",
+                "W9",
+                format!(
+                    "`/adapter/databaseTlsSecret/name` (`{s}`) must end with `-tls` (`SPEC.md` §8.5, `A9`)"
+                ),
             );
             return None;
         }

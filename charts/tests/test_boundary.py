@@ -2655,11 +2655,17 @@ class NW1AdapterBoundaryTests(unittest.TestCase):
         gw_rq = next(d for d in gw_docs if d.get("kind") == "ResourceQuota")
         self.assertEqual(gw_rq["spec"]["hard"]["secrets"], "0")
 
-        # Fail-closed refusals on arbitrary adapter egress (`0.0.0.0/0`, non-5432 port) and undeclared `kind`.
-        bad_wildcard = copy.deepcopy(mod._schema_pg_rds_values("suedlicht"))
-        bad_wildcard["adapter"]["rdsTarget"]["cidrs"] = ["0.0.0.0/0"]
-        rc_w, _, _ = mod._helm_template(mod.ADAPTER_CHART_DIR, bad_wildcard)
-        self.assertNotEqual(rc_w, 0, "arbitrary 0.0.0.0/0 adapter egress must fail closed")
+        # Fail-closed refusals on arbitrary/public adapter egress (`0.0.0.0/0`, `/1` split, public IP, non-5432 port) and undeclared `kind`.
+        for bad_cidrs, cidr_label in (
+            (["0.0.0.0/0"], "0.0.0.0/0"),
+            (["0.0.0.0/1", "128.0.0.0/1"], "0.0.0.0/1 + 128.0.0.0/1 split"),
+            (["8.8.8.8/32"], "public 8.8.8.8/32"),
+            (["2001:db8::/32"], "public IPv6 2001:db8::/32"),
+        ):
+            bad_wildcard = copy.deepcopy(mod._schema_pg_rds_values("suedlicht"))
+            bad_wildcard["adapter"]["rdsTarget"]["cidrs"] = bad_cidrs
+            rc_w, _, _ = mod._helm_template(mod.ADAPTER_CHART_DIR, bad_wildcard)
+            self.assertNotEqual(rc_w, 0, f"non-private {cidr_label} adapter egress must fail closed")
 
         bad_port = copy.deepcopy(mod._schema_pg_rds_values("suedlicht"))
         bad_port["adapter"]["rdsTarget"]["port"] = 443
