@@ -143,5 +143,8 @@ jobs:
           fi
           helm version --short
 
+      - name: Install pinned ontology validation dependencies
+        run: make ontology-deps-install
+
       - name: Run pre-ci checks
         run: make pre-ci

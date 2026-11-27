@@ -307,7 +307,16 @@ GIT_WORKTREE_POINTER_RE = re.compile(r"gitdir: [^\r\n]+\r?\n?")
 DRAFT_2020_12_URI = "https://json-schema.org/draft/2020-12/schema"
 
 SKIP_DIRS: frozenset[str] = frozenset(
-    {".git", "target", "__pycache__", ".pytest_cache", "node_modules", ".venv", "venv"}
+    {
+        ".git",
+        "target",
+        "__pycache__",
+        ".pytest_cache",
+        "node_modules",
+        ".venv",
+        "venv",
+        ".ontology-deps",
+    }
 )
 
 # Assembled without embedding literal banned tokens in this file.
@@ -641,7 +650,7 @@ def check_feature_ids(root: Path) -> list[Finding]:
             findings,
         )
 
-    for script_root_name in ("tools", "charts", "harness", "schemas"):
+    for script_root_name in ("tools", "charts", "harness", "schemas", "ontology"):
         script_root = root / script_root_name
         for script_file in iter_files(script_root):
             if script_file.suffix not in {".py", ".sh"}:
@@ -671,6 +680,8 @@ def _is_w7_exempt_test_path(root: Path, path: Path) -> bool:
         if rel[3] == "tests":
             return True
     if len(rel) >= 2 and rel[0] == "harness" and rel[1] == "tests":
+        return True
+    if len(rel) >= 2 and rel[0] == "ontology" and rel[1] == "tests":
         return True
     return False
 
@@ -797,6 +808,7 @@ def check_w7_universality(root: Path) -> list[Finding]:
         root / "charts",
         root / "controller" / "crates",
         root / "harness",
+        root / "ontology",
     ):
         for path in iter_files(sub):
             if _is_w7_exempt_test_path(root, path):
@@ -5085,6 +5097,7 @@ MAKEFILE_TARGET_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)\s*:(?![=])")
 EXCLUDED_MAKE_TARGETS = frozenset({
     "deny-install",
     "helm-install",
+    "ontology-deps-install",
     "throwaway-base-up",
     "throwaway-base-down",
     "throwaway-core-up",

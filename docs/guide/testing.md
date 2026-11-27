@@ -49,6 +49,7 @@ Fixtures under `fixtures/` separate valid declarations (`nordwerk`, `suedlicht`,
 |---|---|---|---|---|---|
 | Rule guard + planted violations | Tested: feature ids, universality (W7), pins and 7-day ages, action SHAs, hygiene, test-doc coverage | `tools/check-rules` | `make check-rules` (in `make pre-ci`) | `pre-ci` | `nexus-workspaces-runner` |
 | Schema tests | Tested: Draft 2020-12 schemas valid; valid fixtures pass and invalid fixtures are refused | `schemas/tests`, `fixtures/` | `make check-tests` (in `make pre-ci`) | `pre-ci` | `nexus-workspaces-runner` |
+| Tier-2 platform ontology & 4-tier contract (WS-ONT-1) | Tested: RDF 1.1 Turtle + SHACL profile (`O7`), boundary guards (`k:`, `ex:`, Cell/run-state, `W7`), 1-to-1 schema parity, multi-enterprise 4-tier composition, and fail-closed negative tests | `ontology/` | `make check-ontology` (in `make pre-ci`) | `pre-ci` | `nexus-workspaces-runner` |
 | Chart render tests | Tested: rendered objects for boundary, admission, Argo CD, supply chain, vCluster values schema | `charts/tests` | `make check-tests` (in `make pre-ci`) | `pre-ci` | `nexus-workspaces-runner` |
 | Helm lint and template | Tested: every chart lints and templates with its `ci/*-values.yaml` | `charts/*` | `make check-helm` (in `make pre-ci`) | `pre-ci` | `nexus-workspaces-runner` |
 | Harness unit tests | Tested: preflight, runner and probe logic against mocks (including mock Forgejo paging) | `harness/tests` | `make check-tests` (in `make pre-ci`) | `pre-ci` | `nexus-workspaces-runner` |

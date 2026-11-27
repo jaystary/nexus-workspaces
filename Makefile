@@ -1,5 +1,5 @@
-# Feature: WS0b, WS-INST-1, WS-INST-3, WS-INST-4. Offline verification entry points for local work and CI.
-.PHONY: pre-ci check-rules check-tests check-helm check-rust deny deny-install helm-install verify-kernel-live verify-identity-live probe-identity-host e2e-sandbox kani-proofs controller-image throwaway-base-up throwaway-base-down throwaway-core-up throwaway-core-down throwaway-snapshots-up throwaway-snapshots-down throwaway-gateway-up throwaway-gateway-down throwaway-acceptance-up throwaway-acceptance-down
+# Feature: WS0b, WS-INST-1, WS-INST-3, WS-INST-4, WS-ONT-1. Offline verification entry points for local work and CI.
+.PHONY: pre-ci check-rules check-tests check-ontology ontology-deps-install check-helm check-rust deny deny-install helm-install verify-kernel-live verify-identity-live probe-identity-host e2e-sandbox kani-proofs controller-image throwaway-base-up throwaway-base-down throwaway-core-up throwaway-core-down throwaway-snapshots-up throwaway-snapshots-down throwaway-gateway-up throwaway-gateway-down throwaway-acceptance-up throwaway-acceptance-down
 
 export DENY_VERSION = 0.20.2
 DENY_SHA256_X86_64 = 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
@@ -9,13 +9,17 @@ export HELM_VERSION = 3.22.1
 HELM_SHA256_X86_64 = 896cf63684a42a723d61c980369d6e588330927deb13676ca0d85006dd6da0ea
 HELM_SHA256_AARCH64 = 4c29e286b279d170fa048ddfc3e4e83dcd069ca9c52102766ba672d7149e694d
 HELM_INSTALL_DIR ?= $(HOME)/.local/bin
+ONTOLOGY_DEPS_DIR ?= .ontology-deps
+ONTOLOGY_PYTHONPATH ?=
+ONTOLOGY_PIP_WHEEL = https://files.pythonhosted.org/packages/69/00/5ac7aa77688ec4d34148b423d34dc0c9bc4febe0d872a9a1ad9860b2f6f1/pip-26.0-py3-none-any.whl
+ONTOLOGY_PIP_SHA256 = 98436feffb9e31bc9339cf369fd55d3331b1580b6a6f1173bacacddcf9c34754
 CARGO_DENY_FLAGS ?=
 # Per-harness Kani verification timeout in seconds *(Vorschlag)*.
 KANI_TIMEOUT ?= 300
 CONTROLLER_IMAGE_OUT ?= controller/target/workspace-controller.oci.tar
 IDENTITY_LIVE_TEST = keycloak_live_registers_rotates_removes_and_refuses_foreign_assertions
 
-pre-ci: check-rules check-tests check-helm check-rust deny
+pre-ci: check-rules check-tests check-ontology check-helm check-rust deny
 
 check-rules:
 	python3 tools/check-rules/check_rules.py
@@ -38,6 +42,39 @@ check-tests:
 	done; \
 	if [ "$$found" -eq 0 ]; then \
 		printf 'Notice: no schema/chart/harness test suites present yet; skipping.\n'; \
+	fi
+
+# Installs hash-pinned pure-Python RDF 1.1 / SHACL 1.0 validation packages (`ontology/requirements.txt`)
+# using the SHA-256-verified pip 26.0 wheel (matching nexus-enterprise/Makefile).
+ontology-deps-install:
+	@set -eu; \
+	key=$$(python3 -c 'import hashlib, pathlib; h = hashlib.sha256(); h.update(pathlib.Path("ontology/requirements.txt").read_bytes()); h.update(b"$(ONTOLOGY_PIP_SHA256)"); print(h.hexdigest())'); \
+	stamp="$(ONTOLOGY_DEPS_DIR)/installed-$$key"; \
+	if [ -f "$$stamp" ]; then \
+		exit 0; \
+	fi; \
+	rm -rf "$(ONTOLOGY_DEPS_DIR)" && mkdir -p "$(ONTOLOGY_DEPS_DIR)"; \
+	curl -fsSL -o "$(ONTOLOGY_DEPS_DIR)/pip.whl" "$(ONTOLOGY_PIP_WHEEL)"; \
+	python3 -c 'import hashlib, pathlib, sys; got = hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest(); sys.exit(0 if got == sys.argv[2] else f"pip.whl sha256 mismatch: {got}")' "$(ONTOLOGY_DEPS_DIR)/pip.whl" "$(ONTOLOGY_PIP_SHA256)"; \
+	PIP_CONFIG_FILE=/dev/null python3 "$(ONTOLOGY_DEPS_DIR)/pip.whl/pip" install --isolated -q --no-cache-dir --disable-pip-version-check --require-hashes --only-binary :all: --target "$(ONTOLOGY_DEPS_DIR)/site" -r ontology/requirements.txt; \
+	touch "$$stamp"
+
+# Feature: WS-ONT-1. Offline Tier-2 Platform Ontology & four-tier contract verification.
+check-ontology:
+	@set -eu; \
+	extra_py="$(ONTOLOGY_PYTHONPATH)"; \
+	if [ -z "$$extra_py" ]; then \
+		if ! python3 -c 'import rdflib, pyshacl; assert rdflib.__version__ == "7.6.0" and pyshacl.__version__ == "0.40.2"' >/dev/null 2>&1; then \
+			$(MAKE) ontology-deps-install; \
+			extra_py="$(CURDIR)/$(ONTOLOGY_DEPS_DIR)/site"; \
+		fi; \
+	fi; \
+	if [ -n "$$extra_py" ]; then \
+		PYTHONPATH="$$extra_py$${PYTHONPATH:+:$$PYTHONPATH}" python3 ontology/validate.py; \
+		PYTHONPATH="$$extra_py$${PYTHONPATH:+:$$PYTHONPATH}" python3 -m unittest discover -s ontology/tests -p 'test_*.py' -v; \
+	else \
+		python3 ontology/validate.py; \
+		python3 -m unittest discover -s ontology/tests -p 'test_*.py' -v; \
 	fi
 
 check-helm:
