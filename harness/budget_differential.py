@@ -57,6 +57,10 @@ def parse_utc(ts):
     return datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone(timezone.utc)
 
 
+def utc_epoch_secs(ts):
+    return int(parse_utc(ts).replace(microsecond=0).timestamp())
+
+
 def utc_month(ts):
     return parse_utc(ts).strftime("%Y-%m")
 
@@ -469,30 +473,28 @@ def oracle(sample):
             refused[item] += count
             workspaces[item].add(EPICS[item])
         unreferenced_refused = sum(count for _, count in sample.get("unreferencedRefused", []))
-        day_observations = sorted(
-            (
-                {
-                    "date": f"{sample['month']}-{day:02}",
-                    "boardRepo": BOARD,
-                    "boardItem": item,
-                    "workspace": workspace,
-                    "lineKind": kind,
-                    "model": model_name or None,
-                    "currency": sample["currency"],
-                    "amountCents": amt,
-                    "isCredit": True if amt < 0 else None,
-                }
-                for (day, item, workspace, kind, model_name), total in daily.items()
-                for amt in (half_up(total),)
-            ),
-            key=lambda r: (
-                r["date"],
-                r["boardRepo"],
-                r["boardItem"],
-                r["workspace"],
-                r["lineKind"],
-                r["model"] or "",
-            ),
+        rows_by_date = collections.defaultdict(list)
+        for (day, item, workspace, kind, model_name), total in daily.items():
+            date_str = f"{sample['month']}-{day:02}"
+            amt = half_up(total)
+            rows_by_date[date_str].append({
+                "date": date_str,
+                "boardRepo": BOARD,
+                "boardItem": item,
+                "workspace": workspace,
+                "lineKind": kind,
+                "model": model_name or None,
+                "currency": sample["currency"],
+                "amountCents": amt,
+                "isCredit": True if amt < 0 else None,
+            })
+        row_sort_key = lambda r: (
+            r["date"],
+            r["boardRepo"],
+            r["boardItem"],
+            r["workspace"],
+            r["lineKind"],
+            r["model"] or "",
         )
         kind_totals = {kind: 0 for kind in KINDS}
         for item in sorted({key[0] for key in monthly} | set(refused)):
@@ -526,13 +528,15 @@ def oracle(sample):
                 "month": sample["month"],
                 "date": d,
                 "provisional": provisional,
+                "rows": sorted(rows_by_date[d], key=row_sort_key),
             }
             for d in dates
         ]
         source = {
             "dailyDocs": daily_docs,
-            "daily": day_observations,
             "dates": dates,
+            "asOf": sample.get("asOf") or sample["checkedAt"],
+            "checkedAt": sample["checkedAt"],
             "throughDate": through,
             "billThrough": through,
             "month": sample["month"],
@@ -583,7 +587,7 @@ def oracle(sample):
     now_month = utc_month(sample["now"])
     active = snapshot_present and now_month == sample["month"]
     if snapshot_present:
-        age = (parse_utc(sample["now"]) - parse_utc(sample["checkedAt"])).total_seconds()
+        age = utc_epoch_secs(sample["now"]) - utc_epoch_secs(sample["checkedAt"])
         time_fresh = -300 <= age <= 172800
         fresh_for_month_turn = time_fresh and (
             sample["month"] == now_month or previous_utc_month(now_month) == sample["month"]
@@ -661,45 +665,44 @@ def oracle(sample):
 def ledger_observations(daily, mtd):
     if mtd is None:
         return None
+    row_sort_key = lambda r: (
+        r["date"],
+        r["boardRepo"],
+        r["boardItem"],
+        r["workspace"],
+        r["lineKind"],
+        r["model"] or "",
+    )
     daily_docs = [
         {
             "schema": doc["schema"],
             "month": doc["month"],
             "date": doc["date"],
             "provisional": doc["provisional"],
+            "rows": sorted(
+                (
+                    {
+                        "date": row["date"],
+                        "boardRepo": row["boardRepo"],
+                        "boardItem": row["boardItem"],
+                        "workspace": row["workspace"],
+                        "lineKind": row["lineKind"],
+                        "model": row.get("model"),
+                        "currency": row["currency"],
+                        "amountCents": row["amountCents"],
+                        "isCredit": row.get("isCredit"),
+                    }
+                    for row in doc["rows"]
+                ),
+                key=row_sort_key,
+            ),
         }
         for doc in daily
     ]
-    rows = sorted(
-        (
-            {
-                "date": row["date"],
-                "boardRepo": row["boardRepo"],
-                "boardItem": row["boardItem"],
-                "workspace": row["workspace"],
-                "lineKind": row["lineKind"],
-                "model": row.get("model"),
-                "currency": row["currency"],
-                "amountCents": row["amountCents"],
-                "isCredit": row.get("isCredit"),
-            }
-            for doc in daily
-            for row in doc["rows"]
-        ),
-        key=lambda r: (
-            r["date"],
-            r["boardRepo"],
-            r["boardItem"],
-            r["workspace"],
-            r["lineKind"],
-            r["model"] or "",
-        ),
-    )
     fields = ["workspaces"] + [kind + "Cents" for kind in KINDS] + ["totalCents", "refusedCalls", "complete"]
     epics = {str(e["boardItem"]): {key: e[key] for key in fields} for e in mtd["epics"]}
     return {
         "dailyDocs": daily_docs,
-        "daily": rows,
         "dates": [doc["date"] for doc in daily],
         "epics": epics,
         **{
@@ -707,6 +710,8 @@ def ledger_observations(daily, mtd):
             for key in (
                 "month",
                 "currency",
+                "asOf",
+                "checkedAt",
                 "provisional",
                 "throughDate",
                 "billThrough",
@@ -767,7 +772,7 @@ def fail(label, record, expected, observed, exit_code=1):
 
 
 def verify(label, record, expected, observed):
-    if expected != observed:
+    if encode(expected) != encode(observed):
         fail(label, record, expected, observed, exit_code=1)
 
 
@@ -784,12 +789,23 @@ def run_publisher_case(sample, publisher, expected_ledger):
 
 def verify_consumer_observations(records, observations, plant=False):
     if len(observations) != len(records):
-        first = records[0] if records else {"id": "<none>", "inputs": None}
+        seen_ids = set()
+        for line in observations:
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict) and isinstance(obj.get("id"), str):
+                seen_ids.add(obj["id"])
+        failing = next(
+            (rec for rec in records if rec["id"] not in seen_ids),
+            records[0] if records else {"id": "<none>", "inputs": None},
+        )
         fail(
             "consumer",
-            first,
+            failing,
             {"count": len(records)},
-            {"count": len(observations)},
+            {"count": len(observations), "returnedIds": sorted(seen_ids)},
         )
     for record, line in zip(records, observations):
         try:

@@ -102,19 +102,22 @@ class BudgetDifferentialUnitTests(unittest.TestCase):
 
         # Sub-cent daily values round to 0 daily, but monthly ROUND_CEILING yields 1 cent.
         src, cons = bd.oracle(by_id["subcent-daily-zero"])
-        self.assertEqual([r["amountCents"] for r in src["daily"]], [0, 0])
+        self.assertEqual([r["amountCents"] for d in src["dailyDocs"] for r in d["rows"]], [0, 0])
         self.assertEqual(src["dailyDocs"][0]["schema"], "workspace-cost-statement/v1")
+        self.assertEqual(src["dailyDocs"][0]["date"], "2026-11-28")
+        self.assertEqual(src["dailyDocs"][1]["date"], "2026-11-29")
         self.assertEqual(src["totalCents"], 1)
         self.assertEqual(cons["decisions"][0]["spentCents"], 1)
 
         # Multi-workspace sub-cent daily rows on one epic combine via monthly ROUND_CEILING.
         src, cons = bd.oracle(by_id["multi-workspace-subcent"])
-        self.assertEqual(len(src["daily"]), 2)
+        self.assertEqual(len(src["dailyDocs"]), 1)
+        self.assertEqual(len(src["dailyDocs"][0]["rows"]), 2)
         self.assertEqual(
-            [r["workspace"] for r in src["daily"]],
+            [r["workspace"] for r in src["dailyDocs"][0]["rows"]],
             [f"{bd.EPICS[bd.FIRST_EPIC]}-a", f"{bd.EPICS[bd.FIRST_EPIC]}-b"],
         )
-        self.assertEqual([r["amountCents"] for r in src["daily"]], [0, 0])
+        self.assertEqual([r["amountCents"] for r in src["dailyDocs"][0]["rows"]], [0, 0])
         self.assertEqual(
             src["epics"][str(bd.FIRST_EPIC)]["workspaces"],
             [f"{bd.EPICS[bd.FIRST_EPIC]}-a", f"{bd.EPICS[bd.FIRST_EPIC]}-b"],
@@ -149,7 +152,7 @@ class BudgetDifferentialUnitTests(unittest.TestCase):
 
         # Negative net credit marks isCredit on daily row and clamps consumer spend to 0.
         src, cons = bd.oracle(by_id["net-credit-clamped"])
-        self.assertTrue(src["daily"][0]["isCredit"])
+        self.assertTrue(src["dailyDocs"][0]["rows"][0]["isCredit"])
         self.assertEqual(src["totalCents"], -50)
         self.assertEqual(cons["decisions"][0]["spentCents"], 0)
         self.assertEqual(cons["decisions"][0]["remainingCents"], 10000)
@@ -164,7 +167,10 @@ class BudgetDifferentialUnitTests(unittest.TestCase):
         self.assertFalse(cons["decisions"][0]["incompleteSpend"])
 
         # Freshness, >1-month staleness, missing, and rejected operational states.
-        self.assertTrue(bd.oracle(by_id["old-asof-fresh-checkedat"])[1]["fresh"])
+        old_asof_src, old_asof_cons = bd.oracle(by_id["old-asof-fresh-checkedat"])
+        self.assertEqual(old_asof_src["asOf"], "2026-11-20T00:00:00Z")
+        self.assertEqual(old_asof_src["checkedAt"], bd.CHECKED)
+        self.assertTrue(old_asof_cons["fresh"])
         self.assertTrue(bd.oracle(by_id["fresh-exact-48h"])[1]["fresh"])
         _, stale = bd.oracle(by_id["stale-snapshot"])
         self.assertFalse(stale["fresh"])
@@ -310,6 +316,50 @@ class BudgetDifferentialUnitTests(unittest.TestCase):
         self.assertEqual(payload2["case"], "threshold-7999")
         self.assertEqual(payload2["phase"], "plant")
         self.assertFalse(payload2["observed"]["discrepancyDetected"])
+
+        # Missing observation attributes count mismatch to the first missing case ID.
+        sample2 = bd.case("threshold-8000", [(29, bd.FIRST_EPIC, "compute", 80000)])
+        record2 = {
+            "id": sample2["id"],
+            "inputs": sample2,
+            "expected": {"consumer": {"fresh": True, "decisions": []}},
+        }
+        buf3 = io.StringIO()
+        with contextlib.redirect_stderr(buf3):
+            with self.assertRaises(SystemExit) as ctx3:
+                bd.verify_consumer_observations(
+                    [record, record2],
+                    [bd.encode({"id": "threshold-7999", "fresh": True, "decisions": []})],
+                    plant=False,
+                )
+        self.assertEqual(ctx3.exception.code, 1)
+        payload3 = json.loads(buf3.getvalue())
+        self.assertEqual(payload3["case"], "threshold-8000")
+
+    def test_verify_distinguishes_bool_from_int_and_swapped_daily_doc_rows(self) -> None:
+        sample = bd.case("subcent-daily-zero", [(28, bd.FIRST_EPIC, "compute", 4), (29, bd.FIRST_EPIC, "compute", 4)])
+        expected_ledger, _ = bd.oracle(sample)
+        record = {"id": sample["id"], "inputs": sample}
+
+        # 1 vs True must never compare equal in canonical JSON comparison.
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            with self.assertRaises(SystemExit) as ctx:
+                bd.verify("publisher", record, {"provisional": True}, {"provisional": 1})
+        self.assertEqual(ctx.exception.code, 1)
+
+        # Swapping rows between two daily documents must fail closed.
+        swapped = json.loads(bd.encode(expected_ledger))
+        swapped["dailyDocs"][0]["rows"], swapped["dailyDocs"][1]["rows"] = (
+            swapped["dailyDocs"][1]["rows"],
+            swapped["dailyDocs"][0]["rows"],
+        )
+        buf2 = io.StringIO()
+        with contextlib.redirect_stderr(buf2):
+            with self.assertRaises(SystemExit) as ctx2:
+                bd.verify("publisher", record, expected_ledger, swapped)
+        self.assertEqual(ctx2.exception.code, 1)
+        self.assertEqual(json.loads(buf2.getvalue())["case"], "subcent-daily-zero")
 
 
 if __name__ == "__main__":
