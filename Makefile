@@ -357,7 +357,8 @@ helm-install:
 	install -m 0755 "$$tmp/$$target/helm" "$(HELM_INSTALL_DIR)/helm"
 
 # Installs the pinned Kani verifier bundle verified by SHA-256 digest (Linux x86_64/aarch64).
-# Requires the matching `cargo-kani` CLI plugin at exact KANI_VERSION (never runs unverified `cargo install`).
+# Requires the matching `cargo-kani` CLI plugin at exact KANI_VERSION (never runs unverified `cargo install`
+# and never invokes `cargo kani --version` before a verified local bundle is present).
 kani-install:
 	@set -eu; \
 	os=$$(uname -s); \
@@ -365,12 +366,19 @@ kani-install:
 		printf 'error: kani-install supports Linux only (found %s); install Kani %s manually\n' "$$os" "$(KANI_VERSION)" >&2; \
 		exit 1; \
 	fi; \
-	case "$$(cargo kani --version 2>/dev/null || true)" in \
-		"Kani Rust Verifier $(KANI_VERSION) (cargo plugin)"*) ;; \
-		*) printf 'error: pre-provisioned cargo-kani %s is required (got: %s)\n' "$(KANI_VERSION)" "$$(cargo kani --version 2>/dev/null || printf 'missing')" >&2; exit 1 ;; \
-	esac; \
-	if [ -x "$$HOME/.kani/kani-$(KANI_VERSION)/bin/kani-driver" ] && [ -x "$$HOME/.kani/kani-$(KANI_VERSION)/bin/cbmc" ]; then \
-		exit 0; \
+	command -v cargo-kani >/dev/null 2>&1 || { printf 'error: pre-provisioned cargo-kani %s is required (missing)\n' "$(KANI_VERSION)" >&2; exit 1; }; \
+	kani_home="$${KANI_HOME:-$$HOME/.kani}"; \
+	kani_dir="$$kani_home/kani-$(KANI_VERSION)"; \
+	has_incomplete=0; \
+	if [ -d "$$kani_home" ] && find "$$kani_home" -maxdepth 2 -name '*.tar.gz' 2>/dev/null | grep -q .; then \
+		has_incomplete=1; \
+	fi; \
+	if [ -x "$$kani_dir/bin/kani-driver" ] && [ -x "$$kani_dir/bin/cbmc" ] && [ "$$has_incomplete" -eq 0 ]; then \
+		kani_ver="$$(cargo kani --version 2>/dev/null || true)"; \
+		case "$$kani_ver" in \
+			"Kani Rust Verifier $(KANI_VERSION) (cargo plugin)"*) exit 0 ;; \
+			*) printf 'error: pre-provisioned cargo-kani %s is required (got: %s)\n' "$(KANI_VERSION)" "$${kani_ver:-missing}" >&2; exit 1 ;; \
+		esac; \
 	fi; \
 	arch=$$(uname -m); \
 	case "$$arch" in \
@@ -384,24 +392,40 @@ kani-install:
 	trap 'rm -rf "$$tmp"' EXIT; \
 	curl -fsSL "$$url" -o "$$tmp/$$archive"; \
 	printf '%s  %s\n' "$$sha" "$$tmp/$$archive" | sha256sum -c -; \
-	cargo kani setup --use-local-bundle "$$tmp/$$archive"
+	cargo kani setup --use-local-bundle "$$tmp/$$archive"; \
+	if [ ! -x "$$kani_dir/bin/kani-driver" ] || [ ! -x "$$kani_dir/bin/cbmc" ]; then \
+		printf 'error: Kani %s bundle missing under %s after setup\n' "$(KANI_VERSION)" "$$kani_dir" >&2; \
+		exit 1; \
+	fi; \
+	kani_ver="$$(cargo kani --version 2>/dev/null || true)"; \
+	case "$$kani_ver" in \
+		"Kani Rust Verifier $(KANI_VERSION) (cargo plugin)"*) ;; \
+		*) printf 'error: pre-provisioned cargo-kani %s is required (got: %s)\n' "$(KANI_VERSION)" "$${kani_ver:-missing}" >&2; exit 1 ;; \
+	esac
 
 # Discovers and runs every bounded `#[kani::proof]` harness across all crate source files under an explicit timeout guard.
 kani-proofs:
 	@set -eu; \
 	command -v cargo-kani >/dev/null 2>&1 || { printf 'error: cargo-kani is not installed; provision Kani %s first\n' "$(KANI_VERSION)" >&2; exit 1; }; \
 	command -v timeout >/dev/null 2>&1 || { printf 'error: timeout is not installed\n' >&2; exit 1; }; \
-	case "$$(cargo kani --version)" in \
-		"Kani Rust Verifier $(KANI_VERSION) (cargo plugin)"*) ;; \
-		*) printf 'error: expected Kani Rust Verifier %s, got %s\n' "$(KANI_VERSION)" "$$(cargo kani --version)" >&2; exit 1 ;; \
-	esac; \
-	if [ ! -x "$$HOME/.kani/kani-$(KANI_VERSION)/bin/kani-driver" ] || [ ! -x "$$HOME/.kani/kani-$(KANI_VERSION)/bin/cbmc" ]; then \
-		printf 'error: Kani %s bundle is missing under $$HOME/.kani/kani-%s; run make kani-install\n' "$(KANI_VERSION)" "$(KANI_VERSION)" >&2; \
+	kani_home="$${KANI_HOME:-$$HOME/.kani}"; \
+	kani_dir="$$kani_home/kani-$(KANI_VERSION)"; \
+	if [ ! -x "$$kani_dir/bin/kani-driver" ] || [ ! -x "$$kani_dir/bin/cbmc" ]; then \
+		printf 'error: Kani %s bundle is missing under %s; run make kani-install\n' "$(KANI_VERSION)" "$$kani_dir" >&2; \
 		exit 1; \
 	fi; \
-	cargo kani --version; \
+	if [ -d "$$kani_home" ] && find "$$kani_home" -maxdepth 2 -name '*.tar.gz' 2>/dev/null | grep -q .; then \
+		printf 'error: incomplete Kani bundle archive present under %s; clean and run make kani-install\n' "$$kani_home" >&2; \
+		exit 1; \
+	fi; \
+	kani_ver="$$(cargo kani --version)"; \
+	case "$$kani_ver" in \
+		"Kani Rust Verifier $(KANI_VERSION) (cargo plugin)"*) ;; \
+		*) printf 'error: expected Kani Rust Verifier %s, got %s\n' "$(KANI_VERSION)" "$$kani_ver" >&2; exit 1 ;; \
+	esac; \
+	printf '%s\n' "$$kani_ver"; \
 	for pkg in workspace-model workspace-controller; do \
-		harnesses=$$(python3 -c 'import pathlib, re, sys; root = pathlib.Path(sys.argv[1]); names = [m for p in sorted(root.rglob("*.rs")) for m in re.findall(r"#\[kani::proof\](?:\s*#\[[^\]]*\])*\s*fn\s+([A-Za-z0-9_]+)", p.read_text(encoding="utf-8"))]; assert names, f"no #[kani::proof] harnesses found under {root}"; print("\n".join(names))' "controller/crates/$$pkg/src"); \
+		harnesses=$$(python3 -c 'import pathlib, re, sys; root = pathlib.Path(sys.argv[1]); pat = re.compile(r"#\[kani::proof\](?:\s*(?:#\[[^\]]*\]|//[^\n]*|/\*[\s\S]*?\*/))*\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z0-9_]+)"); names = [m for p in sorted(root.rglob("*.rs")) for m in pat.findall(p.read_text(encoding="utf-8"))]; assert names, f"no #[kani::proof] harnesses found under {root}"; print("\n".join(names))' "controller/crates/$$pkg/src"); \
 		printf '%s\n' "$$harnesses" | while IFS= read -r harness; do \
 			[ -n "$$harness" ] || continue; \
 			printf '==> Kani [%s] %s (timeout=%ss)\n' "$$pkg" "$$harness" "$(KANI_TIMEOUT)"; \

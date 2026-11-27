@@ -2283,6 +2283,8 @@ class RepositoryChecksTest(unittest.TestCase):
 
     def test_makefile_kani_buildx_buildkit_pins_match_deps_txt(self) -> None:
         for var_name, mutated in (
+            ("DENY_VERSION", "0.19.9"),
+            ("HELM_VERSION", "3.21.9"),
             ("KANI_VERSION", "0.67.9"),
             ("BUILDX_VERSION", "0.38.9"),
             (
@@ -2290,7 +2292,8 @@ class RepositoryChecksTest(unittest.TestCase):
                 "docker.io/moby/buildkit:v0.34.0@sha256:0000000000000000000000000000000000000000000000000000000000000000",
             ),
         ):
-            with self.subTest(var=var_name), tempfile.TemporaryDirectory() as tmp:
+            # 1. Mutating the pin fails closed with DEP_PIN_MISMATCH.
+            with self.subTest(case="mutated", var=var_name), tempfile.TemporaryDirectory() as tmp:
                 root = _create_clean_repo(Path(tmp))
                 mk = root / "Makefile"
                 updated = re.sub(
@@ -2300,6 +2303,31 @@ class RepositoryChecksTest(unittest.TestCase):
                     flags=re.MULTILINE,
                 )
                 mk.write_text(updated, encoding="utf-8")
+                findings = check_rules.run_all_checks(root, today=TEST_TODAY)
+                self.assertIn("DEP_PIN_MISMATCH", {f.code for f in findings})
+
+            # 2. Deleting the pin fails closed with DEP_NOT_PINNED.
+            with self.subTest(case="deleted", var=var_name), tempfile.TemporaryDirectory() as tmp:
+                root = _create_clean_repo(Path(tmp))
+                mk = root / "Makefile"
+                updated = re.sub(
+                    rf"^export\s+{var_name}\s*=.*\n?",
+                    "",
+                    mk.read_text(encoding="utf-8"),
+                    flags=re.MULTILINE,
+                )
+                mk.write_text(updated, encoding="utf-8")
+                findings = check_rules.run_all_checks(root, today=TEST_TODAY)
+                self.assertIn("DEP_NOT_PINNED", {f.code for f in findings})
+
+            # 3. Appending a duplicate/overriding pin fails closed with DEP_PIN_MISMATCH.
+            with self.subTest(case="duplicate", var=var_name), tempfile.TemporaryDirectory() as tmp:
+                root = _create_clean_repo(Path(tmp))
+                mk = root / "Makefile"
+                mk.write_text(
+                    mk.read_text(encoding="utf-8") + f"\n{var_name} = {mutated}\n",
+                    encoding="utf-8",
+                )
                 findings = check_rules.run_all_checks(root, today=TEST_TODAY)
                 self.assertIn("DEP_PIN_MISMATCH", {f.code for f in findings})
 

@@ -33,7 +33,11 @@ fi
 
 mkdir -p "${BUILDX_DIR}/cli-plugins"
 tmp="$(mktemp "${BUILDX_DIR}/cli-plugins/.docker-buildx.XXXXXX")"
-trap 'rm -f "$tmp"' EXIT
+cleanup_tmp() {
+    rm -f "$tmp" || true
+}
+trap cleanup_tmp EXIT
+trap 'cleanup_tmp; exit 130' HUP INT TERM
 curl -fsSL -o "$tmp" "https://github.com/docker/buildx/releases/download/v${BUILDX_VERSION}/${asset}"
 printf '%s  %s\n' "$sum" "$tmp" | sha256sum -c -
 chmod 0755 "$tmp"

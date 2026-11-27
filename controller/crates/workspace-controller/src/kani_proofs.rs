@@ -796,6 +796,77 @@ mod proofs {
         core::mem::forget(pod);
     }
 
+    /// Companion proof on production `classify_pod_task` with a populated K3 task set (`{"t1"}`):
+    /// proves that ONLY the verified non-standing task `"t1"` is excluded
+    /// (`ExcludedVerifiedApplicationTask`), while `"t2"`, missing labels, and spoofed standing
+    /// labels (`"betrieb"`, `"betrieb/a"`) ALWAYS fail closed into `betrieb/<stream>`.
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn verify_ws8c_classify_pod_task_populated_filter() {
+        let Ok(stream) = StreamName::parse("a") else {
+            kani::assert(false, "`a` is a valid StreamName");
+            return;
+        };
+        let lbl_idx: u8 = kani::any();
+        kani::assume(lbl_idx < 6);
+        let task_label = match lbl_idx {
+            0 => None,
+            1 => Some(String::new()),
+            2 => Some(String::from("betrieb")),
+            3 => Some(String::from("betrieb/a")),
+            4 => Some(String::from("t1")),
+            _ => Some(String::from("t2")),
+        };
+
+        let pod = PodMetricSample {
+            pod_name: String::from("p"),
+            task_label,
+            ownership: PodOwnership::SyncedWorkload,
+            cpu_millicore_seconds: 1,
+            memory_mib_seconds: 1,
+        };
+
+        let mut known_tasks = std::collections::BTreeSet::new();
+        known_tasks.insert(String::from("t1"));
+        let disp = classify_pod_task(true, &stream, &pod, Some(&known_tasks));
+
+        match lbl_idx {
+            0 | 1 => {
+                assert!(disp.counts_in_standing_task());
+                assert!(disp.is_warning_anomaly());
+                assert!(matches!(disp, PodTaskDisposition::IncludedMissingTaskLabel));
+            }
+            2 | 3 => {
+                assert!(disp.counts_in_standing_task());
+                assert!(disp.is_warning_anomaly());
+                assert!(matches!(
+                    disp,
+                    PodTaskDisposition::IncludedStandingTaskLabel { .. }
+                ));
+            }
+            4 => {
+                assert!(!disp.counts_in_standing_task());
+                assert!(!disp.is_warning_anomaly());
+                assert!(matches!(
+                    disp,
+                    PodTaskDisposition::ExcludedVerifiedApplicationTask { .. }
+                ));
+            }
+            _ => {
+                assert!(disp.counts_in_standing_task());
+                assert!(disp.is_warning_anomaly());
+                assert!(matches!(
+                    disp,
+                    PodTaskDisposition::IncludedUnverifiedTaskLabel { .. }
+                ));
+            }
+        }
+
+        core::mem::forget(disp);
+        core::mem::forget(pod);
+        core::mem::forget(known_tasks);
+    }
+
     /// Proves zero-eviction within capacity, monotonic payload stage preservation, and strict
     /// memory bound enforcement on the shared `BoundedBackfillModel` (bisimulated in lock-step
     /// against production `PendingBucketBuffer` in `tests/safety_invariants.rs`) (`WS8c`).

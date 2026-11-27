@@ -82,33 +82,80 @@ def _write_synthetic_oci_tar(
     layers: list[bytes],
     corrupt_layer_index: int | None = None,
     include_oci_layout: bool = True,
+    oci_layout_name: str = "oci-layout",
     oci_layout_bytes: bytes = b'{"imageLayoutVersion":"1.0.0"}',
     duplicate_member: bool = False,
+    index_schema_version: object = 2,
+    manifest_schema_version: object = 2,
+    root_size_override: object | None = None,
+    config_size_override: object | None = None,
+    layer_size_override: object | None = None,
+    extra_entries: list[tuple[str, bytes]] | None = None,
+    extra_tarinfos: list[tuple[tarfile.TarInfo, bytes | None]] | None = None,
 ) -> None:
     blobs: dict[str, bytes] = {}
-    manifest_digest, manifest_bytes = _make_manifest_blob(layers, blobs, corrupt_layer_index=corrupt_layer_index)
-    index_bytes = json.dumps(
+    layer_descs = []
+    for idx, content in enumerate(layers):
+        digest = _sha256_digest(content)
+        stored = content + b"-tampered" if corrupt_layer_index == idx else content
+        blobs[digest] = stored
+        layer_descs.append(
+            {
+                "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                "digest": digest,
+                "size": layer_size_override if (layer_size_override is not None and idx == 0) else len(content),
+            }
+        )
+
+    config_bytes = json.dumps(
         {
-            "schemaVersion": 2,
-            "manifests": [
-                {
-                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
-                    "digest": manifest_digest,
-                    "size": len(manifest_bytes),
-                    "platform": {"os": "linux", "architecture": "amd64"},
-                }
-            ],
+            "architecture": "amd64",
+            "os": "linux",
+            "rootfs": {"type": "layers", "diff_ids": [_sha256_digest(c) for c in layers]},
         },
         sort_keys=True,
     ).encode("utf-8")
+    config_digest = _sha256_digest(config_bytes)
+    blobs[config_digest] = config_bytes
+
+    manifest_doc: dict[str, object] = {
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": {
+            "mediaType": "application/vnd.oci.image.config.v1+json",
+            "digest": config_digest,
+            "size": config_size_override if config_size_override is not None else len(config_bytes),
+        },
+        "layers": layer_descs,
+    }
+    if manifest_schema_version is not None:
+        manifest_doc["schemaVersion"] = manifest_schema_version
+    manifest_bytes = json.dumps(manifest_doc, sort_keys=True).encode("utf-8")
+    manifest_digest = _sha256_digest(manifest_bytes)
+    blobs[manifest_digest] = manifest_bytes
+
+    index_doc: dict[str, object] = {
+        "manifests": [
+            {
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "digest": manifest_digest,
+                "size": root_size_override if root_size_override is not None else len(manifest_bytes),
+                "platform": {"os": "linux", "architecture": "amd64"},
+            }
+        ],
+    }
+    if index_schema_version is not None:
+        index_doc["schemaVersion"] = index_schema_version
+    index_bytes = json.dumps(index_doc, sort_keys=True).encode("utf-8")
 
     with tarfile.open(dest, "w") as tf:
         entries: list[tuple[str, bytes]] = []
         if include_oci_layout:
-            entries.append(("oci-layout", oci_layout_bytes))
+            entries.append((oci_layout_name, oci_layout_bytes))
         entries.append(("index.json", index_bytes))
         if duplicate_member:
             entries.append(("./index.json", index_bytes))
+        if extra_entries:
+            entries.extend(extra_entries)
         for name, data in entries:
             info = tarfile.TarInfo(name=name)
             info.size = len(data)
@@ -118,6 +165,13 @@ def _write_synthetic_oci_tar(
             info = tarfile.TarInfo(name=f"blobs/sha256/{hex_part}")
             info.size = len(data)
             tf.addfile(info, io.BytesIO(data))
+        if extra_tarinfos:
+            for info, payload in extra_tarinfos:
+                if payload is None:
+                    tf.addfile(info)
+                else:
+                    info.size = len(payload)
+                    tf.addfile(info, io.BytesIO(payload))
 
 
 def _write_nested_index_oci_tar(
@@ -257,7 +311,95 @@ class ControllerImageDigestComparisonTest(unittest.TestCase):
             self.assertFalse(matched)
             self.assertTrue(any("linux/amd64[0]" in d for d in diffs), diffs)
 
-    def test_build_script_isolates_builders_and_removes_output_on_planted_mismatch(self) -> None:
+    def test_tar_path_hygiene_unreferenced_members_schema_version_and_sizes_fail_closed(self) -> None:
+        mod = _load_oci_digests()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            # 1. Parent traversal `../oci-layout` fails closed.
+            trav = tmp_path / "traversal.oci.tar"
+            _write_synthetic_oci_tar(trav, layers=[b"a"], oci_layout_name="../oci-layout")
+            with self.assertRaisesRegex(ValueError, "invalid path segment"):
+                mod.inspect_oci_archive(trav)
+
+            # 2. Absolute path `/oci-layout` fails closed.
+            abs_tar = tmp_path / "absolute.oci.tar"
+            _write_synthetic_oci_tar(abs_tar, layers=[b"a"], oci_layout_name="/oci-layout")
+            with self.assertRaisesRegex(ValueError, "absolute member path"):
+                mod.inspect_oci_archive(abs_tar)
+
+            # 3. Leading dot `.oci-layout` is NOT silently stripped to `oci-layout`.
+            dot_tar = tmp_path / "leading-dot.oci.tar"
+            _write_synthetic_oci_tar(dot_tar, layers=[b"a"], oci_layout_name=".oci-layout")
+            with self.assertRaisesRegex(ValueError, "missing required entry: oci-layout"):
+                mod.inspect_oci_archive(dot_tar)
+
+            # 4. Symlink tar member fails closed.
+            sym_info = tarfile.TarInfo(name="extra-link")
+            sym_info.type = tarfile.SYMTYPE
+            sym_info.linkname = "oci-layout"
+            sym_tar = tmp_path / "symlink.oci.tar"
+            _write_synthetic_oci_tar(sym_tar, layers=[b"a"], extra_tarinfos=[(sym_info, None)])
+            with self.assertRaisesRegex(ValueError, "unsupported non-regular entry"):
+                mod.inspect_oci_archive(sym_tar)
+
+            # 5. File/directory path collision (directory `oci-layout/` vs file `oci-layout`).
+            dir_info = tarfile.TarInfo(name="oci-layout/")
+            dir_info.type = tarfile.DIRTYPE
+            col_tar = tmp_path / "collision-dir.oci.tar"
+            _write_synthetic_oci_tar(col_tar, layers=[b"a"], extra_tarinfos=[(dir_info, None)])
+            with self.assertRaisesRegex(ValueError, "file/directory collision"):
+                mod.inspect_oci_archive(col_tar)
+
+            # 6. File/directory ancestor collision (regular file `blobs` vs `blobs/sha256/...`).
+            col_anc = tmp_path / "collision-anc.oci.tar"
+            _write_synthetic_oci_tar(col_anc, layers=[b"a"], extra_entries=[("blobs", b"not-a-dir")])
+            with self.assertRaisesRegex(ValueError, "file/directory collision"):
+                mod.inspect_oci_archive(col_anc)
+
+            # 7. Unreferenced extra file fails closed.
+            extra_file = tmp_path / "extra-file.oci.tar"
+            _write_synthetic_oci_tar(extra_file, layers=[b"a"], extra_entries=[("extra.txt", b"surprise")])
+            with self.assertRaisesRegex(ValueError, "unreferenced or unexpected entries"):
+                mod.inspect_oci_archive(extra_file)
+
+            # 8. Unreferenced extra blob under blobs/sha256/ fails closed.
+            unused_blob = b"orphan-blob"
+            unused_hex = hashlib.sha256(unused_blob).hexdigest()
+            extra_blob = tmp_path / "extra-blob.oci.tar"
+            _write_synthetic_oci_tar(
+                extra_blob, layers=[b"a"], extra_entries=[(f"blobs/sha256/{unused_hex}", unused_blob)]
+            )
+            with self.assertRaisesRegex(ValueError, "unreferenced or unexpected entries"):
+                mod.inspect_oci_archive(extra_blob)
+
+            # 9. Invalid/missing/bool schemaVersion in index.json or manifest fails closed.
+            for label, kwargs in (
+                ("index-v1", {"index_schema_version": 1}),
+                ("index-missing", {"index_schema_version": None}),
+                ("index-bool", {"index_schema_version": True}),
+                ("manifest-v1", {"manifest_schema_version": 1}),
+                ("manifest-missing", {"manifest_schema_version": None}),
+            ):
+                p = tmp_path / f"sv-{label}.oci.tar"
+                _write_synthetic_oci_tar(p, layers=[b"a"], **kwargs)
+                with self.subTest(schema_case=label), self.assertRaisesRegex(ValueError, "schemaVersion == 2"):
+                    mod.inspect_oci_archive(p)
+
+            # 10. Wrong or bool descriptor size on root/config/layer fails closed.
+            for label, kwargs in (
+                ("root-wrong", {"root_size_override": 1}),
+                ("root-bool", {"root_size_override": True}),
+                ("config-wrong", {"config_size_override": 0}),
+                ("layer-wrong", {"layer_size_override": 999}),
+                ("layer-bool", {"layer_size_override": False}),
+            ):
+                p = tmp_path / f"size-{label}.oci.tar"
+                _write_synthetic_oci_tar(p, layers=[b"alpha"], **kwargs)
+                with self.subTest(size_case=label), self.assertRaisesRegex(ValueError, "size"):
+                    mod.inspect_oci_archive(p)
+
+    def test_build_script_isolates_builders_preserves_output_and_handles_create_failure(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ws-build-stub-") as tmp:
             tmp_path = Path(tmp)
             stub_bin = tmp_path / "bin"
@@ -265,7 +407,9 @@ class ControllerImageDigestComparisonTest(unittest.TestCase):
             log_path = tmp_path / "docker.log"
             out_path = tmp_path / "out" / "workspace-controller.oci.tar"
             buildx_dir = tmp_path / "buildx"
-            buildx_dir.mkdir()
+            plugin_path = buildx_dir / "cli-plugins" / "docker-buildx"
+            comma_tmpdir = tmp_path / "tmp,with,comma"
+            comma_tmpdir.mkdir()
 
             stub_docker = stub_bin / "docker"
             stub_docker.write_text(
@@ -281,6 +425,8 @@ if args[:2] == ["buildx", "version"]:
     print("github.com/docker/buildx v0.39.0 deadbeef")
     sys.exit(0)
 if args[:2] == ["buildx", "create"]:
+    sys.exit(1 if os.environ.get("STUB_FAIL_CREATE") == "1" else 0)
+if args[:3] == ["buildx", "inspect", "--bootstrap"]:
     sys.exit(0)
 if args[:2] == ["buildx", "rm"]:
     sys.exit(0)
@@ -295,6 +441,7 @@ if args[:2] == ["buildx", "build"]:
                 if part.startswith("dest="):
                     dest = pathlib.Path(part[len("dest="):])
     assert dest is not None
+    assert "," not in str(dest), f"dest must not contain commas: {{dest}}"
     planted = ctx / ".planted-nondeterministic-layer"
     layers = [b"base-layer", b"controller-binary"]
     if planted.is_file():
@@ -332,8 +479,27 @@ sys.exit(1)
             env["BUILDX_DIR"] = str(buildx_dir)
             env["BUILDKIT_IMAGE"] = "docker.io/moby/buildkit:v0.35.0@sha256:" + ("a" * 64)
             env["CONTROLLER_IMAGE_OUT"] = str(out_path)
+            env["TMPDIR"] = str(comma_tmpdir)
 
-            # 1. Reproducible two-build happy path: distinct builders, builder 1 removed before builder 2 created.
+            # 0. Missing pinned plugin under $BUILDX_DIR/cli-plugins/docker-buildx fails closed before calling docker buildx.
+            proc_missing_plugin = subprocess.run(
+                ["sh", str(BUILD_SCRIPT_PATH)],
+                cwd=REPO_ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_missing_plugin.returncode, 1)
+            self.assertIn("docker-buildx plugin is missing", proc_missing_plugin.stderr)
+            self.assertFalse(log_path.exists())
+
+            plugin_path.parent.mkdir(parents=True, exist_ok=True)
+            plugin_path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            plugin_path.chmod(0o755)
+
+            # 1. Reproducible two-build happy path (including comma-containing TMPDIR): distinct builders,
+            #    explicit inspect --bootstrap, build --builder matching live builder, builder 1 removed before builder 2 created.
             proc_ok = subprocess.run(
                 ["sh", str(BUILD_SCRIPT_PATH)],
                 cwd=REPO_ROOT,
@@ -345,21 +511,38 @@ sys.exit(1)
             self.assertEqual(proc_ok.returncode, 0, proc_ok.stdout + proc_ok.stderr)
             self.assertTrue(out_path.is_file())
             calls = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
-            events = [
-                (c[1], c[c.index("--name") + 1] if "--name" in c else c[-1])
-                for c in calls
-                if len(c) >= 3 and c[0] == "buildx" and c[1] in {"create", "rm"}
-            ]
-            self.assertEqual(len(events), 4, events)
-            self.assertEqual(events[0][0], "create")
-            self.assertEqual(events[1][0], "rm")
-            self.assertEqual(events[2][0], "create")
-            self.assertEqual(events[3][0], "rm")
-            self.assertEqual(events[0][1], events[1][1])
-            self.assertEqual(events[2][1], events[3][1])
-            self.assertNotEqual(events[0][1], events[2][1])
+            events = []
+            for c in calls:
+                if len(c) >= 3 and c[0] == "buildx":
+                    if c[1] == "create":
+                        events.append(("create", c[c.index("--name") + 1]))
+                    elif c[1] == "inspect" and "--bootstrap" in c:
+                        events.append(("bootstrap", c[-1]))
+                    elif c[1] == "build":
+                        events.append(("build", c[c.index("--builder") + 1]))
+                    elif c[1] == "rm":
+                        events.append(("rm", c[-1]))
+            self.assertEqual(len(events), 8, events)
+            b1 = events[0][1]
+            b2 = events[4][1]
+            self.assertNotEqual(b1, b2)
+            self.assertEqual(
+                events,
+                [
+                    ("create", b1),
+                    ("bootstrap", b1),
+                    ("build", b1),
+                    ("rm", b1),
+                    ("create", b2),
+                    ("bootstrap", b2),
+                    ("build", b2),
+                    ("rm", b2),
+                ],
+            )
 
-            # 2. Planted non-deterministic layer: fails closed (exit 1), removes pre-existing OUT_PATH, cleans both builders.
+            # 2. Planted non-deterministic layer: fails closed (exit 1), preserves pre-existing OUT_PATH untouched, cleans both builders.
+            sentinel = b"pre-existing-verified-oci-archive"
+            out_path.write_bytes(sentinel)
             log_path.unlink()
             proc_bad = subprocess.run(
                 ["sh", str(BUILD_SCRIPT_PATH), "--plant-nondeterministic"],
@@ -370,10 +553,33 @@ sys.exit(1)
                 check=False,
             )
             self.assertEqual(proc_bad.returncode, 1, proc_bad.stdout + proc_bad.stderr)
-            self.assertFalse(out_path.exists())
+            self.assertEqual(out_path.read_bytes(), sentinel)
             calls_bad = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
             rm_builders = [c[-1] for c in calls_bad if len(c) >= 4 and c[:3] == ["buildx", "rm", "-f"]]
             self.assertEqual(len(set(rm_builders)), 2, rm_builders)
+
+            # 3. Failed `docker buildx create` (e.g. colliding existing builder) NEVER invokes rm/container/volume deletion.
+            log_path.unlink()
+            env_fail = env.copy()
+            env_fail["STUB_FAIL_CREATE"] = "1"
+            proc_create_fail = subprocess.run(
+                ["sh", str(BUILD_SCRIPT_PATH)],
+                cwd=REPO_ROOT,
+                env=env_fail,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_create_fail.returncode, 1)
+            calls_fail = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+            destructive = [
+                c
+                for c in calls_fail
+                if (len(c) >= 2 and c[:2] == ["buildx", "rm"])
+                or (len(c) >= 1 and c[0] == "rm")
+                or (len(c) >= 2 and c[:2] == ["volume", "rm"])
+            ]
+            self.assertEqual(destructive, [], calls_fail)
 
 
 if __name__ == "__main__":

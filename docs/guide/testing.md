@@ -8,7 +8,7 @@ Nothing runs on a developer's laptop. `make pre-ci`, path-filtered `kani.yml` (`
 
 This file groups checks into offline checks (kept offline by [`AGENTS.md`](../../AGENTS.md) and the `Makefile`) and live runs, using the claim levels of the kernel's `REPORT.md` sections 4.1 to 4.3 (`proved`, `checked on the code within bounds`, `decided`, `tested`):
 
-- **Offline checks (`make pre-ci` and `kani.yml`):** tested on cases and static rules against declarations, schemas, Helm renders and controller unit/integration logic, plus bounded model checking on compiled Rust (`make kani-proofs`, checked on the code within bounds, run automatically by `kani.yml` when crates carrying harnesses change). By `AGENTS.md` (no cluster or cloud access without the owner's word) and `Makefile`, `make pre-ci` performs no cluster or cloud calls.
+- **Offline checks (`make pre-ci` and `kani.yml`):** tested on cases and static rules against declarations, schemas, Helm renders and controller unit/integration logic, plus bounded model checking on compiled Rust (`make kani-proofs`, checked on the code within bounds, run automatically by `kani.yml` when crates carrying harnesses change). By `AGENTS.md` (no cluster or cloud access without the owner's word) and `Makefile`, `make pre-ci` performs no cluster or cloud calls (for fully air-gapped runs, pass `CARGO_DENY_FLAGS=--offline` with a cached RustSec advisory database). All automatic workflows gate out fork pull requests on `nexus-workspaces-runner`, while GitHub repository fork-PR workflow approval settings remain the outer trust boundary for PR-editable workflows.
 - **Live and build-host runs:** tested on cases against real handed-over `nexus_v2` binaries (`kernel-contract.yml` calling `kernel-live.yml` on kernel-contract changes), two-build Docker BuildKit OCI digest comparison (`controller-image.yml` on controller changes), and manual owner-approved runs against real k3s, vCluster, Keycloak, Forgejo, SPIRE, and Prometheus. Live runs show that the assembled components work on the tested scenario and commit; they do not prove arbitrary schedules or untested configurations.
 
 ## Where each runs
@@ -103,7 +103,7 @@ pull request opened
   ├──► pre-ci (check-rules, check-tests, check-ontology, check-helm, check-rust, deny)
   │      └──► review by non-author ──► coordinator merges to main
   │
-  ├──► [controller crate change]   ──► kani.yml -> kani-proofs (11 harnesses)
+  ├──► [controller crate change]   ──► kani.yml -> kani-proofs (12 harnesses)
   │
   ├──► [kernel contract / pin]     ──► kernel-contract.yml -> kernel-live.yml
   │                                      └──► verify-kernel-live (wire only)

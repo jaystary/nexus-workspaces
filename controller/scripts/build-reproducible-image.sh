@@ -10,7 +10,7 @@
 #
 # Pass `--plant-nondeterministic` (or `CONTROLLER_IMAGE_PLANT_NONDETERMINISTIC=1`) to inject a
 # per-build non-deterministic file layer into build 2 inside the temporary build context and prove
-# that the comparison fails closed without writing `$CONTROLLER_IMAGE_OUT`.
+# that the comparison fails closed without writing or overwriting `$CONTROLLER_IMAGE_OUT`.
 set -eu
 
 export LC_ALL=C
@@ -46,6 +46,10 @@ command -v docker >/dev/null 2>&1 || {
     printf 'error: docker is required for controller-image\n' >&2
     exit 1
 }
+if [ ! -x "${BUILDX_DIR}/cli-plugins/docker-buildx" ]; then
+    printf 'error: pinned docker-buildx plugin is missing at %s/cli-plugins/docker-buildx (run make controller-image-install)\n' "$BUILDX_DIR" >&2
+    exit 1
+fi
 case "$(docker buildx version 2>/dev/null || true)" in
     *" v${BUILDX_VERSION} "*) ;;
     *)
@@ -58,7 +62,9 @@ SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct 2>/dev/null ||
 export SOURCE_DATE_EPOCH
 
 tmp_dir="$(mktemp -d)"
-run_id="ws-controller-image-$$-$(date +%s 2>/dev/null || printf '0')"
+tmp_dir="$(CDPATH= cd -- "$tmp_dir" && pwd)"
+rand_hex="$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
+run_id="ws-controller-image-$$-$(date +%s 2>/dev/null || printf '0')-${rand_hex}"
 builder_1="${run_id}-1"
 builder_2="${run_id}-2"
 created_1=0
@@ -98,7 +104,7 @@ cleanup() {
     if [ "$created_2" = "1" ]; then
         remove_builder "$builder_2" || true
     fi
-    rm -rf "$tmp_dir"
+    rm -rf "$tmp_dir" || true
     exit "$rc"
 }
 trap cleanup EXIT
@@ -106,16 +112,16 @@ trap 'exit 130' HUP INT TERM
 
 mkdir -p "$tmp_dir/context" "$tmp_dir/out"
 # Build strictly from committed files (with git-recorded modes) so untracked worktree files never leak in.
-git archive --format=tar HEAD controller | tar -x -p -C "$tmp_dir/context"
+git archive --format=tar -o "${tmp_dir}/controller.tar" HEAD controller
+tar -x -p -f "${tmp_dir}/controller.tar" -C "$tmp_dir/context"
+rm -f "${tmp_dir}/controller.tar"
 
 build_one() {
     n="$1"
     if [ "$n" = "1" ]; then
         b="$builder_1"
-        created_1=1
     else
         b="$builder_2"
-        created_2=1
     fi
     ctx="${tmp_dir}/context/controller"
     cfile="${ctx}/Containerfile"
@@ -128,17 +134,25 @@ build_one() {
     docker buildx create \
         --name "$b" \
         --driver docker-container \
-        --driver-opt "image=${BUILDKIT_IMAGE}" \
-        --bootstrap >/dev/null
-    docker buildx build \
-        --builder "$b" \
-        --no-cache \
-        --provenance=false \
-        --sbom=false \
-        --build-arg "SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}" \
-        --output "type=oci,dest=${tmp_dir}/out/workspace-controller-${n}.oci.tar,rewrite-timestamp=true" \
-        -f "$cfile" \
-        "$ctx"
+        --driver-opt "image=${BUILDKIT_IMAGE}" >/dev/null
+    if [ "$n" = "1" ]; then
+        created_1=1
+    else
+        created_2=1
+    fi
+    docker buildx inspect --bootstrap "$b" >/dev/null
+    (
+        cd "${tmp_dir}/out"
+        docker buildx build \
+            --builder "$b" \
+            --no-cache \
+            --provenance=false \
+            --sbom=false \
+            --build-arg "SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}" \
+            --output "type=oci,dest=workspace-controller-${n}.oci.tar,rewrite-timestamp=true" \
+            -f "$cfile" \
+            "$ctx"
+    )
     remove_builder "$b"
     if [ "$n" = "1" ]; then
         created_1=0
@@ -153,7 +167,6 @@ build_one 2
 if ! python3 "${SCRIPT_DIR}/oci_digests.py" \
     "${tmp_dir}/out/workspace-controller-1.oci.tar" \
     "${tmp_dir}/out/workspace-controller-2.oci.tar"; then
-    rm -f "$OUT_PATH"
     exit 1
 fi
 
