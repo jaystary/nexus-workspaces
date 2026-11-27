@@ -5895,7 +5895,16 @@ class DevHostExecutor:
                 kern_pods = self._kubectl_json("get", "pods", "-n", kern_ns, "-l", kern_sel_expr) or {}
                 kern_items = [p for p in (kern_pods.get("items") or []) if isinstance(p, Mapping)]
 
-        pat_tokens = ("STATIC_PAT", "GIT_PAT", "PERSONAL_ACCESS_TOKEN", "FORGEJO_PAT", "GITEA_PAT", "PAT_TOKEN")
+        pat_tokens = (
+            "STATIC_PAT",
+            "GIT_PAT",
+            "PERSONAL_ACCESS_TOKEN",
+            "FORGEJO_PAT",
+            "GITEA_PAT",
+            "PAT_TOKEN",
+            "GIT_TOKEN_FILE",
+            "GIT_API_TOKEN",
+        )
 
         def _matches_pat_token(raw_name: Any) -> bool:
             norm = str(raw_name or "").upper().replace("-", "_")
@@ -5919,23 +5928,38 @@ class DevHostExecutor:
                         return True
             return False
 
-        used_static_pat = any(_pod_has_static_pat(p) for p in (*ctrl_items, *kern_items))
+        def _pod_env_value(pod: Mapping[str, Any], env_name: str) -> str:
+            spec = _extract_pod_spec(pod)
+            for _, container in _collect_pod_containers(spec):
+                for env in container.get("env") or []:
+                    if isinstance(env, Mapping) and env.get("name") == env_name:
+                        val = env.get("value")
+                        if isinstance(val, str):
+                            return val.strip()
+            return ""
 
-        def _exchange_sa_oidc(sa: str, ns: str, client_id: str) -> str:
+        used_static_pat = any(_pod_has_static_pat(p) for p in (*ctrl_items, *kern_items))
+        ctrl_oidc_scope = next(
+            (val for p in ctrl_items if (val := _pod_env_value(p, "WORKSPACE_CONTROLLER_OIDC_SCOPE"))),
+            "",
+        )
+
+        def _exchange_sa_oidc(sa: str, ns: str, client_id: str, scope: str = "") -> str:
             if not (sa and ns and client_id and issuer_url):
                 return ""
             tok_res = self._kubectl("create", "token", sa, "-n", ns, "--audience", issuer_url)
             sa_jwt = tok_res.stdout.strip() if tok_res.returncode == 0 else ""
             if not sa_jwt:
                 return ""
-            ex_body = urlencode(
-                {
-                    "grant_type": "client_credentials",
-                    "client_id": client_id,
-                    "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
-                    "client_assertion": sa_jwt,
-                }
-            )
+            form_params: dict[str, str] = {
+                "grant_type": "client_credentials",
+                "client_id": client_id,
+                "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+                "client_assertion": sa_jwt,
+            }
+            if scope:
+                form_params["scope"] = scope
+            ex_body = urlencode(form_params)
             ex_resp = self.http_requester(
                 "POST",
                 f"{issuer_url}/protocol/openid-connect/token",
@@ -5953,7 +5977,7 @@ class DevHostExecutor:
                 return ""
             return ""
 
-        ctrl_access_token = _exchange_sa_oidc(ctrl_sa, ctrl_ns, ctrl_client_id)
+        ctrl_access_token = _exchange_sa_oidc(ctrl_sa, ctrl_ns, ctrl_client_id, scope=ctrl_oidc_scope)
         oidc_token_ok = bool(ctrl_access_token)
 
         owner, repo = _parse_repo_owner_name(decl_repo)

@@ -135,6 +135,16 @@ if [ -z "$KERNEL_CHART_DIR" ] && [ -z "$KERNEL_CHART_DIGEST" ]; then
   printf 'error: set KERNEL_CHART_DIR (checkout of nexus_v2 kernel/deploy/) or pre-pushed KERNEL_CHART_DIGEST\n' >&2
   exit 1
 fi
+if [ -n "$CONTROLLER_GIT_TOKEN_FILE" ] && [ -n "$CONTROLLER_OIDC_SCOPE" ]; then
+  printf 'error: THROWAWAY_CONTROLLER_GIT_TOKEN_FILE and THROWAWAY_CONTROLLER_OIDC_SCOPE are mutually exclusive (U24)\n' >&2
+  exit 1
+fi
+if [ -n "$CONTROLLER_OIDC_SCOPE" ]; then
+  if [ "${#CONTROLLER_OIDC_SCOPE}" -gt 256 ] || ! printf '%s' "$CONTROLLER_OIDC_SCOPE" | grep -Eq '^[A-Za-z0-9._:/-]+( [A-Za-z0-9._:/-]+)*$' || printf ' %s ' "$CONTROLLER_OIDC_SCOPE" | grep -Fq ' kc-admin-api '; then
+    printf 'error: invalid THROWAWAY_CONTROLLER_OIDC_SCOPE=%q (must match ^[A-Za-z0-9._:/-]+(?: [A-Za-z0-9._:/-]+)*$, <= 256 chars, excluding kc-admin-api)\n' "$CONTROLLER_OIDC_SCOPE" >&2
+    exit 1
+  fi
+fi
 if [ -n "$KERNEL_CHART_DIR" ] && [ ! -f "${KERNEL_CHART_DIR}/Chart.yaml" ]; then
   printf 'error: KERNEL_CHART_DIR=%q does not contain Chart.yaml\n' "$KERNEL_CHART_DIR" >&2
   exit 1

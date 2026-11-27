@@ -13,8 +13,8 @@ pub use adapter::{
     MAX_SHORT_LIVED_JWT_TTL_SECS, MAX_STATUS_CONTEXT_LEN, MAX_STATUS_DESCRIPTION_BYTES,
     MAX_TOKEN_FILE_BYTES, ParsedHttpUrl, PullRequestMetadata, PullRequestSnapshot, StatusContext,
     TokenProvider, TreeEntryContent, TreeEntryKind, TreeFileEntry, is_loopback_host,
-    parse_repo_owner_and_name, sanitize_status_description, validate_mounted_git_token,
-    validate_short_lived_jwt,
+    parse_repo_owner_and_name, sanitize_status_description, validate_exchanged_git_jwt,
+    validate_mounted_git_token, validate_short_lived_jwt,
 };
 pub use forgejo::{
     DEFAULT_GIT_HTTP_TIMEOUT, ForgejoConfig, ForgejoGitAdapter, MAX_GIT_JSON_RESPONSE_BYTES,

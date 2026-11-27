@@ -1348,11 +1348,11 @@ def build_core_artifacts(
     if controller_oidc_scope:
         if (
             len(controller_oidc_scope) > 256
-            or "kc-admin-api" in controller_oidc_scope.split()
-            or not re.fullmatch(r"[\x21\x23-\x5B\x5D-\x7E]+(?: [\x21\x23-\x5B\x5D-\x7E]+)*", controller_oidc_scope)
+            or "kc-admin-api" in controller_oidc_scope.split(" ")
+            or not re.fullmatch(r"[A-Za-z0-9._:/-]+(?: [A-Za-z0-9._:/-]+)*", controller_oidc_scope)
         ):
             raise ValueError(
-                f"invalid controller_oidc_scope {controller_oidc_scope!r}: must be <= 256-char OAuth2 scope tokens excluding kc-admin-api"
+                f"invalid controller_oidc_scope {controller_oidc_scope!r}: must match ^[A-Za-z0-9._:/-]+(?: [A-Za-z0-9._:/-]+)*$ (<= 256 chars) excluding kc-admin-api"
             )
         ctrl_overlay["oidcScope"] = controller_oidc_scope
 

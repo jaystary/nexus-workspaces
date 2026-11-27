@@ -1385,6 +1385,7 @@ impl TokenProvider for OidcClientAssertionTokenProvider {
                 reason: "OIDC token endpoint returned invalid access_token",
             });
         }
+        crate::git::adapter::validate_exchanged_git_jwt(trimmed)?;
 
         // Cap cache lifetime strictly to short-lived tokens (<= 15 minutes per SPEC.md §7.1)
         // with a 30-second early-refresh safety margin.

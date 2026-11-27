@@ -3028,6 +3028,13 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
         for bad_kwargs in (
             {"controller_oidc_scope": "kc-admin-api"},
             {"controller_oidc_scope": "forgejo-api kc-admin-api"},
+            {"controller_oidc_scope": "   "},
+            {"controller_oidc_scope": "forgejo-api  extra"},
+            {"controller_oidc_scope": "forgejo-api\r\n"},
+            {"controller_oidc_scope": "forgejo%api"},
+            {"controller_oidc_scope": "forgejo=api"},
+            {"controller_oidc_scope": "forgejo;api"},
+            {"controller_oidc_scope": 'forgejo"api'},
             {
                 "controller_oidc_scope": "forgejo-api",
                 "controller_git_token_secret": "git-api-token",

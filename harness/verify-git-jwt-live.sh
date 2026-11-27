@@ -9,6 +9,7 @@
 # Without a working container runtime, fails with exit code 1 when
 # E2E_REQUIRE_CONTAINER_RUNTIME=1 (Makefile default) or exits 77 (SKIPPED) when =0.
 set -euo pipefail
+umask 077
 
 LIVE_TEST="forgejo_keycloak_live_rfc7523_bearer_jwt_reads_repo_and_posts_statuses"
 
@@ -45,44 +46,84 @@ if ! cargo test --manifest-path controller/Cargo.toml --locked -p workspace-cont
   exit 1
 fi
 
-RUN_ID="$$"
+RUN_ID="$(python3 -c 'import secrets; print(secrets.token_hex(6))')"
 NET="ws-git-jwt-net-${RUN_ID}"
 KC_CTR="ws-git-jwt-kc-${RUN_ID}"
 FG_CTR="ws-git-jwt-fg-${RUN_ID}"
 TMP="$(mktemp -d)"
+chmod 0700 "$TMP"
+
+NET_CREATED=0
+KC_CREATED=0
+FG_CREATED=0
+CLEANUP_DONE=0
 
 cleanup() {
-  docker rm -fv "$FG_CTR" "$KC_CTR" >/dev/null 2>&1 || true
-  docker network rm "$NET" >/dev/null 2>&1 || true
-  rm -rf "$TMP"
+  if [ "$CLEANUP_DONE" -eq 1 ]; then
+    return 0
+  fi
+  CLEANUP_DONE=1
+  local rc=0
+  if [ "$FG_CREATED" -eq 1 ]; then
+    if ! docker rm -fv "$FG_CTR" >/dev/null; then
+      printf 'warning: failed to remove Forgejo container %s\n' "$FG_CTR" >&2
+      rc=1
+    fi
+  fi
+  if [ "$KC_CREATED" -eq 1 ]; then
+    if ! docker rm -fv "$KC_CTR" >/dev/null; then
+      printf 'warning: failed to remove Keycloak container %s\n' "$KC_CTR" >&2
+      rc=1
+    fi
+  fi
+  if [ "$NET_CREATED" -eq 1 ]; then
+    if ! docker network rm "$NET" >/dev/null; then
+      printf 'warning: failed to remove Docker network %s\n' "$NET" >&2
+      rc=1
+    fi
+  fi
+  if [ -d "$TMP" ]; then
+    rm -rf "$TMP" || rc=1
+  fi
+  return "$rc"
 }
-trap cleanup EXIT
+trap 'cleanup' EXIT
 trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
 
-chmod 0755 "$TMP"
-mkdir -p "$TMP/certs"
-chmod 0755 "$TMP/certs"
+mkdir -p "$TMP/ca-private" "$TMP/tls"
+chmod 0700 "$TMP/ca-private" "$TMP/tls"
 
-# 1. Generate ephemeral CA + server TLS cert covering both container DNS names and loopback 127.0.0.1.
-openssl genrsa -out "$TMP/certs/ca.key" 2048 >/dev/null 2>&1
-openssl req -x509 -new -nodes -key "$TMP/certs/ca.key" -sha256 -days 2 \
-  -subj "/CN=ws-git-jwt-live-ca" -out "$TMP/certs/ca.pem" >/dev/null 2>&1
-openssl genrsa -out "$TMP/certs/server.key" 2048 >/dev/null 2>&1
-openssl req -new -key "$TMP/certs/server.key" -subj "/CN=keycloak" -out "$TMP/certs/server.csr" >/dev/null 2>&1
-cat > "$TMP/certs/ext.cnf" <<'EOF'
+# 1. Generate ephemeral CA (private key kept strictly inside unmounted 0700 ca-private/) +
+#    server TLS cert covering both container DNS names and loopback 127.0.0.1.
+openssl genrsa -out "$TMP/ca-private/ca.key" 2048 >/dev/null 2>&1
+chmod 0600 "$TMP/ca-private/ca.key"
+openssl req -x509 -new -nodes -key "$TMP/ca-private/ca.key" -sha256 -days 2 \
+  -subj "/CN=ws-git-jwt-live-ca" -out "$TMP/tls/ca.pem" >/dev/null 2>&1
+openssl genrsa -out "$TMP/tls/server.key" 2048 >/dev/null 2>&1
+openssl req -new -key "$TMP/tls/server.key" -subj "/CN=keycloak" -out "$TMP/ca-private/server.csr" >/dev/null 2>&1
+cat > "$TMP/ca-private/ext.cnf" <<'EOF'
 basicConstraints=CA:FALSE
 keyUsage=digitalSignature,keyEncipherment
 extendedKeyUsage=serverAuth
 subjectAltName=DNS:keycloak,DNS:forgejo,DNS:localhost,IP:127.0.0.1
 EOF
-openssl x509 -req -in "$TMP/certs/server.csr" -CA "$TMP/certs/ca.pem" -CAkey "$TMP/certs/ca.key" \
-  -CAcreateserial -out "$TMP/certs/server.pem" -days 2 -sha256 -extfile "$TMP/certs/ext.cnf" >/dev/null 2>&1
-chmod 0644 "$TMP/certs/ca.pem" "$TMP/certs/server.pem" "$TMP/certs/server.key"
+openssl x509 -req -in "$TMP/ca-private/server.csr" -CA "$TMP/tls/ca.pem" -CAkey "$TMP/ca-private/ca.key" \
+  -CAcreateserial -out "$TMP/tls/server.pem" -days 2 -sha256 -extfile "$TMP/ca-private/ext.cnf" >/dev/null 2>&1
+# Keep parent $TMP and $TMP/tls strictly 0700 so no other local user can traverse them; match UID 1000
+# container processes (Keycloak/Forgejo rootless) with 0600 when running as UID 1000, else 0644 on
+# the mounted leaf files inside 0700 $TMP/tls (ca.key is never mounted).
+chmod 0644 "$TMP/tls/ca.pem" "$TMP/tls/server.pem"
+if [ "$(id -u)" = "1000" ]; then
+  chmod 0600 "$TMP/tls/server.key"
+else
+  chmod 0644 "$TMP/tls/server.key"
+fi
 
 # 2. Generate ephemeral RSA-2048 signing keypair for the simulated host Kubernetes SA issuer
 #    and mint two short-lived RS256 client-assertion JWTs (workspace-controller and wrong-client).
 openssl genrsa -out "$TMP/sa-issuer.key" 2048 >/dev/null 2>&1
+chmod 0600 "$TMP/sa-issuer.key"
 python3 - "$TMP" <<'PY'
 import base64
 import json
@@ -146,30 +187,36 @@ realm_iss = "https://keycloak:8443/realms/ws-live"
 (tmp / "sa.jwt").write_text(sign_jwt("system:serviceaccount:ws-ctrl:workspace-controller-sa", realm_iss), encoding="utf-8")
 (tmp / "wrong-sa.jwt").write_text(sign_jwt("system:serviceaccount:ws-ctrl:wrong-client-sa", realm_iss), encoding="utf-8")
 PY
-chmod 0600 "$TMP/sa.jwt" "$TMP/wrong-sa.jwt" "$TMP/sa-issuer.key"
+chmod 0600 "$TMP/sa.jwt" "$TMP/wrong-sa.jwt" "$TMP/sa-jwks.json"
 
 # 3. Start digest-pinned Keycloak 26.8.2 and Forgejo 17.0.1-rootless over strict HTTPS.
 docker network create "$NET" >/dev/null
+NET_CREATED=1
 
 KC_ADMIN_USER="kc-live-admin"
 KC_ADMIN_PASS="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
 FG_ADMIN_PASS="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
-FG_CTRL_PASS="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
 
+# Mount ONLY individual leaf cert/key files into each container (never ca.key).
 docker run -d --name "$KC_CTR" --network "$NET" --network-alias keycloak \
   -p 127.0.0.1::8443 \
-  -v "$TMP/certs:/certs:ro" \
+  -v "$TMP/tls/server.pem:/certs/server.pem:ro" \
+  -v "$TMP/tls/server.key:/certs/server.key:ro" \
   -e "KC_BOOTSTRAP_ADMIN_USERNAME=${KC_ADMIN_USER}" \
   -e "KC_BOOTSTRAP_ADMIN_PASSWORD=${KC_ADMIN_PASS}" \
   "$KC_IMAGE" start-dev \
   --hostname=https://keycloak:8443 \
   --https-certificate-file=/certs/server.pem \
   --https-certificate-key-file=/certs/server.key >/dev/null
+KC_CREATED=1
 
 # Omit host bind-mount for /var/lib/gitea so Forgejo uses an anonymous volume deleted by `docker rm -fv`.
+# Keep ALLOW_LOCALNETWORKS=false so ALLOWED_DOMAINS=keycloak explicitly gates only the pinned Keycloak host.
 docker run -d --name "$FG_CTR" --network "$NET" --network-alias forgejo \
   -p 127.0.0.1::3000 \
-  -v "$TMP/certs:/certs:ro" \
+  -v "$TMP/tls/ca.pem:/certs/ca.pem:ro" \
+  -v "$TMP/tls/server.pem:/certs/server.pem:ro" \
+  -v "$TMP/tls/server.key:/certs/server.key:ro" \
   -e "FORGEJO__security__INSTALL_LOCK=true" \
   -e "FORGEJO__database__DB_TYPE=sqlite3" \
   -e "FORGEJO__server__PROTOCOL=https" \
@@ -177,17 +224,18 @@ docker run -d --name "$FG_CTR" --network "$NET" --network-alias forgejo \
   -e "FORGEJO__server__KEY_FILE=/certs/server.key" \
   -e "FORGEJO__server__DOMAIN=forgejo" \
   -e "FORGEJO__server__ROOT_URL=https://forgejo:3000/" \
-  -e "FORGEJO__authorized_integration__ALLOW_LOCALNETWORKS=true" \
+  -e "FORGEJO__authorized_integration__ALLOW_LOCALNETWORKS=false" \
   -e "FORGEJO__authorized_integration__ALLOWED_DOMAINS=keycloak" \
   -e "SSL_CERT_FILE=/certs/ca.pem" \
   "$FG_IMAGE" >/dev/null
+FG_CREATED=1
 
 KC_ADDR="$(docker port "$KC_CTR" 8443/tcp | head -n 1)"
 FG_ADDR="$(docker port "$FG_CTR" 3000/tcp | head -n 1)"
 KC_URL="https://${KC_ADDR}"
 FG_URL="https://${FG_ADDR}"
 
-python3 - "$KC_URL" "$FG_URL" "$TMP/certs/ca.pem" <<'PY'
+python3 - "$KC_URL" "$FG_URL" "$TMP/tls/ca.pem" <<'PY'
 import ssl
 import sys
 import time
@@ -210,17 +258,28 @@ for label, url in (("Keycloak", f"{kc_url}/realms/master"), ("Forgejo", f"{fg_ur
 PY
 printf 'Keycloak (%s) ready at %s; Forgejo (%s) ready at %s\n' "$KC_IMAGE" "$KC_URL" "$FG_IMAGE" "$FG_URL"
 
-# 4. Bootstrap Forgejo users/repos/issue/PR (using ephemeral admin password strictly for setup;
-#    ZERO PAT is ever created for ws-controller) and Keycloak realm + federated-jwt clients.
+# 4. Bootstrap Forgejo users/repos/issue/PR (passing admin password via stdin, never host CLI argv;
+#    ws-controller uses --random-password with ZERO PAT created) and Keycloak realm + federated-jwt clients.
+printf '%s\n' "$FG_ADMIN_PASS" | docker exec -i "$FG_CTR" sh -c '
+  IFS= read -r pass
+  forgejo admin user create \
+    --username fg-admin --password "$pass" --email fg-admin@example.invalid --admin --must-change-password=false >/dev/null
+'
 docker exec "$FG_CTR" forgejo admin user create \
-  --username fg-admin --password "$FG_ADMIN_PASS" --email fg-admin@example.invalid --admin --must-change-password=false >/dev/null
-docker exec "$FG_CTR" forgejo admin user create \
-  --username ws-controller --password "$FG_CTRL_PASS" --email ws-controller@example.invalid --must-change-password=false >/dev/null
+  --username ws-controller --random-password --email ws-controller@example.invalid --must-change-password=false >/dev/null
 
 SETUP_JSON="$TMP/setup.json"
-python3 - "$KC_URL" "$FG_URL" "$TMP/certs/ca.pem" "$KC_ADMIN_USER" "$KC_ADMIN_PASS" "$FG_ADMIN_PASS" "$TMP/sa-jwks.json" "$SETUP_JSON" <<'PY'
+KC_TOKEN_FILE="$TMP/kc-master.token"
+install -m 0600 /dev/null "$SETUP_JSON"
+install -m 0600 /dev/null "$KC_TOKEN_FILE"
+
+KC_ADMIN_USER="$KC_ADMIN_USER" \
+KC_ADMIN_PASS="$KC_ADMIN_PASS" \
+FG_ADMIN_PASS="$FG_ADMIN_PASS" \
+python3 - "$KC_URL" "$FG_URL" "$TMP/tls/ca.pem" "$TMP/sa-jwks.json" "$SETUP_JSON" "$KC_TOKEN_FILE" <<'PY'
 import base64
 import json
+import os
 import pathlib
 import ssl
 import sys
@@ -228,7 +287,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-kc_url, fg_url, ca_path, kc_user, kc_pass, fg_admin_pass, jwks_path, out_path = sys.argv[1:9]
+kc_url, fg_url, ca_path, jwks_path, out_path, kc_tok_path = sys.argv[1:7]
+kc_user = os.environ["KC_ADMIN_USER"]
+kc_pass = os.environ["KC_ADMIN_PASS"]
+fg_admin_pass = os.environ["FG_ADMIN_PASS"]
 ctx = ssl.create_default_context(cafile=ca_path)
 
 def req(method: str, url: str, *, headers=None, body=None, json_body=None):
@@ -397,13 +459,13 @@ def create_fed_client(client_id: str, sa_sub: str, grant_admin_scope: bool) -> s
 ctrl_cid = create_fed_client("workspace-controller", "system:serviceaccount:ws-ctrl:workspace-controller-sa", True)
 wrong_cid = create_fed_client("wrong-client", "system:serviceaccount:ws-ctrl:wrong-client-sa", False)
 
+pathlib.Path(kc_tok_path).write_text(tok["access_token"], encoding="utf-8")
 pathlib.Path(out_path).write_text(json.dumps({
     "head_sha": head_sha,
     "pr_number": pr["number"],
     "issue_number": issue["number"],
     "ctrl_cid": ctrl_cid,
     "wrong_cid": wrong_cid,
-    "kc_token": tok["access_token"],
 }), encoding="utf-8")
 PY
 
@@ -419,7 +481,7 @@ AI_OUTPUT="$(docker exec "$FG_CTR" forgejo admin user create-authorized-integrat
 
 # 6. Wire the returned single-value audience `u:<uid>:<uuid>` onto optional Keycloak client scope `forgejo-api`
 #    for BOTH `workspace-controller` and `wrong-client` (proving Forgejo enforces `--claim-eq azp`).
-python3 - "$KC_URL" "$TMP/certs/ca.pem" "$SETUP_JSON" "$AI_OUTPUT" <<'PY'
+EXPECTED_AUD="$(python3 - "$KC_URL" "$TMP/tls/ca.pem" "$SETUP_JSON" "$KC_TOKEN_FILE" "$AI_OUTPUT" <<'PY'
 import json
 import pathlib
 import re
@@ -427,15 +489,16 @@ import ssl
 import sys
 import urllib.request
 
-kc_url, ca_path, setup_path, ai_out = sys.argv[1:5]
+kc_url, ca_path, setup_path, kc_tok_path, ai_out = sys.argv[1:6]
 ctx = ssl.create_default_context(cafile=ca_path)
 setup = json.loads(pathlib.Path(setup_path).read_text(encoding="utf-8"))
+kc_token = pathlib.Path(kc_tok_path).read_text(encoding="utf-8").strip()
 m = re.search(r'"audience"\s*:\s*"([^"]+)"', ai_out)
 if not m:
     raise SystemExit(f"error: could not parse audience from Forgejo AuthorizedIntegration output: {ai_out!r}")
 aud = m.group(1)
 
-kc_hdrs = {"Authorization": f"Bearer {setup['kc_token']}", "Content-Type": "application/json"}
+kc_hdrs = {"Authorization": f"Bearer {kc_token}", "Content-Type": "application/json"}
 
 def req(method: str, url: str, json_body=None):
     data = json.dumps(json_body).encode("utf-8") if json_body is not None else None
@@ -465,8 +528,11 @@ _, scopes = req("GET", f"{kc_url}/admin/realms/ws-live/client-scopes")
 fg_scope_id = next(s["id"] for s in scopes if s["name"] == "forgejo-api")
 for cid in (setup["ctrl_cid"], setup["wrong_cid"]):
     req("PUT", f"{kc_url}/admin/realms/ws-live/clients/{cid}/optional-client-scopes/{fg_scope_id}")
-print(f"Forgejo AuthorizedIntegration ready (aud={aud})")
+print(aud)
 PY
+)"
+rm -f "$KC_TOKEN_FILE"
+printf 'Forgejo AuthorizedIntegration ready (aud=%s)\n' "$EXPECTED_AUD"
 
 HEAD_SHA="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["head_sha"])' "$SETUP_JSON")"
 PR_NUMBER="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["pr_number"])' "$SETUP_JSON")"
@@ -476,12 +542,13 @@ ISSUE_NUMBER="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))
 WS_GIT_JWT_LIVE_TOKEN_ENDPOINT="${KC_URL}/realms/ws-live/protocol/openid-connect/token" \
 WS_GIT_JWT_LIVE_KEYCLOAK_ADMIN_URL="${KC_URL}/admin/realms/ws-live/clients" \
 WS_GIT_JWT_LIVE_FORGEJO_API_URL="${FG_URL}/api/v1" \
-WS_GIT_JWT_LIVE_CA_BUNDLE="${TMP}/certs/ca.pem" \
+WS_GIT_JWT_LIVE_CA_BUNDLE="${TMP}/tls/ca.pem" \
 WS_GIT_JWT_LIVE_SA_JWT_FILE="${TMP}/sa.jwt" \
 WS_GIT_JWT_LIVE_WRONG_SA_JWT_FILE="${TMP}/wrong-sa.jwt" \
 WS_GIT_JWT_LIVE_CLIENT_ID="workspace-controller" \
 WS_GIT_JWT_LIVE_WRONG_CLIENT_ID="wrong-client" \
 WS_GIT_JWT_LIVE_OIDC_SCOPE="forgejo-api" \
+WS_GIT_JWT_LIVE_EXPECTED_AUD="${EXPECTED_AUD}" \
 WS_GIT_JWT_LIVE_REPO="fg-admin/declarations" \
 WS_GIT_JWT_LIVE_FORBIDDEN_REPO="fg-admin/other-secret" \
 WS_GIT_JWT_LIVE_HEAD_SHA="${HEAD_SHA}" \

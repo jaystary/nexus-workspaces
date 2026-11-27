@@ -152,6 +152,43 @@ fn make_short_lived_test_jwt(sub: &str, ttl_secs: u64, tag: &str) -> String {
     format!("{hdr}.{payload}.{sig}")
 }
 
+/// Builds a synthetic 3-segment JWT with custom JSON claims (for M5 unit tests).
+fn make_test_jwt_with_claims(claims: &Value, tag: &str) -> String {
+    let hdr = base64url_encode(br#"{"alg":"RS256","typ":"JWT"}"#);
+    let payload = base64url_encode(serde_json::to_string(claims).unwrap().as_bytes());
+    let sig = base64url_encode(format!("synthetic-sig-{tag}").as_bytes());
+    format!("{hdr}.{payload}.{sig}")
+}
+
+/// Decodes a JWT payload's base64url JSON claims in-memory (without logging any raw token).
+fn decode_jwt_payload_claims(jwt: &str) -> Value {
+    let payload_b64 = jwt
+        .split('.')
+        .nth(1)
+        .expect("JWT must have payload segment");
+    let trimmed = payload_b64.trim_end_matches('=');
+    let mut out = Vec::with_capacity(trimmed.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in trimmed.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            other => panic!("unexpected base64url byte {other}"),
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(u8::try_from((buf >> bits) & 0xff).unwrap());
+        }
+    }
+    serde_json::from_slice(&out).expect("JWT payload must be valid JSON")
+}
+
 fn sha1_like_hex(input: &[u8]) -> String {
     let d = digest::digest(&digest::SHA256, input);
     let mut out = String::with_capacity(40);
@@ -2577,7 +2614,8 @@ async fn oidc_client_assertion_token_provider_exchanges_sa_jwt_and_u24_rejects_s
                         assert!(form.contains("client_assertion="));
                         assert!(!form.contains("client_secret"));
                         cnt.fetch_add(1, Ordering::SeqCst);
-                        let resp_body = r#"{"access_token":"short-lived-exchanged-jwt-001","expires_in":300}"#;
+                        let exchanged = make_short_lived_test_jwt("ctrl-oidc-client", 300, "oidc-exch-001");
+                        let resp_body = format!(r#"{{"access_token":"{exchanged}","expires_in":300}}"#);
                         let wire = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
                             resp_body.len()
@@ -2600,10 +2638,11 @@ async fn oidc_client_assertion_token_provider_exchanges_sa_jwt_and_u24_rejects_s
     )
     .unwrap();
 
+    let expected_exchanged = make_short_lived_test_jwt("ctrl-oidc-client", 300, "oidc-exch-001");
     let tok1 = provider.fetch_bearer_token().await.unwrap();
-    assert_eq!(tok1.expose(), "short-lived-exchanged-jwt-001");
+    assert_eq!(tok1.expose(), &expected_exchanged);
     let tok2 = provider.fetch_bearer_token().await.unwrap();
-    assert_eq!(tok2.expose(), "short-lived-exchanged-jwt-001");
+    assert_eq!(tok2.expose(), &expected_exchanged);
     assert_eq!(call_count.load(Ordering::SeqCst), 1);
 
     let _ = stop_tx.send(true);
@@ -4009,7 +4048,8 @@ async fn board_issue_read_works_with_the_token_file_and_the_identity_service_tok
     case.git_srv.shutdown().await;
 
     // 2. Identity-service token (RFC 7523 client assertion, the documented default).
-    let exchanged = "short-lived-exchanged-jwt-board";
+    let exchanged = make_short_lived_test_jwt("ctrl-oidc-client", 300, "board-exch");
+    let exchanged_srv = exchanged.clone();
     let sa_jwt_path = tmp.path().join("sa.jwt");
     fs::write(
         &sa_jwt_path,
@@ -4021,14 +4061,14 @@ async fn board_issue_read_works_with_the_token_file_and_the_identity_service_tok
     let token_srv = tokio::spawn(async move {
         let (mut tcp, _) = listener.accept().await.unwrap();
         let _ = read_plain_http_request(&mut tcp).await.unwrap();
-        let body = format!(r#"{{"access_token":"{exchanged}","expires_in":300}}"#);
+        let body = format!(r#"{{"access_token":"{exchanged_srv}","expires_in":300}}"#);
         let wire = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
         tcp.write_all(wire.as_bytes()).await.unwrap();
     });
-    let case = BoardCase::start(exchanged).await;
+    let case = BoardCase::start(&exchanged).await;
     case.git_srv.set_issue(22, None);
     let provider = OidcClientAssertionTokenProvider::new(
         &format!("http://127.0.0.1:{}/token", token_addr.port()),
@@ -4055,6 +4095,16 @@ async fn board_issue_read_works_with_the_token_file_and_the_identity_service_tok
 
 #[test]
 fn oidc_scope_refuses_kc_admin_api_and_accepts_forgejo_scope() {
+    let tmp = TempDirGuard::new("oidc-scope-ca");
+    let pki = TestSpiffePki::generate(
+        "test-git-ca",
+        "spiffe://example.invalid/ns/core/sa/kernel",
+        "spiffe://example.invalid/ns/ws/sa/controller",
+    );
+    let ca_path = tmp.path().join("ca.pem");
+    fs::write(&ca_path, &pki.ca_cert_pem).unwrap();
+    let ca_str = ca_path.to_str().unwrap().to_owned();
+
     let ctrl_cfg =
         workspace_model::config::ControllerConfig::from_yaml_and_env(None, |k| match k {
             "WORKSPACE_CONTROLLER_NAMESPACE" => Some("ws-ctrl".to_owned()),
@@ -4076,6 +4126,7 @@ fn oidc_scope_refuses_kc_admin_api_and_accepts_forgejo_scope() {
                     Some("https://git.example.org/org/decl.git".to_owned())
                 }
                 "WORKSPACE_CONTROLLER_GIT_STATUS_CONTEXT" => Some("workspace".to_owned()),
+                "WORKSPACE_CONTROLLER_GIT_CA_BUNDLE_FILE" => Some(ca_str.clone()),
                 "WORKSPACE_CONTROLLER_OIDC_TOKEN_ENDPOINT" => {
                     Some("https://id.example.org/realms/r/protocol/openid-connect/token".to_owned())
                 }
@@ -4095,12 +4146,42 @@ fn oidc_scope_refuses_kc_admin_api_and_accepts_forgejo_scope() {
         _ => panic!("expected OidcClientAssertion"),
     }
 
+    let ok_multi = parse_with_scope(Some("forgejo-api read:repo"))
+        .unwrap()
+        .unwrap();
+    match ok_multi.token_source {
+        workspace_controller::gate::GitTokenSourceConfig::OidcClientAssertion { scope, .. } => {
+            assert_eq!(scope.as_deref(), Some("forgejo-api read:repo"));
+        }
+        _ => panic!("expected OidcClientAssertion"),
+    }
+
+    // Empty string means unset (consistent with Helm `empty $oidcScopeRaw`), while whitespace-only
+    // or untrimmed/control/disallowed-punct characters MUST fail closed (matching Helm + render-core).
+    let unset_cfg = parse_with_scope(Some("")).unwrap().unwrap();
+    match unset_cfg.token_source {
+        workspace_controller::gate::GitTokenSourceConfig::OidcClientAssertion { scope, .. } => {
+            assert_eq!(scope, None);
+        }
+        _ => panic!("expected OidcClientAssertion"),
+    }
+
     let overlong = "a".repeat(257);
     for bad_scope in [
         "kc-admin-api",
         "forgejo-api kc-admin-api",
+        "   ",
+        " forgejo-api",
+        "forgejo-api ",
+        "forgejo-api\r\n",
+        "forgejo-api  extra",
         "forgejo-api\nkc-admin-api",
         "forgejo-api\tbad",
+        "forgejo\"api",
+        "forgejo\\api",
+        "forgejo%api",
+        "forgejo=api",
+        "forgejo;api",
         overlong.as_str(),
     ] {
         let err = parse_with_scope(Some(bad_scope));
@@ -4117,11 +4198,91 @@ fn oidc_scope_refuses_kc_admin_api_and_accepts_forgejo_scope() {
     }
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn oidc_client_assertion_rejects_opaque_long_lived_and_admin_privileged_jwts() {
+    use workspace_controller::git::GitError;
+
+    let tmp = TempDirGuard::new("oidc-exch-validation");
+    let sa_jwt_path = tmp.path().join("sa.jwt");
+    fs::write(
+        &sa_jwt_path,
+        make_short_lived_test_jwt("system:serviceaccount:ws:ctrl", 600, "sa-m5"),
+    )
+    .unwrap();
+
+    let iat = 1_760_000_000u64;
+    let bad_tokens = [
+        ("opaque-non-jwt", "static-opaque-token-123".to_owned()),
+        (
+            "long-lived-jwt",
+            make_short_lived_test_jwt("ctrl", 901, "too-long"),
+        ),
+        (
+            "kc-admin-api-scope",
+            make_test_jwt_with_claims(
+                &serde_json::json!({
+                    "sub": "ctrl",
+                    "iat": iat,
+                    "exp": iat + 300,
+                    "scope": "basic kc-admin-api",
+                }),
+                "admin-scope",
+            ),
+        ),
+        (
+            "realm-management-resource-access",
+            make_test_jwt_with_claims(
+                &serde_json::json!({
+                    "sub": "ctrl",
+                    "iat": iat,
+                    "exp": iat + 300,
+                    "scope": "basic forgejo-api",
+                    "resource_access": {
+                        "realm-management": { "roles": ["manage-clients"] }
+                    },
+                }),
+                "realm-mgmt",
+            ),
+        ),
+    ];
+
+    for (label, returned_token) in bad_tokens {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let token_srv = tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let _ = read_plain_http_request(&mut tcp).await.unwrap();
+            let body = format!(r#"{{"access_token":"{returned_token}","expires_in":300}}"#);
+            let wire = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            tcp.write_all(wire.as_bytes()).await.unwrap();
+        });
+
+        let provider = OidcClientAssertionTokenProvider::new(
+            &format!("http://127.0.0.1:{}/token", addr.port()),
+            "ctrl-oidc-client",
+            Some("forgejo-api".to_owned()),
+            sa_jwt_path.clone(),
+            None,
+            true,
+        )
+        .unwrap();
+        let err = provider.fetch_bearer_token().await.unwrap_err();
+        assert!(
+            matches!(err, GitError::TokenUnavailable { .. }),
+            "case `{label}` must fail closed with TokenUnavailable, got {err:?}"
+        );
+        token_srv.await.unwrap();
+    }
+}
+
 /// Live U24 integration test (`#92`, `make verify-git-jwt-live`): proves end-to-end RFC 7523
 /// (`federated-jwt`) Bearer JWT authentication from `workspace-controller`'s real
 /// `OidcClientAssertionTokenProvider` + `ForgejoGitAdapter` to digest-pinned Forgejo `17.0.1`
 /// `AuthorizedIntegration` backed by digest-pinned Keycloak `26.8.2` over strict HTTPS with zero
-/// static PATs or static OIDC client secrets, plus all 5 fail-closed negative controls.
+/// static PATs or static OIDC client secrets, plus fail-closed negative and positive controls.
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires live Keycloak + Forgejo containers via `make verify-git-jwt-live`"]
 async fn forgejo_keycloak_live_rfc7523_bearer_jwt_reads_repo_and_posts_statuses() {
@@ -4146,6 +4307,7 @@ async fn forgejo_keycloak_live_rfc7523_bearer_jwt_reads_repo_and_posts_statuses(
     let client_id = env_req("WS_GIT_JWT_LIVE_CLIENT_ID");
     let wrong_client_id = env_req("WS_GIT_JWT_LIVE_WRONG_CLIENT_ID");
     let oidc_scope = env_req("WS_GIT_JWT_LIVE_OIDC_SCOPE");
+    let expected_aud = env_req("WS_GIT_JWT_LIVE_EXPECTED_AUD");
     let repo_slug = env_req("WS_GIT_JWT_LIVE_REPO");
     let forbidden_repo_slug = env_req("WS_GIT_JWT_LIVE_FORBIDDEN_REPO");
     let expected_head_sha = GitSha::parse(&env_req("WS_GIT_JWT_LIVE_HEAD_SHA"), "head").unwrap();
@@ -4249,6 +4411,18 @@ async fn forgejo_keycloak_live_rfc7523_bearer_jwt_reads_repo_and_posts_statuses(
     )
     .unwrap();
     let fg_jwt = readback_provider.fetch_bearer_token().await.unwrap();
+    let fg_claims = decode_jwt_payload_claims(fg_jwt.expose());
+    assert_eq!(
+        fg_claims.get("aud").and_then(Value::as_str),
+        Some(expected_aud.as_str()),
+        "controller forgejo-api JWT must carry exact single-value AuthorizedIntegration aud"
+    );
+    assert_eq!(
+        fg_claims.get("azp").and_then(Value::as_str),
+        Some(client_id.as_str()),
+        "controller forgejo-api JWT must carry expected azp"
+    );
+
     let tls_cfg = build_https_client_config_from_ca_bundle(&ca_bundle).unwrap();
     let parsed_fg = ParsedHttpUrl::parse(&forgejo_api_url, "apiUrl", false).unwrap();
     let status_path = format!(
@@ -4332,7 +4506,9 @@ async fn forgejo_keycloak_live_rfc7523_bearer_jwt_reads_repo_and_posts_statuses(
         "unscoped JWT without Forgejo aud must fail with 401, got {err_unscoped:?}"
     );
 
-    // 3. Negative 2: wrong client (`azp=wrong-client`) WITH valid `forgejo-api` audience -> Forgejo 401.
+    // 3. Negative 2: wrong client (`azp=wrong-client`) WITH verified matching `aud` -> Forgejo 401.
+    //    Assert decoded JWT claims (`aud == expected`, `azp == wrong_client_id`) before calling
+    //    Forgejo so this proves `--claim-eq azp` actually rejected the token (not a missing aud).
     let wrong_azp_provider = OidcClientAssertionTokenProvider::new(
         &token_endpoint,
         &wrong_client_id,
@@ -4342,6 +4518,18 @@ async fn forgejo_keycloak_live_rfc7523_bearer_jwt_reads_repo_and_posts_statuses(
         false,
     )
     .unwrap();
+    let wrong_jwt = wrong_azp_provider.fetch_bearer_token().await.unwrap();
+    let wrong_claims = decode_jwt_payload_claims(wrong_jwt.expose());
+    assert_eq!(
+        wrong_claims.get("aud").and_then(Value::as_str),
+        Some(expected_aud.as_str()),
+        "wrong-client JWT must carry the exact AuthorizedIntegration audience to prove --claim-eq azp"
+    );
+    assert_eq!(
+        wrong_claims.get("azp").and_then(Value::as_str),
+        Some(wrong_client_id.as_str()),
+        "wrong-client JWT must carry azp=wrong-client"
+    );
     let wrong_azp_adapter = ForgejoGitAdapter::new(
         ForgejoConfig::new(
             &forgejo_api_url,
@@ -4367,7 +4555,37 @@ async fn forgejo_keycloak_live_rfc7523_bearer_jwt_reads_repo_and_posts_statuses(
         "wrong azp claim must fail with 401 even with valid aud, got {err_wrong_azp:?}"
     );
 
-    // 4. Negative 3: valid `workspace-controller` `forgejo-api` JWT targeting sibling private repo
+    // 4. Negative 3: same-repo Forgejo call excluded by `--scope write:repository,read:issue,write:issue`
+    //    (`GET /repos/{repo_slug}/notifications` requires `read:notification`) -> Forgejo 403.
+    let notif_path = format!("{}/repos/{}/notifications", parsed_fg.base_path, repo_slug);
+    let notif_req = build_http1_request(
+        "GET",
+        &notif_path,
+        &parsed_fg.host_header(),
+        &[
+            ("Authorization", auth_hdr.as_str()),
+            ("Accept", "application/json"),
+        ],
+        None,
+    )
+    .unwrap();
+    let notif_resp = http1_roundtrip_tls(
+        &parsed_fg.connect_addr(),
+        Arc::clone(&tls_cfg),
+        ServerName::try_from(parsed_fg.host.clone()).unwrap(),
+        &notif_req,
+        Duration::from_secs(10),
+        256 * 1024,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        notif_resp.status_code, 403,
+        "out-of-scope same-repo call (/notifications) must be rejected with 403 by --scope, got {}",
+        notif_resp.status_code
+    );
+
+    // 5. Negative 4: valid `workspace-controller` `forgejo-api` JWT targeting sibling private repo
     //    (where `ws-controller` IS a collaborator) -> Forgejo `--repo` confinement returns 404.
     let forbidden_provider = OidcClientAssertionTokenProvider::new(
         &token_endpoint,
@@ -4382,7 +4600,7 @@ async fn forgejo_keycloak_live_rfc7523_bearer_jwt_reads_repo_and_posts_statuses(
         ForgejoConfig::new(
             &forgejo_api_url,
             &forbidden_repo_url,
-            status_ctx.clone(),
+            status_ctx,
             Some(ca_bundle.clone()),
         )
         .unwrap(),
@@ -4403,7 +4621,9 @@ async fn forgejo_keycloak_live_rfc7523_bearer_jwt_reads_repo_and_posts_statuses(
         "sibling repo outside AuthorizedIntegration --repo must fail with 404, got {err_cross_repo:?}"
     );
 
-    // 5. Negative 4: `kc-admin-api` token presented to Forgejo -> Forgejo 401 (strict scope separation).
+    // 6. Defense-in-depth (M5) + Negative 5 + Keycloak Admin API positive control:
+    //    (a) `OidcClientAssertionTokenProvider` itself refuses to return a `kc-admin-api` /
+    //        `realm-management` token for Git use before any request reaches Forgejo.
     let kc_admin_provider = OidcClientAssertionTokenProvider::new(
         &token_endpoint,
         &client_id,
@@ -4413,34 +4633,117 @@ async fn forgejo_keycloak_live_rfc7523_bearer_jwt_reads_repo_and_posts_statuses(
         false,
     )
     .unwrap();
-    let kc_admin_on_fg = ForgejoGitAdapter::new(
-        ForgejoConfig::new(
-            &forgejo_api_url,
-            &decl_repo_url,
-            status_ctx,
-            Some(ca_bundle.clone()),
-        )
-        .unwrap(),
-        kc_admin_provider,
-    );
-    let err_admin_on_fg = kc_admin_on_fg
-        .fetch_pull_request_metadata(pr_number)
-        .await
-        .unwrap_err();
+    let err_local_admin_refusal = kc_admin_provider.fetch_bearer_token().await.unwrap_err();
     assert!(
-        matches!(
-            err_admin_on_fg,
-            GitError::HttpStatus {
-                status_code: 401,
-                ..
-            }
-        ),
-        "kc-admin-api token must be rejected by Forgejo with 401, got {err_admin_on_fg:?}"
+        matches!(err_local_admin_refusal, GitError::TokenUnavailable { .. }),
+        "Git OidcClientAssertionTokenProvider must refuse kc-admin-api/realm-management JWT locally, got {err_local_admin_refusal:?}"
     );
 
-    // 6. Negative 5: `forgejo-api` token presented to Keycloak Admin API -> 401/403 (strict scope separation).
+    //    (b) Exchange `kc-admin-api` directly against Keycloak's token endpoint and prove:
+    //        - Positive control: `kc-admin-api` token receives HTTP 200 on Keycloak Admin API.
+    //        - Negative control: presenting that same `kc-admin-api` token directly to Forgejo
+    //          returns HTTP 401 (Forgejo independently rejects admin tokens).
+    //        - Negative control: presenting the `forgejo-api` token to that same Keycloak Admin
+    //          API URL returns HTTP 401/403 (strict bidirectional privilege isolation).
+    let parsed_tok = ParsedHttpUrl::parse(&token_endpoint, "tokenEndpoint", false).unwrap();
+    let raw_sa = fs::read_to_string(&sa_jwt_file).unwrap();
+    let raw_form = format!(
+        "grant_type=client_credentials&client_id={}&client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-assertion-type%3Ajwt-bearer&client_assertion={}&scope=kc-admin-api",
+        client_id,
+        raw_sa.trim()
+    );
+    let tok_req = build_http1_request(
+        "POST",
+        &parsed_tok.base_path,
+        &parsed_tok.host_header(),
+        &[
+            ("Content-Type", "application/x-www-form-urlencoded"),
+            ("Accept", "application/json"),
+        ],
+        Some(raw_form.as_bytes()),
+    )
+    .unwrap();
+    let tok_resp = http1_roundtrip_tls(
+        &parsed_tok.connect_addr(),
+        Arc::clone(&tls_cfg),
+        ServerName::try_from(parsed_tok.host.clone()).unwrap(),
+        &tok_req,
+        Duration::from_secs(10),
+        256 * 1024,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        tok_resp.status_code, 200,
+        "direct kc-admin-api exchange must succeed"
+    );
+    let tok_json: Value = serde_json::from_slice(&tok_resp.body).unwrap();
+    let kc_admin_jwt = tok_json
+        .get("access_token")
+        .and_then(Value::as_str)
+        .expect("kc-admin-api exchange must return access_token");
+    let kc_admin_auth_hdr = format!("Bearer {kc_admin_jwt}");
+
     let parsed_kc_admin = ParsedHttpUrl::parse(&kc_admin_url, "adminUrl", false).unwrap();
-    let kc_req = build_http1_request(
+    let kc_pos_req = build_http1_request(
+        "GET",
+        &parsed_kc_admin.base_path,
+        &parsed_kc_admin.host_header(),
+        &[
+            ("Authorization", kc_admin_auth_hdr.as_str()),
+            ("Accept", "application/json"),
+        ],
+        None,
+    )
+    .unwrap();
+    let kc_pos_resp = http1_roundtrip_tls(
+        &parsed_kc_admin.connect_addr(),
+        Arc::clone(&tls_cfg),
+        ServerName::try_from(parsed_kc_admin.host.clone()).unwrap(),
+        &kc_pos_req,
+        Duration::from_secs(10),
+        256 * 1024,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        kc_pos_resp.status_code, 200,
+        "positive control: controller kc-admin-api token must get HTTP 200 on Keycloak Admin API, got {}",
+        kc_pos_resp.status_code
+    );
+
+    let fg_pr_path = format!(
+        "{}/repos/{}/pulls/{}",
+        parsed_fg.base_path, repo_slug, pr_number
+    );
+    let fg_admin_req = build_http1_request(
+        "GET",
+        &fg_pr_path,
+        &parsed_fg.host_header(),
+        &[
+            ("Authorization", kc_admin_auth_hdr.as_str()),
+            ("Accept", "application/json"),
+        ],
+        None,
+    )
+    .unwrap();
+    let fg_admin_resp = http1_roundtrip_tls(
+        &parsed_fg.connect_addr(),
+        Arc::clone(&tls_cfg),
+        ServerName::try_from(parsed_fg.host.clone()).unwrap(),
+        &fg_admin_req,
+        Duration::from_secs(10),
+        256 * 1024,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fg_admin_resp.status_code, 401,
+        "kc-admin-api token presented directly to Forgejo must be rejected with 401, got {}",
+        fg_admin_resp.status_code
+    );
+
+    let kc_neg_req = build_http1_request(
         "GET",
         &parsed_kc_admin.base_path,
         &parsed_kc_admin.host_header(),
@@ -4451,19 +4754,19 @@ async fn forgejo_keycloak_live_rfc7523_bearer_jwt_reads_repo_and_posts_statuses(
         None,
     )
     .unwrap();
-    let kc_resp = http1_roundtrip_tls(
+    let kc_neg_resp = http1_roundtrip_tls(
         &parsed_kc_admin.connect_addr(),
         Arc::clone(&tls_cfg),
         ServerName::try_from(parsed_kc_admin.host.clone()).unwrap(),
-        &kc_req,
+        &kc_neg_req,
         Duration::from_secs(10),
         256 * 1024,
     )
     .await
     .unwrap();
     assert!(
-        matches!(kc_resp.status_code, 401 | 403),
+        matches!(kc_neg_resp.status_code, 401 | 403),
         "forgejo-api token must be rejected by Keycloak Admin API (401/403), got {}",
-        kc_resp.status_code
+        kc_neg_resp.status_code
     );
 }

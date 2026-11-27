@@ -808,6 +808,35 @@ pub fn validate_mounted_git_token(token: &str) -> Result<(), GitError> {
 /// Validates that `token` is a 3-segment base64url JWT with `exp > iat` and `exp - iat <= 900s`
 /// (`SPEC.md` §7.1, `U24` — refuses static personal access tokens fail-closed).
 pub fn validate_short_lived_jwt(token: &str) -> Result<(), GitError> {
+    parse_short_lived_jwt_claims(token).map(|_| ())
+}
+
+/// Validates an exchanged Git API OIDC Bearer JWT (`SPEC.md` §§7.1–7.2, `U24`): enforces
+/// [`validate_short_lived_jwt`] (`exp - iat <= 900s`) AND refuses tokens carrying privileged
+/// Keycloak admin scopes (`kc-admin-api`) or `realm-management` client roles fail-closed before
+/// the token is cached or transmitted to Forgejo.
+pub fn validate_exchanged_git_jwt(token: &str) -> Result<(), GitError> {
+    let claims = parse_short_lived_jwt_claims(token)?;
+    if let Some(scope) = claims.get("scope").and_then(serde_json::Value::as_str)
+        && scope.split_whitespace().any(|tok| tok == "kc-admin-api")
+    {
+        return Err(GitError::TokenUnavailable {
+            reason: "exchanged Git JWT carries forbidden `kc-admin-api` scope (U24 least privilege)",
+        });
+    }
+    if let Some(resource_access) = claims
+        .get("resource_access")
+        .and_then(serde_json::Value::as_object)
+        && resource_access.contains_key("realm-management")
+    {
+        return Err(GitError::TokenUnavailable {
+            reason: "exchanged Git JWT carries forbidden `realm-management` privileges (U24 least privilege)",
+        });
+    }
+    Ok(())
+}
+
+fn parse_short_lived_jwt_claims(token: &str) -> Result<serde_json::Value, GitError> {
     if token.is_empty() || token.bytes().any(|b| b.is_ascii_control() || b == b' ') {
         return Err(GitError::TokenUnavailable {
             reason: "projected token is empty or contains forbidden characters",
@@ -860,7 +889,7 @@ pub fn validate_short_lived_jwt(token: &str) -> Result<(), GitError> {
             reason: "JWT lifetime (`exp - iat`) must be 1..=900 seconds (SPEC.md §7.1, U24)",
         });
     }
-    Ok(())
+    Ok(claims)
 }
 
 fn decode_base64url(input: &str) -> Option<Vec<u8>> {

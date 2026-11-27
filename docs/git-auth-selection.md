@@ -27,10 +27,10 @@ Verified in Forgejo `v17.0.1` source and live container execution (`make verify-
 1. **HTTPS-only issuer & same-host JWKS (`services/auth/authorized_integration.go`):**
    - `issuer` MUST use `https://` (`http://` is rejected).
    - `jwks_uri` discovered from `<issuer>/.well-known/openid-configuration` MUST share the exact same host as `issuer`, and HTTP redirects are disabled.
-   - Cluster-internal/private identity hosts (such as `keycloak.id-sys.svc.cluster.local`) require explicit allow-listing in Forgejo's configuration:
-     - `FORGEJO__authorized_integration__ALLOW_LOCALNETWORKS=true`
+   - Cluster-internal/private identity hosts (such as `keycloak.id-sys.svc.cluster.local`) require explicit allow-listing in Forgejo's configuration (explicit `ALLOWED_DOMAINS` overrides `ALLOW_LOCALNETWORKS`, so `ALLOW_LOCALNETWORKS=false` keeps all other local/private hosts blocked):
+     - `FORGEJO__authorized_integration__ALLOW_LOCALNETWORKS=false`
      - `FORGEJO__authorized_integration__ALLOWED_DOMAINS=<identity-host>[,...]`
-   - Private CAs are trusted via `SSL_CERT_FILE` (already mounted in `deploy/throwaway-host/templates/forgejo.yaml` at `/etc/ssl/certs/ca-certificates.crt` when combined with the identity CA bundle, or `SSL_CERT_DIR`).
+   - Private CAs are trusted via `SSL_CERT_FILE` (mounted in `deploy/throwaway-host/templates/forgejo.yaml` at `/etc/git-ca/ca.pem` from the standing Git/identity CA bundle, or via `SSL_CERT_DIR`).
 2. **Exact single-string `aud` claim (`services/auth/method/authorized_integration.go:88`):**
    - `forgejo admin user create-authorized-integration` generates a unique per-integration audience string `u:<uid>:<uuid>` (for example, `u:2:...`).
    - Forgejo requires `len(claims.Audience) == 1` and exact string equality with the stored audience.
@@ -49,7 +49,7 @@ Because Forgejo `17.0.1` verifies external OIDC Bearer JWTs natively on `/api/v1
 | **Forgejo native `AuthorizedIntegration`** (`codeberg.org/forgejo/forgejo`) | `GPL-3.0-or-later` | `17.0.1` (`2026-10-26`, pinned) / `17.0.2` (`2026-11-18`) | 5,868 (Codeberg org) | **Pass (already pinned)** | **Selected.** Zero extra hops or pods, zero `X-WEBAUTH-USER` spoofing surface, native per-integration `aud` + `--claim-eq` + `--scope` + `--repo` least privilege, direct `iss`/JWKS verification. |
 | `agentgateway/agentgateway` | `Apache-2.0` | `v1.7.0` (`2026-10-27`, pinned) | 6,463 (Linux Foundation / CNCF org) | Pass (already pinned) | Rejected: `ENABLE_REVERSE_PROXY_AUTHENTICATION_API` grants full Forgejo user privileges without `--repo`/`--scope` reduction, adds a proxy hop in front of Forgejo, and introduces an `X-WEBAUTH-USER` header trust boundary that must be sealed by NetworkPolicy. |
 | `oauth2-proxy/oauth2-proxy` | `MIT` | `v7.15.6` (`2026-11-05`, pinned) | 15,411 (org) | Pass (already pinned) | Rejected: primarily browser-session proxy; `--skip-jwt-bearer-tokens` still relies on Forgejo `X-WEBAUTH-USER` without per-integration repo/scope confinement and adds another sidecar/hop. |
-| `envoyproxy/envoy` | `Apache-2.0` | `v1.40.2` (`2026-10-27`) | 29,303 (CNCF graduated) | Pass | Rejected: adds a new heavy runtime dependency and custom Lua/CEL header-mapping config solely to reproduce what Forgejo `17.0.1` already implements natively with stronger scope/repo isolation. |
+| `envoyproxy/envoy` | `Apache-2.0` | `v1.40.2` (`2026-10-27`) | 29,303 (CNCF graduated) | Pass | Rejected: although Envoy supports declarative `claim_to_headers`, deploying it solely in front of Forgejo adds a heavy runtime dependency, an extra network hop, and an `X-WEBAUTH-USER` trusted-header boundary without per-integration `--repo`/`--scope` reduction that Forgejo `17.0.1` already enforces natively. |
 
 ## 4. Architecture & Configuration
 
@@ -61,13 +61,13 @@ Because Forgejo `17.0.1` verifies external OIDC Bearer JWTs natively on `/api/v1
    - Renders `WORKSPACE_CONTROLLER_OIDC_SCOPE` when non-empty.
 3. `workspace-controller` enforces the same `kc-admin-api` refusal in Rust at startup (`PrGatePipeline` / env validation) as defense in depth.
 4. `controller.gitTokenSecret` remains supported strictly as an explicit opt-in fallback for deployments without an OIDC-capable Git API; zero static PATs are needed on Forgejo `17.0.1+`.
-5. On the kernel side (`nexus_v2` `K6` fact reader), Forgejo `AuthorizedIntegration` works identically for any second technical integration (e.g. `--claim-eq azp=<kernel-client-id> --scope read:repository,read:issue --repo <owner>/<declaration-repo>`) using the kernel's own RFC 7523 OIDC Bearer JWT with zero static PATs.
+5. On the kernel side (`nexus_v2` `K6` fact reader), external-IdP RFC 7523 Bearer JWT acquisition remains *(unverified)* (`SPEC.md` §14.1, tracked in `#162`; `deploy/throwaway-host/scripts/render-core.py` still passes `secrets.forgeToken`). Once `nexus_v2` wires RFC 7523 acquisition, Forgejo `AuthorizedIntegration` provides the target verification path for a second technical integration (e.g. `--claim-eq azp=<kernel-client-id> --scope read:repository,read:issue --repo <owner>/<declaration-repo>`).
 
 ### Forgejo (`deploy/throwaway-host`)
 
 `deploy/throwaway-host/templates/forgejo.yaml` configures:
-- `FORGEJO__authorized_integration__ALLOW_LOCALNETWORKS` (default `true`)
-- `FORGEJO__authorized_integration__ALLOWED_DOMAINS` (default `keycloak.<identity-ns>.svc.cluster.local,keycloak.<identity-ns>.svc`)
+- `FORGEJO__authorized_integration__ALLOW_LOCALNETWORKS` (`false`, so only the explicitly allow-listed Keycloak hosts are reachable)
+- `FORGEJO__authorized_integration__ALLOWED_DOMAINS` (default `keycloak.<identity-ns>.svc.cluster.local,keycloak.<identity-ns>.svc`, validated as a comma-separated list of lowercase DNS hostnames)
 
 and trusts the standing identity CA bundle so Forgejo can validate `https://keycloak.<identity-ns>.svc.cluster.local:8443/realms/<realm>` OIDC discovery and JWKS over strict TLS.
 
@@ -78,10 +78,11 @@ and trusts the standing identity CA bundle so Forgejo can validate `https://keyc
 - **Positive controls (real `OidcClientAssertionTokenProvider` + real `ForgejoGitAdapter`):**
   - Exchanges a projected RS256 SA JWT at Keycloak `26.8.2` (`federated-jwt`, `scope=forgejo-api`, zero client secret) for a short-lived Bearer JWT carrying single `aud = u:<uid>:<uuid>` and `azp = workspace-controller`.
   - Reads authoritative PR metadata (`fetch_pull_request`), non-recursive declaration trees (`fetch_declaration_tree`), and board issue labels (`fetch_board_issue`).
-  - Publishes `<git.statusContext>/check` (`success`) and `<git.statusContext>/gate` (`success`) commit statuses (`HTTP 201`) and verifies both read back from Forgejo `/api/v1`.
+  - Publishes `<git.statusContext>/check` (`success`) and `<git.statusContext>/gate` (`success`) commit statuses (`HTTP 200/201`) and verifies both read back from Forgejo `/api/v1`.
 - **Negative controls (all fail closed):**
   - Token minted without `forgejo-api` scope (missing `aud`) -> Forgejo `HTTP 401`.
-  - Token minted for a second client `wrong-client` carrying the same `forgejo-api` audience (`azp != workspace-controller`) -> Forgejo `HTTP 401`.
+  - Token minted for a second client `wrong-client` carrying the verified `forgejo-api` audience (`aud == expected`, `azp == "wrong-client"`) -> Forgejo `HTTP 401`.
+  - Valid `workspace-controller` `forgejo-api` token calling an out-of-scope same-repo endpoint (`GET /api/v1/repos/<repo>/notifications`, excluded by `--scope write:repository,read:issue,write:issue`) -> Forgejo `HTTP 403`.
   - Valid `workspace-controller` `forgejo-api` token reading sibling private repo `fg-admin/other-secret` (even with collaborator access) -> Forgejo `HTTP 404` (`--repo` confinement).
-  - Controller `kc-admin-api` token presented to Forgejo `/api/v1` -> Forgejo `HTTP 401`.
-  - Controller `forgejo-api` token presented to Keycloak Admin API -> Keycloak `HTTP 401`/`403`.
+  - Controller `OidcClientAssertionTokenProvider` rejects `kc-admin-api` / `realm-management` tokens locally before transmission; directly presenting that verified `kc-admin-api` token (which gets `HTTP 200` on Keycloak Admin API) to Forgejo `/api/v1` -> Forgejo `HTTP 401`.
+  - Controller `forgejo-api` token presented to the same Keycloak Admin API URL -> Keycloak `HTTP 401`/`403`.
