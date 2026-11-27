@@ -14,13 +14,13 @@ This file groups checks into offline checks (kept offline by [`AGENTS.md`](../..
 ## Where each runs
 
 ```
-┌─────────────────────────────────────────────────────────────────────────┐
-│ CI runner pod: nexus-workspaces-runner (4 GiB limit)                    │
-│   make pre-ci (check-rules, check-tests, check-helm, check-rust, deny)  │
-│   kernel-live.yml: verify-kernel-live (manual / workflow_call)          │
-│     make verify-kernel-live (all 5 controller calls over SPIFFE mTLS)   │
-│     optional make e2e-sandbox (k3s + vCluster in e2e-* ns)              │
-└─────────────────────────────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────────────────────────────────────┐
+│ CI runner pod: nexus-workspaces-runner (4 GiB limit)                                   │
+│   make pre-ci (check-rules, check-tests, check-ontology, check-helm, check-rust, deny) │
+│   kernel-live.yml: verify-kernel-live (manual / workflow_call)                         │
+│     make verify-kernel-live (all 5 controller calls over SPIFFE mTLS)                  │
+│     optional make e2e-sandbox (k3s + vCluster in e2e-* ns)                             │
+└────────────────────────────────────────────────────────────────────────────────────────┘
 
 ┌─────────────────────────────────────────────────────────────────────────┐
 │ Build server (manual slot runs, harness/README.md)                      │

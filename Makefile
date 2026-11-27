@@ -48,34 +48,39 @@ check-tests:
 # using the SHA-256-verified pip 26.0 wheel (matching nexus-enterprise/Makefile).
 ontology-deps-install:
 	@set -eu; \
+	deps_dir="$(ONTOLOGY_DEPS_DIR)"; \
+	case "$$deps_dir" in \
+		""|"/"|"."|".."|*[[:space:]]*) printf 'error: unsafe ONTOLOGY_DEPS_DIR: %s\n' "$$deps_dir" >&2; exit 2 ;; \
+	esac; \
 	key=$$(python3 -c 'import hashlib, pathlib; h = hashlib.sha256(); h.update(pathlib.Path("ontology/requirements.txt").read_bytes()); h.update(b"$(ONTOLOGY_PIP_SHA256)"); print(h.hexdigest())'); \
-	stamp="$(ONTOLOGY_DEPS_DIR)/installed-$$key"; \
-	if [ -f "$$stamp" ]; then \
+	stamp="$$deps_dir/installed-$$key"; \
+	if [ -f "$$stamp" ] && [ -d "$$deps_dir/site" ]; then \
 		exit 0; \
 	fi; \
-	rm -rf "$(ONTOLOGY_DEPS_DIR)" && mkdir -p "$(ONTOLOGY_DEPS_DIR)"; \
-	curl -fsSL -o "$(ONTOLOGY_DEPS_DIR)/pip.whl" "$(ONTOLOGY_PIP_WHEEL)"; \
-	python3 -c 'import hashlib, pathlib, sys; got = hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest(); sys.exit(0 if got == sys.argv[2] else f"pip.whl sha256 mismatch: {got}")' "$(ONTOLOGY_DEPS_DIR)/pip.whl" "$(ONTOLOGY_PIP_SHA256)"; \
-	PIP_CONFIG_FILE=/dev/null python3 "$(ONTOLOGY_DEPS_DIR)/pip.whl/pip" install --isolated -q --no-cache-dir --disable-pip-version-check --require-hashes --only-binary :all: --target "$(ONTOLOGY_DEPS_DIR)/site" -r ontology/requirements.txt; \
+	rm -rf "$$deps_dir" && mkdir -p "$$deps_dir"; \
+	curl -fsSL -o "$$deps_dir/pip.whl" "$(ONTOLOGY_PIP_WHEEL)"; \
+	python3 -c 'import hashlib, pathlib, sys; got = hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest(); sys.exit(0 if got == sys.argv[2] else f"pip.whl sha256 mismatch: {got}")' "$$deps_dir/pip.whl" "$(ONTOLOGY_PIP_SHA256)"; \
+	PIP_CONFIG_FILE=/dev/null python3 "$$deps_dir/pip.whl/pip" install --isolated -q --no-cache-dir --disable-pip-version-check --require-hashes --only-binary :all: --target "$$deps_dir/site" -r ontology/requirements.txt; \
 	touch "$$stamp"
 
-# Feature: WS-ONT-1. Offline Tier-2 Platform Ontology & four-tier contract verification.
+# Feature: WS-ONT-1. Strictly offline Tier-2 Platform Ontology & four-tier contract verification.
+# Never invokes network installs; run `make ontology-deps-install` once to populate $(ONTOLOGY_DEPS_DIR).
 check-ontology:
 	@set -eu; \
 	extra_py="$(ONTOLOGY_PYTHONPATH)"; \
 	if [ -z "$$extra_py" ]; then \
-		if ! python3 -c 'import rdflib, pyshacl; assert rdflib.__version__ == "7.6.0" and pyshacl.__version__ == "0.40.2"' >/dev/null 2>&1; then \
-			$(MAKE) ontology-deps-install; \
-			extra_py="$(CURDIR)/$(ONTOLOGY_DEPS_DIR)/site"; \
+		key=$$(python3 -c 'import hashlib, pathlib; h = hashlib.sha256(); h.update(pathlib.Path("ontology/requirements.txt").read_bytes()); h.update(b"$(ONTOLOGY_PIP_SHA256)"); print(h.hexdigest())'); \
+		stamp="$(ONTOLOGY_DEPS_DIR)/installed-$$key"; \
+		site_dir="$(CURDIR)/$(ONTOLOGY_DEPS_DIR)/site"; \
+		if [ ! -f "$$stamp" ] || [ ! -d "$$site_dir" ]; then \
+			printf 'error: pinned ontology dependencies missing or stale in %s; run `make ontology-deps-install` first\n' "$(ONTOLOGY_DEPS_DIR)" >&2; \
+			exit 1; \
 		fi; \
+		extra_py="$$site_dir"; \
 	fi; \
-	if [ -n "$$extra_py" ]; then \
-		PYTHONPATH="$$extra_py$${PYTHONPATH:+:$$PYTHONPATH}" python3 ontology/validate.py; \
-		PYTHONPATH="$$extra_py$${PYTHONPATH:+:$$PYTHONPATH}" python3 -m unittest discover -s ontology/tests -p 'test_*.py' -v; \
-	else \
-		python3 ontology/validate.py; \
-		python3 -m unittest discover -s ontology/tests -p 'test_*.py' -v; \
-	fi
+	python3 -c 'import importlib.metadata as m, pathlib, re, sys; paths = [p for p in sys.argv[1].split(":") if p]; found = {d.metadata["Name"].lower(): d.version for d in m.distributions(path=paths)}; req = {}; [req.setdefault(k.group(1).lower(), k.group(2)) for line in pathlib.Path("ontology/requirements.txt").read_text(encoding="utf-8").splitlines() if (k := re.match(r"^([A-Za-z0-9_.-]+)==([A-Za-z0-9._+-]+)\s+--hash=sha256:[0-9a-f]{64}$$", line.strip()))]; bad = [(k, v, found.get(k)) for k, v in sorted(req.items()) if found.get(k) != v]; sys.exit(0 if not bad else f"error: ontology dependency pin mismatch in {sys.argv[1]}: {bad}; run `make ontology-deps-install`")' "$$extra_py"; \
+	PYTHONPATH="$$extra_py$${PYTHONPATH:+:$$PYTHONPATH}" python3 ontology/validate.py; \
+	PYTHONPATH="$$extra_py$${PYTHONPATH:+:$$PYTHONPATH}" python3 -m unittest discover -s ontology/tests -p 'test_*.py' -v
 
 check-helm:
 	@set -eu; \

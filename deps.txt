@@ -23,10 +23,18 @@ tool | pyyaml | 6.0.1 | 2023-07-17 | 2985 | yaml (org) | MIT | pass | https://gi
 tool | jsonschema | 4.10.3 | 2022-08-18 | 4998 | python-jsonschema (org) | MIT | pass | https://github.com/python-jsonschema/jsonschema/releases/tag/v4.10.3
 tool | rustup | 1.29.3 | 2026-11-02 | 7143 | rust-lang (org) | Apache-2.0 OR MIT | pass | https://github.com/rust-lang/rustup/releases/tag/1.29.3
 # Feature: WS-ONT-1 — Hash-pinned pure-Python RDF 1.1 / SHACL 1.0 ontology validation tools
-# (matching nexus-enterprise/generator/requirements.txt for O7 SHACL profile enforcement;
-# pySHACL is RDFLib's official companion SHACL validator admitted under exception:O7-nexus-enterprise).
+# and bootstrap pip wheel (exact parity with nexus-enterprise/generator/requirements.txt for
+# O7 SHACL profile enforcement; packages below 1,000 stars or transitive RDFLib/pySHACL deps
+# are admitted under exception:O7-nexus-enterprise).
+tool | pip | 26.0 | 2026-01-31 | 10330 | pypa (org) | MIT | pass | https://github.com/pypa/pip/releases/tag/26.0
 tool | rdflib | 7.6.0 | 2026-02-13 | 2569 | RDFLib (org) | BSD-3-Clause | pass | https://github.com/RDFLib/rdflib/releases/tag/7.6.0
 tool | pyshacl | 0.40.2 | 2026-10-28 | 376 | RDFLib (org) | Apache-2.0 | exception:O7-nexus-enterprise | https://github.com/RDFLib/pySHACL/releases/tag/v0.40.2
+tool | owlrl | 7.6.2 | 2026-07-08 | 182 | RDFLib (org) | W3C-20150513 | exception:O7-nexus-enterprise | https://github.com/RDFLib/OWL-RL/releases/tag/7.6.2
+tool | html5rdf | 1.2.1 | 2024-10-30 | 2 | RDFLib (org) | MIT | exception:O7-nexus-enterprise | https://github.com/RDFLib/html5rdf/releases/tag/1.2.1
+tool | packaging | 26.3 | 2026-08-04 | 762 | pypa (org) | Apache-2.0 OR BSD-2-Clause | exception:O7-nexus-enterprise | https://github.com/pypa/packaging/releases/tag/26.3
+tool | prettytable | 3.18.0 | 2026-06-22 | 1805 | prettytable (org) | BSD-3-Clause | pass | https://github.com/prettytable/prettytable/releases/tag/3.18.0
+tool | pyparsing | 3.3.3 | 2026-09-20 | 2500 | pyparsing (org) | MIT | pass | https://github.com/pyparsing/pyparsing/releases/tag/pyparsing_3.3.3
+tool | wcwidth | 0.9.4 | 2026-10-24 | 471 | jquast (pySHACL/prettytable transitive) | MIT | exception:O7-nexus-enterprise | https://github.com/jquast/wcwidth/releases/tag/0.9.4
 # Build-host OS utilities installed on Ubuntu 24.04 (noble) CI runners (never bundled into product artifacts;
 # GPL build-host packages require `host-pkg` kind + `exception:build-host` status and exact Debian version pin).
 host-pkg | build-essential | 12.10ubuntu1 | 2023-06-30 | 0 | Ubuntu Developers (org) | GPL-2.0-or-later | exception:build-host | https://packages.ubuntu.com/noble/build-essential

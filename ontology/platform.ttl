@@ -507,25 +507,27 @@ fleet:actionObjectKind a owl:DatatypeProperty ;
     rdfs:range xsd:string ;
     fleet:feld "objectKind" .
 
-fleet:recordName a owl:DatatypeProperty ;
+fleet:decideName a owl:DatatypeProperty ;
     rdfs:label "record name"@en ;
     rdfs:domain fleet:DatensatzVerweis ;
     rdfs:range xsd:string ;
     fleet:feld "name" .
 
-fleet:recordRevision a owl:DatatypeProperty ;
+fleet:decideRevision a owl:DatatypeProperty ;
     rdfs:label "record revision"@en ;
     rdfs:domain fleet:DatensatzVerweis ;
     rdfs:range xsd:string ;
     fleet:feld "revision" .
 
-fleet:recordDigest a owl:DatatypeProperty ;
+fleet:decideDigest a owl:DatatypeProperty ;
     rdfs:label "record digest"@en ;
     rdfs:domain fleet:DatensatzVerweis ;
     rdfs:range xsd:string ;
     fleet:feld "digest" .
 
 # ---- Five Platform Authority Actions (nexus-enterprise SPEC.md §13 Open Point 1) ----
+# All five platform actions preserve conservative Risk Class 2, non-reversible execution,
+# and object kind "unbekannt" matching nexus-enterprise's authority lowering contract.
 
 fleet:StartCapability a fleet:PlatformAction ;
     rdfs:label "StartCapability"@en ;
@@ -533,15 +535,15 @@ fleet:StartCapability a fleet:PlatformAction ;
     fleet:actionName "StartCapability" ;
     fleet:actionRiskClass 2 ;
     fleet:actionReversible false ;
-    fleet:actionObjectKind "capability" .
+    fleet:actionObjectKind "unbekannt" .
 
 fleet:AnswerHold a fleet:PlatformAction ;
     rdfs:label "AnswerHold"@en ;
-    rdfs:comment "Records a human answer to an open Hold under Risk Class 0."@en ;
+    rdfs:comment "Records an append-only, irreversible human answer to an open Hold (first valid answer wins) preserving conservative Risk Class 2 lowering parity."@en ;
     fleet:actionName "AnswerHold" ;
-    fleet:actionRiskClass 0 ;
-    fleet:actionReversible true ;
-    fleet:actionObjectKind "hold" .
+    fleet:actionRiskClass 2 ;
+    fleet:actionReversible false ;
+    fleet:actionObjectKind "unbekannt" .
 
 fleet:CapabilityNutzen a fleet:PlatformAction ;
     rdfs:label "CapabilityNutzen"@en ;
@@ -549,7 +551,7 @@ fleet:CapabilityNutzen a fleet:PlatformAction ;
     fleet:actionName "CapabilityNutzen" ;
     fleet:actionRiskClass 2 ;
     fleet:actionReversible false ;
-    fleet:actionObjectKind "capability" .
+    fleet:actionObjectKind "unbekannt" .
 
 fleet:CreateCapabilityRecord a fleet:PlatformAction ;
     rdfs:label "CreateCapabilityRecord"@en ;
@@ -557,7 +559,7 @@ fleet:CreateCapabilityRecord a fleet:PlatformAction ;
     fleet:actionName "CreateCapabilityRecord" ;
     fleet:actionRiskClass 2 ;
     fleet:actionReversible false ;
-    fleet:actionObjectKind "capability-record" .
+    fleet:actionObjectKind "unbekannt" .
 
 fleet:UpdateCapabilityRecord a fleet:PlatformAction ;
     rdfs:label "UpdateCapabilityRecord"@en ;
@@ -565,4 +567,4 @@ fleet:UpdateCapabilityRecord a fleet:PlatformAction ;
     fleet:actionName "UpdateCapabilityRecord" ;
     fleet:actionRiskClass 2 ;
     fleet:actionReversible false ;
-    fleet:actionObjectKind "capability-record" .
+    fleet:actionObjectKind "unbekannt" .

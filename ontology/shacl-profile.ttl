@@ -48,6 +48,7 @@ profil:Profil a sh:NodeShape ;
             SELECT DISTINCT $this ?value WHERE {
                 { ?value a <http://www.w3.org/ns/shacl#NodeShape> } UNION { ?value a <http://www.w3.org/ns/shacl#PropertyShape> }
                 UNION { ?value <http://www.w3.org/ns/shacl#property> ?property } UNION { ?value <http://www.w3.org/ns/shacl#path> ?path }
+                UNION { ?value <http://www.w3.org/ns/shacl#targetClass> ?tc }
                 { ?value a <http://www.w3.org/2000/01/rdf-schema#Class> } UNION { ?value a <http://www.w3.org/2002/07/owl#Class> }
             }
         """ ;
