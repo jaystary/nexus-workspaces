@@ -371,6 +371,33 @@ pub fn is_spend_snapshot_fresh(
     now_utc_secs.saturating_sub(ts_secs) <= max_age
 }
 
+/// Evaluates spend snapshot freshness against `now_utc_secs`, `now_utc_month`, and `max_age_secs`
+/// (`SPEC.md` §9.8).
+///
+/// Returns `(fresh_for_month_turn, fresh_current_month)`:
+/// - `fresh_for_month_turn` is `true` iff `snapshot` passes [`is_spend_snapshot_fresh`] and its
+///   `month` equals `now_utc_month` or [`previous_utc_month(now_utc_month)`].
+/// - `fresh_current_month` is `true` iff `snapshot` passes [`is_spend_snapshot_fresh`], its
+///   `month` equals `now_utc_month`, and `through_date` is present.
+#[must_use]
+pub fn spend_snapshot_freshness(
+    snapshot: Option<&EpicSpendSnapshot>,
+    now_utc_secs: i64,
+    now_utc_month: &str,
+    max_age_secs: u64,
+) -> (bool, bool) {
+    let Some(snap) = snapshot else {
+        return (false, false);
+    };
+    if !is_spend_snapshot_fresh(snap, now_utc_secs, max_age_secs) {
+        return (false, false);
+    }
+    let fresh_for_month_turn = snap.month == now_utc_month
+        || previous_utc_month(now_utc_month).as_deref() == Some(snap.month.as_str());
+    let fresh_current_month = snap.month == now_utc_month && snap.through_date.is_some();
+    (fresh_for_month_turn, fresh_current_month)
+}
+
 struct BudgetValidatorCtx<'a> {
     file_path: &'a str,
     side: TreeSide,
@@ -2046,6 +2073,37 @@ budgets:
         assert_eq!(utc_month_from_epoch_secs(now_fresh), "2026-11");
         assert_eq!(previous_utc_month("2026-01").as_deref(), Some("2025-12"));
         assert_eq!(previous_utc_month("2026-12").as_deref(), Some("2026-11"));
+        assert_eq!(
+            spend_snapshot_freshness(
+                Some(&parsed_m5),
+                now_fresh,
+                "2026-11",
+                DEFAULT_SPEND_MAX_AGE_SECS
+            ),
+            (true, true)
+        );
+        assert_eq!(
+            spend_snapshot_freshness(
+                Some(&parsed_m5),
+                now_fresh,
+                "2026-12",
+                DEFAULT_SPEND_MAX_AGE_SECS
+            ),
+            (true, false)
+        );
+        assert_eq!(
+            spend_snapshot_freshness(
+                Some(&parsed_m5),
+                now_fresh,
+                "2027-01",
+                DEFAULT_SPEND_MAX_AGE_SECS
+            ),
+            (false, false)
+        );
+        assert_eq!(
+            spend_snapshot_freshness(None, now_fresh, "2026-11", DEFAULT_SPEND_MAX_AGE_SECS),
+            (false, false)
+        );
 
         let budgets = BudgetsSpec {
             single_writer: BudgetSingleWriter::Declarations,

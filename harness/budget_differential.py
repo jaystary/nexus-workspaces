@@ -12,7 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from datetime import datetime
+from datetime import datetime, timezone
 from fractions import Fraction
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -26,6 +26,7 @@ TEMPLATE = ROOT / "fixtures/standalone"
 IDENTITY = yaml.safe_load((TEMPLATE / "installation.yaml").read_text(encoding="utf-8"))["installation"]
 BOARD = urlsplit(IDENTITY["git"]["declarationRepo"]).path.strip("/").removesuffix(".git")
 INSTALLATION = IDENTITY["name"]
+FOREIGN_INSTALLATION = f"{INSTALLATION}-other"
 EPICS = {}
 for stream_file in sorted((TEMPLATE / "streams").glob("*.yaml")):
     stream = yaml.safe_load(stream_file.read_text(encoding="utf-8"))["stream"]
@@ -37,10 +38,58 @@ FIRST_EPIC, SECOND_EPIC = SORTED_EPICS[0], SORTED_EPICS[1]
 KINDS = ("compute", "volumes", "snapshots", "model")
 NOVEMBER = "2026-11"
 CHECKED = "2026-11-30T23:59:59Z"
+MAX_SAFE_BUDGET_CENTS = (1 << 53) - 1
+I64_MIN = -(1 << 63)
+I64_MAX = (1 << 63) - 1
+VALID_APPROVAL = {
+    "requestedBy": "acct-alpha",
+    "approvedBy": "acct-beta",
+    "approvedAt": "2026-11-30",
+    "reason": "expand monthly allocation",
+}
 
 
 def encode(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def parse_utc(ts):
+    return datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone(timezone.utc)
+
+
+def utc_month(ts):
+    return parse_utc(ts).strftime("%Y-%m")
+
+
+def previous_utc_month(month):
+    year, num = int(month[:4]), int(month[5:7])
+    return f"{year - 1:04d}-12" if num == 1 else f"{year:04d}-{num - 1:02d}"
+
+
+def fits_i64(value):
+    return I64_MIN <= value <= I64_MAX
+
+
+def unpack_row(row):
+    if len(row) == 4:
+        day, item, kind, mills = row
+        return day, item, kind, mills, EPICS[item]
+    if len(row) == 5:
+        return row
+    raise ValueError(f"expected 4- or 5-tuple row, got {len(row)} fields")
+
+
+def epic_alloc_keys(sample):
+    raw = sample.get("allocationKeys") or {}
+    return {item: raw.get(item, raw.get(str(item), "alloc-shared")) for item in SORTED_EPICS}
+
+
+def alloc_caps(sample):
+    if sample.get("allocations") is not None:
+        return dict(sample["allocations"])
+    if sample.get("shared") is not None:
+        return {"alloc-shared": sample["shared"]}
+    return {}
 
 
 def resolve_producer_rev(repo, rev):
@@ -75,6 +124,7 @@ def case(case_id, rows=(), **overrides):
         "id": case_id,
         "rows": list(rows),
         "month": NOVEMBER,
+        "asOf": None,
         "checkedAt": CHECKED,
         "now": CHECKED,
         "currency": "USD",
@@ -82,10 +132,14 @@ def case(case_id, rows=(), **overrides):
         "provisional": True,
         "cap": 10000,
         "shared": None,
+        "allocationKeys": None,
+        "allocations": None,
         "thresholds": None,
         "refused": [],
         "unreferencedRefused": [],
         "receiver": INSTALLATION,
+        "missingSnapshot": False,
+        "priorSuspended": None,
     }
     sample.update(overrides)
     return sample
@@ -93,46 +147,141 @@ def case(case_id, rows=(), **overrides):
 
 def scenarios(seed, count):
     # Amounts in source rows are signed thousandths of one US dollar, before rounding.
+    # Completed-day rows strictly precede the snapshot's UTC asOf date (day < asOf[:10]).
     e1, e2 = FIRST_EPIC, SECOND_EPIC
+    prior_nov = {"month": NOVEMBER, "epicCapCents": 10000, "allocationCapCents": None}
+
     for cents in (7999, 8000, 9999, 10000):
-        yield case(f"threshold-{cents}", [(30, e1, "compute", cents * 10)])
+        yield case(f"threshold-{cents}", [(29, e1, "compute", cents * 10)])
     custom_th = {"warnPercent": 60, "suspendPercent": 90}
     for cents in (5999, 6000, 8999, 9000):
-        yield case(f"custom-threshold-{cents}", [(30, e1, "compute", cents * 10)], thresholds=custom_th)
-    yield case("shared-warning", [(30, e1, "compute", 39000), (30, e2, "volumes", 41000)], shared=10000)
-    yield case("shared-suspension", [(30, e1, "compute", 51000), (30, e2, "snapshots", 49000)], shared=10000)
-    yield case("subcent-daily-zero", [(29, e1, "compute", 4), (30, e1, "compute", 4)])
-    yield case("credit-and-ties", [(29, e1, "model", 5), (30, e1, "volumes", -15)])
-    yield case("net-credit-clamped", [(30, e1, "volumes", -500)])
-    yield case("exchange-and-credits", [(29, e1, "model", 130), (30, e2, "snapshots", -13)], currency="EUR")
-    yield case("provisional-final", [(30, e1, "compute", 25000)], provisional=False)
-    yield case("refused-one", [(30, e2, "compute", 1000)], refused=[(30, e1, 2)])
-    yield case("refused-shared", [(30, e2, "snapshots", 12000)], shared=11000, refused=[(30, e1, 1)])
-    yield case("refused-suspended", [(30, e1, "compute", 103000)], refused=[(30, e1, 1)])
-    yield case("refused-unreferenced", [(30, e1, "compute", 1000)], unreferencedRefused=[(30, 2)])
-    yield case("month-turn", [(30, e1, "model", 110000)], now="2026-12-01T00:00:00Z")
+        yield case(f"custom-threshold-{cents}", [(29, e1, "compute", cents * 10)], thresholds=custom_th)
+
+    yield case("shared-warning", [(29, e1, "compute", 39000), (29, e2, "volumes", 41000)], shared=10000)
+    yield case("shared-suspension", [(29, e1, "compute", 51000), (29, e2, "snapshots", 49000)], shared=10000)
+    yield case(
+        "distinct-alloc-spend-isolated",
+        [(29, e1, "compute", 50000), (29, e2, "volumes", 90000)],
+        allocationKeys={e1: "alloc-a", e2: "alloc-b"},
+        allocations={"alloc-a": 8000, "alloc-b": 20000},
+    )
+    yield case(
+        "distinct-alloc-refusal-isolated",
+        [(29, e1, "compute", 10000)],
+        refused=[(29, e2, 1)],
+        allocationKeys={e1: "alloc-a", e2: "alloc-b"},
+        allocations={"alloc-a": 9000, "alloc-b": 9000},
+    )
+
+    yield case("subcent-daily-zero", [(28, e1, "compute", 4), (29, e1, "compute", 4)])
+    yield case(
+        "multi-workspace-subcent",
+        [(29, e1, "compute", 4, f"{EPICS[e1]}-a"), (29, e1, "compute", 4, f"{EPICS[e1]}-b")],
+    )
+    yield case("credit-and-ties", [(28, e1, "model", 5), (29, e1, "volumes", -15)])
+    yield case("net-credit-clamped", [(29, e1, "volumes", -500)])
+    yield case("exchange-and-credits", [(28, e1, "model", 130), (29, e2, "snapshots", -13)], currency="EUR")
+    yield case("provisional-final", [(29, e1, "compute", 25000)], provisional=False)
+
+    yield case("refused-one", [(29, e2, "compute", 1000)], refused=[(29, e1, 2)])
+    yield case("refused-shared", [(29, e2, "snapshots", 12000)], shared=11000, refused=[(29, e1, 1)])
+    yield case("refused-suspended", [(29, e1, "compute", 103000)], refused=[(29, e1, 1)])
+    yield case("refused-unreferenced", [(29, e1, "compute", 1000)], unreferencedRefused=[(29, 2)])
+
+    yield case("month-turn", [(29, e1, "model", 110000)], now="2026-12-01T00:00:00Z")
     yield case(
         "month-turn-after-refusal",
-        [(30, e1, "compute", 1000)],
+        [(29, e1, "compute", 1000)],
         shared=12000,
-        refused=[(30, e2, 1)],
+        refused=[(29, e2, 1)],
         now="2026-12-01T00:00:00Z",
     )
     yield case(
+        "month-turn-prior-suspended-lifts",
+        [(29, e1, "compute", 110000)],
+        now="2026-12-01T00:00:00Z",
+        priorSuspended=prior_nov,
+    )
+    yield case(
+        "offset-same-utc-month",
+        [(29, e1, "compute", 100000)],
+        checkedAt="2026-11-30T23:00:00Z",
+        now="2026-12-01T00:30:00+01:00",
+    )
+    yield case(
+        "offset-next-utc-month",
+        [(29, e1, "compute", 100000)],
+        checkedAt="2026-11-30T23:00:00Z",
+        now="2026-11-30T23:30:00-01:00",
+    )
+    yield case(
         "year-turn",
-        [(31, e1, "compute", 120000)],
+        [(30, e1, "compute", 120000)],
         month="2026-12",
         checkedAt="2026-12-31T23:59:59Z",
         now="2027-01-01T00:00:00Z",
     )
     yield case("empty-new-month", month="2026-12", checkedAt="2026-12-01T00:00:00Z", now="2026-12-01T00:00:01Z")
-    yield case("fresh-exact-48h", [(28, e1, "volumes", 40000)], checkedAt="2026-11-28T23:59:59Z")
-    yield case("stale-snapshot", [(28, e1, "volumes", 40000)], checkedAt="2026-11-28T23:59:58Z")
+
+    yield case(
+        "old-asof-fresh-checkedat",
+        [(19, e1, "compute", 40000)],
+        asOf="2026-11-20T00:00:00Z",
+        checkedAt=CHECKED,
+        now=CHECKED,
+    )
+    yield case("fresh-exact-48h", [(27, e1, "volumes", 40000)], checkedAt="2026-11-28T23:59:59Z")
+    yield case("stale-snapshot", [(27, e1, "volumes", 40000)], checkedAt="2026-11-28T23:59:58Z")
+    yield case(
+        "stale-snapshot-prior-suspended",
+        [(27, e1, "volumes", 40000)],
+        checkedAt="2026-11-28T23:59:58Z",
+        now="2026-12-01T00:00:01Z",
+        priorSuspended=prior_nov,
+    )
+    yield case(
+        "stale-two-months",
+        [(29, e1, "compute", 40000)],
+        month="2026-10",
+        asOf="2026-10-31T23:59:59Z",
+        checkedAt="2026-12-01T00:00:00Z",
+        now="2026-12-01T00:00:01Z",
+    )
+    yield case(
+        "stale-two-months-prior-suspended",
+        [(29, e1, "compute", 40000)],
+        month="2026-10",
+        asOf="2026-10-31T23:59:59Z",
+        checkedAt="2026-12-01T00:00:00Z",
+        now="2026-12-01T00:00:01Z",
+        priorSuspended=prior_nov,
+    )
     yield case("fresh-exact-skew", [(27, e1, "compute", 10000)], now="2026-11-30T23:54:59Z")
     yield case("future-skew", [(27, e1, "compute", 10000)], now="2026-11-30T23:54:58Z")
-    yield case("other-installation", [(30, e1, "compute", 1000)], receiver="other-local")
-    yield case("currency-mismatch", [(30, e1, "compute", 1000)], currency="EUR", budgetsCurrency="USD")
+    yield case("missing-snapshot", missingSnapshot=True)
+    yield case(
+        "missing-snapshot-prior-suspended",
+        missingSnapshot=True,
+        now="2026-12-01T00:00:01Z",
+        priorSuspended=prior_nov,
+    )
+    yield case("other-installation", [(29, e1, "compute", 1000)], receiver=FOREIGN_INSTALLATION)
+    yield case(
+        "other-installation-prior-suspended",
+        [(29, e1, "compute", 1000)],
+        receiver=FOREIGN_INSTALLATION,
+        now="2026-12-01T00:00:01Z",
+        priorSuspended=prior_nov,
+    )
+    yield case("currency-mismatch", [(29, e1, "compute", 1000)], currency="EUR", budgetsCurrency="USD")
+
+    yield case("max-safe-budget-cap", [(29, e1, "compute", 1000)], cap=MAX_SAFE_BUDGET_CENTS)
+    yield case("mtd-i64-max-valid", [(29, e1, "compute", I64_MAX * 10)], cap=MAX_SAFE_BUDGET_CENTS)
+    yield case("mtd-i64-overflow-rejected", [(29, e1, "compute", (I64_MAX + 1) * 10)], cap=MAX_SAFE_BUDGET_CENTS)
+
     yield case("missing-required-epic", missing=e2)
+    yield case("raise-lowered-allowed", [(29, e1, "compute", 50000)], baseCap=12000, cap=10000)
+    yield case("raise-unchanged-allowed", [(29, e1, "compute", 50000)], baseCap=10000, cap=10000)
     yield case("raise-without-approval", baseCap=9999)
     yield case(
         "raise-self-approval",
@@ -145,42 +294,58 @@ def scenarios(seed, count):
         },
     )
     yield case(
-        "raise-approved",
-        [(30, e1, "compute", 50000)],
+        "raise-approval-reused",
         baseCap=9999,
-        raiseApproval={
-            "requestedBy": "acct-alpha",
-            "approvedBy": "acct-beta",
-            "approvedAt": "2026-11-30",
-            "reason": "expand monthly allocation",
-        },
+        baseRaiseApproval=VALID_APPROVAL,
+        raiseApproval=VALID_APPROVAL,
     )
+    yield case("raise-approved", [(29, e1, "compute", 50000)], baseCap=9999, raiseApproval=VALID_APPROVAL)
+    yield case(
+        "shared-raise-without-approval",
+        shared=10000,
+        baseAllocations={"alloc-shared": 9000},
+    )
+
     rng = random.Random(seed)
     for index in range(count):
         rows = [
-            (rng.randrange(1, 31), rng.choice(SORTED_EPICS), rng.choice(KINDS), rng.randrange(-59, 85003))
+            (rng.randrange(1, 30), rng.choice(SORTED_EPICS), rng.choice(KINDS), rng.randrange(-59, 85003))
             for _ in range(rng.randrange(1, 15))
         ]
+        distinct = index % 4 == 0
+        if distinct:
+            alloc_keys = {e1: "alloc-a", e2: "alloc-b"}
+            allocs = {"alloc-a": rng.randrange(1, 40000)}
+            if index % 8 == 0:
+                allocs["alloc-b"] = rng.randrange(1, 40000)
+            shared_val = None
+        else:
+            alloc_keys = None
+            allocs = None
+            shared_val = rng.choice([None, rng.randrange(1, 40000)])
         yield case(
             f"generated-{seed}-{index}",
             rows,
             cap=rng.randrange(1, 30000),
-            shared=rng.choice([None, rng.randrange(1, 40000)]),
+            shared=shared_val,
+            allocationKeys=alloc_keys,
+            allocations=allocs,
             currency=rng.choice(["EUR", "USD"]),
             provisional=rng.choice([True, False]),
-            refused=[(rng.randrange(1, 31), rng.choice(SORTED_EPICS), 1)] if index % 5 == 0 else [],
-            unreferencedRefused=[(rng.randrange(1, 31), 1)] if index % 11 == 0 else [],
+            refused=[(rng.randrange(1, 30), rng.choice(SORTED_EPICS), 1)] if index % 5 == 0 else [],
+            unreferencedRefused=[(rng.randrange(1, 30), 1)] if index % 11 == 0 else [],
         )
 
 
 def budgets(sample):
+    keys = epic_alloc_keys(sample)
     entries = []
     for item in SORTED_EPICS:
         if item != sample.get("missing"):
             entry = {
                 "boardRepo": BOARD,
                 "boardItem": item,
-                "allocationKey": "alloc-shared",
+                "allocationKey": keys[item],
                 "monthlyBudgetCents": sample["cap"],
             }
             if sample.get("raiseApproval") is not None:
@@ -196,21 +361,31 @@ def budgets(sample):
     }
     if sample.get("thresholds") is not None:
         spec["thresholds"] = copy.deepcopy(sample["thresholds"])
-    if sample["shared"] is not None:
-        spec["allocations"] = [{"allocationKey": "alloc-shared", "monthlyBudgetCents": sample["shared"]}]
+    caps = alloc_caps(sample)
+    if caps:
+        alloc_entries = []
+        for key in sorted(caps):
+            alloc_entry = {"allocationKey": key, "monthlyBudgetCents": caps[key]}
+            if sample.get("allocRaiseApproval") is not None:
+                alloc_entry["raiseApproval"] = copy.deepcopy(sample["allocRaiseApproval"])
+            alloc_entries.append(alloc_entry)
+        spec["allocations"] = alloc_entries
     return {"schema": "workspaces/v1", "budgets": spec}
 
 
 def produce(sample, publisher):
+    if sample.get("missingSnapshot"):
+        return [], None
     days = collections.defaultdict(lambda: {"linien": [], "refused": []})
-    for day, item, kind, mills in sample["rows"]:
+    for raw_row in sample["rows"]:
+        day, item, kind, mills, workspace = unpack_row(raw_row)
         date = f"{sample['month']}-{day:02}"
         amount = f"{'-' if mills < 0 else ''}{abs(mills) // 1000}.{abs(mills) % 1000:03}"
         row = {
             "linie": "board-item",
             "board_repo": BOARD,
             "board_item": item,
-            "stream": EPICS[item],
+            "stream": workspace,
             "kosten_art": kind,
             "betrag": amount,
             "waehrung": "USD",
@@ -250,11 +425,12 @@ def produce(sample, publisher):
     )
     snapshot = {"billing_month": month, "manifest_sha256": "a" * 64}
     daily = publisher.workspace_cost_statements(days, snapshot, provisional, currency, fx)
+    as_of = sample.get("asOf") or sample["checkedAt"]
     mtd = publisher.mtd_epic_spend(
         daily,
         month,
         currency,
-        sample["checkedAt"],
+        as_of,
         provisional,
         fx=fx,
         source_statements=days,
@@ -268,61 +444,155 @@ def half_up(value):
 
 
 def oracle(sample):
-    daily = collections.defaultdict(Fraction)
-    monthly = collections.defaultdict(Fraction)
-    refused = collections.Counter()
-    rate = Fraction(7, 8) if sample["currency"] == "EUR" else Fraction(1)
-    for day, item, kind, mills in sample["rows"]:
-        cents = Fraction(mills, 10) * rate
-        daily[day, item, kind] += cents
-        monthly[item, kind] += cents
-    for _, item, count in sample["refused"]:
-        refused[item] += count
-    unreferenced_refused = sum(count for _, count in sample.get("unreferencedRefused", []))
-    day_observations = sorted([day, item, kind, half_up(total)] for (day, item, kind), total in daily.items())
-    mtd_observations = {}
-    for item in sorted({key[0] for key in monthly} | set(refused)):
-        kinds = {kind + "Cents": math.ceil(monthly[item, kind]) for kind in KINDS}
-        mtd_observations[str(item)] = {
-            **kinds,
-            "totalCents": sum(kinds.values()),
-            "refusedCalls": refused[item],
-            "complete": not refused[item],
-        }
-    all_days = (
-        [day for day, *_ in sample["rows"]]
-        + [day for day, *_ in sample["refused"]]
-        + [day for day, _ in sample.get("unreferencedRefused", [])]
-    )
-    dates = sorted({f"{sample['month']}-{day:02}" for day in all_days})
-    through = dates[-1] if dates else None
-    total_refused = sum(refused.values()) + unreferenced_refused
+    missing_snapshot = bool(sample.get("missingSnapshot"))
     provisional = bool(sample.get("provisional", True))
-    source = {
-        "daily": day_observations,
-        "dates": dates,
-        "throughDate": through,
-        "billThrough": through,
-        "month": sample["month"],
-        "currency": sample["currency"],
-        "provisional": provisional,
-        "epics": mtd_observations,
-        "totalCents": sum(e["totalCents"] for e in mtd_observations.values()),
-        "complete": not total_refused,
-        "refusedCalls": total_refused,
-    }
+    mtd_observations = {}
+    refused = collections.Counter()
+    through = None
+    mtd_fits_i64 = True
+
+    if missing_snapshot:
+        source = None
+    else:
+        daily = collections.defaultdict(Fraction)
+        monthly = collections.defaultdict(Fraction)
+        workspaces = collections.defaultdict(set)
+        rate = Fraction(7, 8) if sample["currency"] == "EUR" else Fraction(1)
+        for raw_row in sample["rows"]:
+            day, item, kind, mills, workspace = unpack_row(raw_row)
+            model_name = "test-model" if kind == "model" else ""
+            cents = Fraction(mills, 10) * rate
+            daily[day, item, workspace, kind, model_name] += cents
+            monthly[item, kind] += cents
+            workspaces[item].add(workspace)
+        for _, item, count in sample["refused"]:
+            refused[item] += count
+            workspaces[item].add(EPICS[item])
+        unreferenced_refused = sum(count for _, count in sample.get("unreferencedRefused", []))
+        day_observations = sorted(
+            (
+                {
+                    "date": f"{sample['month']}-{day:02}",
+                    "boardRepo": BOARD,
+                    "boardItem": item,
+                    "workspace": workspace,
+                    "lineKind": kind,
+                    "model": model_name or None,
+                    "currency": sample["currency"],
+                    "amountCents": amt,
+                    "isCredit": True if amt < 0 else None,
+                }
+                for (day, item, workspace, kind, model_name), total in daily.items()
+                for amt in (half_up(total),)
+            ),
+            key=lambda r: (
+                r["date"],
+                r["boardRepo"],
+                r["boardItem"],
+                r["workspace"],
+                r["lineKind"],
+                r["model"] or "",
+            ),
+        )
+        kind_totals = {kind: 0 for kind in KINDS}
+        for item in sorted({key[0] for key in monthly} | set(refused)):
+            kinds = {kind + "Cents": math.ceil(monthly[item, kind]) for kind in KINDS}
+            for kind in KINDS:
+                kind_totals[kind] += kinds[kind + "Cents"]
+            total = sum(kinds.values())
+            mtd_observations[str(item)] = {
+                "workspaces": sorted(workspaces[item]),
+                **kinds,
+                "totalCents": total,
+                "refusedCalls": refused[item],
+                "complete": not refused[item],
+            }
+            if not all(fits_i64(v) for v in (*kinds.values(), total)):
+                mtd_fits_i64 = False
+        all_days = (
+            [unpack_row(r)[0] for r in sample["rows"]]
+            + [day for day, *_ in sample["refused"]]
+            + [day for day, _ in sample.get("unreferencedRefused", [])]
+        )
+        dates = sorted({f"{sample['month']}-{day:02}" for day in all_days})
+        through = dates[-1] if dates else None
+        total_refused = sum(refused.values()) + unreferenced_refused
+        grand_total = sum(e["totalCents"] for e in mtd_observations.values())
+        if not all(fits_i64(v) for v in (*kind_totals.values(), grand_total)):
+            mtd_fits_i64 = False
+        daily_docs = [
+            {
+                "schema": "workspace-cost-statement/v1",
+                "month": sample["month"],
+                "date": d,
+                "provisional": provisional,
+            }
+            for d in dates
+        ]
+        source = {
+            "dailyDocs": daily_docs,
+            "daily": day_observations,
+            "dates": dates,
+            "throughDate": through,
+            "billThrough": through,
+            "month": sample["month"],
+            "currency": sample["currency"],
+            "provisional": provisional,
+            "epics": mtd_observations,
+            "totalCents": grand_total,
+            "complete": not total_refused,
+            "refusedCalls": total_refused,
+        }
+
     if "missing" in sample:
         return source, {"declarationErrors": ["epic-budget-missing"]}
-    if "baseCap" in sample:
-        approval = sample.get("raiseApproval")
+
+    head_allocs = alloc_caps(sample)
+    approval = sample.get("raiseApproval")
+    alloc_approval = sample.get("allocRaiseApproval")
+    self_errors = []
+    if approval is not None and approval["requestedBy"].lower() == approval["approvedBy"].lower():
+        self_errors.extend(["budget-raise-self-approval"] * len(SORTED_EPICS))
+    if alloc_approval is not None and alloc_approval["requestedBy"].lower() == alloc_approval["approvedBy"].lower():
+        self_errors.extend(["budget-raise-self-approval"] * len(head_allocs))
+    if self_errors:
+        return source, {"declarationErrors": self_errors}
+
+    diff_errors = []
+    if "baseCap" in sample and sample["cap"] > sample["baseCap"]:
         if approval is None:
-            return source, {"declarationErrors": ["budget-raise-approval-missing"] * len(SORTED_EPICS)}
-        if approval["requestedBy"].lower() == approval["approvedBy"].lower():
-            return source, {"declarationErrors": ["budget-raise-self-approval"] * len(SORTED_EPICS)}
+            diff_errors.extend(["budget-raise-approval-missing"] * len(SORTED_EPICS))
+        elif approval == sample.get("baseRaiseApproval"):
+            diff_errors.extend(["budget-raise-approval-reused"] * len(SORTED_EPICS))
+    base_allocs = sample.get("baseAllocations") or {}
+    for key in sorted(head_allocs):
+        if key in base_allocs and head_allocs[key] > base_allocs[key]:
+            if alloc_approval is None:
+                diff_errors.append("budget-raise-approval-missing")
+            elif alloc_approval == sample.get("baseAllocRaiseApproval"):
+                diff_errors.append("budget-raise-approval-reused")
+    if diff_errors:
+        return source, {"declarationErrors": diff_errors}
+
     budget_currency = sample.get("budgetsCurrency") or sample["currency"]
-    if sample["receiver"] != INSTALLATION or budget_currency != sample["currency"]:
-        return source, {"snapshotRejected": True}
-    active = sample["now"][:7] == sample["month"]
+    snapshot_rejected = (not missing_snapshot) and (
+        sample["receiver"] != INSTALLATION or budget_currency != sample["currency"] or not mtd_fits_i64
+    )
+    snapshot_present = (not missing_snapshot) and (not snapshot_rejected)
+
+    now_month = utc_month(sample["now"])
+    active = snapshot_present and now_month == sample["month"]
+    if snapshot_present:
+        age = (parse_utc(sample["now"]) - parse_utc(sample["checkedAt"])).total_seconds()
+        time_fresh = -300 <= age <= 172800
+        fresh_for_month_turn = time_fresh and (
+            sample["month"] == now_month or previous_utc_month(now_month) == sample["month"]
+        )
+        fresh_current_month = time_fresh and sample["month"] == now_month and through is not None
+    else:
+        fresh_for_month_turn = False
+        fresh_current_month = False
+
     spent = {
         item: max(0, mtd_observations.get(str(item), {}).get("totalCents", 0)) if active else 0
         for item in SORTED_EPICS
@@ -330,18 +600,24 @@ def oracle(sample):
     th = sample.get("thresholds") or {"warnPercent": 80, "suspendPercent": 100}
     warn_ratio = Fraction(th["warnPercent"], 100)
     suspend_ratio = Fraction(th["suspendPercent"], 100)
+    keys = epic_alloc_keys(sample)
+    prior = sample.get("priorSuspended")
     decisions = []
-    for item, own in spent.items():
+    for item in SORTED_EPICS:
+        own = spent[item]
+        key = keys[item]
         fractions = [Fraction(own, sample["cap"])]
         remaining = max(0, sample["cap"] - own)
         blocked = active and refused[item] > 0
-        if sample["shared"] is not None:
-            shared_spend = sum(spent.values())
-            fractions.append(Fraction(shared_spend, sample["shared"]))
-            remaining = min(remaining, max(0, sample["shared"] - shared_spend))
-            blocked = active and any(refused.values())
+        cur_alloc = head_allocs.get(key)
+        if cur_alloc is not None:
+            siblings = [other for other in SORTED_EPICS if keys[other] == key]
+            shared_spend = sum(spent[other] for other in siblings)
+            fractions.append(Fraction(shared_spend, cur_alloc))
+            remaining = min(remaining, max(0, cur_alloc - shared_spend))
+            blocked = active and any(refused[other] > 0 for other in siblings)
         ratio = max(fractions)
-        state = (
+        eval_state = (
             "suspended"
             if ratio >= suspend_ratio
             else "model-blocked"
@@ -350,6 +626,21 @@ def oracle(sample):
             if ratio >= warn_ratio
             else "ok"
         )
+        if prior is not None:
+            prior_alloc = prior.get("allocationCapCents")
+            alloc_raised = (prior_alloc is not None and cur_alloc is None) or (
+                prior_alloc is not None and cur_alloc is not None and cur_alloc > prior_alloc
+            )
+            can_lift = (
+                (bool(prior["month"]) and prior["month"] != now_month and fresh_for_month_turn)
+                or (sample["cap"] > prior["epicCapCents"] and fresh_current_month)
+                or (alloc_raised and fresh_current_month)
+            )
+            op_state = eval_state if can_lift else "suspended"
+        elif not fresh_for_month_turn and eval_state != "suspended":
+            op_state = "stale"
+        else:
+            op_state = eval_state
         decisions.append({
             "boardRepo": BOARD,
             "boardItem": item,
@@ -357,24 +648,57 @@ def oracle(sample):
             "remainingCents": 0 if blocked else remaining,
             "incompleteSpend": blocked,
             "provisional": provisional if active else True,
-            "state": state,
+            "state": op_state,
         })
-    age = (
-        datetime.fromisoformat(sample["now"].replace("Z", "+00:00"))
-        - datetime.fromisoformat(sample["checkedAt"].replace("Z", "+00:00"))
-    ).total_seconds()
-    return source, {"fresh": -300 <= age <= 172800, "decisions": decisions}
+    consumer = {"fresh": fresh_for_month_turn, "decisions": decisions}
+    if missing_snapshot:
+        consumer["snapshotMissing"] = True
+    if snapshot_rejected:
+        consumer["snapshotRejected"] = True
+    return source, consumer
 
 
 def ledger_observations(daily, mtd):
-    rows = sorted(
-        [int(doc["date"][-2:]), row["boardItem"], row["lineKind"], row["amountCents"]]
+    if mtd is None:
+        return None
+    daily_docs = [
+        {
+            "schema": doc["schema"],
+            "month": doc["month"],
+            "date": doc["date"],
+            "provisional": doc["provisional"],
+        }
         for doc in daily
-        for row in doc["rows"]
+    ]
+    rows = sorted(
+        (
+            {
+                "date": row["date"],
+                "boardRepo": row["boardRepo"],
+                "boardItem": row["boardItem"],
+                "workspace": row["workspace"],
+                "lineKind": row["lineKind"],
+                "model": row.get("model"),
+                "currency": row["currency"],
+                "amountCents": row["amountCents"],
+                "isCredit": row.get("isCredit"),
+            }
+            for doc in daily
+            for row in doc["rows"]
+        ),
+        key=lambda r: (
+            r["date"],
+            r["boardRepo"],
+            r["boardItem"],
+            r["workspace"],
+            r["lineKind"],
+            r["model"] or "",
+        ),
     )
-    fields = [kind + "Cents" for kind in KINDS] + ["totalCents", "refusedCalls", "complete"]
+    fields = ["workspaces"] + [kind + "Cents" for kind in KINDS] + ["totalCents", "refusedCalls", "complete"]
     epics = {str(e["boardItem"]): {key: e[key] for key in fields} for e in mtd["epics"]}
     return {
+        "dailyDocs": daily_docs,
         "daily": rows,
         "dates": [doc["date"] for doc in daily],
         "epics": epics,
@@ -405,26 +729,93 @@ def declaration_trees(directory, sample, doc):
             encoding="utf-8",
         )
         value = copy.deepcopy(doc)
-        if side == "base" and "baseCap" in sample:
-            for entry in value["budgets"]["epics"]:
-                entry["monthlyBudgetCents"] = sample["baseCap"]
-                entry.pop("raiseApproval", None)
+        if side == "base":
+            if "baseCap" in sample:
+                for entry in value["budgets"]["epics"]:
+                    entry["monthlyBudgetCents"] = sample["baseCap"]
+                    if "baseRaiseApproval" in sample:
+                        entry["raiseApproval"] = copy.deepcopy(sample["baseRaiseApproval"])
+                    else:
+                        entry.pop("raiseApproval", None)
+            if "baseAllocations" in sample:
+                base_allocs = sample["baseAllocations"]
+                if base_allocs:
+                    base_entries = []
+                    for key in sorted(base_allocs):
+                        ae = {"allocationKey": key, "monthlyBudgetCents": base_allocs[key]}
+                        if sample.get("baseAllocRaiseApproval") is not None:
+                            ae["raiseApproval"] = copy.deepcopy(sample["baseAllocRaiseApproval"])
+                        base_entries.append(ae)
+                    value["budgets"]["allocations"] = base_entries
+                else:
+                    value["budgets"].pop("allocations", None)
         (tree / "budgets.yaml").write_text(encode(value) + "\n", encoding="utf-8")
+
+
+def fail(label, record, expected, observed, exit_code=1):
+    print(
+        encode({
+            "case": record["id"],
+            "phase": label,
+            "inputs": record["inputs"],
+            "expected": expected,
+            "observed": observed,
+        }),
+        file=sys.stderr,
+    )
+    raise SystemExit(exit_code)
 
 
 def verify(label, record, expected, observed):
     if expected != observed:
-        print(
-            encode({
-                "case": record["id"],
-                "phase": label,
-                "inputs": record["inputs"],
-                "expected": expected,
-                "observed": observed,
-            }),
-            file=sys.stderr,
+        fail(label, record, expected, observed, exit_code=1)
+
+
+def run_publisher_case(sample, publisher, expected_ledger):
+    record = {"id": sample["id"], "inputs": sample}
+    try:
+        daily, mtd = produce(sample, publisher)
+        observed = ledger_observations(daily, mtd)
+    except Exception as exc:
+        fail("publisher", record, expected_ledger, {"error": f"{type(exc).__name__}: {exc}"})
+    verify("publisher", record, expected_ledger, observed)
+    return daily, mtd
+
+
+def verify_consumer_observations(records, observations, plant=False):
+    if len(observations) != len(records):
+        first = records[0] if records else {"id": "<none>", "inputs": None}
+        fail(
+            "consumer",
+            first,
+            {"count": len(records)},
+            {"count": len(observations)},
         )
-        raise SystemExit(1)
+    for record, line in zip(records, observations):
+        try:
+            observed = json.loads(line)
+        except json.JSONDecodeError as exc:
+            fail("consumer", record, record["expected"]["consumer"], {"error": f"invalid JSON: {exc}", "raw": line})
+        if not isinstance(observed, dict):
+            fail("consumer", record, record["expected"]["consumer"], observed)
+        obs_id = observed.pop("id", None)
+        if obs_id != record["id"]:
+            fail(
+                "consumer",
+                record,
+                {"id": record["id"], **record["expected"]["consumer"]},
+                {"id": obs_id, **observed},
+            )
+        verify("consumer", record, record["expected"]["consumer"], observed)
+    if plant:
+        first = records[0] if records else {"id": "<none>", "inputs": None}
+        fail(
+            "plant",
+            first,
+            {"discrepancyDetected": True},
+            {"discrepancyDetected": False, "error": "planted one-cent discrepancy was not detected"},
+            exit_code=2,
+        )
 
 
 def main(argv=None):
@@ -449,8 +840,8 @@ def main(argv=None):
         records, requests = [], []
         for sample in samples:
             doc = budgets(sample)
-            daily, mtd = produce(sample, publisher)
             expected_ledger, expected_consumer = oracle(sample)
+            daily, mtd = run_publisher_case(sample, publisher, expected_ledger)
             record = {
                 "schema": "workspace-budget-corpus/v1",
                 "producer": producer_sha,
@@ -462,10 +853,9 @@ def main(argv=None):
                 "now": sample["now"],
                 "expected": {"ledger": expected_ledger, "consumer": expected_consumer},
             }
-            verify("publisher", record, expected_ledger, ledger_observations(daily, mtd))
             actual = copy.deepcopy(mtd)
             if args.plant and not records:
-                if not actual["epics"]:
+                if actual is None or not actual["epics"]:
                     cli.error("--plant needs a case with a priced epic")
                 for obj in (actual, actual["epics"][0]):
                     obj["computeCents"] += 1
@@ -473,14 +863,18 @@ def main(argv=None):
             tree = path / sample["id"]
             declaration_trees(tree, sample, doc)
             records.append(record)
-            requests.append({
+            request = {
+                "id": sample["id"],
                 "base": str(tree / "base"),
                 "head": str(tree / "head"),
                 "mtd": actual,
                 "now": sample["now"],
                 "installation": sample["receiver"],
                 "board": BOARD,
-            })
+            }
+            if sample.get("priorSuspended") is not None:
+                request["priorSuspended"] = sample["priorSuspended"]
+            requests.append(request)
         process = subprocess.run(
             [
                 "cargo",
@@ -498,16 +892,19 @@ def main(argv=None):
             cwd=ROOT,
             input="".join(encode(q) + "\n" for q in requests),
             stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            check=True,
+            check=False,
         )
-        observations = process.stdout.splitlines()
-        if len(observations) != len(records):
-            raise ValueError(f"consumer returned {len(observations)} observations for {len(records)} requests")
-        for record, line in zip(records, observations):
-            verify("consumer", record, record["expected"]["consumer"], json.loads(line))
-        if args.plant:
-            raise RuntimeError("planted one-cent discrepancy was not detected")
+        if process.returncode != 0:
+            first = records[0] if records else {"id": "<none>", "inputs": None}
+            fail(
+                "consumer",
+                first,
+                {"returncode": 0},
+                {"returncode": process.returncode, "stderr": process.stderr.strip()},
+            )
+        verify_consumer_observations(records, process.stdout.splitlines(), plant=args.plant)
         if args.export:
             args.export.write_text("".join(encode(record) + "\n" for record in records), encoding="utf-8")
         print(f"PASS {len(records)} budget cases; seed {args.seed}; producer {producer_sha}")

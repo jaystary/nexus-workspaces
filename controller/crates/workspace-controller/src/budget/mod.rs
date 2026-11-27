@@ -43,8 +43,8 @@ use workspace_model::budgets::{
     BUDGETS_REPO_PATH, BudgetCurrency, BudgetState, DEFAULT_SPEND_CONFIGMAP_NAME,
     DEFAULT_SPEND_CONFIGMAP_NAMESPACE, DEFAULT_SPEND_MAX_AGE_SECS, EpicBudgetEvaluation,
     SPEND_CONFIGMAP_KEY, compute_projected_token_cap, evaluate_epic_budget,
-    is_spend_snapshot_fresh, parse_and_validate_epic_spend_json, previous_utc_month,
-    utc_month_from_epoch_secs, validate_budgets_value,
+    parse_and_validate_epic_spend_json, spend_snapshot_freshness, utc_month_from_epoch_secs,
+    validate_budgets_value,
 };
 use workspace_model::config::ControllerConfig;
 use workspace_model::declarations::TreeSide;
@@ -1343,6 +1343,35 @@ fn can_lift_suspension(
     false
 }
 
+/// Resolves the effective operational budget state for one Stream from its pure epic evaluation,
+/// snapshot freshness flags, and any durable `workspace-budget-suspend` quota (`SPEC.md` §9.8).
+#[must_use]
+pub fn resolve_stream_budget_state(
+    eval: &EpicBudgetEvaluation,
+    now_utc_month: &str,
+    fresh_for_month_turn: bool,
+    fresh_current_month: bool,
+    existing_quota: Option<&SuspendQuotaRecord>,
+) -> BudgetState {
+    let current_epic_key = format!("{}#{}", eval.board_repo, eval.board_item);
+    if let Some(quota) = existing_quota {
+        if !can_lift_suspension(
+            quota,
+            now_utc_month,
+            &current_epic_key,
+            eval.monthly_budget_cents,
+            eval.allocation_cap_cents,
+            fresh_for_month_turn,
+            fresh_current_month,
+        ) {
+            return BudgetState::Suspended;
+        }
+    } else if !fresh_for_month_turn && eval.state < BudgetState::Suspended {
+        return BudgetState::Stale;
+    }
+    eval.state
+}
+
 /// Deterministic leader-gated monthly epic budget reconciler (`SPEC.md` §§4.6, 9.8).
 pub struct BudgetReconciler<C, G, Q> {
     config: BudgetConfig,
@@ -1398,17 +1427,12 @@ where
         now_utc_secs: i64,
         now_utc_month: &str,
     ) -> (bool, bool) {
-        let max_age_secs = self.config.spend_max_age.as_secs();
-        let Some(snap) = spend_snapshot else {
-            return (false, false);
-        };
-        if !is_spend_snapshot_fresh(snap, now_utc_secs, max_age_secs) {
-            return (false, false);
-        }
-        let fresh_for_month_turn = snap.month == now_utc_month
-            || previous_utc_month(now_utc_month).as_deref() == Some(snap.month.as_str());
-        let fresh_current_month = snap.month == now_utc_month && snap.through_date.is_some();
-        (fresh_for_month_turn, fresh_current_month)
+        spend_snapshot_freshness(
+            spend_snapshot,
+            now_utc_secs,
+            now_utc_month,
+            self.config.spend_max_age.as_secs(),
+        )
     }
 
     async fn post_comment_best_effort(
@@ -1863,22 +1887,13 @@ where
                 .get_suspend_quota(&stream.name)
                 .await
                 .unwrap_or(None);
-            let current_epic_key = format!("{}#{}", eval.board_repo, eval.board_item);
-            if let Some(ref quota) = existing_quota {
-                if !can_lift_suspension(
-                    quota,
-                    &now_utc_month,
-                    &current_epic_key,
-                    eval.monthly_budget_cents,
-                    eval.allocation_cap_cents,
-                    fresh_for_month_turn,
-                    fresh_current_month,
-                ) {
-                    card.state = BudgetState::Suspended;
-                }
-            } else if !fresh_for_month_turn && card.state < BudgetState::Suspended {
-                card.state = BudgetState::Stale;
-            }
+            card.state = resolve_stream_budget_state(
+                &eval,
+                &now_utc_month,
+                fresh_for_month_turn,
+                fresh_current_month,
+                existing_quota.as_ref(),
+            );
             next_cache.insert(stream.name.clone(), card);
         }
         let count = next_cache.len();
