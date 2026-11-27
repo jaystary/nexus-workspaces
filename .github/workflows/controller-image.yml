@@ -30,8 +30,6 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: nexus-workspaces-runner
     timeout-minutes: 45
-    env:
-      CONTROLLER_IMAGE_OUT: ${{ runner.temp }}/workspace-controller.oci.tar
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -42,4 +40,6 @@ jobs:
         run: make controller-image-install
 
       - name: Build controller image twice and compare OCI digests
+        env:
+          CONTROLLER_IMAGE_OUT: ${{ runner.temp }}/workspace-controller.oci.tar
         run: make controller-image
