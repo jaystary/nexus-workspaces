@@ -2870,7 +2870,7 @@ class Phase3SchedulerGatewayAndPushBrokerTests(unittest.TestCase):
         self.assertEqual(rq["spec"]["hard"]["requests.memory"], "192Mi")
         self.assertEqual(by_key[("Deployment", "scheduler")]["spec"]["template"]["spec"]["priorityClassName"], "workspace-scheduler")
 
-        # 5c. EKS cross-repo parity (#345): {"eks.amazonaws.com/nodegroup": "system-ondemand"}
+        # 5c. EKS cross-repo parity: {"eks.amazonaws.com/nodegroup": "system-ondemand"}
         #     (zero <labelPrefix>/pool label) IS admitted and renders required nodeAffinity
         #     DoesNotExist on <labelPrefix>/pool + NotIn on uncontradicted pool keys; meanwhile
         #     subset/superset selectors and priorityClassName overrides MUST fail closed!
@@ -2951,7 +2951,7 @@ class Phase3SchedulerGatewayAndPushBrokerTests(unittest.TestCase):
         host_proj = inst_s_keys[("AppProject", "workspace-host")]
         self.assertIn(f"oci://{reg_hp}/charts/scheduler", host_proj["spec"]["sourceRepos"])
         sched_appset = inst_s_keys[("ApplicationSet", "workspace-schedulers")]
-        # MF9: preserveResourcesOnDeletion is false so removed schedulers prune Deployment/SPIFFE/NetPol
+        # preserveResourcesOnDeletion is false so removed schedulers prune Deployment/SPIFFE/NetPol
         # while Namespace/scheduler-<name> remains protected by Delete=false + VAP.
         self.assertIs(sched_appset["spec"]["syncPolicy"]["preserveResourcesOnDeletion"], False)
         # Execute workspace-schedulers templatePatch end-to-end via Helm Go-template engine
@@ -2986,7 +2986,7 @@ class Phase3SchedulerGatewayAndPushBrokerTests(unittest.TestCase):
             },
         }
         rendered_sched_patch = yaml.safe_load(_argocd_mod.evaluate_go_template_via_helm(sched_patch, sched_patch_ctx))
-        # SF3: Helm releaseName is bare .scheduler.name (<= 45 <= 53 chars) inside scheduler-<name>.
+        # Helm releaseName is bare .scheduler.name (<= 45 <= 53 chars) inside scheduler-<name>.
         self.assertEqual(rendered_sched_patch["spec"]["sources"][0]["helm"]["releaseName"], "schedule-ticker")
         e2e_sched_docs = self._helm_render(
             scheduler_chart,
@@ -2994,7 +2994,7 @@ class Phase3SchedulerGatewayAndPushBrokerTests(unittest.TestCase):
             [rendered_sched_patch["spec"]["sources"][0]["helm"]["valuesObject"]],
         )
         self.assertTrue(any(d.get("kind") == "ClusterSPIFFEID" and d["metadata"]["name"] == "workspace-scheduler-schedule-ticker" for d in e2e_sched_docs))
-        # SF2: stripping workspace.example.invalid/ placeholder keys from pools.shared.nodeSelector
+        # stripping workspace.example.invalid/ placeholder keys from pools.shared.nodeSelector
         # ensures a superset of the real shared selector still fails closed!
         bad_placeholder = copy.deepcopy(inst_sched)
         bad_placeholder["installation"]["core"]["schedulerRuntime"]["nodeSelector"] = {
@@ -3011,7 +3011,7 @@ class Phase3SchedulerGatewayAndPushBrokerTests(unittest.TestCase):
                     "--set", "controller.spire.helperImage.digest=sha256:" + "2" * 64,
                 ],
             )
-        # EKS cross-repo parity (#345): charts/installation admits system-ondemand nodeSelector!
+        # EKS cross-repo parity: charts/installation admits system-ondemand nodeSelector!
         eks_inst_sched = copy.deepcopy(inst_sched)
         eks_inst_sched["installation"]["core"]["schedulerRuntime"]["nodeSelector"] = {
             "eks.amazonaws.com/nodegroup": "system-ondemand",
@@ -3093,7 +3093,7 @@ class Phase3SchedulerGatewayAndPushBrokerTests(unittest.TestCase):
                 ],
             )
 
-        # MF7: Retaining schedulerRuntime while schedulers is empty (2-step retire intermediate state)
+        # Retaining schedulerRuntime while schedulers is empty (2-step retire intermediate state)
         # MUST keep AppProject scheduler-* destination/sourceRepo/PDB, PriorityClass, ApplicationSet,
         # and all 3 scheduler VAPs active while omitting ConfigMap/workspace-scheduler-kernel-overlay.
         retire_inst = copy.deepcopy(inst_sched)
@@ -3117,20 +3117,29 @@ class Phase3SchedulerGatewayAndPushBrokerTests(unittest.TestCase):
         retire_proj = retire_keys[("AppProject", "workspace-host")]
         self.assertTrue(
             any(d.get("namespace") == "scheduler-*" for d in retire_proj["spec"]["destinations"]),
-            "MF7: AppProject/workspace-host must retain scheduler-* destination while schedulerRuntime is present",
+            "AppProject/workspace-host must retain scheduler-* destination while schedulerRuntime is present",
         )
 
-        # SF1: Quantity syntax parity across JSON Schema, Rust, and Helm (0.5 CPU & 1Ki memory admitted; 1.0001 rejected).
+        # Quantity syntax parity & int64 overflow/inversion guards across Schema, Rust, and Helm.
         qty_vals = copy.deepcopy(sched_values)
         qty_vals["scheduler"]["resources"]["requests"]["cpu"] = "0.5"
         qty_vals["scheduler"]["resources"]["limits"]["cpu"] = "1"
         qty_vals["scheduler"]["resources"]["requests"]["memory"] = "1Ki"
         qty_vals["scheduler"]["resources"]["limits"]["memory"] = "64Mi"
         self._helm_render(scheduler_chart, "qty-parity-ok", [qty_vals])
-        bad_qty_vals = copy.deepcopy(qty_vals)
-        bad_qty_vals["scheduler"]["resources"]["requests"]["cpu"] = "1.0001"
-        with self.assertRaises(AssertionError):
-            self._helm_render(scheduler_chart, "qty-parity-bad", [bad_qty_vals])
+        for bad_qty_label, mut in (
+            ("cpu-4-decimals", lambda r: r["requests"].__setitem__("cpu", "1.0001")),
+            ("cpu-int64-overflow", lambda r: r["limits"].__setitem__("cpu", "9999999999999999m")),
+            ("mem-4Ei-int64-overflow", lambda r: r["limits"].__setitem__("memory", "4Ei")),
+            ("mem-over-1TiB", lambda r: r["limits"].__setitem__("memory", "2000Gi")),
+            ("mem-sub-byte-decimal-k", lambda r: (r["requests"].__setitem__("memory", "1.0005k"), r["limits"].__setitem__("memory", "1.0001k"))),
+            ("requests-exceed-limits", lambda r: (r["requests"].__setitem__("cpu", "500m"), r["limits"].__setitem__("cpu", "200m"))),
+        ):
+            with self.subTest(bad_sched_qty=bad_qty_label):
+                bad_qty_vals = copy.deepcopy(qty_vals)
+                mut(bad_qty_vals["scheduler"]["resources"])
+                with self.assertRaises(AssertionError):
+                    self._helm_render(scheduler_chart, f"qty-bad-{bad_qty_label}", [bad_qty_vals])
 
         # Receiver-side charts/adapter parity: admits active schedule-ticker, excludes disabled dormant-ticker.
         adapter_vals = yaml.safe_load((REPO_ROOT / "charts" / "adapter" / "ci" / "default-values.yaml").read_text(encoding="utf-8"))
@@ -3212,19 +3221,19 @@ class Phase3SchedulerGatewayAndPushBrokerTests(unittest.TestCase):
         self.assertEqual(pre["spec"]["targetRefs"][0]["name"], "model-gateway-internal")
         self.assertEqual(pre["spec"]["targetRefs"][0]["sectionName"], "kernel-mtls")
         self.assertEqual(pre["spec"]["traffic"]["phase"], "PreRouting")
-        # MF8: PreRouting authorization rejects HTTP Upgrade requests fail-closed before routing/buffer.
+        # PreRouting authorization rejects HTTP Upgrade requests fail-closed before routing/buffer.
         self.assertEqual(pre["spec"]["traffic"]["authorization"]["action"], "Require")
         self.assertEqual(
             pre["spec"]["traffic"]["authorization"]["policy"]["matchExpressions"],
             ["!('upgrade' in request.headers)"],
         )
-        # MF3: PreRouting captures verified attribution in transformation.request.metadata (survives backend strip).
+        # PreRouting captures verified attribution in transformation.request.metadata (survives backend strip).
         pre_meta = pre["spec"]["traffic"]["transformation"]["request"]["metadata"]
         for mkey in ("agw_verified_stream", "agw_verified_epic", "agw_verified_task", "agw_verified_data_class"):
             self.assertIn(kernel_spiffe, pre_meta[mkey])
             self.assertIn(".matches(", pre_meta[mkey])
         pre_removes = set(pre["spec"]["traffic"]["transformation"]["request"]["remove"])
-        # MF2: raw header removal strips `upgrade` & `connection` BEFORE pol.buffer.apply so even
+        # raw header removal strips `upgrade` & `connection` BEFORE pol.buffer.apply so even
         # non-UTF-8 `Upgrade` headers (dropped by CEL) can never bypass the <= 8 MiB FailClosed buffer.
         self.assertIn("upgrade", pre_removes)
         self.assertIn("connection", pre_removes)
@@ -3253,8 +3262,8 @@ class Phase3SchedulerGatewayAndPushBrokerTests(unittest.TestCase):
             },
         )
 
-        # Access-log: origin URL + explicit /v1/logs path, Agentgateway v1.7.0 OTel redaction (SF6),
-        # metadata['agw_verified_*'] reads (MF3), dynamic backend provider (SF7), net input_tokens.
+        # Access-log: origin URL + explicit /v1/logs path, Agentgateway v1.7.0 OTel redaction,
+        # metadata['agw_verified_*'] reads, dynamic backend provider, net input_tokens.
         otlp = access_log["spec"]["frontend"]["accessLog"]["otlp"]
         self.assertEqual(otlp["protocol"], "HTTP")
         self.assertEqual(otlp["url"], "http://otel-collector.obs-sys.svc.cluster.local:4321")
@@ -3280,7 +3289,7 @@ class Phase3SchedulerGatewayAndPushBrokerTests(unittest.TestCase):
         self.assertIn("llm.inputTokens - llm.cachedInputTokens", added_attrs["input_tokens"])
         self.assertIn("string(request.startTime)", added_attrs["occurred_at"])
 
-        # SF7: custom backend names (suedlicht sl-local-llm / sl-external-llm) drive OTLP provider expression,
+        # custom backend names (suedlicht sl-local-llm / sl-external-llm) drive OTLP provider expression,
         # and bare collector origin URLs default explicit `path` to `/v1/logs`.
         sl_doc = yaml.safe_load((FIXTURES_DIR / "suedlicht" / "installation.yaml").read_text(encoding="utf-8"))
         sl_doc["installation"]["core"]["gateway"]["internalGatewayName"] = "sl-gw-internal"
@@ -3305,6 +3314,39 @@ class Phase3SchedulerGatewayAndPushBrokerTests(unittest.TestCase):
         sl_provider = {a["name"]: a["expression"] for a in sl_al["spec"]["frontend"]["accessLog"]["otlp"]["attributes"]["add"]}["provider"]
         self.assertIn(sl_doc["installation"]["core"]["gateway"]["selfHostedBackend"], sl_provider)
         self.assertIn(sl_doc["installation"]["core"]["gateway"]["hostedBackend"], sl_provider)
+
+        # Reject out-of-range OTLP collector ports (:99999 / :0) and preserve explicit `/` path.
+        for bad_port_url in (
+            "http://otel-collector.sl-obs.svc.cluster.local:99999/v1/logs",
+            "http://otel-collector.sl-obs.svc.cluster.local:0/v1/logs",
+        ):
+            bad_port_doc = copy.deepcopy(sl_doc)
+            bad_port_doc["installation"]["core"]["gateway"]["internalAccessLogCollector"] = bad_port_url
+            with self.assertRaises(AssertionError):
+                self._helm_render(
+                    REPO_ROOT / "charts" / "installation",
+                    "sl-internal-gw-badport",
+                    [bad_port_doc],
+                    [
+                        "--set", "controller.image.digest=sha256:" + "1" * 64,
+                        "--set", "controller.spire.helperImage.digest=sha256:" + "2" * 64,
+                    ],
+                )
+        slash_doc = copy.deepcopy(sl_doc)
+        slash_doc["installation"]["core"]["gateway"]["internalAccessLogCollector"] = (
+            "http://otel-collector.sl-obs.svc.cluster.local:4321/"
+        )
+        slash_docs = self._helm_render(
+            REPO_ROOT / "charts" / "installation",
+            "sl-internal-gw-slash",
+            [slash_doc],
+            [
+                "--set", "controller.image.digest=sha256:" + "1" * 64,
+                "--set", "controller.spire.helperImage.digest=sha256:" + "2" * 64,
+            ],
+        )
+        slash_al = {(d["kind"], d["metadata"]["name"]): d for d in slash_docs}[("AgentgatewayPolicy", "workspace-gateway-internal-access-log")]
+        self.assertEqual(slash_al["spec"]["frontend"]["accessLog"]["otlp"]["path"], "/")
 
         # Cost-disabled parity: omitting `internalAccessLogCollector` omits `workspace-gateway-internal-access-log`
         # cleanly (zero dead :4321 OTLP traffic) while retaining the 3 security policies on kernel-mtls.
@@ -3336,7 +3378,7 @@ class Phase3SchedulerGatewayAndPushBrokerTests(unittest.TestCase):
         )
         b_by_key = {(d["kind"], d["metadata"]["name"]): d for d in b_docs}
         route = b_by_key[("HTTPRoute", "workspace-internal-lagerplanung-models")]
-        # Validate against pinned Gateway API HTTPRoute CRD OpenAPI schema + ReplacePrefixMatch size(matches) == 1 rule (MF2).
+        # Validate against pinned Gateway API HTTPRoute CRD OpenAPI schema + ReplacePrefixMatch size(matches) == 1 rule.
         hr_crd = yaml.safe_load(
             (REPO_ROOT / "deploy" / "throwaway-gateway" / "crds" / "gateway-api-httproutes.yaml").read_text(encoding="utf-8")
         )
@@ -3350,7 +3392,7 @@ class Phase3SchedulerGatewayAndPushBrokerTests(unittest.TestCase):
         self.assertIn("hosted-models-clearance-deny", rules_by_name)
         self.assertNotIn("backendRefs", rules_by_name["hosted-models-clearance-deny"])
         self.assertIn("backendRefs", rules_by_name["self-hosted-models"])
-        # MF2: Every rule with ReplacePrefixMatch MUST have exactly ONE PathPrefix match!
+        # Every rule with ReplacePrefixMatch MUST have exactly ONE PathPrefix match!
         for rule in route["spec"]["rules"]:
             if any(f.get("type") == "URLRewrite" and f.get("urlRewrite", {}).get("path", {}).get("type") == "ReplacePrefixMatch" for f in rule.get("filters", [])):
                 self.assertEqual(len(rule["matches"]), 1, f"ReplacePrefixMatch rule {rule['name']} must have exactly 1 match")
@@ -3396,7 +3438,7 @@ class Phase3SchedulerGatewayAndPushBrokerTests(unittest.TestCase):
         self.assertIn("x-agw-verified-task", auth_expr)
         self.assertIn("x-agw-verified-data-class", auth_expr)
 
-        # SF8: > 32 dataClasses MUST fail closed in charts/boundary.
+        # > 32 dataClasses MUST fail closed in charts/boundary.
         too_many_dc = copy.deepcopy(inst_doc)
         too_many_dc["installation"]["dataClasses"] = [f"c{i}" for i in range(33)]
         too_many_dc["installation"]["hostedModelClearance"] = "c0"
@@ -3525,7 +3567,7 @@ class Phase3SchedulerGatewayAndPushBrokerTests(unittest.TestCase):
         gw_docs = [d for d in docs if d["kind"] in ("HTTPRoute", "AgentgatewayPolicy")]
         self.assertEqual(gw_docs, [])
 
-        # 5. MF5 (W29): vcluster-values MUST omit sync.fromHost.configMaps (zero cluster-wide ConfigMap list/watch),
+        # 5. (W29): vcluster-values MUST omit sync.fromHost.configMaps (zero cluster-wide ConfigMap list/watch),
         #    set toHost: [], and omit workspace/{gateway,telemetry,kernel} service replication!
         vc_docs = self._helm_render(VCLUSTER_VALUES_CHART, "vc-dokument-leser", [inst_doc, doc_stream])
         vc_vals = vc_docs[0]
@@ -3534,8 +3576,8 @@ class Phase3SchedulerGatewayAndPushBrokerTests(unittest.TestCase):
         from_targets = [r["to"] for r in vc_vals["networking"]["replicateServices"]["fromHost"]]
         self.assertEqual(from_targets, ["kube-system/kube-dns"])
 
-        # 6. Fail-closed: stream.offers, invalid/reserved podSelector labels (MF7), malformed SPIFFE ID,
-        #    and weakened runtime/usesKernel/tokens/zeroEgress (MF6) rejected even with --skip-schema-validation.
+        # 6. Fail-closed: stream.offers, invalid/reserved podSelector labels, malformed SPIFFE ID,
+        #    and weakened runtime/usesKernel/tokens/zeroEgress rejected even with --skip-schema-validation.
         bad_offers = copy.deepcopy(doc_stream)
         bad_offers["stream"]["offers"] = [{"namespace": "default", "service": "doc", "port": 8443}]
         with self.assertRaises(AssertionError):
@@ -3562,6 +3604,49 @@ class Phase3SchedulerGatewayAndPushBrokerTests(unittest.TestCase):
         bad_sid["stream"]["pushBroker"]["allowedCallerSpiffeIds"] = [f"spiffe://{td}/../evil"]
         with self.assertRaises(AssertionError):
             self._helm_render(BOUNDARY_CHART, "vc-dokument-leser", [inst_doc, bad_sid], ["--skip-schema-validation"])
+
+        # 7. renderScope=gateway MUST validate pushBroker via shared boundary.validatePushBroker
+        #    and fail closed on malformed/empty/non-map/unknown-key/field-parity violations (never failing open!).
+        gw_valid_docs = self._helm_render(
+            BOUNDARY_CHART,
+            "vc-dokument-leser-gw",
+            [inst_doc, doc_stream],
+            ["--set", "renderScope=gateway"],
+        )
+        self.assertEqual([d for d in gw_valid_docs if d["kind"] in ("HTTPRoute", "AgentgatewayPolicy")], [])
+        prefix_254 = ".".join(["a" * 62, "b" * 62, "c" * 62, "d" * 65])
+        self.assertEqual(len(prefix_254), 254)
+        spiffe_2049 = f"spiffe://{td}/adapter/" + ("x" * (2049 - len(f"spiffe://{td}/adapter/")))
+        self.assertEqual(len(spiffe_2049), 2049)
+        for bad_gw_label, mut in (
+            ("empty-map", lambda d: d["stream"].__setitem__("pushBroker", {})),
+            ("list", lambda d: d["stream"].__setitem__("pushBroker", [])),
+            ("bool-false", lambda d: d["stream"].__setitem__("pushBroker", False)),
+            ("unknown-key", lambda d: d["stream"]["pushBroker"].__setitem__("rogue", True)),
+            ("fractional-tokens", lambda d: d["stream"].__setitem__("modelTokensPerDay", 0.5)),
+            ("string-tokens", lambda d: d["stream"].__setitem__("modelTokensPerDay", "bad")),
+            ("label-prefix-254", lambda d: d["stream"]["pushBroker"].__setitem__("allowedCallerPodSelector", {f"{prefix_254}/k": "v"})),
+            ("spiffe-2049", lambda d: d["stream"]["pushBroker"].__setitem__("allowedCallerSpiffeIds", [spiffe_2049])),
+            ("offers-map", lambda d: d["stream"].__setitem__("offers", {})),
+            ("applications-empty-list", lambda d: d["stream"].__setitem__("applications", [])),
+        ):
+            with self.subTest(bad_gateway_scope_pb=bad_gw_label):
+                bad_gw = copy.deepcopy(doc_stream)
+                mut(bad_gw)
+                with self.assertRaises(AssertionError):
+                    self._helm_render(
+                        BOUNDARY_CHART,
+                        "vc-dokument-leser-gw",
+                        [inst_doc, bad_gw],
+                        ["--set", "renderScope=gateway", "--skip-schema-validation"],
+                    )
+                with self.assertRaises(AssertionError):
+                    self._helm_render(
+                        VCLUSTER_VALUES_CHART,
+                        "vc-dokument-leser",
+                        [inst_doc, bad_gw],
+                        ["--skip-schema-validation"],
+                    )
 
 
 def _cpu_milli(qty: str) -> int:

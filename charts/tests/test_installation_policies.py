@@ -2705,7 +2705,7 @@ class InstallationPoliciesTests(unittest.TestCase):
             )],
         )
 
-        # SF5: forged content-type header value on 429 directResponse MUST be denied!
+        # forged content-type header value on 429 directResponse MUST be denied!
         bad_ct = copy.deepcopy(valid_internal_429)
         bad_ct["spec"]["traffic"]["directResponse"]["headers"][0]["value"] = "'text/html'"
         self.assertIn(
@@ -2717,7 +2717,7 @@ class InstallationPoliciesTests(unittest.TestCase):
         )
 
         # Positive ProjectedTokenCap on internal route MUST preserve all 4 x-agw-verified-* response headers
-        # reading gateway-owned metadata['agw_verified_*'] (MF3), and bound requestsPerUnit to u32::MAX (MF13).
+        # reading gateway-owned metadata['agw_verified_*'], and bound requestsPerUnit to u32::MAX.
         rls = inst["core"]["gateway"]["tokenLimitService"]
         valid_internal_cap = {
             "apiVersion": "agentgateway.dev/v1alpha1",
@@ -2780,7 +2780,7 @@ class InstallationPoliciesTests(unittest.TestCase):
             ),
             [],
         )
-        # MF13: requestsPerUnit > u32::MAX (4294967296, 9999999999) MUST be denied!
+        # requestsPerUnit > u32::MAX (4294967296, 9999999999) MUST be denied!
         for overflow_val in (4294967296, 9999999999):
             over_cap = copy.deepcopy(valid_internal_cap)
             over_cap["spec"]["traffic"]["rateLimit"]["global"]["descriptors"][0]["limitOverride"] = (
@@ -2957,7 +2957,7 @@ class InstallationPoliciesTests(unittest.TestCase):
             "workspace-admission-scheduler-pods",
             [d[0] for d in evaluate_admission(policies, bindings, resource="pods", operation="CREATE", obj=bad_secret_vol, namespace_obj=sched_ns)],
         )
-        # MF4 (#351/#352): Stripping mutable <prefix>/scheduler label on UPDATE (including
+        # Stripping mutable <prefix>/scheduler label on UPDATE (including
         # namespaces/status and namespaces/finalize) MUST be denied; unlabeled scheduler-*
         # namespaces MUST enforce scheduler-pods and scheduler-services via request.namespace
         # without dereferencing nil namespaceObject in matchConditions (and unrelated namespaces
@@ -3002,7 +3002,7 @@ class InstallationPoliciesTests(unittest.TestCase):
             )],
         )
 
-        # EKS cross-repo parity (#345): {"eks.amazonaws.com/nodegroup": "system-ondemand"}
+        # EKS cross-repo parity: {"eks.amazonaws.com/nodegroup": "system-ondemand"}
         # enforces required nodeAffinity DoesNotExist on <prefix>/pool + NotIn on uncontradicted
         # pool keys; a pod omitting that anti-affinity MUST be denied!
         eks_cfg = copy.deepcopy(cfg)

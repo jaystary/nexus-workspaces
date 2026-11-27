@@ -154,8 +154,9 @@ spec:
 {{- $dcExpr := printf "(%s) && ('x-nexus-data-class' in request.headers) && request.headers['x-nexus-data-class'].matches('^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$') ? request.headers['x-nexus-data-class'] : ''" $kernelCheck }}
 ---
 # PreRouting attribution projection & HTTP Upgrade denial (SPEC.md section 8.7):
-# 1. Rejects HTTP Upgrade requests fail-closed before routing/buffer so Upgrade never bypasses
-#    the <= 8 MiB FailClosed request buffer (Agentgateway v1.7.0 buffer.rs).
+# 1. Rejects UTF-8 HTTP Upgrade requests with 403 in PreRouting authorization AND strips raw
+#    `upgrade`/`connection` headers in transformation.request.remove before Buffer::apply_to_request
+#    so even non-UTF-8 Upgrade headers (dropped by CEL) can never bypass the <= 8 MiB FailClosed buffer.
 # 2. Captures verified attribution in gateway-owned CEL `metadata` (evaluated before header
 #    transforms and preserved across backend.transformation.request.remove for response echo and
 #    OTLP access-log metering) AND projects `x-agw-verified-*` headers for HTTPRoute matching.

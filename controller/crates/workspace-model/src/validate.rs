@@ -2490,7 +2490,7 @@ fn check_core_schedulers(
         }
     }
 
-    // MF9: Removing a declared scheduler requires transitioning it from `active` to `disabled` in
+    // Removing a declared scheduler requires transitioning it from `active` to `disabled` in
     // an earlier merge before deleting its entry from `installation.core.schedulers[]` or deleting
     // `schedulers/<name>/scheduler.yaml`.
     if !base.is_empty_bootstrap()
@@ -2522,7 +2522,7 @@ fn check_core_schedulers(
                 ));
             }
         }
-        // MF7: Retaining `installation.core.schedulerRuntime` while removing the last disabled
+        // Retaining `installation.core.schedulerRuntime` while removing the last disabled
         // scheduler keeps `AppProject/workspace-host` (`scheduler-*` destination + `schedulerChart`
         // sourceRepo), `PriorityClass/workspace-scheduler`, `ApplicationSet/workspace-schedulers`,
         // and all 3 scheduler VAPs alive so Argo CD can prune `Application/scheduler-<last>`

@@ -1474,29 +1474,28 @@ where
         };
         let mut applied_any = false;
         let mut first_err: Option<BudgetError> = None;
-        // External gateway (`workspace-budget-stream-<stream>`): never mutated on Sleeping Streams
-        // (`W33`, `W63`), and never created for zero-egress pushBroker Streams (no external route).
-        if stream.lifecycle != Lifecycle::Sleeping {
-            if stream.is_push_broker {
-                if let Err(err) = self
-                    .cluster
-                    .delete_gateway_budget_policy(&stream.name)
-                    .await
-                    && first_err.is_none()
-                {
-                    first_err = Some(err);
-                }
-            } else {
-                match self
-                    .cluster
-                    .apply_gateway_budget_policy(&stream.name, stream.hosted_models_allowed, mode)
-                    .await
-                {
-                    Ok(()) => applied_any = true,
-                    Err(err) => {
-                        if first_err.is_none() {
-                            first_err = Some(err);
-                        }
+        // External gateway (`workspace-budget-stream-<stream>`): never created for zero-egress
+        // pushBroker Streams (always cleaned up if stale, even when Sleeping, without touching
+        // compute/pods), and otherwise never mutated on Sleeping Streams (`W33`, `W63`).
+        if stream.is_push_broker {
+            if let Err(err) = self
+                .cluster
+                .delete_gateway_budget_policy(&stream.name)
+                .await
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        } else if stream.lifecycle != Lifecycle::Sleeping {
+            match self
+                .cluster
+                .apply_gateway_budget_policy(&stream.name, stream.hosted_models_allowed, mode)
+                .await
+            {
+                Ok(()) => applied_any = true,
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
                     }
                 }
             }
@@ -2031,19 +2030,26 @@ where
                 let _ = self
                     .apply_stream_gateway_policies(stream, GatewayBudgetMode::Suspended429)
                     .await?;
-            } else if self.config.gateway.is_some()
-                && (!stream.uses_kernel
+            } else if self.config.gateway.is_some() {
+                if stream.is_push_broker {
+                    let _ = self
+                        .cluster
+                        .delete_gateway_budget_policy(&stream.name)
+                        .await?;
+                }
+                if !stream.uses_kernel
                     || stream.is_push_broker
                     || self
                         .config
                         .gateway
                         .as_ref()
-                        .is_none_or(|g| g.internal_kernel_spiffe_id.is_none()))
-            {
-                let _ = self
-                    .cluster
-                    .delete_internal_gateway_budget_policy(&stream.name)
-                    .await?;
+                        .is_none_or(|g| g.internal_kernel_spiffe_id.is_none())
+                {
+                    let _ = self
+                        .cluster
+                        .delete_internal_gateway_budget_policy(&stream.name)
+                        .await?;
+                }
             }
             return Ok(());
         }

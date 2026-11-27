@@ -276,8 +276,20 @@ sync:
   {{- if ne (float64 $rawPbTok) 0.0 }}
     {{- fail "stream.pushBroker zero-egress profile requires stream.modelTokensPerDay == 0 (SPEC.md section 8.7)" }}
   {{- end }}
-  {{- if or (gt (len ($stream.offers | default list)) 0) (gt (len ($stream.reaches | default list)) 0) (gt (len ($stream.applications | default list)) 0) }}
-    {{- fail "stream.pushBroker zero-egress profile forbids stream.offers, stream.reaches, and stream.applications (SPEC.md section 8.7)" }}
+  {{- if hasKey $stream "offers" }}
+    {{- $rawOffers := index $stream "offers" }}
+    {{- if or (not (kindIs "slice" $rawOffers)) (gt (len $rawOffers) 0) }}
+      {{- fail "stream.pushBroker zero-egress profile forbids stream.offers (SPEC.md section 8.7)" }}
+    {{- end }}
+  {{- end }}
+  {{- if hasKey $stream "reaches" }}
+    {{- $rawReaches := index $stream "reaches" }}
+    {{- if or (not (kindIs "slice" $rawReaches)) (gt (len $rawReaches) 0) }}
+      {{- fail "stream.pushBroker zero-egress profile forbids stream.reaches (SPEC.md section 8.7)" }}
+    {{- end }}
+  {{- end }}
+  {{- if hasKey $stream "applications" }}
+    {{- fail "stream.pushBroker zero-egress profile forbids stream.applications (SPEC.md section 8.7)" }}
   {{- end }}
   {{- if not (hasKey $pb "ingressPort") }}
     {{- fail "stream.pushBroker.ingressPort is required (SPEC.md section 8.7)" }}
@@ -312,6 +324,10 @@ sync:
     {{- if or (gt (len $k) 317) (not (regexMatch "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*/)?[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$" $k)) }}
       {{- fail (printf "stream.pushBroker.allowedCallerPodSelector contains invalid Kubernetes label key %q" $k) }}
     {{- end }}
+    {{- $kParts := splitList "/" $k }}
+    {{- if and (eq (len $kParts) 2) (gt (len (index $kParts 0)) 253) }}
+      {{- fail (printf "stream.pushBroker.allowedCallerPodSelector key %q prefix exceeds 253 characters" $k) }}
+    {{- end }}
     {{- if or (hasPrefix "io.kubernetes." $k) (hasPrefix "io.cilium." $k) }}
       {{- fail (printf "stream.pushBroker.allowedCallerPodSelector forbids reserved Kubernetes/Cilium identity key %q" $k) }}
     {{- end }}
@@ -328,8 +344,8 @@ sync:
   {{- end }}
   {{- $seenIds := dict }}
   {{- range $idx, $sid := $rawIds }}
-    {{- if or (not (kindIs "string" $sid)) (not (regexMatch "^spiffe://[a-z0-9]([a-z0-9._-]{0,253}[a-z0-9])?(/[A-Za-z0-9._-]+)+$" $sid)) (regexMatch "/\\.{1,2}(/|$)" $sid) }}
-      {{- fail (printf "stream.pushBroker.allowedCallerSpiffeIds[%d] must be a valid SPIFFE ID without dot segments, got %v" $idx $sid) }}
+    {{- if or (not (kindIs "string" $sid)) (gt (len $sid) 2048) (not (regexMatch "^spiffe://[a-z0-9]([a-z0-9._-]{0,253}[a-z0-9])?(/[A-Za-z0-9._-]+)+$" $sid)) (regexMatch "/\\.{1,2}(/|$)" $sid) }}
+      {{- fail (printf "stream.pushBroker.allowedCallerSpiffeIds[%d] must be a valid SPIFFE ID (<= 2048 chars, no dot segments), got %v" $idx $sid) }}
     {{- end }}
     {{- if $hasCore }}
       {{- $tdPrefix := printf "spiffe://%s/" $inst.core.trustDomain }}

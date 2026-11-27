@@ -131,51 +131,61 @@
 {{- if or (not (kindIs "string" $raw)) (gt (len $raw) 32) (not (regexMatch "^([1-9][0-9]*m|[1-9][0-9]*(\\.[0-9]{1,3})?|0\\.([1-9][0-9]{0,2}|0[1-9][0-9]?|00[1-9]))$" $raw)) -}}
   {{- fail (printf "%s must be a valid positive CPU quantity (<= 32 chars), got %q" $field $raw) -}}
 {{- end -}}
+{{- $millis := int64 0 -}}
 {{- if hasSuffix "m" $raw -}}
-  {{- printf "%d" (int64 (trimSuffix "m" $raw)) -}}
+  {{- $digits := trimSuffix "m" $raw -}}
+  {{- if gt (len $digits) 10 -}}
+    {{- fail (printf "%s exceeds maximum supported CPU quantity (1000000000m), got %q" $field $raw) -}}
+  {{- end -}}
+  {{- $millis = int64 $digits -}}
 {{- else if contains "." $raw -}}
   {{- $parts := splitList "." $raw -}}
-  {{- $whole := int64 (index $parts 0) -}}
+  {{- $wholeStr := index $parts 0 -}}
+  {{- if gt (len $wholeStr) 7 -}}
+    {{- fail (printf "%s exceeds maximum supported CPU quantity (1000000000m), got %q" $field $raw) -}}
+  {{- end -}}
+  {{- $whole := int64 $wholeStr -}}
   {{- $fracStr := index $parts 1 -}}
   {{- $fracLen := len $fracStr -}}
   {{- $fracNorm := regexReplaceAll "^0+" $fracStr "" | default "0" -}}
   {{- $fracVal := int64 $fracNorm -}}
   {{- $scale := 1 -}}
   {{- if eq $fracLen 1 -}}{{- $scale = 100 -}}{{- else if eq $fracLen 2 -}}{{- $scale = 10 -}}{{- end -}}
-  {{- printf "%d" (add (mul $whole 1000) (mul $fracVal $scale)) -}}
+  {{- $millis = add (mul $whole 1000) (mul $fracVal $scale) -}}
 {{- else -}}
-  {{- printf "%d" (mul (int64 $raw) 1000) -}}
+  {{- if gt (len $raw) 7 -}}
+    {{- fail (printf "%s exceeds maximum supported CPU quantity (1000000000m), got %q" $field $raw) -}}
+  {{- end -}}
+  {{- $millis = mul (int64 $raw) 1000 -}}
 {{- end -}}
+{{- if or (lt $millis 1) (gt $millis 1000000000) -}}
+  {{- fail (printf "%s must be in 1m..=1000000000m (prevents int64 quota overflow), got %q" $field $raw) -}}
+{{- end -}}
+{{- printf "%d" $millis -}}
 {{- end -}}
 
 {{- define "scheduler.bytesToInt" -}}
 {{- $field := .field -}}
 {{- $raw := .value -}}
-{{- if or (not (kindIs "string" $raw)) (lt (len $raw) 2) (gt (len $raw) 32) (not (regexMatch "^([1-9][0-9]*(\\.[0-9]+)?|0\\.0*[1-9][0-9]*)(Ki|Mi|Gi|Ti|Pi|Ei|k|M|G|T|P|E)$" $raw)) -}}
-  {{- fail (printf "%s must be a valid positive byte quantity (2..=32 chars), got %q" $field $raw) -}}
+{{- if or (not (kindIs "string" $raw)) (lt (len $raw) 3) (gt (len $raw) 32) (not (regexMatch "^[1-9][0-9]*(Ki|Mi|Gi)$" $raw)) -}}
+  {{- fail (printf "%s must be a whole-integer Ki/Mi/Gi quantity (3..=32 chars), got %q" $field $raw) -}}
 {{- end -}}
-{{- $unit := regexFind "(Ki|Mi|Gi|Ti|Pi|Ei|k|M|G|T|P|E)$" $raw -}}
+{{- $unit := regexFind "(Ki|Mi|Gi)$" $raw -}}
 {{- $numStr := trimSuffix $unit $raw -}}
-{{- $mult := int64 1 -}}
-{{- if eq $unit "Ki" -}}{{- $mult = int64 1024 -}}
-{{- else if eq $unit "Mi" -}}{{- $mult = int64 1048576 -}}
+{{- if gt (len $numStr) 10 -}}
+  {{- fail (printf "%s exceeds maximum supported byte quantity (1024Gi / 1TiB), got %q" $field $raw) -}}
+{{- end -}}
+{{- $mult := int64 1024 -}}
+{{- if eq $unit "Mi" -}}{{- $mult = int64 1048576 -}}
 {{- else if eq $unit "Gi" -}}{{- $mult = int64 1073741824 -}}
-{{- else if eq $unit "Ti" -}}{{- $mult = int64 1099511627776 -}}
-{{- else if eq $unit "Pi" -}}{{- $mult = int64 1125899906842624 -}}
-{{- else if eq $unit "Ei" -}}{{- $mult = int64 1152921504606846976 -}}
-{{- else if eq $unit "k" -}}{{- $mult = int64 1000 -}}
-{{- else if eq $unit "M" -}}{{- $mult = int64 1000000 -}}
-{{- else if eq $unit "G" -}}{{- $mult = int64 1000000000 -}}
-{{- else if eq $unit "T" -}}{{- $mult = int64 1000000000000 -}}
-{{- else if eq $unit "P" -}}{{- $mult = int64 1000000000000000 -}}
-{{- else if eq $unit "E" -}}{{- $mult = int64 1000000000000000000 -}}
 {{- end -}}
-{{- if contains "." $numStr -}}
-  {{- $val := float64 $numStr -}}
-  {{- printf "%d" (int64 (ceil (mulf $val (float64 $mult)))) -}}
-{{- else -}}
-  {{- printf "%d" (mul (int64 $numStr) $mult) -}}
+{{- $num := int64 $numStr -}}
+{{- $maxBytes := int64 1099511627776 -}}
+{{- $maxForUnit := div $maxBytes $mult -}}
+{{- if or (lt $num 1) (gt $num $maxForUnit) -}}
+  {{- fail (printf "%s exceeds maximum supported byte quantity (1024Gi / 1TiB, prevents int64 quota overflow), got %q" $field $raw) -}}
 {{- end -}}
+{{- printf "%d" (mul $num $mult) -}}
 {{- end -}}
 
 {{- define "scheduler.formatBytes" -}}

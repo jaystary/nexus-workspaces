@@ -1937,8 +1937,8 @@ false
     {{- end -}}
     {{- if hasKey $gw "internalAccessLogCollector" -}}
       {{- $url := toString (index $gw "internalAccessLogCollector") -}}
-      {{- if not (regexMatch "^https?://[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*(:[0-9]{1,5})?(/[A-Za-z0-9._~:@!$&'()*+,;=%/-]*)?$" $url) -}}
-        {{- fail (printf "installation.core.gateway.internalAccessLogCollector must be a valid http:// or https:// URL, got %q" $url) -}}
+      {{- if not (regexMatch "^https?://[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*(:([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(/[A-Za-z0-9._~:@!$&'()*+,;=%/-]*)?$" $url) -}}
+        {{- fail (printf "installation.core.gateway.internalAccessLogCollector must be a valid http:// or https:// URL with port in 1..65535, got %q" $url) -}}
       {{- end -}}
     {{- end -}}
 true
@@ -1969,7 +1969,7 @@ true
 {{- $raw := toString (index $gw "internalAccessLogCollector") -}}
 {{- $origin := regexReplaceAll "^(https?://[^/?#]+).*$" $raw "$1" -}}
 {{- $tail := trimPrefix $origin $raw -}}
-{{- if and (not (empty $tail)) (ne $tail "/") -}}
+{{- if not (empty $tail) -}}
 {{- $tail -}}
 {{- else -}}
 /v1/logs

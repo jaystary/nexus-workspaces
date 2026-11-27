@@ -35,6 +35,35 @@ pub const SCHEDULER_YAML_GATE_OBJECT_KEY: &str = "schedulers/*/scheduler.yaml";
 /// (`512 KiB`), leaving >500 KiB headroom below Kubernetes' `1 MiB` ConfigMap/etcd limit (`SPEC.md` §8.6).
 pub const MAX_SCHEDULER_KERNEL_OVERLAY_BYTES: usize = 524_288;
 
+/// Maximum per-scheduler CPU quantity (`1_000_000_000m` = `1_000_000` cores), keeping Helm `int64`
+/// quota arithmetic strictly overflow-free across all replica counts (`SPEC.md` §8.6).
+pub const MAX_SCHEDULER_CPU_MILLICORES: u128 = 1_000_000_000;
+
+/// Maximum per-scheduler memory/ephemeral-storage quantity (`1 TiB` = `1024 GiB`), keeping Helm
+/// `int64` quota arithmetic strictly overflow-free across all replica counts (`SPEC.md` §8.6).
+pub const MAX_SCHEDULER_BYTES: u128 = 1_099_511_627_776;
+
+/// Parses a whole-integer `Ki`/`Mi`/`Gi` byte quantity (`^[1-9][0-9]*(?:Ki|Mi|Gi)$`, `3..=32` chars,
+/// `<= MAX_SCHEDULER_BYTES`) matching `schemas/scheduler.schema.json` and `charts/scheduler` identically
+/// so sub-byte rounding inversions and signed `int64` quota overflow are impossible (`SPEC.md` §8.6).
+fn parse_scheduler_whole_bytes(raw: &str) -> Option<ExactBytes> {
+    if raw.len() < 3 || raw.len() > 32 {
+        return None;
+    }
+    let digits = raw
+        .strip_suffix("Ki")
+        .or_else(|| raw.strip_suffix("Mi"))
+        .or_else(|| raw.strip_suffix("Gi"))?;
+    if digits.is_empty() || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let parsed = ExactBytes::parse(raw).ok()?;
+    if parsed.whole_bytes() > MAX_SCHEDULER_BYTES {
+        return None;
+    }
+    Some(parsed)
+}
+
 /// Default non-root UID/GID/fsGroup for `Deployment/scheduler` (`SPEC.md` §8.6).
 pub const DEFAULT_SCHEDULER_RUN_AS_USER: u16 = 65532;
 
@@ -294,33 +323,38 @@ pub fn validate_scheduler_yaml_value(
         let cpu = obj
             .get("cpu")
             .and_then(Value::as_str)
-            .and_then(|s| CpuMillicores::parse(s).ok());
+            .and_then(|s| CpuMillicores::parse(s).ok())
+            .filter(|c| c.as_millicores() <= MAX_SCHEDULER_CPU_MILLICORES);
         if cpu.is_none() {
             push(
                 findings,
                 &join_pointer(base_ptr, "cpu"),
                 "invalid-quantity",
                 "schema",
-                format!("`{base_ptr}/cpu` must be a valid positive Kubernetes CPU quantity"),
+                format!(
+                    "`{base_ptr}/cpu` must be a valid positive Kubernetes CPU quantity (<= {MAX_SCHEDULER_CPU_MILLICORES}m)"
+                ),
             );
         }
         let mem = obj
             .get("memory")
             .and_then(Value::as_str)
-            .and_then(|s| ExactBytes::parse(s).ok());
+            .and_then(parse_scheduler_whole_bytes);
         if mem.is_none() {
             push(
                 findings,
                 &join_pointer(base_ptr, "memory"),
                 "invalid-quantity",
                 "schema",
-                format!("`{base_ptr}/memory` must be a valid positive Kubernetes byte quantity"),
+                format!(
+                    "`{base_ptr}/memory` must be a whole-integer Ki/Mi/Gi quantity (<= 1024Gi)"
+                ),
             );
         }
         let eph = obj
             .get("ephemeralStorage")
             .and_then(Value::as_str)
-            .and_then(|s| ExactBytes::parse(s).ok());
+            .and_then(parse_scheduler_whole_bytes);
         if eph.is_none() {
             push(
                 findings,
@@ -328,7 +362,7 @@ pub fn validate_scheduler_yaml_value(
                 "invalid-quantity",
                 "schema",
                 format!(
-                    "`{base_ptr}/ephemeralStorage` must be a valid positive Kubernetes byte quantity"
+                    "`{base_ptr}/ephemeralStorage` must be a whole-integer Ki/Mi/Gi quantity (<= 1024Gi)"
                 ),
             );
         }

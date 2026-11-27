@@ -721,7 +721,7 @@ class ApplicationSetVClusterParityTests(unittest.TestCase):
             [r["to"] for r in appset_vc["networking"]["replicateServices"]["fromHost"]],
             ["kube-system/kube-dns"],
         )
-        # MF5: Push-broker delivers ConfigMap/push-broker-authz natively inside the virtual cluster's
+        # Push-broker delivers ConfigMap/push-broker-authz natively inside the virtual cluster's
         # `default` namespace via vCluster v0.38.0 `experimental.deploy.vcluster.manifests` while
         # keeping `sync.fromHost.configMaps` omitted (W29 zero cluster-wide host ConfigMap RBAC).
         self.assertEqual(list(self.vcluster_values_validator.iter_errors(appset_vc)), [])
@@ -744,7 +744,7 @@ class ApplicationSetVClusterParityTests(unittest.TestCase):
             },
         )
 
-        # MF6: explicit `pushBroker: null` MUST fail closed in ApplicationSet templatePatch
+        # explicit `pushBroker: null` MUST fail closed in ApplicationSet templatePatch
         # (where Argo CD Git files generator preserves null keys; Helm CoalesceTables strips null
         # keys before template execution while JSON Schema & workspace-controller reject null).
         bad_null_pb = copy.deepcopy(pb_stream)
@@ -753,7 +753,7 @@ class ApplicationSetVClusterParityTests(unittest.TestCase):
             INSTALL.render_generated_application(appset, nw_inst, bad_null_pb, "dokument-leser.yaml")
         self.assertIn("must be a non-empty mapping", str(ctx_null.exception))
 
-        # MF6: malformed/empty/non-map pushBroker and every invalid pushBroker field MUST fail closed
+        # malformed/empty/non-map pushBroker and every invalid pushBroker field MUST fail closed
         # across BOTH ApplicationSet templatePatch AND charts/vcluster-values!
         for bad_label, mut, expected_msg in (
             ("offers", lambda d: d["stream"].__setitem__("offers", [{"namespace": "default", "service": "doc", "port": 8443}]), "forbids stream.offers"),

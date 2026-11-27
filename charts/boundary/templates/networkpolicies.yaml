@@ -52,97 +52,17 @@
 {{- fail "installation.identity must specify either service+podSelector or egressCidrs" -}}
 {{- end -}}
 {{- $isZeroEgressPushBroker := false -}}
-{{- $pushBroker := dict -}}
+{{- $isZeroEgressPushBroker := eq (include "boundary.validatePushBroker" .) "true" -}}
 {{- $pbCallerNs := "" -}}
 {{- $pbCallerSel := dict -}}
 {{- $pbIngressPort := int64 0 -}}
 {{- $pbSpiffeIds := list -}}
-{{- if hasKey $stream "pushBroker" -}}
+{{- if $isZeroEgressPushBroker -}}
   {{- $rawPb := index $stream "pushBroker" -}}
-  {{- if or (not (kindIs "map" $rawPb)) (empty $rawPb) -}}
-    {{- fail "stream.pushBroker must be a non-empty mapping when present" -}}
-  {{- end -}}
-  {{- range $pbk, $_ := $rawPb -}}
-    {{- if not (has $pbk (list "zeroEgress" "ingressPort" "allowedCallerNamespace" "allowedCallerPodSelector" "allowedCallerSpiffeIds")) -}}
-      {{- fail (printf "stream.pushBroker contains unexpected property %q (SPEC.md section 8.7)" $pbk) -}}
-    {{- end -}}
-  {{- end -}}
-  {{- if ne (index $rawPb "zeroEgress") true -}}
-    {{- fail "stream.pushBroker.zeroEgress must be true" -}}
-  {{- end -}}
-  {{- if ne (toString ($stream.runtime | default "")) "sandboxed" -}}
-    {{- fail "stream.pushBroker zero-egress profile requires stream.runtime: sandboxed (SPEC.md section 8.7)" -}}
-  {{- end -}}
-  {{- if eq ($stream.usesKernel | default false) true -}}
-    {{- fail "stream.pushBroker zero-egress profile requires stream.usesKernel: false (SPEC.md section 8.7)" -}}
-  {{- end -}}
-  {{- if ne (int64 ($stream.modelTokensPerDay | default 0)) 0 -}}
-    {{- fail "stream.pushBroker zero-egress profile requires stream.modelTokensPerDay: 0 (SPEC.md section 8.7)" -}}
-  {{- end -}}
-  {{- if gt (len ($stream.offers | default list)) 0 -}}
-    {{- fail "stream.pushBroker zero-egress profile forbids stream.offers (SPEC.md section 8.7)" -}}
-  {{- end -}}
-  {{- if gt (len ($stream.reaches | default list)) 0 -}}
-    {{- fail "stream.pushBroker zero-egress profile forbids stream.reaches (SPEC.md section 8.7)" -}}
-  {{- end -}}
-  {{- if gt (len ($stream.applications | default list)) 0 -}}
-    {{- fail "stream.pushBroker zero-egress profile forbids stream.applications (SPEC.md section 8.7)" -}}
-  {{- end -}}
-  {{- $rawPort := index $rawPb "ingressPort" -}}
-  {{- if or (kindIs "invalid" $rawPort) (kindIs "bool" $rawPort) (kindIs "string" $rawPort) (kindIs "map" $rawPort) (kindIs "slice" $rawPort) -}}
-    {{- fail (printf "stream.pushBroker.ingressPort must be an integer in 1..65535, got %v" $rawPort) -}}
-  {{- end -}}
-  {{- $pbIngressPort = int64 $rawPort -}}
-  {{- if or (ne (float64 $pbIngressPort) (float64 $rawPort)) (lt $pbIngressPort 1) (gt $pbIngressPort 65535) -}}
-    {{- fail (printf "stream.pushBroker.ingressPort must be in 1..65535, got %v" $rawPort) -}}
-  {{- end -}}
-  {{- $pbCallerNs = required "stream.pushBroker.allowedCallerNamespace is required" (index $rawPb "allowedCallerNamespace") -}}
-  {{- include "boundary.validateDnsLabel" (dict "name" "stream.pushBroker.allowedCallerNamespace" "value" $pbCallerNs) -}}
-  {{- if hasPrefix "stream-" $pbCallerNs -}}
-    {{- fail (printf "stream.pushBroker.allowedCallerNamespace %q must not start with stream-" $pbCallerNs) -}}
-  {{- end -}}
-  {{- $pbCallerSel = required "stream.pushBroker.allowedCallerPodSelector is required" (index $rawPb "allowedCallerPodSelector") -}}
-  {{- if or (not (kindIs "map" $pbCallerSel)) (eq (len $pbCallerSel) 0) -}}
-    {{- fail "stream.pushBroker.allowedCallerPodSelector must be a non-empty label map" -}}
-  {{- end -}}
-  {{- range $k, $v := $pbCallerSel -}}
-    {{- if or (gt (len $k) 317) (not (regexMatch "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*/)?[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$" $k)) -}}
-      {{- fail (printf "stream.pushBroker.allowedCallerPodSelector contains invalid Kubernetes label key %q" $k) -}}
-    {{- end -}}
-    {{- if or (hasPrefix "io.kubernetes." $k) (hasPrefix "io.cilium." $k) -}}
-      {{- fail (printf "stream.pushBroker.allowedCallerPodSelector forbids reserved Kubernetes/Cilium identity key %q" $k) -}}
-    {{- end -}}
-    {{- if or (not (kindIs "string" $v)) (gt (len $v) 63) (not (regexMatch "^([A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?)?$" $v)) -}}
-      {{- fail (printf "stream.pushBroker.allowedCallerPodSelector[%q] contains invalid Kubernetes label value %q" $k $v) -}}
-    {{- end -}}
-  {{- end -}}
-  {{- $rawIds := required "stream.pushBroker.allowedCallerSpiffeIds is required" (index $rawPb "allowedCallerSpiffeIds") -}}
-  {{- if or (not (kindIs "slice" $rawIds)) (eq (len $rawIds) 0) (gt (len $rawIds) 16) -}}
-    {{- fail "stream.pushBroker.allowedCallerSpiffeIds must contain 1..=16 unique SPIFFE IDs" -}}
-  {{- end -}}
-  {{- $seenIds := dict -}}
-  {{- range $idx, $sid := $rawIds -}}
-    {{- if or (not (kindIs "string" $sid)) (not (regexMatch "^spiffe://[a-z0-9]([a-z0-9._-]{0,253}[a-z0-9])?(/[A-Za-z0-9._-]+)+$" $sid)) (regexMatch "/\\.{1,2}(/|$)" $sid) -}}
-      {{- fail (printf "stream.pushBroker.allowedCallerSpiffeIds[%d] must be a valid SPIFFE ID without dot segments, got %v" $idx $sid) -}}
-    {{- end -}}
-    {{- if $hasCore -}}
-      {{- $tdPrefix := printf "spiffe://%s/" $inst.core.trustDomain -}}
-      {{- if not (hasPrefix $tdPrefix $sid) -}}
-        {{- fail (printf "stream.pushBroker.allowedCallerSpiffeIds[%d] (%q) must lie under %s" $idx $sid $tdPrefix) -}}
-      {{- end -}}
-    {{- end -}}
-    {{- if regexMatch "(?i)^spiffe://[^/]+/stream(/|$)" $sid -}}
-      {{- fail (printf "stream.pushBroker.allowedCallerSpiffeIds[%d] (%q) must not name a /stream/* identity" $idx $sid) -}}
-    {{- end -}}
-    {{- if hasKey $seenIds $sid -}}
-      {{- fail (printf "stream.pushBroker.allowedCallerSpiffeIds contains duplicate entry %q" $sid) -}}
-    {{- end -}}
-    {{- $_ := set $seenIds $sid true -}}
-    {{- $pbSpiffeIds = append $pbSpiffeIds $sid -}}
-  {{- end -}}
-  {{- $pbSpiffeIds = $pbSpiffeIds | sortAlpha -}}
-  {{- $pushBroker = $rawPb -}}
-  {{- $isZeroEgressPushBroker = true -}}
+  {{- $pbIngressPort = int64 (index $rawPb "ingressPort") -}}
+  {{- $pbCallerNs = toString (index $rawPb "allowedCallerNamespace") -}}
+  {{- $pbCallerSel = index $rawPb "allowedCallerPodSelector" -}}
+  {{- $pbSpiffeIds = (index $rawPb "allowedCallerSpiffeIds") | sortAlpha -}}
 {{- end -}}
 ---
 # 0. Default deny-all ingress and egress for every pod in stream-<name>.

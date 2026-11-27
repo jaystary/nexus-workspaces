@@ -185,6 +185,10 @@ pub struct PreGateTransitionRequirements {
     /// Binding adapters present on `base` and removed on `head` requiring verified absence of
     /// `ClusterSPIFFEID/workspace-adapter-<name>` and all pods in `adapter-<name>` (`SPEC.md` §8.5).
     pub deleted_adapters: Vec<String>,
+    /// True when `base` configured `installation.core.schedulerRuntime` and `head` removes it,
+    /// requiring verified absence of live `Application/scheduler-*`, `ClusterSPIFFEID/workspace-scheduler-*`,
+    /// and all pods in `scheduler-*` namespaces before removing AppProject/VAP guards (`SPEC.md` §8.6).
+    pub scheduler_runtime_removed: bool,
     /// `usesKernel: true` Streams leaving `draining` to `sleeping` or `detached` requiring K4
     /// `stream-open` confirmation (`quiesced == true` and zero open runs/holds/timers; `WS8b`, `W34`).
     pub quiesce_required_streams: Vec<StreamName>,
@@ -247,6 +251,13 @@ pub trait PreGateHook: Send + Sync {
     ) -> impl Future<Output = Result<bool, String>> + Send {
         let empty = deleted_adapters.is_empty();
         async move { Ok(empty) }
+    }
+
+    /// Verifies that zero live `Application/scheduler-*`, `ClusterSPIFFEID/workspace-scheduler-*`,
+    /// and `Pod`s in `scheduler-*` namespaces remain before removing `installation.core.schedulerRuntime`
+    /// (`SPEC.md` §8.6). Defaults to failing closed.
+    fn check_scheduler_prune(&self) -> impl Future<Output = Result<bool, String>> + Send {
+        async move { Ok(false) }
     }
 
     /// Verifies that every Stream in `quiesce_required_streams` has `quiesced == true` and zero
@@ -467,6 +478,16 @@ where
         Ok(true)
     }
 
+    async fn check_scheduler_prune(&self) -> Result<bool, String> {
+        let Some(ref reporter) = self.prune_reporter else {
+            return Ok(false);
+        };
+        match reporter.report_scheduler_runtime_deletion().await {
+            Ok(report) => Ok(report.ready_for_deletion),
+            Err(err) => Err(err.code().to_owned()),
+        }
+    }
+
     async fn check_quiesce_ready(
         &self,
         quiesce_required_streams: &[StreamName],
@@ -525,6 +546,7 @@ pub struct PrGateOutcome {
     pub check_report: CheckReport,
     pub detached_prune_ready: bool,
     pub adapter_prune_ready: bool,
+    pub scheduler_prune_ready: bool,
     pub quiesce_ready: bool,
     pub gate_open: bool,
     pub gate_status: CommitStatusState,
@@ -837,6 +859,7 @@ where
             check_report,
             detached_prune_ready: false,
             adapter_prune_ready: false,
+            scheduler_prune_ready: false,
             quiesce_ready: false,
             gate_open: false,
             gate_status: CommitStatusState::Error,
@@ -1035,6 +1058,7 @@ where
                 check_report,
                 detached_prune_ready: false,
                 adapter_prune_ready: false,
+                scheduler_prune_ready: false,
                 quiesce_ready: false,
                 gate_open: false,
                 gate_status: CommitStatusState::Failure,
@@ -1162,6 +1186,7 @@ where
                     check_report,
                     detached_prune_ready: false,
                     adapter_prune_ready: false,
+                    scheduler_prune_ready: false,
                     quiesce_ready: false,
                     gate_open: false,
                     gate_status: CommitStatusState::Error,
@@ -1326,6 +1351,7 @@ where
                 check_report,
                 detached_prune_ready,
                 adapter_prune_ready: true,
+                scheduler_prune_ready: true,
                 quiesce_ready,
                 gate_open,
                 gate_status,
@@ -1418,6 +1444,31 @@ where
                 }
         };
 
+        let (scheduler_prune_ready, scheduler_prune_block_reason) = if !transition_reqs
+            .scheduler_runtime_removed
+        {
+            (true, None)
+        } else if !check_passed {
+            (false, Some("declaration check failed".to_owned()))
+        } else {
+            match self.pre_gate_hook.check_scheduler_prune().await {
+                    Ok(true) => (true, None),
+                    Ok(false) => (
+                        false,
+                        Some(
+                            "scheduler runtime removal verification not complete (Application/scheduler-*, ClusterSPIFFEID/workspace-scheduler-*, or scheduler-* pods still present)"
+                                .to_owned(),
+                        ),
+                    ),
+                    Err(code) => (
+                        false,
+                        Some(format!(
+                            "scheduler runtime removal verifier unavailable ({code})"
+                        )),
+                    ),
+                }
+        };
+
         let (quiesce_ready, quiesce_block_reason) =
             if transition_reqs.quiesce_required_streams.is_empty() {
                 (true, None)
@@ -1445,7 +1496,8 @@ where
         //    whenever canonical `declarations.authority` changed between `base` and `head`) over
         //    SPIFFE mTLS ONLY when check & pre-gate checks pass, and compute fail-closed
         //    `<statusContext>/gate` status (`SPEC.md` §§8.1–8.5).
-        let pre_gate_ok = detached_prune_ready && adapter_prune_ready && quiesce_ready;
+        let pre_gate_ok =
+            detached_prune_ready && adapter_prune_ready && scheduler_prune_ready && quiesce_ready;
 
         let (
             mut gate_open,
@@ -1485,6 +1537,19 @@ where
             let reason = adapter_prune_block_reason
                 .as_deref()
                 .unwrap_or("binding adapter deletion prune check not ready");
+            (
+                false,
+                CommitStatusState::Failure,
+                format!("Gate closed (fail closed): {reason}"),
+                None,
+                None,
+                None,
+                None,
+            )
+        } else if !scheduler_prune_ready {
+            let reason = scheduler_prune_block_reason
+                .as_deref()
+                .unwrap_or("scheduler runtime removal prune check not ready");
             (
                 false,
                 CommitStatusState::Failure,
@@ -1861,6 +1926,7 @@ where
             findings_count = check_report.findings.len(),
             detached_prune_ready = detached_prune_ready,
             adapter_prune_ready = adapter_prune_ready,
+            scheduler_prune_ready = scheduler_prune_ready,
             quiesce_ready = quiesce_ready,
             gate_open = gate_open,
             gate_status = gate_status.as_str(),
@@ -1879,6 +1945,7 @@ where
             check_report,
             detached_prune_ready,
             adapter_prune_ready,
+            scheduler_prune_ready,
             quiesce_ready,
             gate_open,
             gate_status,
@@ -3507,6 +3574,17 @@ fn compute_transition_requirements(
         }
     }
 
+    let scheduler_runtime_removed = base
+        .installation
+        .as_ref()
+        .and_then(|i| i.doc.installation.core.as_ref())
+        .is_some_and(|c| c.scheduler_runtime.is_some())
+        && head
+            .installation
+            .as_ref()
+            .and_then(|i| i.doc.installation.core.as_ref())
+            .is_none_or(|c| c.scheduler_runtime.is_none());
+
     let requires_kernel = raw_mentions_kernel
         || base.has_adapters_entries
         || head.has_adapters_entries
@@ -3515,17 +3593,20 @@ fn compute_transition_requirements(
         || base
             .installation
             .as_ref()
-            .is_some_and(|i| i.doc.installation.core.is_some())
+            .and_then(|i| i.doc.installation.core.as_ref())
+            .is_some()
         || head
             .installation
             .as_ref()
-            .is_some_and(|i| i.doc.installation.core.is_some())
+            .and_then(|i| i.doc.installation.core.as_ref())
+            .is_some()
         || base.streams.iter().any(|e| e.loaded.doc.stream.uses_kernel)
         || head.streams.iter().any(|e| e.loaded.doc.stream.uses_kernel);
 
     PreGateTransitionRequirements {
         deleted_streams: deleted.into_iter().collect(),
         deleted_adapters: deleted_adapters.into_iter().collect(),
+        scheduler_runtime_removed,
         quiesce_required_streams: quiesce_needed.into_iter().collect(),
         requires_kernel,
         ..PreGateTransitionRequirements::default()
@@ -4236,7 +4317,7 @@ mod scheduler_gate_key_tests {
             "concrete scheduler names must never appear in Gate objects: {changed:?}"
         );
 
-        // MF1: empty -> first scheduler (creating root `schedulers/` dir) and last scheduler -> empty
+        // empty -> first scheduler (creating root `schedulers/` dir) and last scheduler -> empty
         // (removing root `schedulers/` dir) MUST emit strictly `"schedulers/*/scheduler.yaml"`,
         // NEVER bare `"schedulers"`.
         let empty_tree = DeclarationTreeSnapshot {

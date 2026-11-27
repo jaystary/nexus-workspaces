@@ -65,7 +65,7 @@
 {{- fail "stream.usesKernel must be a boolean" -}}
 {{- end -}}
 {{- $usesKernel := index $stream "usesKernel" -}}
-{{- $isZeroEgressPushBroker := and (hasKey $stream "pushBroker") (kindIs "map" (index $stream "pushBroker")) (not (empty (index $stream "pushBroker"))) -}}
+{{- $isZeroEgressPushBroker := eq (include "boundary.validatePushBroker" .) "true" -}}
 {{- $hostedModelsAllowed := le $streamIdx $clearanceIdx -}}
 {{- if and $hasCore (not $isZeroEgressPushBroker) -}}
 {{- if gt $streamTokens 4294967295 -}}

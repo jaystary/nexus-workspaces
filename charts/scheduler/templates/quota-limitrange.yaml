@@ -14,7 +14,11 @@
 {{- $scLimCpu := int64 (include "scheduler.cpuToMilli" (dict "field" "scheduler.resources.limits.cpu" "value" $sc.resources.limits.cpu)) -}}
 {{- $scReqMem := int64 (include "scheduler.bytesToInt" (dict "field" "scheduler.resources.requests.memory" "value" $sc.resources.requests.memory)) -}}
 {{- $scLimMem := int64 (include "scheduler.bytesToInt" (dict "field" "scheduler.resources.limits.memory" "value" $sc.resources.limits.memory)) -}}
+{{- $scReqEph := int64 (include "scheduler.bytesToInt" (dict "field" "scheduler.resources.requests.ephemeralStorage" "value" $sc.resources.requests.ephemeralStorage)) -}}
 {{- $scLimEph := int64 (include "scheduler.bytesToInt" (dict "field" "scheduler.resources.limits.ephemeralStorage" "value" $sc.resources.limits.ephemeralStorage)) -}}
+{{- if or (gt $scReqCpu $scLimCpu) (gt $scReqMem $scLimMem) (gt $scReqEph $scLimEph) -}}
+  {{- fail "scheduler.resources.requests must not exceed scheduler.resources.limits (SPEC.md section 8.6)" -}}
+{{- end -}}
 {{- /* KEP-753 native-sidecar effective pod resources: svid-first completes before svid (restartPolicy: Always) and scheduler start -> max(svid-first, svid + scheduler). */ -}}
 {{- $podReqCpu := max $helperReqCpu (add $scReqCpu $helperReqCpu) -}}
 {{- $podLimCpu := max $helperLimCpu (add $scLimCpu $helperLimCpu) -}}

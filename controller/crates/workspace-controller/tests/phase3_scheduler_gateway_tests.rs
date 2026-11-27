@@ -367,7 +367,7 @@ fn scheduler_passes_w2_check_renders_layer2_overlay_and_enforces_inbound_policy(
         "expected zero PR validation findings, got {pr_findings:?}"
     );
 
-    // MF9: Removing an active scheduler directly without transitioning to `disabled` first MUST fail closed!
+    // Removing an active scheduler directly without transitioning to `disabled` first MUST fail closed!
     let mut removed_inst = inst.clone();
     removed_inst["installation"]["core"]["schedulers"] = json!([
         {
@@ -494,7 +494,7 @@ fn scheduler_passes_w2_check_renders_layer2_overlay_and_enforces_inbound_policy(
         serde_json::to_string_pretty(&tomb).unwrap(),
     )
     .unwrap();
-    // MF14: include both an active Stream AND a `draining` Stream so `render-scheduler-overlay`
+    // include both an active Stream AND a `draining` Stream so `render-scheduler-overlay`
     // proves current-state snapshot validation never rejects existing `draining`/`detached` Streams!
     let mut draining_stream = stream.clone();
     draining_stream["stream"]["name"] = json!("altbestand");
@@ -531,7 +531,7 @@ fn scheduler_passes_w2_check_renders_layer2_overlay_and_enforces_inbound_policy(
         serde_json::to_string_pretty(&sample_scheduler_yaml(&inst, "dormant-ticker")).unwrap(),
     )
     .unwrap();
-    // MF1: Offline `workspace-controller check` admits `schedulers/<name>/scheduler.yaml` cleanly!
+    // Offline `workspace-controller check` admits `schedulers/<name>/scheduler.yaml` cleanly!
     let check_rep = run_check(&CheckArgs {
         base: tmp_dir.clone(),
         head: tmp_dir.clone(),
@@ -805,7 +805,7 @@ fn scheduler_cross_file_validation_refuses_unknown_adapter_port_capability_and_p
         "omitted core.adapters must fail closed on scheduler adapters[], got {na_f:?}"
     );
 
-    // M3 + EKS parity (#345): superset/equal nodeSelector against pools.shared MUST fail, while
+    // EKS parity: superset/equal nodeSelector against pools.shared MUST fail, while
     // EKS `{"eks.amazonaws.com/nodegroup": "system-ondemand"}` (zero `<labelPrefix>/pool` label,
     // enforced disjoint at runtime via required nodeAffinity DoesNotExist/NotIn) is admitted!
     let mut bad_sel_inst = inst.clone();
@@ -1056,7 +1056,7 @@ fn internal_gateway_config_and_budget_policy_enforcement_for_kernel_attributed_c
         pol_cap["spec"]["traffic"]["rateLimit"]["global"]["descriptors"][0]["limitOverride"],
         "{\"unit\":\"day\",\"requestsPerUnit\":25000}"
     );
-    // SF1 + MF3: Internal ProjectedTokenCap preserves ALL FOUR x-agw-verified-* response echo
+    // Internal ProjectedTokenCap preserves ALL FOUR x-agw-verified-* response echo
     // headers reading gateway-owned `metadata['agw_verified_*']` (surviving backend header strip!).
     let echo_map: BTreeMap<&str, &str> =
         pol_cap["spec"]["traffic"]["transformation"]["response"]["set"]
@@ -1079,7 +1079,7 @@ fn internal_gateway_config_and_budget_policy_enforcement_for_kernel_attributed_c
         Some(&"'agw_verified_data_class' in metadata ? metadata['agw_verified_data_class'] : ''")
     );
 
-    // M6 + SF8: Cross-stream internal policy name collision guard is active when internalGatewayName
+    // Cross-stream internal policy name collision guard is active when internalGatewayName
     // is configured, and does NOT fire when internalGatewayName is omitted.
     let (_, _, base_stream) = load_nordwerk_base();
     let mut s1 = base_stream.clone();
@@ -1483,7 +1483,7 @@ budgets:
         );
     }
 
-    // MF11: Sleeping `usesKernel` Stream with a pre-existing suspend quota MUST still repair/apply
+    // Sleeping `usesKernel` Stream with a pre-existing suspend quota MUST still repair/apply
     // internal `429` in BOTH `ModelBlocked` and unliftable `Warning`/`Ok`/`Stale`!
     {
         let mut st = cluster.0.lock().unwrap();
@@ -1533,10 +1533,10 @@ budgets:
     assert_eq!(
         cluster.0.lock().unwrap().int_policies.get(&s_sleep_k),
         Some(&GatewayBudgetMode::Suspended429),
-        "MF11: ModelBlocked sleeping Stream with existing quota must repair internal 429"
+        "ModelBlocked sleeping Stream with existing quota must repair internal 429"
     );
 
-    // MF12: Internal gateway apply error during `suspend_stream` MUST NOT block compute suspension
+    // Internal gateway apply error during `suspend_stream` MUST NOT block compute suspension
     // (external 429 + suspend quota + pod deletion still execute!).
     {
         let mut st = cluster.0.lock().unwrap();
@@ -1583,11 +1583,11 @@ budgets:
         );
         assert!(
             st.quotas.contains_key(&s_active_k),
-            "MF12: suspend quota must still be applied even when internal gateway policy fails"
+            "suspend quota must still be applied even when internal gateway policy fails"
         );
         assert!(
             st.pods_deleted_calls.contains(&s_active_k),
-            "MF12: workload pods must still be deleted even when internal gateway policy fails"
+            "workload pods must still be deleted even when internal gateway policy fails"
         );
         st.fail_apply_internal_gateway = false;
     }
@@ -1668,7 +1668,7 @@ budgets:
         "MF3b: unliftable quota in Ok state must repair internal 429 on active usesKernel Stream"
     );
 
-    // MF4: Failed `apply_suspend_quota` during `suspend_stream` MUST NOT call `stream_quiesce` or
+    // Failed `apply_suspend_quota` during `suspend_stream` MUST NOT call `stream_quiesce` or
     // `delete_synced_workload_pods` (so concurrent QuiesceReconciler can never resume mid-drain
     // without a durable quota marker), while still applying gateway 429 policies fail-closed!
     {
@@ -1712,7 +1712,7 @@ budgets:
     let s_mf4 = reconciler.reconcile_once(now_secs).await.unwrap();
     assert!(
         s_mf4.stream_errors > 0,
-        "MF4: failed quota write must record stream_errors"
+        "failed quota write must record stream_errors"
     );
     {
         let mut st = cluster.0.lock().unwrap();
@@ -1726,16 +1726,74 @@ budgets:
         );
         assert!(
             !st.pods_deleted_calls.contains(&s_active_k),
-            "MF4: failed apply_suspend_quota must NOT delete workload pods"
+            "failed apply_suspend_quota must NOT delete workload pods"
         );
         assert!(
             quiesce_mock.0.lock().unwrap().is_empty(),
-            "MF4: failed apply_suspend_quota must NOT call stream_quiesce"
+            "failed apply_suspend_quota must NOT call stream_quiesce"
         );
         st.fail_apply_suspend_quota = false;
     }
 
-    // SF4: Stale spend snapshot MUST still clean up stale internal budget policies when disabled!
+    // Stale external `workspace-budget-stream-*` on a `pushBroker` Stream MUST be cleaned up
+    // even when the Stream is `Sleeping` (without touching pods) OR during a stale spend snapshot!
+    {
+        let mut st = cluster.0.lock().unwrap();
+        st.streams[3].lifecycle = Lifecycle::Sleeping;
+        st.ext_policies
+            .insert(s_pb.clone(), GatewayBudgetMode::Suspended429);
+        st.quotas.clear();
+        st.spend_json = Some(
+            json!({
+                "schema": "workspace-epic-spend/v1",
+                "installation": "nordwerk-eu",
+                "month": "2026-11",
+                "asOf": "2026-11-26T12:00:00Z",
+                "checkedAt": "2026-11-26T12:00:00Z",
+                "throughDate": "2026-11-25",
+                "currency": "EUR",
+                "provisional": true,
+                "complete": true,
+                "refusedCalls": 0,
+                "epics": [{
+                    "boardRepo": "org/board",
+                    "boardItem": 12,
+                    "totalCents": 11000,
+                    "computeCents": 8000,
+                    "volumesCents": 0,
+                    "snapshotsCents": 0,
+                    "modelCents": 3000,
+                    "inputTokens": 1000,
+                    "cachedInputTokens": 0,
+                    "outputTokens": 500,
+                    "complete": true,
+                    "refusedCalls": 0
+                }]
+            })
+            .to_string(),
+        );
+    }
+    reconciler.reconcile_once(now_secs).await.unwrap();
+    assert_eq!(
+        cluster.0.lock().unwrap().ext_policies.get(&s_pb),
+        None,
+        "Sleeping pushBroker Stream must still clean up stale external gateway budget policy"
+    );
+    {
+        let mut st = cluster.0.lock().unwrap();
+        st.streams[3].lifecycle = Lifecycle::Active;
+        st.ext_policies
+            .insert(s_pb.clone(), GatewayBudgetMode::Suspended429);
+        st.spend_json = None; // stale/missing spend snapshot
+    }
+    reconciler.reconcile_once(now_secs).await.unwrap();
+    assert_eq!(
+        cluster.0.lock().unwrap().ext_policies.get(&s_pb),
+        None,
+        "Stale spend snapshot must still clean up stale external gateway budget policy on pushBroker Stream"
+    );
+
+    // Stale spend snapshot MUST still clean up stale internal budget policies when disabled!
     {
         let mut st = cluster.0.lock().unwrap();
         st.int_policies
@@ -1745,10 +1803,10 @@ budgets:
     disabled_reconciler.reconcile_once(now_secs).await.unwrap();
     assert!(
         cluster.0.lock().unwrap().int_policies.is_empty(),
-        "SF4: stale spend snapshot must still clean up disabled internal gateway budget policies"
+        "stale spend snapshot must still clean up disabled internal gateway budget policies"
     );
 
-    // MF10: Sleeping `usesKernel` non-pushBroker Streams MUST be counted in epic/allocation
+    // Sleeping `usesKernel` non-pushBroker Streams MUST be counted in epic/allocation
     // token-share divisors so remaining budget is never double-allocated across active + sleeping!
     {
         let mut st = cluster.0.lock().unwrap();
@@ -1814,7 +1872,7 @@ budgets:
     // whereas 3 cents would have been 300 tokens!
     assert!(
         cap_with_sleeping <= 200,
-        "MF10: sleeping usesKernel Stream must be counted in epic divisor (expected <=200, got {cap_with_sleeping})"
+        "sleeping usesKernel Stream must be counted in epic divisor (expected <=200, got {cap_with_sleeping})"
     );
 
     // Removing optional budgets.yaml when delete fails MUST return Err and preserve status_cache!
@@ -2078,7 +2136,7 @@ fn scheduler_runtime_retire_order_and_quantity_parity() {
     assert!(base_f.is_empty(), "{base_f:?}");
     attach_scheduler_slot(&mut base_set, &inst_base, "retire-ticker");
 
-    // MF7: Removing `schedulerRuntime` in the SAME PR as removing the last disabled scheduler MUST fail closed!
+    // Removing `schedulerRuntime` in the SAME PR as removing the last disabled scheduler MUST fail closed!
     let mut inst_bad_retire = inst_base.clone();
     inst_bad_retire["installation"]["core"]
         .as_object_mut()
@@ -2115,7 +2173,7 @@ fn scheduler_runtime_retire_order_and_quantity_parity() {
         "step-2 retire (removing schedulerRuntime after empty schedulers) must pass: {f_step2:?}"
     );
 
-    // SF1: Scheduler quantity parity across JSON Schema, Rust, and Helm (`0.5` CPU & `1Ki` memory
+    // Scheduler quantity parity across JSON Schema, Rust, and Helm (`0.5` CPU & `1Ki` memory
     // admitted; `1.0001` CPU rejected).
     let mut ok_sched = sample_scheduler_yaml(&inst_base, "retire-ticker");
     ok_sched["scheduler"]["resources"]["requests"]["cpu"] = json!("0.5");
@@ -2131,9 +2189,9 @@ fn scheduler_runtime_retire_order_and_quantity_parity() {
         "schedulers/retire-ticker/scheduler.yaml",
         TreeSide::Head,
     );
-    assert!(odoc.is_some() && of.is_empty(), "SF1 expected ok: {of:?}");
+    assert!(odoc.is_some() && of.is_empty(), "expected ok: {of:?}");
 
-    let mut bad_sched = ok_sched;
+    let mut bad_sched = ok_sched.clone();
     bad_sched["scheduler"]["resources"]["requests"]["cpu"] = json!("1.0001");
     let bad_yaml = serde_json::to_string_pretty(&bad_sched).unwrap();
     let (bv, bspans) = parse_strict_yaml_with_spans(&bad_yaml).unwrap();
@@ -2146,6 +2204,348 @@ fn scheduler_runtime_retire_order_and_quantity_parity() {
     );
     assert!(
         bdoc.is_none() && bf.iter().any(|f| f.code == "invalid-quantity"),
-        "SF1 expected 1.0001 rejection: {bf:?}"
+        "expected 1.0001 rejection: {bf:?}"
     );
+
+    // Reject int64-overflowing quantities (`4Ei`, `9999999999999999m`, `2000Gi`), fractional
+    // byte suffixes (`1.0005k`/`1.0001k`), and `requests > limits`.
+    for (label, req_cpu, lim_cpu, req_mem, lim_mem, expected_code) in [
+        (
+            "4Ei-overflow",
+            "100m",
+            "200m",
+            "64Mi",
+            "4Ei",
+            "invalid-quantity",
+        ),
+        (
+            "2000Gi-over-1TiB",
+            "100m",
+            "200m",
+            "64Mi",
+            "2000Gi",
+            "invalid-quantity",
+        ),
+        (
+            "cpu-overflow",
+            "100m",
+            "9999999999999999m",
+            "64Mi",
+            "128Mi",
+            "invalid-quantity",
+        ),
+        (
+            "sub-byte-decimal-k",
+            "100m",
+            "200m",
+            "1.0005k",
+            "1.0001k",
+            "invalid-quantity",
+        ),
+        (
+            "requests-exceed-limits",
+            "500m",
+            "200m",
+            "64Mi",
+            "128Mi",
+            "scheduler-requests-exceed-limits",
+        ),
+    ] {
+        let mut s = ok_sched.clone();
+        s["scheduler"]["resources"]["requests"]["cpu"] = json!(req_cpu);
+        s["scheduler"]["resources"]["limits"]["cpu"] = json!(lim_cpu);
+        s["scheduler"]["resources"]["requests"]["memory"] = json!(req_mem);
+        s["scheduler"]["resources"]["limits"]["memory"] = json!(lim_mem);
+        let y = serde_json::to_string_pretty(&s).unwrap();
+        let (v, sp) = parse_strict_yaml_with_spans(&y).unwrap();
+        let (doc, f) = validate_scheduler_yaml_value(
+            "retire-ticker",
+            &v,
+            &sp,
+            "schedulers/retire-ticker/scheduler.yaml",
+            TreeSide::Head,
+        );
+        assert!(
+            doc.is_none() && f.iter().any(|x| x.code == expected_code),
+            "quantity case `{label}` expected `{expected_code}`, got doc={doc:?} findings={f:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn scheduler_runtime_removal_triggers_live_prune_pre_gate_hook_and_reporter() {
+    use workspace_controller::gate::client::{
+        AuthorityGateRequest, CodeGateRequest, CodeGateResponse, KernelGateClient, KernelGateError,
+        PublishResponse,
+    };
+    use workspace_controller::gate::pipeline::{PrGatePipeline, PreGateHook};
+    use workspace_controller::git::adapter::{
+        CommitStatusWrite, GitAdapter, GitError, GitSha, PullRequestMetadata, StatusContext,
+        TreeEntryContent, TreeEntryKind, TreeFileEntry,
+    };
+    use workspace_controller::lifecycle::{
+        DetachedPruneInspection, DetachedPruneInspector, DetachedPruneReporter, LifecycleError,
+        LifecycleStreamDiscovery, LifecycleStreamSnapshot, ObjectRef, SchedulerRuntimePruneReport,
+    };
+
+    struct FakeSchedulerPruneInspector(Vec<ObjectRef>);
+    impl DetachedPruneInspector for FakeSchedulerPruneInspector {
+        async fn inspect_stream(
+            &self,
+            _stream: &StreamName,
+        ) -> Result<DetachedPruneInspection, LifecycleError> {
+            Ok(DetachedPruneInspection::default())
+        }
+        async fn inspect_scheduler_runtime(
+            &self,
+        ) -> Result<SchedulerRuntimePruneReport, LifecycleError> {
+            Ok(SchedulerRuntimePruneReport {
+                ready_for_deletion: self.0.is_empty(),
+                remaining_objects: self.0.clone(),
+            })
+        }
+    }
+    struct DummyDiscovery;
+    impl LifecycleStreamDiscovery for DummyDiscovery {
+        async fn list_streams(&self) -> Result<Vec<LifecycleStreamSnapshot>, LifecycleError> {
+            Ok(Vec::new())
+        }
+        async fn get_stream(
+            &self,
+            _name: &StreamName,
+        ) -> Result<Option<LifecycleStreamSnapshot>, LifecycleError> {
+            Ok(None)
+        }
+    }
+
+    // Reporter blocks when live Application/scheduler-*, ClusterSPIFFEID/workspace-scheduler-*, or Pod remains.
+    let blocked_reporter = DetachedPruneReporter::new(
+        DummyDiscovery,
+        FakeSchedulerPruneInspector(vec![
+            ObjectRef::namespaced("Application", "argocd", "scheduler-retire-ticker"),
+            ObjectRef::cluster("ClusterSPIFFEID", "workspace-scheduler-retire-ticker"),
+            ObjectRef::namespaced("Pod", "scheduler-retire-ticker", "scheduler-0"),
+        ]),
+    );
+    let rep_blocked = blocked_reporter
+        .report_scheduler_runtime_deletion()
+        .await
+        .unwrap();
+    assert!(!rep_blocked.ready_for_deletion);
+    assert_eq!(rep_blocked.remaining_objects.len(), 3);
+
+    let clean_reporter =
+        DetachedPruneReporter::new(DummyDiscovery, FakeSchedulerPruneInspector(Vec::new()));
+    let rep_clean = clean_reporter
+        .report_scheduler_runtime_deletion()
+        .await
+        .unwrap();
+    assert!(rep_clean.ready_for_deletion);
+    assert!(rep_clean.remaining_objects.is_empty());
+
+    // PrGatePipeline invokes `check_scheduler_prune` whenever `base` has `schedulerRuntime` and `head` removes it.
+    let nordwerk_dir = repo_root().join("fixtures/nordwerk");
+    let head_inst_raw = std::fs::read_to_string(nordwerk_dir.join("installation.yaml")).unwrap();
+    let tomb_raw = std::fs::read_to_string(nordwerk_dir.join("tombstones.yaml")).unwrap();
+    let sched_runtime_block = format!(
+        "  core:\n    schedulerRuntime:\n      schedulerChart: oci://registry.nordwerk.example.org/charts/scheduler:0.1.0@sha256:{}\n      spiffeHelperImage: registry.nordwerk.example.org/spiffe-helper:0.12.3@sha256:{}\n      podSecurityVersion: v1.35\n      nodeSelector:\n        nw.example.org/pool: core-system\n    schedulers: []\n",
+        "c".repeat(64),
+        "b".repeat(64),
+    );
+    let base_inst_raw = head_inst_raw.replacen("  core:\n", &sched_runtime_block, 1);
+    assert_ne!(base_inst_raw, head_inst_raw);
+
+    let mut streams_entries = Vec::new();
+    let mut stream_files: Vec<_> = std::fs::read_dir(nordwerk_dir.join("streams"))
+        .unwrap()
+        .map(|e| e.unwrap())
+        .collect();
+    stream_files.sort_by_key(|e| e.file_name());
+    for entry in stream_files {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let body = std::fs::read_to_string(entry.path()).unwrap();
+        streams_entries.push(TreeFileEntry {
+            name,
+            kind: TreeEntryKind::File,
+            content: TreeEntryContent::Utf8(body),
+        });
+    }
+
+    let make_tree = |inst_yaml: String| DeclarationTreeSnapshot {
+        root_entries: vec![
+            TreeFileEntry {
+                name: "installation.yaml".to_owned(),
+                kind: TreeEntryKind::File,
+                content: TreeEntryContent::Utf8(inst_yaml),
+            },
+            TreeFileEntry {
+                name: "tombstones.yaml".to_owned(),
+                kind: TreeEntryKind::File,
+                content: TreeEntryContent::Utf8(tomb_raw.clone()),
+            },
+            TreeFileEntry::directory("streams"),
+        ],
+        streams_entries: streams_entries.clone(),
+        enterprise_entries: Vec::new(),
+        kernel_entries: Vec::new(),
+        adapters_entries: Vec::new(),
+        schedulers_entries: Vec::new(),
+    };
+
+    #[derive(Clone)]
+    struct FakeGit {
+        base_tree: DeclarationTreeSnapshot,
+        head_tree: DeclarationTreeSnapshot,
+    }
+    impl GitAdapter for FakeGit {
+        fn status_context(&self) -> &StatusContext {
+            static CTX: std::sync::OnceLock<StatusContext> = std::sync::OnceLock::new();
+            CTX.get_or_init(|| StatusContext::parse("workspace").unwrap())
+        }
+        fn declaration_repo(&self) -> &str {
+            "https://git.nordwerk.example.org/nordwerk/declarations.git"
+        }
+        async fn fetch_pull_request_metadata(
+            &self,
+            pr_number: u64,
+        ) -> Result<PullRequestMetadata, GitError> {
+            let base_sha = GitSha::parse(&"a".repeat(40), "base").unwrap();
+            let head_sha = GitSha::parse(&"b".repeat(40), "head").unwrap();
+            Ok(PullRequestMetadata {
+                pr_number,
+                repository: self.declaration_repo().to_owned(),
+                base_branch: "main".to_owned(),
+                base_sha: base_sha.clone(),
+                head_sha,
+                merge_base: Some(base_sha),
+            })
+        }
+        async fn fetch_pull_request_trees(
+            &self,
+            _base_sha: &GitSha,
+            _head_sha: &GitSha,
+        ) -> Result<(DeclarationTreeSnapshot, DeclarationTreeSnapshot), GitError> {
+            Ok((self.base_tree.clone(), self.head_tree.clone()))
+        }
+        async fn list_open_pull_requests_for_base(
+            &self,
+            _base_branch: &str,
+        ) -> Result<Vec<u64>, GitError> {
+            Ok(Vec::new())
+        }
+        async fn list_all_open_pull_requests(&self) -> Result<Vec<u64>, GitError> {
+            Ok(Vec::new())
+        }
+        async fn fetch_board_issue(
+            &self,
+            _repo: &str,
+            _number: u64,
+        ) -> Result<Option<workspace_controller::git::BoardIssue>, GitError> {
+            Ok(Some(workspace_controller::git::BoardIssue {
+                is_pull_request: false,
+                closed: false,
+                labels: vec!["kind/task".to_owned()],
+            }))
+        }
+        async fn publish_commit_status(
+            &self,
+            _sha: &GitSha,
+            _status: &CommitStatusWrite,
+        ) -> Result<(), GitError> {
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct CountingKernel(Arc<Mutex<usize>>);
+    impl KernelGateClient for CountingKernel {
+        async fn evaluate_code_gate(
+            &self,
+            _req: &CodeGateRequest,
+        ) -> Result<CodeGateResponse, KernelGateError> {
+            *self.0.lock().unwrap() += 1;
+            Ok(CodeGateResponse {
+                open: true,
+                class: 3,
+                results: Vec::new(),
+                chain: "evidenz/nordwerk-eu".to_owned(),
+                chain_seq: 1,
+                key: format!("sha256:{}", "1".repeat(64)),
+                digest: format!("sha256:{}", "2".repeat(64)),
+                sig: "3".repeat(128),
+            })
+        }
+        async fn publish_blob(&self, _raw: &[u8]) -> Result<PublishResponse, KernelGateError> {
+            panic!("unexpected authority publish on scheduler-runtime removal PR");
+        }
+        async fn evaluate_authority_gate(
+            &self,
+            _req: &AuthorityGateRequest,
+        ) -> Result<CodeGateResponse, KernelGateError> {
+            panic!("unexpected authority gate on scheduler-runtime removal PR");
+        }
+    }
+
+    struct MockSchedulerPruneHook {
+        ready: bool,
+        called: Arc<Mutex<usize>>,
+    }
+    impl PreGateHook for MockSchedulerPruneHook {
+        async fn check_detached_prune(&self, _s: &[StreamName]) -> Result<bool, String> {
+            Ok(true)
+        }
+        async fn check_quiesce_ready(&self, _s: &[StreamName]) -> Result<bool, String> {
+            Ok(true)
+        }
+        async fn check_scheduler_prune(&self) -> Result<bool, String> {
+            *self.called.lock().unwrap() += 1;
+            Ok(self.ready)
+        }
+    }
+
+    let git = FakeGit {
+        base_tree: make_tree(base_inst_raw),
+        head_tree: make_tree(head_inst_raw),
+    };
+
+    // Blocked when live scheduler objects still exist -> gate closed, kernel Gate NOT called.
+    let k_blocked = CountingKernel::default();
+    let calls_blocked = Arc::new(Mutex::new(0usize));
+    let p_blocked = PrGatePipeline::with_hook_and_options(
+        git.clone(),
+        k_blocked.clone(),
+        MockSchedulerPruneHook {
+            ready: false,
+            called: Arc::clone(&calls_blocked),
+        },
+        ValidationOptions::default(),
+    );
+    let out_blocked = p_blocked.evaluate_pull_request(42).await.unwrap();
+    assert!(
+        out_blocked.check_report.findings.is_empty(),
+        "unexpected check findings: {:#?}",
+        out_blocked.check_report.findings
+    );
+    assert_eq!(*calls_blocked.lock().unwrap(), 1);
+    assert!(!out_blocked.scheduler_prune_ready);
+    assert!(!out_blocked.gate_open);
+    assert_eq!(*k_blocked.0.lock().unwrap(), 0);
+
+    // Admitted once live scheduler objects are gone -> gate opens cleanly!
+    let k_ok = CountingKernel::default();
+    let calls_ok = Arc::new(Mutex::new(0usize));
+    let p_ok = PrGatePipeline::with_hook_and_options(
+        git,
+        k_ok.clone(),
+        MockSchedulerPruneHook {
+            ready: true,
+            called: Arc::clone(&calls_ok),
+        },
+        ValidationOptions::default(),
+    );
+    let out_ok = p_ok.evaluate_pull_request(43).await.unwrap();
+    assert_eq!(*calls_ok.lock().unwrap(), 1);
+    assert!(out_ok.scheduler_prune_ready);
+    assert!(out_ok.gate_open);
+    assert_eq!(*k_ok.0.lock().unwrap(), 1);
 }
