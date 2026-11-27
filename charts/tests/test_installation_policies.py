@@ -3050,6 +3050,89 @@ class InstallationPoliciesTests(unittest.TestCase):
             [],
         )
 
+        # Runtime wiring allowances & strict confinement in workspace-admission-scheduler-pods:
+        # 1. ConfigMap-only projected volume (/etc/scheduler/{config.json,schedules.json}),
+        #    optional DB CA ConfigMap volume, and SCHEDULER_PG_DSN via *-pg-db secretKeyRef
+        #    (optional=false) MUST be admitted on standard containers!
+        wired_pod = copy.deepcopy(valid_pod)
+        wired_pod["spec"]["containers"][0]["env"] = [
+            {"name": "SCHEDULER_NAME", "value": "schedule-ticker"},
+            {"name": "SCHEDULER_CONFIG_FILE", "value": "/etc/scheduler/config.json"},
+            {"name": "SCHEDULER_SCHEDULES_FILE", "value": "/etc/scheduler/schedules.json"},
+            {"name": "SCHEDULER_SVID_DIR", "value": "/var/run/scheduler/svid"},
+            {
+                "name": "SCHEDULER_PG_DSN",
+                "valueFrom": {
+                    "secretKeyRef": {
+                        "name": "schedule-ticker-pg-db",
+                        "key": "dsn",
+                        "optional": False,
+                    }
+                },
+            },
+            {"name": "PGSSLMODE", "value": "verify-full"},
+            {"name": "PGSSLROOTCERT", "value": "/etc/scheduler-db-ca/ca.crt"},
+        ]
+        wired_pod["spec"]["containers"][0]["volumeMounts"] = [
+            {"name": "scheduler-config", "mountPath": "/etc/scheduler", "readOnly": True},
+            {"name": "scheduler-db-ca", "mountPath": "/etc/scheduler-db-ca", "readOnly": True},
+        ]
+        wired_pod["spec"]["volumes"] = [
+            {"name": "spiffe-workload-socket", "csi": {"driver": "csi.spiffe.io", "readOnly": True}},
+            {
+                "name": "scheduler-config",
+                "projected": {
+                    "sources": [
+                        {"configMap": {"name": "scheduler-config"}},
+                        {
+                            "configMap": {
+                                "name": "ticker-schedules-bundle",
+                                "items": [{"key": "schedules.json", "path": "schedules.json"}],
+                            }
+                        },
+                    ]
+                },
+            },
+            {"name": "scheduler-db-ca", "configMap": {"name": "ticker-pg-ca"}},
+        ]
+        self.assertEqual(
+            evaluate_admission(policies, bindings, resource="pods", operation="CREATE", obj=wired_pod, namespace_obj=sched_ns),
+            [],
+        )
+
+        # 2. Every bypass of SCHEDULER_PG_DSN confinement or projected-volume confinement MUST fail closed!
+        for case_label, mutate in (
+            ("plaintext-pg-dsn", lambda p: p["spec"]["containers"][0]["env"].__setitem__(4, {"name": "SCHEDULER_PG_DSN", "value": "postgres://u:p@h/db"})),
+            ("configmap-pg-dsn", lambda p: p["spec"]["containers"][0]["env"].__setitem__(4, {"name": "SCHEDULER_PG_DSN", "valueFrom": {"configMapKeyRef": {"name": "cm", "key": "dsn"}}})),
+            ("wrong-secret-suffix", lambda p: p["spec"]["containers"][0]["env"][4]["valueFrom"]["secretKeyRef"].__setitem__("name", "other-secret")),
+            ("bare-pg-db-suffix", lambda p: p["spec"]["containers"][0]["env"][4]["valueFrom"]["secretKeyRef"].__setitem__("name", "-pg-db")),
+            ("optional-secret-ref", lambda p: p["spec"]["containers"][0]["env"][4]["valueFrom"]["secretKeyRef"].__setitem__("optional", True)),
+            ("other-env-secret-ref", lambda p: p["spec"]["containers"][0]["env"].append({"name": "OTHER_TOKEN", "valueFrom": {"secretKeyRef": {"name": "schedule-ticker-pg-db", "key": "dsn"}}})),
+            ("init-secret-ref", lambda p: p["spec"]["initContainers"][0].__setitem__("env", [{"name": "SCHEDULER_PG_DSN", "valueFrom": {"secretKeyRef": {"name": "schedule-ticker-pg-db", "key": "dsn"}}}])),
+            ("init-plaintext-pg-dsn", lambda p: p["spec"]["initContainers"][0].__setitem__("env", [{"name": "SCHEDULER_PG_DSN", "value": "postgres://u:p@h/db"}])),
+            ("env-from-secret", lambda p: p["spec"]["containers"][0].__setitem__("envFrom", [{"secretRef": {"name": "schedule-ticker-pg-db"}}])),
+            ("image-pull-secrets", lambda p: p["spec"].__setitem__("imagePullSecrets", [{"name": "regcred"}])),
+            ("projected-secret-source", lambda p: p["spec"]["volumes"][1]["projected"]["sources"].append({"secret": {"name": "schedule-ticker-pg-db"}})),
+            ("projected-sa-token-source", lambda p: p["spec"]["volumes"][1]["projected"]["sources"].append({"serviceAccountToken": {"path": "tok"}})),
+            ("projected-downward-api-source", lambda p: p["spec"]["volumes"][1]["projected"]["sources"].append({"downwardAPI": {"items": []}})),
+            ("projected-trust-bundle-source", lambda p: p["spec"]["volumes"][1]["projected"]["sources"].append({"clusterTrustBundle": {"name": "b", "path": "b"}})),
+            ("projected-empty-sources", lambda p: p["spec"]["volumes"][1]["projected"].__setitem__("sources", [])),
+            ("ephemeral-pg-dsn", lambda p: p["spec"].__setitem__("ephemeralContainers", [{
+                "name": "dbg",
+                "image": f"{reg_hp}/schedule-ticker:1.0.0@sha256:" + "4" * 64,
+                "securityContext": {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True, "capabilities": {"drop": ["ALL"]}},
+                "env": [{"name": "SCHEDULER_PG_DSN", "valueFrom": {"secretKeyRef": {"name": "schedule-ticker-pg-db", "key": "dsn"}}}],
+            }])),
+        ):
+            with self.subTest(denied_scheduler_pod_case=case_label):
+                bad_pod = copy.deepcopy(wired_pod)
+                mutate(bad_pod)
+                self.assertIn(
+                    "workspace-admission-scheduler-pods",
+                    [d[0] for d in evaluate_admission(policies, bindings, resource="pods", operation="CREATE", obj=bad_pod, namespace_obj=sched_ns)],
+                    f"VAP unexpectedly admitted {case_label}",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3856,7 +3856,9 @@ fn validate_core_schedulers(
                 "name",
                 "lifecycle",
                 "bindings",
+                "readBindings",
                 "startCapabilities",
+                "projectCapabilities",
                 "adapters",
             ],
         );
@@ -3913,6 +3915,33 @@ fn validate_core_schedulers(
             }
             Some(list)
         });
+        let read_bindings = match item_obj.get("readBindings") {
+            None => Some(Vec::new()),
+            Some(v) => {
+                let rbp = join_pointer(&ip, "readBindings");
+                ctx.validate_unique_string_array(
+                    v,
+                    &rbp,
+                    0,
+                    is_dns_label,
+                    "schema",
+                    "must be a valid DNS label (1..=63)",
+                )
+                .and_then(|list| {
+                    if list.len() > 16 {
+                        ctx.err_val(
+                            &rbp,
+                            "schema-out-of-range",
+                            "schema",
+                            format!("`{rbp}` must contain at most 16 items"),
+                        );
+                        None
+                    } else {
+                        Some(list)
+                    }
+                })
+            }
+        };
         let start_capabilities = ctx
             .require_field(item_obj, &ip, "startCapabilities")
             .and_then(|v| {
@@ -3936,6 +3965,33 @@ fn validate_core_schedulers(
                 }
                 Some(list)
             });
+        let project_capabilities = match item_obj.get("projectCapabilities") {
+            None => Some(Vec::new()),
+            Some(v) => {
+                let pcp = join_pointer(&ip, "projectCapabilities");
+                ctx.validate_unique_string_array(
+                    v,
+                    &pcp,
+                    0,
+                    is_dns_label,
+                    "schema",
+                    "must be a valid DNS label (1..=63)",
+                )
+                .and_then(|list| {
+                    if list.len() > 16 {
+                        ctx.err_val(
+                            &pcp,
+                            "schema-out-of-range",
+                            "schema",
+                            format!("`{pcp}` must contain at most 16 items"),
+                        );
+                        None
+                    } else {
+                        Some(list)
+                    }
+                })
+            }
+        };
         let adapters = ctx.require_field(item_obj, &ip, "adapters").and_then(|v| {
             let ap = join_pointer(&ip, "adapters");
             let Some(a_arr) = v.as_array() else {
@@ -4001,8 +4057,16 @@ fn validate_core_schedulers(
             if a_ok { Some(targets) } else { None }
         });
 
-        match (name, lifecycle, bindings, start_capabilities, adapters) {
-            (Some(n), Some(lc), Some(b), Some(sc), Some(ad)) => {
+        match (
+            name,
+            lifecycle,
+            bindings,
+            read_bindings,
+            start_capabilities,
+            project_capabilities,
+            adapters,
+        ) {
+            (Some(n), Some(lc), Some(b), Some(rb), Some(sc), Some(pc), Some(ad)) => {
                 if !seen_names.insert(n.clone()) {
                     ctx.err_val(
                         &join_pointer(&ip, "name"),
@@ -4016,7 +4080,9 @@ fn validate_core_schedulers(
                         name: n,
                         lifecycle: lc,
                         bindings: b,
+                        read_bindings: rb,
                         start_capabilities: sc,
+                        project_capabilities: pc,
                         adapters: ad,
                     });
                 }

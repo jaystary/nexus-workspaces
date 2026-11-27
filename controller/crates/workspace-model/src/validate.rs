@@ -3156,30 +3156,79 @@ fn check_core_schedulers(
                     );
                 }
             }
+            for (c_idx, cap) in sched.project_capabilities.iter().enumerate() {
+                if !caps.contains_key(cap.as_str()) {
+                    let cp = join_index(&join_pointer(&sp, "projectCapabilities"), c_idx);
+                    push_head(
+                        findings,
+                        head_inst,
+                        &cp,
+                        "scheduler-unknown-capability",
+                        "W38",
+                        format!(
+                            "scheduler `{}` projectCapability `{cap}` is not declared in `enterprise.capabilities` (`SPEC.md` §8.6)",
+                            sched.name
+                        ),
+                    );
+                }
+            }
         }
         // 1-to-1 parity with `schedulers/<name>/scheduler.yaml` (`SPEC.md` §8.6).
         match head.schedulers.get(&sched.name) {
             Some(slot) if slot.has_scheduler_yaml => {
-                if let Some(ref sdoc) = slot.scheduler_yaml
-                    && let Some(reg_auth) = url_authority(&inst.registry.url)
-                {
-                    let reg_prefix = url_path_prefix(&inst.registry.url);
-                    let img = &sdoc.doc.scheduler.image;
-                    let img_ok = pinned_image_authority(img) == Some(reg_auth)
-                        && pinned_image_repo_path(img)
-                            .is_some_and(|repo| repo_matches_registry_prefix(repo, reg_prefix));
-                    if !img_ok {
-                        push_head(
-                            findings,
-                            sdoc,
-                            "/scheduler/image",
-                            "scheduler-registry-host-mismatch",
-                            "W31",
-                            format!(
-                                "`schedulers/{}/scheduler.yaml` image `{img}` must be mirrored under `installation.registry.url` (`{}`) (`SPEC.md` §8.6)",
-                                sched.name, inst.registry.url
-                            ),
-                        );
+                if let Some(ref sdoc) = slot.scheduler_yaml {
+                    if let Some(reg_auth) = url_authority(&inst.registry.url) {
+                        let reg_prefix = url_path_prefix(&inst.registry.url);
+                        let img = &sdoc.doc.scheduler.image;
+                        let img_ok = pinned_image_authority(img) == Some(reg_auth)
+                            && pinned_image_repo_path(img)
+                                .is_some_and(|repo| repo_matches_registry_prefix(repo, reg_prefix));
+                        if !img_ok {
+                            push_head(
+                                findings,
+                                sdoc,
+                                "/scheduler/image",
+                                "scheduler-registry-host-mismatch",
+                                "W31",
+                                format!(
+                                    "`schedulers/{}/scheduler.yaml` image `{img}` must be mirrored under `installation.registry.url` (`{}`) (`SPEC.md` §8.6)",
+                                    sched.name, inst.registry.url
+                                ),
+                            );
+                        }
+                    }
+                    if let Some(ref db) = sdoc.doc.scheduler.database
+                        && let crate::scheduler::SchedulerDatabaseTarget::InCluster {
+                            ref service,
+                            ..
+                        } = db.target
+                        && let Some(pg_ns) = service.split('/').next()
+                    {
+                        let gw_ns = core.gateway.service.split('/').next();
+                        let id_ns = match &inst.identity.target {
+                            crate::declarations::IdentityTarget::InCluster { service, .. } => {
+                                service.split('/').next()
+                            }
+                            crate::declarations::IdentityTarget::ExternalCidrs(_) => None,
+                        };
+                        let forbidden = pg_ns == inst.controller.namespace
+                            || pg_ns == inst.delivery.namespace
+                            || pg_ns == inst.entry.data_plane_namespace
+                            || gw_ns == Some(pg_ns)
+                            || id_ns == Some(pg_ns);
+                        if forbidden {
+                            push_head(
+                                findings,
+                                sdoc,
+                                "/scheduler/database/target/service",
+                                "scheduler-database-forbidden-namespace",
+                                "W6",
+                                format!(
+                                    "`schedulers/{}/scheduler.yaml` database target `{service}` must not target controller, delivery, gateway, entry, or identity namespaces (`SPEC.md` §8.6)",
+                                    sched.name
+                                ),
+                            );
+                        }
                     }
                 }
             }

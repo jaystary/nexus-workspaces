@@ -4171,6 +4171,472 @@ class Phase3SchedulerGatewayAndPushBrokerTests(unittest.TestCase):
                         ["--skip-schema-validation"],
                     )
 
+    def test_scheduler_runtime_wiring_schedules_bundle_pg_read_bindings_and_project_calls(self) -> None:
+        inst_doc = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "installation.yaml").read_text(encoding="utf-8"))
+        inst = inst_doc["installation"]
+        reg_host = inst["registry"]["url"].removeprefix("https://").removeprefix("oci://").rstrip("/")
+        td = inst["core"]["trustDomain"]
+        shared_k = next(iter(inst["pools"]["shared"]["nodeSelector"]))
+        cp_k = next(iter(inst["pools"]["controlPlane"]["nodeSelector"]))
+        core_sel = {shared_k: "core-system", cp_k: "core-system"}
+        scheduler_chart = REPO_ROOT / "charts" / "scheduler"
+
+        # 1. Zero-drift baseline when optional runtime wiring fields are omitted.
+        base_vals = {
+            "schema": "workspaces/v1",
+            "installation": inst,
+            "scheduler": {
+                "name": "ci-ticker",
+                "lifecycle": "active",
+                "image": f"{reg_host}/scheduler-runner:1.0.0@sha256:" + "a" * 64,
+                "spiffeHelperImage": f"{reg_host}/spiffe-helper:0.12.3@sha256:" + "b" * 64,
+                "podSecurityVersion": "v1.35",
+                "replicas": 1,
+                "runAsUser": 65532,
+                "intervalSeconds": 60,
+                "nodeSelector": core_sel,
+                "bindings": ["state-events"],
+                "startCapabilities": ["cap-target"],
+                "adapters": [{"name": "pg-adapter", "port": 8443}],
+                "resources": {
+                    "requests": {"cpu": "25m", "memory": "64Mi", "ephemeralStorage": "32Mi"},
+                    "limits": {"cpu": "200m", "memory": "128Mi", "ephemeralStorage": "64Mi"},
+                },
+            },
+        }
+        base_docs = self._helm_render(scheduler_chart, "ci-ticker-base", [base_vals])
+        base_keys = {(d["kind"], d["metadata"]["name"]): d for d in base_docs}
+        base_dep = base_keys[("Deployment", "scheduler")]
+        base_ctr = base_dep["spec"]["template"]["spec"]["containers"][0]
+        base_env_names = {e["name"] for e in base_ctr["env"]}
+        self.assertEqual(base_env_names, {"SCHEDULER_NAME", "SCHEDULER_CONFIG_FILE", "SCHEDULER_SVID_DIR"})
+        base_vols = {v["name"]: v for v in base_dep["spec"]["template"]["spec"]["volumes"]}
+        self.assertIn("configMap", base_vols["scheduler-config"])
+        self.assertNotIn("projected", base_vols["scheduler-config"])
+        self.assertNotIn("scheduler-db-ca", base_vols)
+        base_rq = base_keys[("ResourceQuota", "scheduler-quota")]["spec"]["hard"]
+        self.assertEqual(base_rq["configmaps"], "4")
+        self.assertEqual(base_rq["secrets"], "0")
+        base_cm = base_keys[("ConfigMap", "scheduler-config")]["data"]
+        self.assertEqual(set(base_cm.keys()), {"config.json", "installation-calls.json", "installation-authority.json"})
+        base_cfg = json.loads(base_cm["config.json"])
+        self.assertEqual(base_cfg["readBindings"], [])
+        self.assertEqual(base_cfg["projectCapabilities"], [])
+        self.assertNotIn("schedulesFile", base_cfg)
+        self.assertEqual(
+            json.loads(base_cm["installation-calls.json"]),
+            [{"subject": f"spiffe://{td}/scheduler/ci-ticker", "call": "inbound", "capability": "", "object_type": "state-events"}],
+        )
+
+        # 2. Full HA runtime wiring: schedulesBundleConfigMap + external private VPC PG + TLS CA +
+        #    unsorted readBindings/projectCapabilities/bindings/adapters -> deterministic sorted JSON + call: "project".
+        full_vals = copy.deepcopy(base_vals)
+        full_vals["scheduler"].update(
+            {
+                "replicas": 2,
+                "bindings": ["z-inbound", "a-inbound"],
+                "readBindings": ["z-read", "a-read"],
+                "startCapabilities": ["cap-z", "cap-a"],
+                "projectCapabilities": ["proj-z", "proj-a"],
+                "adapters": [
+                    {"name": "z-adapter", "port": 8444},
+                    {"name": "a-adapter", "port": 8443},
+                ],
+                "schedulesBundleConfigMap": {
+                    "name": "ci-schedules-bundle",
+                    "key": "schedules.json",
+                },
+                "database": {
+                    "secret": {"name": "ci-ticker-pg-db", "key": "dsn"},
+                    "caConfigMap": {"name": "ci-ticker-pg-ca", "key": "ca.crt"},
+                    "target": {
+                        "host": "scheduler-pg.internal.example.invalid",
+                        "port": 5432,
+                        "cidrs": ["10.42.1.0/24", "10.42.0.0/24"],
+                    },
+                },
+            }
+        )
+        full_docs = self._helm_render(scheduler_chart, "ci-ticker-full", [full_vals])
+        full_keys = {(d["kind"], d["metadata"]["name"]): d for d in full_docs}
+
+        # Determinism check: reversed input order produces byte-identical config.json, installation-calls.json,
+        # installation-authority.json, NetworkPolicy, and CiliumNetworkPolicy.
+        rev_vals = copy.deepcopy(full_vals)
+        rev_vals["scheduler"]["bindings"] = list(reversed(full_vals["scheduler"]["bindings"]))
+        rev_vals["scheduler"]["readBindings"] = list(reversed(full_vals["scheduler"]["readBindings"]))
+        rev_vals["scheduler"]["startCapabilities"] = list(reversed(full_vals["scheduler"]["startCapabilities"]))
+        rev_vals["scheduler"]["projectCapabilities"] = list(reversed(full_vals["scheduler"]["projectCapabilities"]))
+        rev_vals["scheduler"]["adapters"] = list(reversed(full_vals["scheduler"]["adapters"]))
+        rev_vals["scheduler"]["database"]["target"]["cidrs"] = list(
+            reversed(full_vals["scheduler"]["database"]["target"]["cidrs"])
+        )
+        rev_docs = self._helm_render(scheduler_chart, "ci-ticker-full", [rev_vals])
+        rev_keys = {(d["kind"], d["metadata"]["name"]): d for d in rev_docs}
+        self.assertEqual(full_keys[("ConfigMap", "scheduler-config")]["data"], rev_keys[("ConfigMap", "scheduler-config")]["data"])
+        self.assertEqual(full_keys[("NetworkPolicy", "allow-scheduler-egress")], rev_keys[("NetworkPolicy", "allow-scheduler-egress")])
+        self.assertEqual(full_keys[("CiliumNetworkPolicy", "allow-scheduler-egress")], rev_keys[("CiliumNetworkPolicy", "allow-scheduler-egress")])
+
+        full_cm = full_keys[("ConfigMap", "scheduler-config")]["data"]
+        full_cfg = json.loads(full_cm["config.json"])
+        self.assertEqual(full_cfg["bindings"], ["a-inbound", "z-inbound"])
+        self.assertEqual(full_cfg["readBindings"], ["a-read", "z-read"])
+        self.assertEqual(full_cfg["startCapabilities"], ["cap-a", "cap-z"])
+        self.assertEqual(full_cfg["projectCapabilities"], ["proj-a", "proj-z"])
+        self.assertEqual([a["name"] for a in full_cfg["adapters"]], ["a-adapter", "z-adapter"])
+        self.assertEqual(full_cfg["schedulesFile"], "/etc/scheduler/schedules.json")
+
+        spiffe_id = f"spiffe://{td}/scheduler/ci-ticker"
+        self.assertEqual(
+            json.loads(full_cm["installation-calls.json"]),
+            [
+                {"subject": spiffe_id, "call": "inbound", "capability": "", "object_type": "a-inbound"},
+                {"subject": spiffe_id, "call": "inbound", "capability": "", "object_type": "z-inbound"},
+                {"subject": spiffe_id, "call": "project", "capability": "proj-a", "object_type": ""},
+                {"subject": spiffe_id, "call": "project", "capability": "proj-z", "object_type": ""},
+            ],
+        )
+
+        # Deployment env, secretKeyRef confinement, projected ConfigMap-only volume, CA volume, and zero initContainer secret leak.
+        full_dep = full_keys[("Deployment", "scheduler")]
+        pod_spec = full_dep["spec"]["template"]["spec"]
+        for init_c in pod_spec["initContainers"]:
+            self.assertNotIn("env", init_c)
+        ctr = pod_spec["containers"][0]
+        env_by_name = {e["name"]: e for e in ctr["env"]}
+        self.assertEqual(env_by_name["SCHEDULER_SCHEDULES_FILE"]["value"], "/etc/scheduler/schedules.json")
+        self.assertEqual(env_by_name["PGSSLMODE"]["value"], "verify-full")
+        self.assertEqual(env_by_name["PGSSLROOTCERT"]["value"], "/etc/scheduler-db-ca/ca.crt")
+        self.assertNotIn("value", env_by_name["SCHEDULER_PG_DSN"])
+        self.assertEqual(
+            env_by_name["SCHEDULER_PG_DSN"]["valueFrom"]["secretKeyRef"],
+            {"name": "ci-ticker-pg-db", "key": "dsn", "optional": False},
+        )
+        vols = {v["name"]: v for v in pod_spec["volumes"]}
+        self.assertEqual(
+            vols["scheduler-config"]["projected"]["sources"],
+            [
+                {"configMap": {"name": "scheduler-config"}},
+                {
+                    "configMap": {
+                        "name": "ci-schedules-bundle",
+                        "items": [{"key": "schedules.json", "path": "schedules.json"}],
+                    }
+                },
+            ],
+        )
+        self.assertEqual(vols["scheduler-db-ca"], {"name": "scheduler-db-ca", "configMap": {"name": "ci-ticker-pg-ca"}})
+        mounts = {m["name"]: m for m in ctr["volumeMounts"]}
+        self.assertEqual(mounts["scheduler-config"]["mountPath"], "/etc/scheduler")
+        self.assertEqual(mounts["scheduler-db-ca"]["mountPath"], "/etc/scheduler-db-ca")
+        self.assertTrue(mounts["scheduler-db-ca"]["readOnly"])
+
+        # ResourceQuota reflects +1 schedules CM, +1 CA CM, +1 PG Secret.
+        full_rq = full_keys[("ResourceQuota", "scheduler-quota")]["spec"]["hard"]
+        self.assertEqual(full_rq["configmaps"], "6")
+        self.assertEqual(full_rq["secrets"], "1")
+        self.assertEqual(full_rq["services"], "0")
+
+        # NetworkPolicy + CiliumNetworkPolicy: default-deny-all preserved, zero ingress, scoped external PG CIDRs + exact DNS.
+        self.assertIn(("NetworkPolicy", "default-deny-all"), full_keys)
+        np_eg = full_keys[("NetworkPolicy", "allow-scheduler-egress")]
+        self.assertEqual(np_eg["spec"]["policyTypes"], ["Egress"])
+        self.assertNotIn("ingress", np_eg["spec"])
+        cidr_rules = [r for r in np_eg["spec"]["egress"] if any("ipBlock" in t for t in r["to"])]
+        self.assertEqual(len(cidr_rules), 1)
+        self.assertEqual([t["ipBlock"]["cidr"] for t in cidr_rules[0]["to"]], ["10.42.0.0/24", "10.42.1.0/24"])
+        self.assertEqual(cidr_rules[0]["ports"], [{"protocol": "TCP", "port": 5432}])
+
+        cnp = full_keys[("CiliumNetworkPolicy", "allow-scheduler-egress")]
+        cnp_cidr_rules = [r for r in cnp["spec"]["egress"] if "toCIDR" in r]
+        self.assertEqual(len(cnp_cidr_rules), 1)
+        self.assertEqual(cnp_cidr_rules[0]["toCIDR"], ["10.42.0.0/24", "10.42.1.0/24"])
+        self.assertEqual(cnp_cidr_rules[0]["toPorts"], [{"ports": [{"port": "5432", "protocol": "TCP"}]}])
+        dns_rule = next(r for r in cnp["spec"]["egress"] if "rules" in r["toPorts"][0])
+        dns_names = {entry["matchName"] for entry in dns_rule["toPorts"][0]["rules"]["dns"]}
+        self.assertIn("scheduler-pg.internal.example.invalid", dns_names)
+        self.assertFalse(any("*" in n for n in dns_names))
+        for pol in (np_eg, cnp):
+            pol_yaml = yaml.safe_dump(pol)
+            self.assertNotIn("model-gateway", pol_yaml)
+            self.assertNotIn("stream-", pol_yaml)
+
+        # 3. Inline schedulesBundleJson + in-cluster Kubernetes Service PG target without caConfigMap.
+        inline_vals = copy.deepcopy(base_vals)
+        inline_vals["scheduler"]["schedulesBundleJson"] = '{"schema":"nexus-bound-schedules/v1","schedules":[]}'
+        inline_vals["scheduler"]["database"] = {
+            "secret": {"name": "ci-ticker-pg-db", "key": "dsn"},
+            "target": {
+                "service": "ops-db/scheduler-pg",
+                "port": 5432,
+                "podSelector": {"app.kubernetes.io/name": "scheduler-pg"},
+            },
+        }
+        inline_docs = self._helm_render(scheduler_chart, "ci-ticker-inline", [inline_vals])
+        inline_keys = {(d["kind"], d["metadata"]["name"]): d for d in inline_docs}
+        inline_cm = inline_keys[("ConfigMap", "scheduler-config")]["data"]
+        self.assertEqual(inline_cm["schedules.json"], '{"schema":"nexus-bound-schedules/v1","schedules":[]}')
+        self.assertEqual(json.loads(inline_cm["config.json"])["schedulesFile"], "/etc/scheduler/schedules.json")
+        inline_dep = inline_keys[("Deployment", "scheduler")]
+        inline_env = {e["name"]: e for e in inline_dep["spec"]["template"]["spec"]["containers"][0]["env"]}
+        self.assertEqual(inline_env["SCHEDULER_SCHEDULES_FILE"]["value"], "/etc/scheduler/schedules.json")
+        self.assertNotIn("PGSSLROOTCERT", inline_env)
+        inline_vols = {v["name"]: v for v in inline_dep["spec"]["template"]["spec"]["volumes"]}
+        self.assertIn("configMap", inline_vols["scheduler-config"])
+        self.assertNotIn("scheduler-db-ca", inline_vols)
+        inline_rq = inline_keys[("ResourceQuota", "scheduler-quota")]["spec"]["hard"]
+        self.assertEqual(inline_rq["configmaps"], "4")
+        self.assertEqual(inline_rq["secrets"], "1")
+        # Mutating inline schedulesBundleJson MUST roll checksum/config.
+        inline_vals2 = copy.deepcopy(inline_vals)
+        inline_vals2["scheduler"]["schedulesBundleJson"] = '{"schema":"nexus-bound-schedules/v1","schedules":[{"id":"s1"}]}'
+        inline_docs2 = self._helm_render(scheduler_chart, "ci-ticker-inline", [inline_vals2])
+        inline_dep2 = {(d["kind"], d["metadata"]["name"]): d for d in inline_docs2}[("Deployment", "scheduler")]
+        self.assertNotEqual(
+            inline_dep["spec"]["template"]["metadata"]["annotations"]["checksum/config"],
+            inline_dep2["spec"]["template"]["metadata"]["annotations"]["checksum/config"],
+        )
+        # In-cluster PG egress in NetworkPolicy + CiliumNetworkPolicy + exact DNS.
+        incl_np = inline_keys[("NetworkPolicy", "allow-scheduler-egress")]
+        self.assertTrue(
+            any(
+                r["to"][0].get("namespaceSelector", {}).get("matchLabels", {}).get("kubernetes.io/metadata.name") == "ops-db"
+                and r["to"][0].get("podSelector", {}).get("matchLabels") == {"app.kubernetes.io/name": "scheduler-pg"}
+                and r["ports"] == [{"protocol": "TCP", "port": 5432}]
+                for r in incl_np["spec"]["egress"]
+            )
+        )
+        incl_cnp = inline_keys[("CiliumNetworkPolicy", "allow-scheduler-egress")]
+        self.assertTrue(
+            any(
+                "toEndpoints" in r
+                and r["toEndpoints"][0]["matchLabels"].get("k8s:io.kubernetes.pod.namespace") == "ops-db"
+                and r["toEndpoints"][0]["matchLabels"].get("k8s:app.kubernetes.io/name") == "scheduler-pg"
+                and r["toPorts"] == [{"ports": [{"port": "5432", "protocol": "TCP"}]}]
+                for r in incl_cnp["spec"]["egress"]
+            )
+        )
+        incl_dns = next(r for r in incl_cnp["spec"]["egress"] if "rules" in r["toPorts"][0])
+        incl_dns_names = {entry["matchName"] for entry in incl_dns["toPorts"][0]["rules"]["dns"]}
+        self.assertIn("scheduler-pg.ops-db.svc.cluster.local", incl_dns_names)
+
+        # 4. Disabled lifecycle revokes PG egress, ClusterSPIFFEID, and ConfigMaps while retaining default-deny-all.
+        dis_vals = copy.deepcopy(full_vals)
+        dis_vals["scheduler"]["lifecycle"] = "disabled"
+        dis_docs = self._helm_render(scheduler_chart, "ci-ticker-dis", [dis_vals])
+        dis_keys = {(d["kind"], d["metadata"]["name"]): d for d in dis_docs}
+        self.assertEqual(dis_keys[("Deployment", "scheduler")]["spec"]["replicas"], 0)
+        self.assertIn(("NetworkPolicy", "default-deny-all"), dis_keys)
+        self.assertNotIn(("NetworkPolicy", "allow-scheduler-egress"), dis_keys)
+        self.assertNotIn(("CiliumNetworkPolicy", "allow-scheduler-egress"), dis_keys)
+        self.assertNotIn(("ConfigMap", "scheduler-config"), dis_keys)
+
+        # 5. Fail-closed negative cases in charts/scheduler (even under --skip-schema-validation).
+        gw_ns = inst["core"]["gateway"]["service"].split("/")[0]
+        ctrl_ns = inst["controller"]["namespace"]
+        deliv_ns = inst["delivery"]["namespace"]
+        for neg_label, base_src, mut in (
+            ("both-bundle-sources", full_vals, lambda d: d["scheduler"].__setitem__("schedulesBundleJson", '{"schedules":[]}')),
+            ("invalid-bundle-json", inline_vals, lambda d: d["scheduler"].__setitem__("schedulesBundleJson", "{not-json")),
+            ("non-object-bundle-json", inline_vals, lambda d: d["scheduler"].__setitem__("schedulesBundleJson", "[]")),
+            ("private-key-in-bundle", inline_vals, lambda d: d["scheduler"].__setitem__("schedulesBundleJson", '{"k":"-----BEGIN ' + 'PRIVATE KEY-----"}')),
+            ("reserved-bundle-cm", full_vals, lambda d: d["scheduler"]["schedulesBundleConfigMap"].__setitem__("name", "scheduler-config")),
+            ("cm-name-collision", full_vals, lambda d: d["scheduler"]["database"]["caConfigMap"].__setitem__("name", "ci-schedules-bundle")),
+            ("db-secret-bad-suffix", full_vals, lambda d: d["scheduler"]["database"]["secret"].__setitem__("name", "bad-secret")),
+            ("db-plaintext-password", full_vals, lambda d: d["scheduler"]["database"].__setitem__("password", "nope")),
+            ("db-non-canonical-cidr", full_vals, lambda d: d["scheduler"]["database"]["target"].__setitem__("cidrs", ["10.42.0.1/24"])),
+            ("db-public-cidr", full_vals, lambda d: d["scheduler"]["database"]["target"].__setitem__("cidrs", ["8.8.8.0/24"])),
+            ("db-stream-ns", inline_vals, lambda d: d["scheduler"]["database"]["target"].__setitem__("service", "stream-alpha/pg")),
+            ("db-gateway-ns", inline_vals, lambda d: d["scheduler"]["database"]["target"].__setitem__("service", f"{gw_ns}/pg")),
+            ("db-controller-ns", inline_vals, lambda d: d["scheduler"]["database"]["target"].__setitem__("service", f"{ctrl_ns}/pg")),
+            ("db-delivery-ns", inline_vals, lambda d: d["scheduler"]["database"]["target"].__setitem__("service", f"{deliv_ns}/pg")),
+            ("db-reserved-sel-key", inline_vals, lambda d: d["scheduler"]["database"]["target"].__setitem__("podSelector", {"io.kubernetes.pod.namespace": "ops-db"})),
+            ("read-bindings-dup", full_vals, lambda d: d["scheduler"].__setitem__("readBindings", ["a-read", "a-read"])),
+            ("project-caps-dup", full_vals, lambda d: d["scheduler"].__setitem__("projectCapabilities", ["proj-a", "proj-a"])),
+        ):
+            with self.subTest(bad_sched_runtime=neg_label):
+                bad = copy.deepcopy(base_src)
+                mut(bad)
+                with self.assertRaises(AssertionError, msg=f"charts/scheduler unexpectedly admitted {neg_label}"):
+                    self._helm_render(scheduler_chart, f"bad-{neg_label}", [bad], ["--skip-schema-validation"])
+
+        # 6. End-to-end charts/installation overlay + ApplicationSet/workspace-schedulers -> charts/scheduler
+        #    -> workspace-admission-scheduler-pods VAP!
+        inst_sched = copy.deepcopy(inst_doc)
+        inst_sched["installation"]["core"]["adapters"] = {
+            "adapterChart": f"oci://{reg_host}/charts/adapter:0.1.0@sha256:" + "1" * 64,
+            "spiffeHelperImage": f"{reg_host}/spiffe-helper:0.10.2@sha256:" + "2" * 64,
+            "podSecurityVersion": "v1.35",
+            "declared": [
+                {"name": "a-adapter", "port": 8443},
+                {"name": "z-adapter", "port": 8444},
+            ],
+            "nodeSelector": core_sel,
+        }
+        inst_sched["installation"]["core"]["schedulerRuntime"] = {
+            "schedulerChart": f"oci://{reg_host}/charts/scheduler:0.1.0@sha256:" + "3" * 64,
+            "spiffeHelperImage": f"{reg_host}/spiffe-helper:0.10.2@sha256:" + "2" * 64,
+            "podSecurityVersion": "v1.35",
+            "nodeSelector": core_sel,
+        }
+        inst_sched["installation"]["core"]["schedulers"] = [
+            {
+                "name": "ci-ticker",
+                "lifecycle": "active",
+                "bindings": ["z-inbound", "a-inbound"],
+                "readBindings": ["z-read", "a-read"],
+                "startCapabilities": ["cap-z", "cap-a"],
+                "projectCapabilities": ["proj-z", "proj-a"],
+                "adapters": [
+                    {"name": "z-adapter", "port": 8444},
+                    {"name": "a-adapter", "port": 8443},
+                ],
+            },
+            {
+                "name": "dormant-ticker",
+                "lifecycle": "disabled",
+                "bindings": ["dormant-b"],
+                "readBindings": ["dormant-rb"],
+                "startCapabilities": ["cap-a"],
+                "projectCapabilities": ["proj-a"],
+                "adapters": [{"name": "a-adapter", "port": 8443}],
+            },
+        ]
+        inst_docs = self._helm_render(
+            REPO_ROOT / "charts" / "installation",
+            "nw-sched-wiring",
+            [inst_sched],
+            [
+                "--set", "controller.image.digest=sha256:" + "1" * 64,
+                "--set", "controller.spire.helperImage.digest=sha256:" + "2" * 64,
+            ],
+        )
+        inst_keys = {(d["kind"], d["metadata"]["name"]): d for d in inst_docs}
+        overlay = json.loads(inst_keys[("ConfigMap", "workspace-scheduler-kernel-overlay")]["data"]["kernel-values-overlay.json"])
+        self.assertEqual(overlay["installationCalls"], json.loads(full_cm["installation-calls.json"]))
+        self.assertEqual(overlay["installationAuthority"], json.loads(full_cm["installation-authority.json"]))
+
+        # Execute workspace-schedulers templatePatch -> charts/scheduler -> real VAP CEL evaluation!
+        _argocd_spec = importlib.util.spec_from_file_location("nexus_wiring_argocd", REPO_ROOT / "charts" / "tests" / "test_installation_argocd.py")
+        assert _argocd_spec is not None and _argocd_spec.loader is not None
+        _argocd_mod = importlib.util.module_from_spec(_argocd_spec)
+        _argocd_spec.loader.exec_module(_argocd_mod)
+        sched_patch = inst_keys[("ApplicationSet", "workspace-schedulers")]["spec"]["templatePatch"]
+        for _m in _argocd_mod.GO_TEMPLATE_ACTION_RE.finditer(sched_patch):
+            _stripped = _argocd_mod.GO_TEMPLATE_STRING_RE.sub('""', _m.group(1))
+            for _im in _argocd_mod.GO_TEMPLATE_IDENT_RE.finditer(_stripped):
+                self.assertIn(_im.group(1), _argocd_mod.ARGOCD_ALLOWED_TEMPLATE_IDENTIFIERS)
+        patch_ctx = {
+            "installation": inst_sched["installation"],
+            "scheduler": {
+                "name": "ci-ticker",
+                "image": f"{reg_host}/scheduler-runner:1.0.0@sha256:" + "a" * 64,
+                "replicas": 2,
+                "schedulesBundleConfigMap": {"name": "ci-schedules-bundle", "key": "schedules.json"},
+                "database": {
+                    "secret": {"name": "ci-ticker-pg-db", "key": "dsn"},
+                    "caConfigMap": {"name": "ci-ticker-pg-ca", "key": "ca.crt"},
+                    "target": {
+                        "host": "scheduler-pg.internal.example.invalid",
+                        "port": 5432,
+                        "cidrs": ["10.42.0.0/24"],
+                    },
+                },
+                "resources": {
+                    "requests": {"cpu": "25m", "memory": "64Mi", "ephemeralStorage": "32Mi"},
+                    "limits": {"cpu": "200m", "memory": "128Mi", "ephemeralStorage": "64Mi"},
+                },
+            },
+            "schedulerFile": {
+                "path": {
+                    "filename": "scheduler.yaml",
+                    "basename": "ci-ticker",
+                    "path": "schedulers/ci-ticker",
+                }
+            },
+        }
+        rendered_patch = yaml.safe_load(_argocd_mod.evaluate_go_template_via_helm(sched_patch, patch_ctx))
+        e2e_docs = self._helm_render(
+            scheduler_chart,
+            "ci-ticker",
+            [rendered_patch["spec"]["sources"][0]["helm"]["valuesObject"]],
+        )
+        e2e_keys = {(d["kind"], d["metadata"]["name"]): d for d in e2e_docs}
+        self.assertEqual(
+            json.loads(e2e_keys[("ConfigMap", "scheduler-config")]["data"]["installation-calls.json"]),
+            overlay["installationCalls"],
+        )
+
+        # Feed the real rendered Deployment pod template and Namespace through workspace-admission-scheduler-pods VAP!
+        _pol_spec = importlib.util.spec_from_file_location("nexus_wiring_pol", REPO_ROOT / "charts" / "tests" / "test_installation_policies.py")
+        assert _pol_spec is not None and _pol_spec.loader is not None
+        _pol_mod = importlib.util.module_from_spec(_pol_spec)
+        sys.modules[_pol_spec.name] = _pol_mod
+        _pol_spec.loader.exec_module(_pol_mod)
+        policies, bindings = _pol_mod.split_policies_and_bindings(inst_docs)
+        rendered_ns = e2e_keys[("Namespace", "scheduler-ci-ticker")]
+        rendered_dep = e2e_keys[("Deployment", "scheduler")]
+        rendered_pod = {
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": "scheduler-0",
+                "namespace": "scheduler-ci-ticker",
+                "labels": rendered_dep["spec"]["template"]["metadata"]["labels"],
+            },
+            "spec": rendered_dep["spec"]["template"]["spec"],
+        }
+        self.assertEqual(
+            _pol_mod.evaluate_admission(policies, bindings, resource="namespaces", operation="CREATE", obj=rendered_ns, namespace_obj=rendered_ns),
+            [],
+        )
+        self.assertEqual(
+            _pol_mod.evaluate_admission(policies, bindings, resource="pods", operation="CREATE", obj=rendered_pod, namespace_obj=rendered_ns),
+            [],
+        )
+
+        # templatePatch fail-closed negative checks: unknown scheduler.yaml key and null readBindings/database.
+        for bad_tp_label, mut_ctx in (
+            ("unknown-scheduler-key", lambda c: c["scheduler"].__setitem__("rogue", 1)),
+            ("null-database", lambda c: c["scheduler"].__setitem__("database", None)),
+            ("null-schedules-cm", lambda c: c["scheduler"].__setitem__("schedulesBundleConfigMap", None)),
+            ("null-read-bindings", lambda c: c["installation"]["core"]["schedulers"][0].__setitem__("readBindings", None)),
+            ("null-project-caps", lambda c: c["installation"]["core"]["schedulers"][0].__setitem__("projectCapabilities", None)),
+        ):
+            with self.subTest(bad_sched_template_patch=bad_tp_label):
+                bad_ctx = copy.deepcopy(patch_ctx)
+                mut_ctx(bad_ctx)
+                with self.assertRaises(RuntimeError, msg=f"workspace-schedulers templatePatch admitted {bad_tp_label}"):
+                    _argocd_mod.evaluate_go_template_via_helm(sched_patch, bad_ctx)
+
+        # Worst-case 32 schedulers x (16 bindings + 16 projectCapabilities + 16 startCapabilities) <= 512 KiB.
+        max_proj_inst = copy.deepcopy(inst_sched)
+        max_proj_inst["installation"]["core"]["schedulers"] = [
+            {
+                "name": f"s{i:02d}-" + ("a" * 41),
+                "lifecycle": "active",
+                "bindings": [f"b{j:02d}-" + ("b" * 59) for j in range(16)],
+                "readBindings": [f"r{j:02d}-" + ("r" * 59) for j in range(16)],
+                "startCapabilities": [f"c{j:02d}-" + ("c" * 59) for j in range(16)],
+                "projectCapabilities": [f"p{j:02d}-" + ("p" * 59) for j in range(16)],
+                "adapters": [{"name": "a-adapter", "port": 8443}],
+            }
+            for i in range(32)
+        ]
+        max_proj_docs = self._helm_render(
+            REPO_ROOT / "charts" / "installation",
+            "inst-sched-max-proj",
+            [max_proj_inst],
+            [
+                "--set", "controller.image.digest=sha256:" + "1" * 64,
+                "--set", "controller.spire.helperImage.digest=sha256:" + "2" * 64,
+            ],
+        )
+        max_proj_cm = {(d["kind"], d["metadata"]["name"]): d for d in max_proj_docs}[
+            ("ConfigMap", "workspace-scheduler-kernel-overlay")
+        ]
+        self.assertLessEqual(len(max_proj_cm["data"]["kernel-values-overlay.json"].encode("utf-8")), 524288)
+
 
 def _cpu_milli(qty: str) -> int:
     return int(qty[:-1]) if qty.endswith("m") else round(float(qty) * 1000)

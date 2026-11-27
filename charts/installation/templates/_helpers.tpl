@@ -1883,6 +1883,38 @@ false
         {{- if not (has $lc (list "active" "disabled")) -}}
           {{- fail (printf "installation.core.schedulers[%d].lifecycle must be active or disabled, got %q" $idx $lc) -}}
         {{- end -}}
+        {{- if hasKey $sc "readBindings" -}}
+          {{- $rbs := index $sc "readBindings" -}}
+          {{- if or (not (kindIs "slice" $rbs)) (gt (len $rbs) 16) -}}
+            {{- fail (printf "installation.core.schedulers[%d].readBindings must be a list of 0..=16 DNS labels" $idx) -}}
+          {{- end -}}
+          {{- $seenRb := dict -}}
+          {{- range $rbIdx, $rb := $rbs -}}
+            {{- if or (not (kindIs "string" $rb)) (not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" $rb)) -}}
+              {{- fail (printf "installation.core.schedulers[%d].readBindings[%d] must be a valid DNS label, got %v" $idx $rbIdx $rb) -}}
+            {{- end -}}
+            {{- if hasKey $seenRb $rb -}}
+              {{- fail (printf "installation.core.schedulers[%d].readBindings contains duplicate entry %q" $idx $rb) -}}
+            {{- end -}}
+            {{- $_ := set $seenRb $rb true -}}
+          {{- end -}}
+        {{- end -}}
+        {{- if hasKey $sc "projectCapabilities" -}}
+          {{- $pcs := index $sc "projectCapabilities" -}}
+          {{- if or (not (kindIs "slice" $pcs)) (gt (len $pcs) 16) -}}
+            {{- fail (printf "installation.core.schedulers[%d].projectCapabilities must be a list of 0..=16 DNS labels" $idx) -}}
+          {{- end -}}
+          {{- $seenPc := dict -}}
+          {{- range $pcIdx, $pc := $pcs -}}
+            {{- if or (not (kindIs "string" $pc)) (not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" $pc)) -}}
+              {{- fail (printf "installation.core.schedulers[%d].projectCapabilities[%d] must be a valid DNS label, got %v" $idx $pcIdx $pc) -}}
+            {{- end -}}
+            {{- if hasKey $seenPc $pc -}}
+              {{- fail (printf "installation.core.schedulers[%d].projectCapabilities contains duplicate entry %q" $idx $pc) -}}
+            {{- end -}}
+            {{- $_ := set $seenPc $pc true -}}
+          {{- end -}}
+        {{- end -}}
         {{- $ads := required (printf "installation.core.schedulers[%d].adapters is required" $idx) $sc.adapters -}}
         {{- if or (not (kindIs "slice" $ads)) (eq (len $ads) 0) -}}
           {{- fail (printf "installation.core.schedulers[%d].adapters must be a non-empty list" $idx) -}}
