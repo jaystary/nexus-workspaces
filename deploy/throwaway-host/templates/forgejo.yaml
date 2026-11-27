@@ -4,6 +4,25 @@
 {{- $pgHost := include "throwaway.pgHost" . -}}
 {{- $img := include "throwaway.pinnedImage" (dict "name" "forgejo" "ref" .Values.images.forgejo) -}}
 {{- $fqdn := printf "forgejo.%s.svc.cluster.local" $ns -}}
+{{- $defaultAllowedDomains := printf "keycloak.%s.svc.cluster.local,keycloak.%s.svc" .Values.namespaces.identity .Values.namespaces.identity -}}
+{{- $allowedDomains := $defaultAllowedDomains -}}
+{{- if hasKey .Values.forgejo "authorizedIntegrationAllowedDomains" -}}
+  {{- $rawDomains := index .Values.forgejo "authorizedIntegrationAllowedDomains" -}}
+  {{- if not (kindIs "invalid" $rawDomains) -}}
+    {{- if not (kindIs "string" $rawDomains) -}}
+      {{- fail (printf "forgejo.authorizedIntegrationAllowedDomains must be a string, got %T" $rawDomains) -}}
+    {{- end -}}
+    {{- if ne $rawDomains "" -}}
+      {{- $domainList := splitList "," $rawDomains -}}
+      {{- range $_, $host := $domainList -}}
+        {{- if or (gt (len $host) 253) (not (regexMatch "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$" $host)) -}}
+          {{- fail (printf "forgejo.authorizedIntegrationAllowedDomains must be a comma-separated list of lowercase DNS hostnames (<= 253 chars) without wildcards or whitespace (invalid entry %q in %q)" $host $rawDomains) -}}
+        {{- end -}}
+      {{- end -}}
+      {{- $allowedDomains = $rawDomains -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
 apiVersion: v1
 kind: Service
 metadata:
@@ -120,6 +139,10 @@ spec:
               value: "true"
             - name: FORGEJO__oauth2__ACCESS_TOKEN_EXPIRATION_TIME
               value: "900"
+            - name: FORGEJO__authorized_integration__ALLOW_LOCALNETWORKS
+              value: "false"
+            - name: FORGEJO__authorized_integration__ALLOWED_DOMAINS
+              value: {{ $allowedDomains | quote }}
           securityContext:
             allowPrivilegeEscalation: false
             runAsNonRoot: true

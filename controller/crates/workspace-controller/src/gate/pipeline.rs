@@ -3861,7 +3861,38 @@ impl GitGateRuntimeConfig {
                         },
                     )?,
                 );
-                let scope = non_empty("WORKSPACE_CONTROLLER_OIDC_SCOPE");
+                let is_valid_oidc_scope = |raw: &str| -> bool {
+                    if raw.is_empty()
+                        || raw.len() > 256
+                        || raw.starts_with(' ')
+                        || raw.ends_with(' ')
+                        || raw.contains("  ")
+                    {
+                        return false;
+                    }
+                    if !raw.bytes().all(|b| {
+                        b == b' '
+                            || b.is_ascii_alphanumeric()
+                            || matches!(b, b'.' | b'_' | b':' | b'/' | b'-')
+                    }) {
+                        return false;
+                    }
+                    raw.split(' ')
+                        .all(|tok| !tok.is_empty() && tok != "kc-admin-api")
+                };
+                let scope = match env_lookup("WORKSPACE_CONTROLLER_OIDC_SCOPE") {
+                    None => None,
+                    Some(raw) if raw.is_empty() => None,
+                    Some(raw) => {
+                        if !is_valid_oidc_scope(&raw) {
+                            return Err(PipelineError::InvalidConfig {
+                                field: "oidcScope",
+                                reason: "WORKSPACE_CONTROLLER_OIDC_SCOPE must match ^[A-Za-z0-9._:/-]+(?: [A-Za-z0-9._:/-]+)*$ (<= 256 chars) and never include `kc-admin-api`",
+                            });
+                        }
+                        Some(raw)
+                    }
+                };
                 let oidc_ca = non_empty("WORKSPACE_CONTROLLER_OIDC_CA_BUNDLE_FILE")
                     .map(PathBuf::from)
                     .or(git_ca_bundle);
@@ -3875,7 +3906,8 @@ impl GitGateRuntimeConfig {
             }
             (None, Some(token_file)) => {
                 if non_empty("WORKSPACE_CONTROLLER_OIDC_CA_BUNDLE_FILE").is_some()
-                    || non_empty("WORKSPACE_CONTROLLER_OIDC_SCOPE").is_some()
+                    || env_lookup("WORKSPACE_CONTROLLER_OIDC_SCOPE")
+                        .is_some_and(|raw| !raw.is_empty())
                 {
                     return Err(PipelineError::InvalidConfig {
                         field: "gitTokenFile",

@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 import unittest
 from typing import Any
 
@@ -652,6 +653,45 @@ class ThrowawayBaseCompositionTest(unittest.TestCase):
         self.assertIn("throwaway-base-down:", text)
         self.assertIn("deploy/throwaway-host/scripts/up.sh", text)
         self.assertIn("deploy/throwaway-host/scripts/down.sh", text)
+
+    def test_forgejo_enables_native_authorized_integration_for_identity_ns(self) -> None:
+        fg = next(
+            d
+            for d in self.docs
+            if d.get("kind") == "StatefulSet" and d["metadata"]["name"] == "forgejo"
+        )
+        envs = {
+            e["name"]: e.get("value")
+            for e in fg["spec"]["template"]["spec"]["containers"][0]["env"]
+        }
+        self.assertEqual(envs.get("SSL_CERT_FILE"), "/etc/git-ca/ca.pem")
+        self.assertEqual(envs.get("FORGEJO__authorized_integration__ALLOW_LOCALNETWORKS"), "false")
+        self.assertEqual(
+            envs.get("FORGEJO__authorized_integration__ALLOWED_DOMAINS"),
+            "keycloak.id-sys.svc.cluster.local,keycloak.id-sys.svc",
+        )
+        for bad_domains in (
+            " ",
+            "*.svc",
+            "keycloak.id-sys.svc,",
+            ",keycloak.id-sys.svc",
+            "keycloak.id-sys.svc extra",
+            ".".join(["a" * 63] * 4),
+        ):
+            with self.subTest(bad_domains=bad_domains):
+                with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8") as vf:
+                    vf.write(f"forgejo:\n  authorizedIntegrationAllowedDomains: {json.dumps(bad_domains)}\n")
+                    vf_path = vf.name
+                try:
+                    proc = subprocess.run(
+                        ["helm", "template", "throwaway-base", str(CHART_DIR), "-f", vf_path],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                finally:
+                    Path(vf_path).unlink(missing_ok=True)
+                self.assertNotEqual(proc.returncode, 0, msg=f"expected helm fail-closed for {bad_domains!r}")
 
 
 if __name__ == "__main__":

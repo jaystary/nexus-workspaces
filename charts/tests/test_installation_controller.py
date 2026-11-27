@@ -1963,6 +1963,48 @@ class InstallationControllerChartTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError, msg=f"expected fail-closed render for {label}"):
                     render_mutated(mutated)
 
+        # U24 / #92: controller.oidcScope positive and fail-closed negative cases
+        for mode, fixture_path in (("standalone", self.standalone_path), ("kernel", self.nordwerk_path)):
+            with self.subTest(oidc_scope_valid=mode):
+                docs_scope = render_chart(
+                    fixture_path,
+                    release_name="oidc-scope-ok",
+                    extra_args=["--set", "controller.oidcScope=forgejo-api"],
+                )
+                dep = one_by_kind(docs_scope, "Deployment")
+                envs = env_map(dep["spec"]["template"]["spec"]["containers"][0])
+                self.assertEqual(sorted(set(envs.keys()) - self.rust_env_vars), [])
+                self.assertEqual(envs["WORKSPACE_CONTROLLER_OIDC_SCOPE"]["value"], "forgejo-api")
+                self.assertNotIn("WORKSPACE_CONTROLLER_GIT_TOKEN_FILE", envs)
+
+                docs_multi = render_chart(
+                    fixture_path,
+                    release_name="oidc-scope-multi",
+                    extra_args=["--set", "controller.oidcScope=forgejo-api read:repo"],
+                )
+                envs_multi = env_map(one_by_kind(docs_multi, "Deployment")["spec"]["template"]["spec"]["containers"][0])
+                self.assertEqual(envs_multi["WORKSPACE_CONTROLLER_OIDC_SCOPE"]["value"], "forgejo-api read:repo")
+
+        for label, set_args in (
+            ("kc-admin-api-sole", ["controller.oidcScope=kc-admin-api"]),
+            ("kc-admin-api-mixed", ["controller.oidcScope=forgejo-api kc-admin-api"]),
+            ("invalid-whitespace-only", ["controller.oidcScope=   "]),
+            ("invalid-double-space", ["controller.oidcScope=forgejo-api  extra"]),
+            ("invalid-quote-char", ['controller.oidcScope=forgejo"api']),
+            ("overlong-scope", [f"controller.oidcScope={'a' * 257}"]),
+            (
+                "mutually-exclusive-with-git-token-secret",
+                ["controller.oidcScope=forgejo-api", "controller.gitTokenSecret.name=forgejo-tok"],
+            ),
+        ):
+            for mode, fixture_path in (("standalone", self.standalone_path), ("kernel", self.nordwerk_path)):
+                with self.subTest(oidc_scope_fault=label, mode=mode):
+                    extra_args: list[str] = []
+                    for arg in set_args:
+                        extra_args.extend(["--set", arg])
+                    with self.assertRaises(RuntimeError, msg=f"expected fail-closed render for {label} ({mode})"):
+                        render_chart(fixture_path, release_name="bad-oidc-scope", extra_args=extra_args)
+
         # W5 / D19: kernelAudience and kernelExchangeSubject in controller-deployment.yaml.
         for label, bad_aud in (
             ("d19-stream-prefix", "stream-versand"),

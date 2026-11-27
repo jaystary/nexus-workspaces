@@ -658,11 +658,12 @@ pub struct BoardIssue {
 
 /// Outbound Git API bearer token source (`SPEC.md` §7.2, `U24`).
 ///
-/// The target contract (`schemas/contracts/git.schema.json`, `staticTokenAllowed: false`) uses
+/// The primary contract (`schemas/contracts/git.schema.json`, `staticTokenAllowed: false`) uses
 /// short-lived OIDC/identity-service tokens (`OidcClientAssertionTokenProvider` /
-/// [`FileTokenProvider`]); see [`GitTokenFileProvider`] for the temporary `U24` Option B
-/// `shortcut:` supporting mounted Kubernetes Secret technical tokens on stock Forgejo until `#92`
-/// lands. All implementations must wrap returned tokens in [`Redacted`].
+/// [`FileTokenProvider`]) against native Forgejo `17.0.1+` `AuthorizedIntegration` (`#92`,
+/// `docs/git-auth-selection.md`). [`GitTokenFileProvider`] remains an explicit opt-in fallback
+/// for Git servers without external OIDC Bearer support. All implementations must wrap returned
+/// tokens in [`Redacted`].
 pub trait TokenProvider: Send + Sync {
     /// Returns a fresh short-lived bearer token for authenticating a Git API request.
     fn fetch_bearer_token(&self)
@@ -750,11 +751,8 @@ impl FileTokenProvider {
 /// Re-reads the mounted file on every request (following Kubernetes Secret volume atomic symlinks)
 /// so Secret rotation or pod restart takes effect without caching credentials on disk. Accepts
 /// either a short-lived projected JWT (`exp - iat <= 900s`) or a single-line printable technical
-/// account token mounted from a Kubernetes Secret (`controller.gitTokenSecret`).
-///
-/// shortcut: accepts mounted opaque technical Git API tokens in
-/// `WORKSPACE_CONTROLLER_GIT_TOKEN_FILE` for stock Forgejo under U24 Option B, replace with
-/// RFC 7523 OIDC Bearer JWT exchange once #92 lands.
+/// account token mounted from a Kubernetes Secret (`controller.gitTokenSecret`) as an explicit
+/// opt-in fallback when targeting a Git API without external OIDC Bearer JWT support.
 #[derive(Debug, Clone)]
 pub struct GitTokenFileProvider {
     path: PathBuf,
@@ -794,7 +792,8 @@ impl TokenProvider for GitTokenFileProvider {
 /// Rejects empty tokens and any byte outside visible ASCII (`0x21..=0x7E`), preventing whitespace,
 /// control characters, embedded newlines, accidental `"Bearer ..."` prefixes, or HTTP header
 /// injection. When the token has the 3-segment dot-separated JWT shape, enforces
-/// [`validate_short_lived_jwt`] (`exp - iat <= 900s`) so long-lived JWTs remain rejected.
+/// [`validate_exchanged_git_jwt`] (`exp - iat <= 900s`, no `kc-admin-api` / `realm-management`)
+/// so long-lived or Keycloak-admin-privileged JWTs remain rejected.
 pub fn validate_mounted_git_token(token: &str) -> Result<(), GitError> {
     if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(GitError::TokenUnavailable {
@@ -802,14 +801,66 @@ pub fn validate_mounted_git_token(token: &str) -> Result<(), GitError> {
         });
     }
     if token.split('.').count() == 3 {
-        validate_short_lived_jwt(token)?;
+        validate_exchanged_git_jwt(token)?;
     }
     Ok(())
 }
 
-/// Validates that `token` is a 3-segment base64url JWT with `exp > iat` and `exp - iat <= 900s`
-/// (`SPEC.md` §7.1, `U24` — refuses static personal access tokens fail-closed).
+/// Validates that `token` is a 3-segment canonical unpadded base64url compact-JWS JWT with
+/// JSON-object header/claims, `exp > iat`, and `exp - iat <= 900s` (`SPEC.md` §7.1, `U24` —
+/// refuses static personal access tokens fail-closed).
 pub fn validate_short_lived_jwt(token: &str) -> Result<(), GitError> {
+    parse_short_lived_jwt_claims(token).map(|_| ())
+}
+
+/// Validates an exchanged Git API OIDC Bearer JWT (`SPEC.md` §§7.1–7.2, `U24`): enforces
+/// [`validate_short_lived_jwt`] (`exp - iat <= 900s`) AND refuses tokens carrying privileged
+/// Keycloak admin scopes (`kc-admin-api`), `realm-management` client roles, or malformed non-null
+/// `scope` / `resource_access` claim types fail-closed before the token is cached or transmitted
+/// to Forgejo.
+pub fn validate_exchanged_git_jwt(token: &str) -> Result<(), GitError> {
+    validate_exchanged_git_jwt_bounds(token).map(|_| ())
+}
+
+/// Validates an exchanged Git API OIDC Bearer JWT and returns its validated `(iat, exp)` UNIX
+/// timestamp bounds so token caches can clamp refresh lifetimes strictly against the JWT's own
+/// expiry.
+pub(crate) fn validate_exchanged_git_jwt_bounds(token: &str) -> Result<(u64, u64), GitError> {
+    let (claims, iat, exp) = parse_short_lived_jwt_claims(token)?;
+    match claims.get("scope") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(serde_json::Value::String(scope)) => {
+            if scope.split_whitespace().any(|tok| tok == "kc-admin-api") {
+                return Err(GitError::TokenUnavailable {
+                    reason: "exchanged Git JWT carries forbidden `kc-admin-api` scope (U24 least privilege)",
+                });
+            }
+        }
+        Some(_) => {
+            return Err(GitError::TokenUnavailable {
+                reason: "exchanged Git JWT `scope` claim must be a string or null (U24 least privilege)",
+            });
+        }
+    }
+    match claims.get("resource_access") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(serde_json::Value::Object(resource_access)) => {
+            if resource_access.contains_key("realm-management") {
+                return Err(GitError::TokenUnavailable {
+                    reason: "exchanged Git JWT carries forbidden `realm-management` privileges (U24 least privilege)",
+                });
+            }
+        }
+        Some(_) => {
+            return Err(GitError::TokenUnavailable {
+                reason: "exchanged Git JWT `resource_access` claim must be an object or null (U24 least privilege)",
+            });
+        }
+    }
+    Ok((iat, exp))
+}
+
+fn parse_short_lived_jwt_claims(token: &str) -> Result<(serde_json::Value, u64, u64), GitError> {
     if token.is_empty() || token.bytes().any(|b| b.is_ascii_control() || b == b' ') {
         return Err(GitError::TokenUnavailable {
             reason: "projected token is empty or contains forbidden characters",
@@ -828,23 +879,51 @@ pub fn validate_short_lived_jwt(token: &str) -> Result<(), GitError> {
             reason: "JWT contains empty segment (static tokens forbidden by U24)",
         });
     }
+    // RFC 7515 §2: compact JWS segments use canonical unpadded base64url (no `=` padding).
     let is_b64url = |s: &str| {
         s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'='))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
     };
     if !is_b64url(header) || !is_b64url(payload) || !is_b64url(sig) {
         return Err(GitError::TokenUnavailable {
-            reason: "JWT segments must use base64url encoding",
+            reason: "JWT segments must use canonical unpadded base64url encoding",
+        });
+    }
+
+    let decoded_header = decode_base64url(header).ok_or(GitError::TokenUnavailable {
+        reason: "JWT header is not valid unpadded base64url",
+    })?;
+    let header_val: serde_json::Value =
+        serde_json::from_slice(&decoded_header).map_err(|_| GitError::TokenUnavailable {
+            reason: "JWT header is not valid JSON",
+        })?;
+    if !header_val.is_object() {
+        return Err(GitError::TokenUnavailable {
+            reason: "JWT header must be a JSON object",
+        });
+    }
+
+    let decoded_sig = decode_base64url(sig).ok_or(GitError::TokenUnavailable {
+        reason: "JWT signature is not valid unpadded base64url",
+    })?;
+    if decoded_sig.is_empty() {
+        return Err(GitError::TokenUnavailable {
+            reason: "JWT signature must not be empty",
         });
     }
 
     let decoded_payload = decode_base64url(payload).ok_or(GitError::TokenUnavailable {
-        reason: "JWT payload is not valid base64url",
+        reason: "JWT payload is not valid unpadded base64url",
     })?;
     let claims: serde_json::Value =
         serde_json::from_slice(&decoded_payload).map_err(|_| GitError::TokenUnavailable {
             reason: "JWT payload is not valid JSON claims",
         })?;
+    if !claims.is_object() {
+        return Err(GitError::TokenUnavailable {
+            reason: "JWT payload must be a JSON object",
+        });
+    }
     let iat = claims
         .get("iat")
         .and_then(serde_json::Value::as_u64)
@@ -862,15 +941,14 @@ pub fn validate_short_lived_jwt(token: &str) -> Result<(), GitError> {
             reason: "JWT lifetime (`exp - iat`) must be 1..=900 seconds (SPEC.md §7.1, U24)",
         });
     }
-    Ok(())
+    Ok((claims, iat, exp))
 }
 
 fn decode_base64url(input: &str) -> Option<Vec<u8>> {
-    let trimmed = input.trim_end_matches('=');
-    let mut out = Vec::with_capacity(trimmed.len() * 3 / 4);
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
     let mut buf: u32 = 0;
     let mut bits: u8 = 0;
-    for b in trimmed.bytes() {
+    for b in input.bytes() {
         let val = match b {
             b'A'..=b'Z' => b - b'A',
             b'a'..=b'z' => b - b'a' + 26,

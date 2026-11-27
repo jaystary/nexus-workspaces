@@ -5895,11 +5895,25 @@ class DevHostExecutor:
                 kern_pods = self._kubectl_json("get", "pods", "-n", kern_ns, "-l", kern_sel_expr) or {}
                 kern_items = [p for p in (kern_pods.get("items") or []) if isinstance(p, Mapping)]
 
-        pat_tokens = ("STATIC_PAT", "GIT_PAT", "PERSONAL_ACCESS_TOKEN", "FORGEJO_PAT", "GITEA_PAT", "PAT_TOKEN")
+        pat_phrases = (
+            "STATIC_PAT",
+            "GIT_PAT",
+            "PERSONAL_ACCESS_TOKEN",
+            "FORGEJO_PAT",
+            "GITEA_PAT",
+            "PAT_TOKEN",
+            "GIT_TOKEN_FILE",
+            "GIT_API_TOKEN",
+            "FORGE_TOKEN",
+        )
+        oidc_scope_re = re.compile(r"^[A-Za-z0-9._:/-]+(?: [A-Za-z0-9._:/-]+)*$")
 
         def _matches_pat_token(raw_name: Any) -> bool:
-            norm = str(raw_name or "").upper().replace("-", "_")
-            return any(tok in norm for tok in pat_tokens)
+            norm = re.sub(r"[^A-Z0-9]+", "_", str(raw_name or "").upper()).strip("_")
+            if not norm:
+                return False
+            padded = f"_{norm}_"
+            return any(f"_{tok}_" in padded for tok in pat_phrases)
 
         def _pod_has_static_pat(pod: Mapping[str, Any]) -> bool:
             spec = _extract_pod_spec(pod)
@@ -5919,23 +5933,92 @@ class DevHostExecutor:
                         return True
             return False
 
-        used_static_pat = any(_pod_has_static_pat(p) for p in (*ctrl_items, *kern_items))
+        def _select_controller_container(spec: Mapping[str, Any]) -> Mapping[str, Any] | None:
+            containers = [c for c in (spec.get("containers") or []) if isinstance(c, Mapping)]
+            for container in containers:
+                if container.get("name") == "workspace-controller":
+                    return container
+            if len(containers) == 1:
+                return containers[0]
+            return None
 
-        def _exchange_sa_oidc(sa: str, ns: str, client_id: str) -> str:
+        def _pod_controller_raw_env(pod: Mapping[str, Any], env_name: str) -> tuple[bool, Any]:
+            container = _select_controller_container(_extract_pod_spec(pod))
+            if container is None:
+                return False, None
+            for env in container.get("env") or []:
+                if isinstance(env, Mapping) and env.get("name") == env_name:
+                    return True, env.get("value")
+            return False, None
+
+        def _is_valid_controller_oidc_scope(raw_val: Any) -> bool:
+            if not isinstance(raw_val, str):
+                return False
+            if raw_val == "":
+                return True
+            return (
+                len(raw_val) <= 256
+                and "kc-admin-api" not in raw_val.split(" ")
+                and oidc_scope_re.fullmatch(raw_val) is not None
+            )
+
+        def _is_least_privilege_git_token(token: str) -> bool:
+            parts = token.split(".")
+            if len(parts) != 3:
+                return True
+            payload_b64 = parts[1]
+            if not payload_b64 or "=" in payload_b64:
+                return False
+            pad = "=" * ((4 - (len(payload_b64) % 4)) % 4)
+            try:
+                claims = json.loads(base64.urlsafe_b64decode(payload_b64 + pad).decode("utf-8"))
+            except Exception:
+                return False
+            if not isinstance(claims, Mapping):
+                return False
+            scope_claim = claims.get("scope")
+            if scope_claim is not None:
+                if not isinstance(scope_claim, str):
+                    return False
+                if "kc-admin-api" in scope_claim.split():
+                    return False
+            resource_access = claims.get("resource_access")
+            if resource_access is not None:
+                if not isinstance(resource_access, Mapping):
+                    return False
+                if "realm-management" in resource_access:
+                    return False
+            return True
+
+        used_static_pat = any(_pod_has_static_pat(p) for p in (*ctrl_items, *kern_items))
+        ctrl_oidc_scope = ""
+        ctrl_oidc_scope_valid = True
+        for p in ctrl_items:
+            found_scope, raw_scope = _pod_controller_raw_env(p, "WORKSPACE_CONTROLLER_OIDC_SCOPE")
+            if found_scope:
+                if not _is_valid_controller_oidc_scope(raw_scope):
+                    ctrl_oidc_scope_valid = False
+                    break
+                if raw_scope:
+                    ctrl_oidc_scope = raw_scope
+                    break
+
+        def _exchange_sa_oidc(sa: str, ns: str, client_id: str, scope: str = "") -> str:
             if not (sa and ns and client_id and issuer_url):
                 return ""
             tok_res = self._kubectl("create", "token", sa, "-n", ns, "--audience", issuer_url)
             sa_jwt = tok_res.stdout.strip() if tok_res.returncode == 0 else ""
             if not sa_jwt:
                 return ""
-            ex_body = urlencode(
-                {
-                    "grant_type": "client_credentials",
-                    "client_id": client_id,
-                    "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
-                    "client_assertion": sa_jwt,
-                }
-            )
+            form_params: dict[str, str] = {
+                "grant_type": "client_credentials",
+                "client_id": client_id,
+                "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+                "client_assertion": sa_jwt,
+            }
+            if scope:
+                form_params["scope"] = scope
+            ex_body = urlencode(form_params)
             ex_resp = self.http_requester(
                 "POST",
                 f"{issuer_url}/protocol/openid-connect/token",
@@ -5948,12 +6031,19 @@ class DevHostExecutor:
             try:
                 ex_json = json.loads(ex_resp.body)
                 if isinstance(ex_json, Mapping):
-                    return str(ex_json.get("access_token", "")).strip()
+                    tok = str(ex_json.get("access_token", "")).strip()
+                    if tok and not _is_least_privilege_git_token(tok):
+                        return ""
+                    return tok
             except json.JSONDecodeError:
                 return ""
             return ""
 
-        ctrl_access_token = _exchange_sa_oidc(ctrl_sa, ctrl_ns, ctrl_client_id)
+        ctrl_access_token = (
+            _exchange_sa_oidc(ctrl_sa, ctrl_ns, ctrl_client_id, scope=ctrl_oidc_scope)
+            if ctrl_oidc_scope_valid
+            else ""
+        )
         oidc_token_ok = bool(ctrl_access_token)
 
         owner, repo = _parse_repo_owner_name(decl_repo)

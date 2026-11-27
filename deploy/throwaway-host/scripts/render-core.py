@@ -967,6 +967,7 @@ def build_core_artifacts(
     views_key_secret: str = "",
     forge_token_secret: str = "",
     controller_git_token_secret: str = "",
+    controller_oidc_scope: str = "",
     extra_gate_rules: Mapping[str, Any] | None = None,
     extra_gate_classes: Mapping[str, int] | None = None,
     extra_keys: Sequence[Mapping[str, Any]] = (),
@@ -1338,8 +1339,22 @@ def build_core_artifacts(
             "digest": controller_digest,
         }
     }
+    if controller_git_token_secret and controller_oidc_scope:
+        raise ValueError(
+            "controller_git_token_secret and controller_oidc_scope are mutually exclusive (U24)"
+        )
     if controller_git_token_secret:
         ctrl_overlay["gitTokenSecret"] = {"name": controller_git_token_secret, "key": "token"}
+    if controller_oidc_scope:
+        if (
+            len(controller_oidc_scope) > 256
+            or "kc-admin-api" in controller_oidc_scope.split(" ")
+            or not re.fullmatch(r"[A-Za-z0-9._:/-]+(?: [A-Za-z0-9._:/-]+)*", controller_oidc_scope)
+        ):
+            raise ValueError(
+                f"invalid controller_oidc_scope {controller_oidc_scope!r}: must match ^[A-Za-z0-9._:/-]+(?: [A-Za-z0-9._:/-]+)*$ (<= 256 chars) excluding kc-admin-api"
+            )
+        ctrl_overlay["oidcScope"] = controller_oidc_scope
 
     full_inst_overlay = {
         "schema": str(base_installation_doc.get("schema") or "workspaces/v1"),
@@ -1403,6 +1418,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--views-key-secret", default="")
     parser.add_argument("--forge-token-secret", default="")
     parser.add_argument("--controller-git-token-secret", default="")
+    parser.add_argument("--controller-oidc-scope", default="")
     parser.add_argument("--extra-gate-rules-file", default="")
     parser.add_argument("--extra-gate-classes-json", default="")
     parser.add_argument("--extra-keys-file", action="append", default=[])
@@ -1478,6 +1494,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         views_key_secret=args.views_key_secret,
         forge_token_secret=args.forge_token_secret,
         controller_git_token_secret=args.controller_git_token_secret,
+        controller_oidc_scope=args.controller_oidc_scope,
         extra_gate_rules=extra_gate_rules,
         extra_gate_classes=extra_gate,
         extra_keys=extra_keys,

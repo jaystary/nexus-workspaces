@@ -1385,10 +1385,30 @@ impl TokenProvider for OidcClientAssertionTokenProvider {
                 reason: "OIDC token endpoint returned invalid access_token",
             });
         }
+        let (jwt_iat, jwt_exp) = crate::git::adapter::validate_exchanged_git_jwt_bounds(trimmed)?;
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| GitError::TokenUnavailable {
+                reason: "system clock precedes UNIX epoch while validating exchanged Git JWT",
+            })?
+            .as_secs();
+        if jwt_exp <= now_unix {
+            return Err(GitError::TokenUnavailable {
+                reason: "exchanged Git JWT is already expired (`exp <= now`)",
+            });
+        }
 
-        // Cap cache lifetime strictly to short-lived tokens (<= 15 minutes per SPEC.md §7.1)
-        // with a 30-second early-refresh safety margin.
-        let ttl_secs = parsed.expires_in.unwrap_or(300).min(900);
+        // Cap cache lifetime strictly to short-lived tokens (<= 15 minutes per SPEC.md §7.1),
+        // clamped against both the JWT's own `exp - iat` and remaining `exp - now`, with a
+        // 30-second early-refresh safety margin.
+        let jwt_declared_ttl = jwt_exp.saturating_sub(jwt_iat);
+        let remaining_jwt_ttl = jwt_exp.saturating_sub(now_unix);
+        let ttl_secs = parsed
+            .expires_in
+            .unwrap_or(300)
+            .min(jwt_declared_ttl)
+            .min(remaining_jwt_ttl)
+            .min(900);
         let refresh_after = ttl_secs.saturating_sub(30);
         let redacted = Redacted::new(trimmed.to_owned());
 

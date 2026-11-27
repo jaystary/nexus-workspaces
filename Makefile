@@ -1,5 +1,5 @@
 # Feature: WS0b, WS-INST-1, WS-INST-3, WS-INST-4, WS-ONT-1. Offline verification entry points for local work and CI.
-.PHONY: pre-ci check-rules check-tests check-ontology ontology-deps-install check-helm check-rust deny deny-install helm-install verify-kernel-live verify-identity-live probe-identity-host e2e-sandbox kani-install kani-proofs controller-image-install controller-image throwaway-base-up throwaway-base-down throwaway-core-up throwaway-core-down throwaway-snapshots-up throwaway-snapshots-down throwaway-gateway-up throwaway-gateway-down throwaway-acceptance-up throwaway-acceptance-down
+.PHONY: pre-ci check-rules check-tests check-ontology ontology-deps-install check-helm check-rust deny deny-install helm-install verify-kernel-live verify-identity-live verify-git-jwt-live probe-identity-host e2e-sandbox kani-install kani-proofs controller-image-install controller-image throwaway-base-up throwaway-base-down throwaway-core-up throwaway-core-down throwaway-snapshots-up throwaway-snapshots-down throwaway-gateway-up throwaway-gateway-down throwaway-acceptance-up throwaway-acceptance-down
 
 export DENY_VERSION = 0.20.2
 DENY_SHA256_X86_64 = 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
@@ -235,6 +235,12 @@ verify-identity-live:
 	WS_IDENTITY_KEYCLOAK_ADMIN_USER="$$KC_BOOTSTRAP_ADMIN_USERNAME" \
 	WS_IDENTITY_KEYCLOAK_ADMIN_PASSWORD="$$KC_BOOTSTRAP_ADMIN_PASSWORD" \
 	cargo test --manifest-path controller/Cargo.toml --locked -p workspace-controller --test identity_tests -- --ignored --nocapture --exact $(IDENTITY_LIVE_TEST)
+
+# Live Git OIDC Bearer JWT proof (Issue #92, U24): runs digest-pinned Keycloak + Forgejo over strict
+# HTTPS with native AuthorizedIntegration and exercises workspace-controller's real RFC 7523 token
+# exchange + ForgejoGitAdapter (zero static PATs, zero client secrets, outside offline pre-ci).
+verify-git-jwt-live:
+	bash harness/verify-git-jwt-live.sh
 
 # Dual-plane live end-to-end verification suite (Standalone + Kernel-Integrated 9 phases) on
 # k3s + vCluster against freshly built workspace-controller and pinned nexus_v2 binaries (outside pre-ci).
@@ -504,6 +510,7 @@ THROWAWAY_MODULES_DIR ?=
 THROWAWAY_ENABLE_VIEWS_KEY ?= 0
 THROWAWAY_FORGE_TOKEN_FILE ?=
 THROWAWAY_CONTROLLER_GIT_TOKEN_FILE ?=
+THROWAWAY_CONTROLLER_OIDC_SCOPE ?=
 THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE ?=
 THROWAWAY_CONFIGURE_FORGEJO_HOOKS ?=
 THROWAWAY_GIT_STATUS_CONTEXT ?=
@@ -551,6 +558,7 @@ export THROWAWAY_MODULES_DIR
 export THROWAWAY_ENABLE_VIEWS_KEY
 export THROWAWAY_FORGE_TOKEN_FILE
 export THROWAWAY_CONTROLLER_GIT_TOKEN_FILE
+export THROWAWAY_CONTROLLER_OIDC_SCOPE
 export THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE
 export THROWAWAY_CONFIGURE_FORGEJO_HOOKS
 export THROWAWAY_GIT_STATUS_CONTEXT

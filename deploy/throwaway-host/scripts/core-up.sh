@@ -59,6 +59,7 @@ SNAPSHOT_CLASS="${THROWAWAY_SNAPSHOT_CLASS:-}"
 ENABLE_VIEWS_KEY="${THROWAWAY_ENABLE_VIEWS_KEY:-0}"
 FORGE_TOKEN_FILE="${THROWAWAY_FORGE_TOKEN_FILE:-}"
 CONTROLLER_GIT_TOKEN_FILE="${THROWAWAY_CONTROLLER_GIT_TOKEN_FILE:-}"
+CONTROLLER_OIDC_SCOPE="${THROWAWAY_CONTROLLER_OIDC_SCOPE:-}"
 # Never default to CONTROLLER_GIT_TOKEN_FILE: the controller identity must not be a repo admin
 # that could bypass branch protection or delete the rule.
 FORGEJO_ADMIN_TOKEN_FILE="${THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE:-}"
@@ -133,6 +134,25 @@ fi
 if [ -z "$KERNEL_CHART_DIR" ] && [ -z "$KERNEL_CHART_DIGEST" ]; then
   printf 'error: set KERNEL_CHART_DIR (checkout of nexus_v2 kernel/deploy/) or pre-pushed KERNEL_CHART_DIGEST\n' >&2
   exit 1
+fi
+if [ -n "$CONTROLLER_GIT_TOKEN_FILE" ] && [ -n "$CONTROLLER_OIDC_SCOPE" ]; then
+  printf 'error: THROWAWAY_CONTROLLER_GIT_TOKEN_FILE and THROWAWAY_CONTROLLER_OIDC_SCOPE are mutually exclusive (U24)\n' >&2
+  exit 1
+fi
+if [ -n "$CONTROLLER_OIDC_SCOPE" ]; then
+  if ! CONTROLLER_OIDC_SCOPE="$CONTROLLER_OIDC_SCOPE" python3 -c '
+import os, re, sys
+val = os.environ["CONTROLLER_OIDC_SCOPE"]
+ok = (
+    len(val) <= 256
+    and "kc-admin-api" not in val.split(" ")
+    and re.fullmatch(r"[A-Za-z0-9._:/-]+(?: [A-Za-z0-9._:/-]+)*", val) is not None
+)
+sys.exit(0 if ok else 1)
+'; then
+    printf 'error: invalid THROWAWAY_CONTROLLER_OIDC_SCOPE=%q (must match ^[A-Za-z0-9._:/-]+(?: [A-Za-z0-9._:/-]+)*$, <= 256 chars, excluding kc-admin-api)\n' "$CONTROLLER_OIDC_SCOPE" >&2
+    exit 1
+  fi
 fi
 if [ -n "$KERNEL_CHART_DIR" ] && [ ! -f "${KERNEL_CHART_DIR}/Chart.yaml" ]; then
   printf 'error: KERNEL_CHART_DIR=%q does not contain Chart.yaml\n' "$KERNEL_CHART_DIR" >&2
@@ -788,6 +808,7 @@ RENDER_ARGS=(
   --views-key-secret "$VIEWS_KEY_SECRET"
   --forge-token-secret "$FORGE_TOKEN_SECRET"
   --controller-git-token-secret "$CTRL_GIT_TOKEN_SECRET"
+  "--controller-oidc-scope=${CONTROLLER_OIDC_SCOPE}"
   --extra-gate-rules-file "$EXTRA_GATE_RULES_FILE"
   --extra-gate-classes-json "$EXTRA_GATE_CLASSES_JSON"
   --extra-keys-file "$EXTRA_KEYS_FILE"

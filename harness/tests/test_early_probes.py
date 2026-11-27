@@ -2014,11 +2014,23 @@ class TestDevHostLiveCollectors(unittest.TestCase):
         self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=lambda a, t=30: u23_runner(a, t, a8_unrelated_err=True)).probe_u23_live().failure_code, "U23_A8_ALLOWED_OTHER_CSI_DRIVER")
 
         # --- U24 PASS & FAIL (H4: explicit commit_sha, separate kernel K6 SA OIDC exchange, envFrom/volume PAT scan, >0 ctrl pods) ---
+        def _fake_jwt(claims: dict[str, Any]) -> str:
+            hdr = base64.urlsafe_b64encode(b'{"alg":"RS256","typ":"JWT"}').rstrip(b"=").decode("ascii")
+            body = base64.urlsafe_b64encode(json.dumps(claims).encode("utf-8")).rstrip(b"=").decode("ascii")
+            sig = base64.urlsafe_b64encode(b"sig").rstrip(b"=").decode("ascii")
+            return f"{hdr}.{body}.{sig}"
+
         def u24_runner(
             argv: Sequence[str],
             timeout: int = 30,
             *,
             static_pat: bool = False,
+            git_token_file_env: bool = False,
+            git_api_token_vol: bool = False,
+            git_path_env: bool = False,
+            kernel_forge_token_vol: bool = False,
+            oidc_scope: str | None = None,
+            sidecar_oidc_scope: str | None = None,
             kernel_pat_vol: bool = False,
             no_ctrl_pods: bool = False,
             no_kern_pods: bool = False,
@@ -2029,12 +2041,37 @@ class TestDevHostLiveCollectors(unittest.TestCase):
             if "get pods -n ws-ctrl" in cmd:
                 if no_ctrl_pods:
                     return CommandResult(0, json.dumps({"items": []}), "")
-                env = [{"name": "FORGEJO_PAT", "value": "x"}] if static_pat else [{"name": "WORKSPACE_CONTROLLER_IDENTITY_CLIENT_ID", "value": "c"}]
-                return CommandResult(0, json.dumps({"items": [{"spec": {"containers": [{"name": "ctrl", "env": env}]}}]}), "")
+                if static_pat:
+                    env = [{"name": "FORGEJO_PAT", "value": "x"}]
+                elif git_token_file_env:
+                    env = [{"name": "WORKSPACE_CONTROLLER_GIT_TOKEN_FILE", "value": "/var/run/git-token/token"}]
+                else:
+                    env = [{"name": "WORKSPACE_CONTROLLER_IDENTITY_CLIENT_ID", "value": "c"}]
+                    if git_path_env:
+                        env.append({"name": "GIT_PATH", "value": "/usr/bin/git"})
+                    if oidc_scope is not None:
+                        env.append({"name": "WORKSPACE_CONTROLLER_OIDC_SCOPE", "value": oidc_scope})
+                vols = [{"name": "git-tok", "secret": {"secretName": "git-api-token"}}] if git_api_token_vol else []
+                containers: list[dict[str, Any]] = []
+                if sidecar_oidc_scope is not None:
+                    containers.append(
+                        {
+                            "name": "sidecar-proxy",
+                            "env": [{"name": "WORKSPACE_CONTROLLER_OIDC_SCOPE", "value": sidecar_oidc_scope}],
+                        }
+                    )
+                    containers.append({"name": "workspace-controller", "env": env})
+                else:
+                    containers.append({"name": "ctrl", "env": env})
+                return CommandResult(0, json.dumps({"items": [{"spec": {"volumes": vols, "containers": containers}}]}), "")
             if "get pods -n kern-sys" in cmd:
                 if no_kern_pods:
                     return CommandResult(0, json.dumps({"items": []}), "")
-                vols = [{"name": "pat", "secret": {"secretName": "git-pat-secret"}}] if kernel_pat_vol else []
+                vols = []
+                if kernel_pat_vol:
+                    vols.append({"name": "pat", "secret": {"secretName": "git-pat-secret"}})
+                if kernel_forge_token_vol:
+                    vols.append({"name": "ftok", "secret": {"secretName": "forge-token"}})
                 return CommandResult(0, json.dumps({"items": [{"spec": {"serviceAccountName": "kernel-k6-sa", "volumes": vols, "containers": [{"name": "kernel"}]}}]}), "")
             if "create token ws-controller-sa" in cmd:
                 return CommandResult(0, sa_jwt, "")
@@ -2042,11 +2079,28 @@ class TestDevHostLiveCollectors(unittest.TestCase):
                 return CommandResult(0, sa_jwt, "")
             return CommandResult(1, "", f"unexpected: {cmd}")
 
-        def u24_http(method: str, url: str, headers: Any, body: str | None, ca: str | None, *, miss_gate: bool = False, k6_denied: bool = False) -> HttpResponse:
+        def u24_http(
+            method: str,
+            url: str,
+            headers: Any,
+            body: str | None,
+            ca: str | None,
+            *,
+            miss_gate: bool = False,
+            k6_denied: bool = False,
+            require_ctrl_scope: str = "",
+            ctrl_token_override: str | None = None,
+            git_calls_seen: list[str] | None = None,
+        ) -> HttpResponse:
             if url.endswith("/protocol/openid-connect/token"):
                 if body and "kernel-k6-sa" in body:
                     return HttpResponse(401, {}, "{}") if k6_denied else HttpResponse(200, {}, json.dumps({"access_token": "kern-oidc-tok"}))
-                return HttpResponse(200, {}, json.dumps({"access_token": "ctrl-oidc-tok"}))
+                if require_ctrl_scope and (not body or f"scope={require_ctrl_scope}" not in body):
+                    return HttpResponse(401, {}, "{}")
+                tok = ctrl_token_override if ctrl_token_override is not None else "ctrl-oidc-tok"
+                return HttpResponse(200, {}, json.dumps({"access_token": tok}))
+            if git_calls_seen is not None:
+                git_calls_seen.append(f"{method} {url}")
             if method == "GET" and url.endswith("/repos/nordwerk/declarations"):
                 # Must be called with kernel's own OIDC token, NOT controller's token!
                 if headers.get("Authorization") == "Bearer kern-oidc-tok":
@@ -2060,10 +2114,60 @@ class TestDevHostLiveCollectors(unittest.TestCase):
             return HttpResponse(404, {}, "not found")
 
         self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=u24_runner, http_requester=u24_http).probe_u24_live(commit_sha="abcdef123456").status, "PASS")
+        # Non-PAT env var `GIT_PATH` must not false-positive as `GIT_PAT`.
+        self.assertEqual(
+            DevHostExecutor(
+                installation_doc=inst_doc,
+                stream_name="alpha",
+                runner=lambda a, t=30: u24_runner(a, t, git_path_env=True),
+                http_requester=u24_http,
+            ).probe_u24_live(commit_sha="abcdef123456").status,
+            "PASS",
+        )
+        # Configured WORKSPACE_CONTROLLER_OIDC_SCOPE on controller container is forwarded; sidecar env is ignored.
+        self.assertEqual(
+            DevHostExecutor(
+                installation_doc=inst_doc,
+                stream_name="alpha",
+                runner=lambda a, t=30: u24_runner(a, t, oidc_scope="forgejo-api", sidecar_oidc_scope="kc-admin-api"),
+                http_requester=lambda *a: u24_http(*a, require_ctrl_scope="forgejo-api"),
+            ).probe_u24_live(commit_sha="abcdef123456").status,
+            "PASS",
+        )
+        # Invalid, padded, or `kc-admin-api` WORKSPACE_CONTROLLER_OIDC_SCOPE fails closed BEFORE sending any Git request.
+        for bad_scope in ("kc-admin-api", "forgejo-api kc-admin-api", " forgejo-api ", "forgejo-api\n"):
+            git_calls: list[str] = []
+            res_bad_scope = DevHostExecutor(
+                installation_doc=inst_doc,
+                stream_name="alpha",
+                runner=lambda a, t=30, sc=bad_scope: u24_runner(a, t, oidc_scope=sc),
+                http_requester=lambda *a, gc=git_calls: u24_http(*a, git_calls_seen=gc),
+            ).probe_u24_live(commit_sha="abcdef123456")
+            self.assertEqual(res_bad_scope.failure_code, "U24_OIDC_EXCHANGE_FAILED", bad_scope)
+            self.assertFalse(any("/statuses/" in c for c in git_calls), (bad_scope, git_calls))
+        # Returned Keycloak admin JWT (`kc-admin-api` or `realm-management` or non-string `scope`) is refused BEFORE Git.
+        for bad_jwt_claims in (
+            {"scope": "basic kc-admin-api"},
+            {"scope": ["kc-admin-api"]},
+            {"scope": "forgejo-api", "resource_access": {"realm-management": {"roles": ["manage-clients"]}}},
+            {"scope": "forgejo-api", "resource_access": ["realm-management"]},
+        ):
+            git_calls = []
+            res_admin_jwt = DevHostExecutor(
+                installation_doc=inst_doc,
+                stream_name="alpha",
+                runner=u24_runner,
+                http_requester=lambda *a, tok=_fake_jwt(bad_jwt_claims), gc=git_calls: u24_http(*a, ctrl_token_override=tok, git_calls_seen=gc),
+            ).probe_u24_live(commit_sha="abcdef123456")
+            self.assertEqual(res_admin_jwt.failure_code, "U24_OIDC_EXCHANGE_FAILED", bad_jwt_claims)
+            self.assertFalse(any("/statuses/" in c for c in git_calls), (bad_jwt_claims, git_calls))
         # Empty commit_sha must fail closed instead of mutating default_branch HEAD.
         self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=u24_runner, http_requester=u24_http).probe_u24_live(commit_sha="").failure_code, "U24_STATUS_POST_FAILED")
         self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=lambda a, t=30: u24_runner(a, t, static_pat=True), http_requester=u24_http).probe_u24_live(commit_sha="abcdef123456").failure_code, "U24_STATIC_PAT_USED")
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=lambda a, t=30: u24_runner(a, t, git_token_file_env=True), http_requester=u24_http).probe_u24_live(commit_sha="abcdef123456").failure_code, "U24_STATIC_PAT_USED")
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=lambda a, t=30: u24_runner(a, t, git_api_token_vol=True), http_requester=u24_http).probe_u24_live(commit_sha="abcdef123456").failure_code, "U24_STATIC_PAT_USED")
         self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=lambda a, t=30: u24_runner(a, t, kernel_pat_vol=True), http_requester=u24_http).probe_u24_live(commit_sha="abcdef123456").failure_code, "U24_STATIC_PAT_USED")
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=lambda a, t=30: u24_runner(a, t, kernel_forge_token_vol=True), http_requester=u24_http).probe_u24_live(commit_sha="abcdef123456").failure_code, "U24_STATIC_PAT_USED")
         self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=lambda a, t=30: u24_runner(a, t, no_ctrl_pods=True), http_requester=u24_http).probe_u24_live(commit_sha="abcdef123456").failure_code, "U24_OIDC_EXCHANGE_FAILED")
         self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=lambda a, t=30: u24_runner(a, t, no_kern_pods=True), http_requester=u24_http).probe_u24_live(commit_sha="abcdef123456").failure_code, "U24_K6_OIDC_READ_FAILED")
         self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=u24_runner, http_requester=lambda *a: u24_http(*a, k6_denied=True)).probe_u24_live(commit_sha="abcdef123456").failure_code, "U24_K6_OIDC_READ_FAILED")
