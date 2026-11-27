@@ -71,6 +71,7 @@ class Tier2OntologyContractTests(unittest.TestCase):
             "fleet:kostenSnapshotCell",
             "fleet:ProjectSpace",
             "fleet:RunState",
+            "fleet:RUN_STATE",
         ):
             with self.subTest(term=forbidden_term):
                 with tempfile.TemporaryDirectory(prefix="ws-ont-cell-") as tmp:
@@ -167,6 +168,29 @@ class Tier2OntologyContractTests(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertIn("ONT_W7_FORBIDDEN_NAME", {f.code for f in ont.validate_repository(root)})
+
+        # CamelCase IRI (e.g. fleet:MeridianFactory) and snake_case IRI (e.g. fleet:harbor_ops) must also fail closed.
+        with tempfile.TemporaryDirectory(prefix="ws-ont-w7-camel-") as tmp:
+            root = _copy_repo_slice(Path(tmp))
+            standalone_names = [
+                line.strip()
+                for line in (root / "fixtures" / "standalone" / "names.txt").read_text(encoding="utf-8").splitlines()
+                if line.strip() and not line.strip().startswith("#") and "-" not in line
+            ]
+            suedlicht_hyphen = [
+                line.strip()
+                for line in (root / "fixtures" / "suedlicht" / "names.txt").read_text(encoding="utf-8").splitlines()
+                if line.strip() and not line.strip().startswith("#") and "-" in line
+            ]
+            self.assertTrue(standalone_names and suedlicht_hyphen)
+            camel_iri = f"fleet:{standalone_names[0].capitalize()}Factory"
+            snake_iri = f"fleet:{suedlicht_hyphen[0].replace('-', '_')}"
+            for iri in (camel_iri, snake_iri):
+                with self.subTest(iri=iri):
+                    sub_root = _copy_repo_slice(Path(tmp) / iri.replace(":", "_"))
+                    plat = sub_root / "ontology" / "platform.ttl"
+                    plat.write_text(plat.read_text(encoding="utf-8") + f"\n{iri} a owl:Class .\n", encoding="utf-8")
+                    self.assertIn("ONT_W7_FORBIDDEN_NAME", {f.code for f in ont.validate_repository(sub_root)})
 
     def test_planted_usage_unit_enum_duplicate_and_mark_range_mismatch_fail_closed(self) -> None:
         # 1. UsageUnit notation mismatch.
@@ -380,6 +404,179 @@ class Tier2OntologyContractTests(unittest.TestCase):
             (root / "fixtures" / "kernel-contract" / "kernel-pin.json").write_text("{broken", encoding="utf-8")
             codes = {f.code for f in ont.validate_repository(root)}
             self.assertIn("ONT_TIER1_PIN_INVALID", codes)
+
+    def test_round3_frozen_datensatzverweis_parity_shapes_and_tier_hardening(self) -> None:
+        profile, tier1, tier2 = _load_core_graphs()
+
+        # 1. Frozen DatensatzVerweisShape rejects trailing LF on decideName/decideRevision/decideDigest
+        #    and rejects unexpected rdfs:label (M1).
+        for label, bad_t4 in (
+            (
+                "trailing-lf-name",
+                ont.SYNTHETIC_TIER4_INSTANCES.replace('fleet:decideName "rec-001"', 'fleet:decideName "rec-001\\n"', 1),
+            ),
+            (
+                "trailing-lf-rev",
+                ont.SYNTHETIC_TIER4_INSTANCES.replace('fleet:decideRevision "rev-1"', 'fleet:decideRevision "rev-1\\n"', 1),
+            ),
+            (
+                "trailing-lf-digest",
+                ont.SYNTHETIC_TIER4_INSTANCES.replace(
+                    '"sha256:0000000000000000000000000000000000000000000000000000000000000001"',
+                    '"sha256:0000000000000000000000000000000000000000000000000000000000000001\\n"',
+                    1,
+                ),
+            ),
+            (
+                "unexpected-rdfs-label",
+                "@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n"
+                + ont.SYNTHETIC_TIER4_INSTANCES
+                + '\ninst:rec-ref-1 rdfs:label "unexpected"@en .\n',
+            ),
+        ):
+            with self.subTest(case=label):
+                codes = {
+                    f.code
+                    for f in ont.validate_cross_tier_composition(
+                        profile,
+                        tier1,
+                        tier2,
+                        ont.SYNTHETIC_TIER3_ENTERPRISE_A,
+                        tier3_label=label,
+                        tier3_namespace=ont.EX_NS,
+                        tier4_ttl=bad_t4,
+                    )
+                }
+                self.assertIn("ONT_SHACL_DATA", codes)
+
+        # 2. Tier-3 unknown k:* object reference fails closed while k:run member path is recognized (M4).
+        self.assertIn(ont.URIRef(ont.K_NS + "run"), ont._collect_tier1_defined_terms(tier1))
+        bad_t3_kref = ont.SYNTHETIC_TIER3_ENTERPRISE_A.replace("sh:node k:Reference ;", "sh:node k:NonexistentShape ;", 1)
+        codes = {
+            f.code
+            for f in ont.validate_cross_tier_composition(
+                profile,
+                tier1,
+                tier2,
+                bad_t3_kref,
+                tier3_label="bad-t3-kref",
+                tier3_namespace=ont.EX_NS,
+            )
+        }
+        self.assertIn("ONT_TIER1_REF_UNKNOWN", codes)
+
+        # 3. Tier-4 implicit shape predicate without `a sh:NodeShape` fails closed (M5).
+        bad_t4_implicit_shape = (
+            "@prefix sh: <http://www.w3.org/ns/shacl#> .\n"
+            + ont.SYNTHETIC_TIER4_INSTANCES
+            + "\ninst:SneakyShape sh:targetClass fleet:Factory .\n"
+        )
+        codes = {
+            f.code
+            for f in ont.validate_cross_tier_composition(
+                profile,
+                tier1,
+                tier2,
+                ont.SYNTHETIC_TIER3_ENTERPRISE_A,
+                tier3_label="bad-t4-implicit-shape",
+                tier3_namespace=ont.EX_NS,
+                tier4_ttl=bad_t4_implicit_shape,
+            )
+        }
+        self.assertIn("ONT_TIER4_SCHEMA_DECLARATION", codes)
+
+        # 4. Extra *.ttl smuggling StreamAccess individual fails schema parity across merged_tier2 (M3).
+        with tempfile.TemporaryDirectory(prefix="ws-ont-extra-parity-") as tmp:
+            root = _copy_repo_slice(Path(tmp))
+            (root / "ontology" / "extra.ttl").write_text(
+                "@prefix fleet: <https://fabrik.example.org/ontologie/fleet#> .\n"
+                "@prefix skos: <http://www.w3.org/2004/02/skos/core#> .\n"
+                'fleet:StreamAccess-smuggled a fleet:StreamAccess ; skos:inScheme fleet:StreamAccess ; skos:notation "smuggled" .\n',
+                encoding="utf-8",
+            )
+            self.assertIn("ONT_SCHEMA_PARITY_MISMATCH", {f.code for f in ont.validate_repository(root)})
+
+        # 5. Detached blank-node sh:in bypass and hollow FactoryShape fail closed (M3).
+        with tempfile.TemporaryDirectory(prefix="ws-ont-hollow-") as tmp:
+            root = _copy_repo_slice(Path(tmp))
+            shapes = root / "ontology" / "shapes" / "platform.ttl"
+            text = shapes.read_text(encoding="utf-8")
+            hollow = text.replace(
+                "fleet:FactoryShape a sh:NodeShape ;\n"
+                "    sh:targetClass fleet:Factory ;\n"
+                "    sh:closed true ;",
+                "fleet:FactoryShape a sh:NodeShape ;\n"
+                "    sh:targetClass fleet:Factory ;",
+                1,
+            )
+            self.assertNotEqual(text, hollow)
+            shapes.write_text(hollow, encoding="utf-8")
+            self.assertIn("ONT_SHAPE_MISSING", {f.code for f in ont.validate_repository(root)})
+
+        with tempfile.TemporaryDirectory(prefix="ws-ont-detached-in-") as tmp:
+            root = _copy_repo_slice(Path(tmp))
+            shapes = root / "ontology" / "shapes" / "platform.ttl"
+            text = shapes.read_text(encoding="utf-8")
+            in_block = (
+                "        sh:in (\n"
+                "            fleet:StreamAccess-gitops\n"
+                "            fleet:StreamAccess-admin\n"
+                "        ) ;\n"
+            )
+            self.assertIn(in_block, text)
+            mutated = (
+                text.replace(in_block, "", 1)
+                + "\n[ sh:path fleet:streamAccess ; sh:in ( fleet:StreamAccess-gitops fleet:StreamAccess-admin ) ] .\n"
+            )
+            shapes.write_text(mutated, encoding="utf-8")
+            self.assertIn("ONT_SCHEMA_PARITY_MISMATCH", {f.code for f in ont.validate_repository(root)})
+
+        # 6. Non-canonical PlatformAction IRI fails closed (M3).
+        with tempfile.TemporaryDirectory(prefix="ws-ont-act-iri-") as tmp:
+            root = _copy_repo_slice(Path(tmp))
+            plat = root / "ontology" / "platform.ttl"
+            text = plat.read_text(encoding="utf-8")
+            mutated = text.replace("fleet:StartCapability a fleet:PlatformAction ;", "fleet:AliasStartCapability a fleet:PlatformAction ;", 1)
+            self.assertNotEqual(text, mutated)
+            plat.write_text(mutated, encoding="utf-8")
+            self.assertIn("ONT_PLATFORM_ACTIONS_MISMATCH", {f.code for f in ont.validate_repository(root)})
+
+        # 7. Missing canonical owl:Ontology IRI, concrete subclass instance, extra mark range, and invalid JSON schema fail closed (M5, SF2, SF3).
+        with tempfile.TemporaryDirectory(prefix="ws-ont-ont-iri-") as tmp:
+            root = _copy_repo_slice(Path(tmp))
+            plat = root / "ontology" / "platform.ttl"
+            mutated = plat.read_text(encoding="utf-8").replace(
+                "<https://fabrik.example.org/ontologie/plattform> a owl:Ontology ;",
+                "fleet:AnotherOntology a owl:Ontology ;",
+                1,
+            )
+            plat.write_text(mutated, encoding="utf-8")
+            self.assertIn("ONT_TIER2_ONTOLOGY_MISSING", {f.code for f in ont.validate_repository(root)})
+
+        with tempfile.TemporaryDirectory(prefix="ws-ont-subcls-") as tmp:
+            root = _copy_repo_slice(Path(tmp))
+            plat = root / "ontology" / "platform.ttl"
+            plat.write_text(
+                plat.read_text(encoding="utf-8")
+                + '\nfleet:CustomFactory a owl:Class ; rdfs:subClassOf fleet:Factory .\n'
+                + 'fleet:custom-factory-1 a fleet:CustomFactory ; fleet:factoryName "alpha" .\n',
+                encoding="utf-8",
+            )
+            self.assertIn("ONT_TIER2_CONCRETE_INSTANCE", {f.code for f in ont.validate_repository(root)})
+
+        with tempfile.TemporaryDirectory(prefix="ws-ont-extra-range-") as tmp:
+            root = _copy_repo_slice(Path(tmp))
+            plat = root / "ontology" / "platform.ttl"
+            plat.write_text(
+                plat.read_text(encoding="utf-8") + "\nfleet:einstufung rdfs:range fleet:Factory .\n",
+                encoding="utf-8",
+            )
+            self.assertIn("ONT_TIER3_MARK_MISSING", {f.code for f in ont.validate_repository(root)})
+
+        with tempfile.TemporaryDirectory(prefix="ws-ont-bad-schema-") as tmp:
+            root = _copy_repo_slice(Path(tmp))
+            (root / "schemas" / "stream.schema.json").write_text("{broken", encoding="utf-8")
+            self.assertIn("ONT_SCHEMA_INVALID", {f.code for f in ont.validate_repository(root)})
 
 
 if __name__ == "__main__":

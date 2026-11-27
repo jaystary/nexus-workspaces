@@ -20,7 +20,7 @@ Version-controlled home of the active, Cell-free **Tier-2 Platform Ontology** (`
 
 ## Offline Validation
 
-`make check-ontology` (wired into `make pre-ci`) runs `ontology/validate.py` and `ontology/tests/test_ontology.py` against the shared SHACL 1.0 profile (`ontology/shacl-profile.ttl`, `O7`) using hash-pinned pure-Python `rdflib 7.6.0` and `pyshacl 0.40.2` (`ontology/requirements.txt`):
+Run `make ontology-deps-install` once to populate the root `.ontology-deps/` cache from hash-pinned pure-Python `rdflib 7.6.0` and `pyshacl 0.40.2` (`ontology/requirements.txt`); afterwards `make check-ontology` (wired into `make pre-ci`) runs strictly offline against `ontology/shacl-profile.ttl` (`O7`), executing `ontology/validate.py` and `ontology/tests/test_ontology.py`:
 
 1. Strict RDF 1.1 Turtle parsing and SHACL profile/data validation over `ontology/`.
 2. Disjoint-tier boundary guards (zero `k:`, `ex:`, Cell/project-space/run-state, CRD, or `W7` terms).

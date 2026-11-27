@@ -93,7 +93,18 @@ SCHEMA_DECLARATION_TYPES: frozenset[URIRef] = frozenset(
     }
 )
 
-CAMEL_TOKEN_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|$)|[A-Z]?[a-z]+|[0-9]+")
+TIER4_FORBIDDEN_SHAPE_PREDICATES: frozenset[URIRef] = frozenset(
+    {
+        SH.targetClass,
+        SH.targetNode,
+        SH.targetSubjectsOf,
+        SH.targetObjectsOf,
+        SH.property,
+        SH.path,
+    }
+)
+
+CAMEL_TOKEN_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|[^A-Za-z]|$)|[A-Z]?[a-z]+|[0-9]+")
 FORBIDDEN_SINGLE_TOKENS: frozenset[str] = frozenset(
     {
         "cell",
@@ -268,6 +279,40 @@ def _has_forbidden_tier2_token(local_name: str) -> bool:
     return any((tokens[i], tokens[i + 1]) in FORBIDDEN_TOKEN_PAIRS for i in range(len(tokens) - 1))
 
 
+def _build_w7_token_patterns(w7_names: set[str] | list[str]) -> list[tuple[str, ...]]:
+    patterns: list[tuple[str, ...]] = []
+    for name in sorted(w7_names):
+        toks = tuple(tok.lower() for tok in CAMEL_TOKEN_RE.findall(name))
+        if toks:
+            patterns.append(toks)
+    return patterns
+
+
+def _find_w7_token_match(text: str, w7_patterns: list[tuple[str, ...]]) -> str | None:
+    tokens = [tok.lower() for tok in CAMEL_TOKEN_RE.findall(text)]
+    if not tokens:
+        return None
+    n = len(tokens)
+    for pat in w7_patterns:
+        k = len(pat)
+        if k > n:
+            continue
+        for i in range(n - k + 1):
+            if tuple(tokens[i : i + k]) == pat:
+                return "-".join(pat)
+    return None
+
+
+def _collect_tier1_defined_terms(tier1_graph: Graph | None) -> set[URIRef]:
+    if tier1_graph is None:
+        return set()
+    defined = {s for s in tier1_graph.subjects() if isinstance(s, URIRef)}
+    for path_obj in tier1_graph.objects(None, SH.path):
+        if isinstance(path_obj, URIRef) and str(path_obj).startswith(K_NS):
+            defined.add(path_obj)
+    return defined
+
+
 def _run_shacl(shapes: Graph, data: Graph, *, data_half: bool) -> list[str]:
     try:
         conforms, results, _ = shacl_validate(
@@ -361,10 +406,32 @@ def check_tier2_boundaries(
     for mf in w7_meta_findings:
         findings.append(OntologyFinding("ONT_W7_METADATA", mf.path, mf.message))
     w7_re = build_w7_forbidden_regex(w7_names)
+    w7_patterns = _build_w7_token_patterns(w7_names)
 
-    tier1_defined: set[URIRef] = (
-        {s for s in tier1_graph.subjects() if isinstance(s, URIRef)} if tier1_graph is not None else set()
-    )
+    tier1_defined = _collect_tier1_defined_terms(tier1_graph)
+
+    merged_tier2 = Graph()
+    for _, _, graph in tier2_files:
+        merged_tier2 += graph
+
+    if (URIRef(TIER2_ONTOLOGY_IRI), RDF.type, OWL.Ontology) not in merged_tier2:
+        findings.append(
+            OntologyFinding(
+                "ONT_TIER2_ONTOLOGY_MISSING",
+                "ontology/platform.ttl",
+                f"Tier-2 ontology must declare `<{TIER2_ONTOLOGY_IRI}> a owl:Ontology`",
+            )
+        )
+
+    forbidden_instance_classes: set[URIRef] = set(FORBIDDEN_TIER2_INSTANCE_CLASSES)
+    while True:
+        added = False
+        for sub, _, sup in merged_tier2.triples((None, RDFS.subClassOf, None)):
+            if isinstance(sub, URIRef) and sup in forbidden_instance_classes and sub not in forbidden_instance_classes:
+                forbidden_instance_classes.add(sub)
+                added = True
+        if not added:
+            break
 
     for rel, path, graph in tier2_files:
         # 1. Inspect every RDF triple for Tier-1 (`k:`), Tier-3/foreign IRIs, concrete instances, and retired concepts.
@@ -439,8 +506,17 @@ def check_tier2_boundaries(
                                     f"forbidden legacy/CRD/run-state term `{iri}` in Tier-2 ontology",
                                 )
                             )
+                        w7_tok = _find_w7_token_match(local, w7_patterns)
+                        if w7_tok is not None:
+                            findings.append(
+                                OntologyFinding(
+                                    "ONT_W7_FORBIDDEN_NAME",
+                                    rel,
+                                    f"Tier-2 IRI `{iri}` embeds forbidden installation/Factory/Stream name `{w7_tok}` (W7)",
+                                )
+                            )
 
-            if p == RDF.type and o in FORBIDDEN_TIER2_INSTANCE_CLASSES:
+            if p == RDF.type and o in forbidden_instance_classes:
                 findings.append(
                     OntologyFinding(
                         "ONT_TIER2_CONCRETE_INSTANCE",
@@ -455,23 +531,28 @@ def check_tier2_boundaries(
             if not stripped or stripped.startswith("#"):
                 continue
             m_w7 = w7_re.search(raw_line)
-            if m_w7:
+            matched_w7 = m_w7.group(0) if m_w7 else _find_w7_token_match(raw_line, w7_patterns)
+            if matched_w7:
                 findings.append(
                     OntologyFinding(
                         "ONT_W7_FORBIDDEN_NAME",
                         f"{rel}:{line_no}",
-                        f"installation/Factory/Stream proper name `{m_w7.group(0)}` violates W7 in Tier-2 ontology",
+                        f"installation/Factory/Stream proper name `{matched_w7}` violates W7 in Tier-2 ontology",
                     )
                 )
 
     return findings
 
 
-def _property_shape_in_list(shapes_graph: Graph, prop_iri: URIRef) -> list[Any] | None:
-    for prop_shape in shapes_graph.subjects(SH.path, prop_iri):
-        in_head = shapes_graph.value(prop_shape, SH["in"])
-        if in_head is not None:
-            return list(Collection(shapes_graph, in_head))
+def _property_shape_in_list(shapes_graph: Graph, target_cls: URIRef, prop_iri: URIRef) -> list[Any] | None:
+    for node_shape in shapes_graph.subjects(SH.targetClass, target_cls):
+        if (node_shape, RDF.type, SH.NodeShape) not in shapes_graph:
+            continue
+        for prop_shape in shapes_graph.objects(node_shape, SH.property):
+            if shapes_graph.value(prop_shape, SH.path) == prop_iri:
+                in_head = shapes_graph.value(prop_shape, SH["in"])
+                if in_head is not None:
+                    return list(Collection(shapes_graph, in_head))
     return None
 
 
@@ -481,35 +562,83 @@ def check_schema_parity(
     shapes_graph: Graph,
 ) -> list[OntologyFinding]:
     findings: list[OntologyFinding] = []
-    inst_schema = _load_json(root / "schemas" / "installation.schema.json")
-    stream_schema = _load_json(root / "schemas" / "stream.schema.json")
-    adapter_schema = _load_json(root / "schemas" / "adapter.schema.json")
+    try:
+        inst_schema = _load_json(root / "schemas" / "installation.schema.json")
+        stream_schema = _load_json(root / "schemas" / "stream.schema.json")
+        adapter_schema = _load_json(root / "schemas" / "adapter.schema.json")
 
-    stream_props = stream_schema["properties"]["stream"]["properties"]
-    adapter_props = adapter_schema["properties"]["adapter"]["properties"]
-    usage_props = inst_schema["properties"]["installation"]["properties"]["core"]["properties"]["usageKinds"]["properties"]
+        stream_props = stream_schema["properties"]["stream"]["properties"]
+        adapter_props = adapter_schema["properties"]["adapter"]["properties"]
+        usage_props = inst_schema["properties"]["installation"]["properties"]["core"]["properties"]["usageKinds"][
+            "properties"
+        ]
 
-    schema_usage_units = {
-        key: usage_props[key]["properties"]["unit"]["const"]
-        for key in ("cpu", "memory", "storage", "ownNode")
-    }
+        schema_usage_units = {
+            key: usage_props[key]["properties"]["unit"]["const"]
+            for key in ("cpu", "memory", "storage", "ownNode")
+        }
 
-    expected_schemes: list[tuple[str, URIRef, URIRef, set[str]]] = [
-        ("stream.lifecycle", FLEET.StreamLifecycle, FLEET.streamLifecycle, set(stream_props["lifecycle"]["enum"])),
-        ("stream.access", FLEET.StreamAccess, FLEET.streamAccess, set(stream_props["access"]["enum"])),
-        ("stream.pool", FLEET.StreamPool, FLEET.streamPool, set(stream_props["pool"]["enum"])),
-        ("stream.runtime", FLEET.StreamRuntime, FLEET.streamRuntime, set(stream_props["runtime"]["enum"])),
-        (
-            "adapter.lifecycle",
-            FLEET.BindingAdapterLifecycle,
-            FLEET.adapterLifecycle,
-            set(adapter_props["lifecycle"]["enum"]),
-        ),
-        ("adapter.kind", FLEET.BindingAdapterKind, FLEET.adapterKind, set(adapter_props["kind"]["enum"])),
-        ("core.usageKinds.*.unit", FLEET.UsageUnit, FLEET.usageUnit, set(schema_usage_units.values())),
-    ]
+        expected_schemes: list[tuple[str, URIRef, URIRef, URIRef, set[str]]] = [
+            (
+                "stream.lifecycle",
+                FLEET.Stream,
+                FLEET.StreamLifecycle,
+                FLEET.streamLifecycle,
+                set(stream_props["lifecycle"]["enum"]),
+            ),
+            (
+                "stream.access",
+                FLEET.Stream,
+                FLEET.StreamAccess,
+                FLEET.streamAccess,
+                set(stream_props["access"]["enum"]),
+            ),
+            (
+                "stream.pool",
+                FLEET.Stream,
+                FLEET.StreamPool,
+                FLEET.streamPool,
+                set(stream_props["pool"]["enum"]),
+            ),
+            (
+                "stream.runtime",
+                FLEET.Stream,
+                FLEET.StreamRuntime,
+                FLEET.streamRuntime,
+                set(stream_props["runtime"]["enum"]),
+            ),
+            (
+                "adapter.lifecycle",
+                FLEET.BindingAdapter,
+                FLEET.BindingAdapterLifecycle,
+                FLEET.adapterLifecycle,
+                set(adapter_props["lifecycle"]["enum"]),
+            ),
+            (
+                "adapter.kind",
+                FLEET.BindingAdapter,
+                FLEET.BindingAdapterKind,
+                FLEET.adapterKind,
+                set(adapter_props["kind"]["enum"]),
+            ),
+            (
+                "core.usageKinds.*.unit",
+                FLEET.UsageKind,
+                FLEET.UsageUnit,
+                FLEET.usageUnit,
+                set(schema_usage_units.values()),
+            ),
+        ]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return [
+            OntologyFinding(
+                "ONT_SCHEMA_INVALID",
+                "schemas/",
+                f"failed to load required JSON schema definitions for ontology parity: {exc}",
+            )
+        ]
 
-    for label, scheme_iri, prop_iri, expected in expected_schemes:
+    for label, target_cls, scheme_iri, prop_iri, expected in expected_schemes:
         in_scheme = sorted(platform_graph.subjects(SKOS.inScheme, scheme_iri), key=str)
         typed_members = sorted(platform_graph.subjects(RDF.type, scheme_iri), key=str)
         if in_scheme != typed_members:
@@ -545,13 +674,13 @@ def check_schema_parity(
                     f"`{scheme_iri}` notations {sorted(notations_list)} (count {len(in_scheme)}) != 1-to-1 schema `{label}` values {sorted(expected)}",
                 )
             )
-        sh_in_items = _property_shape_in_list(shapes_graph, prop_iri)
+        sh_in_items = _property_shape_in_list(shapes_graph, target_cls, prop_iri)
         if sh_in_items is None or len(sh_in_items) != len(set(sh_in_items)) or set(sh_in_items) != set(in_scheme):
             findings.append(
                 OntologyFinding(
                     "ONT_SCHEMA_PARITY_MISMATCH",
                     "ontology/shapes/platform.ttl",
-                    f"property shape `{prop_iri}` sh:in {[str(x) for x in (sh_in_items or [])]} != canonical `{scheme_iri}` IRIs {[str(x) for x in in_scheme]}",
+                    f"property shape `{prop_iri}` on `{target_cls}` sh:in {[str(x) for x in (sh_in_items or [])]} != canonical `{scheme_iri}` IRIs {[str(x) for x in in_scheme]}",
                 )
             )
 
@@ -598,19 +727,24 @@ def check_schema_parity(
             )
         )
 
-    # Verify required Tier-2 SHACL NodeShapes exist and target every core platform class.
-    targeted_classes: set[URIRef] = set()
+    # Verify required Tier-2 SHACL NodeShapes exist, target every core platform class, are closed,
+    # and bind at least one sh:property constraint (blocking hollow NodeShapes).
+    valid_targeted_classes: set[URIRef] = set()
     for shape in shapes_graph.subjects(RDF.type, SH.NodeShape):
+        is_closed = any(isinstance(v, Literal) and v.toPython() is True for v in shapes_graph.objects(shape, SH.closed))
+        has_property = any(True for _ in shapes_graph.objects(shape, SH.property))
+        if not is_closed or not has_property:
+            continue
         for tc in shapes_graph.objects(shape, SH.targetClass):
             if isinstance(tc, URIRef):
-                targeted_classes.add(tc)
+                valid_targeted_classes.add(tc)
     for target_cls in REQUIRED_NODE_SHAPE_TARGETS:
-        if target_cls not in targeted_classes:
+        if target_cls not in valid_targeted_classes:
             findings.append(
                 OntologyFinding(
                     "ONT_SHAPE_MISSING",
                     "ontology/shapes/platform.ttl",
-                    f"missing required sh:NodeShape with sh:targetClass `{target_cls}`",
+                    f"missing required closed sh:NodeShape with sh:property and sh:targetClass `{target_cls}`",
                 )
             )
 
@@ -654,27 +788,31 @@ def check_schema_parity(
                         )
                     )
 
-    # Verify Tier-3 compatibility marks exist with exact RDF property types and rdfs:range.
+    # Verify Tier-3 compatibility marks exist with exact RDF property types and exact rdfs:range sets.
     for mark, (expected_type, expected_range) in REQUIRED_TIER3_MARKS.items():
         iri = FLEET[mark]
-        if (iri, RDF.type, expected_type) not in platform_graph:
+        actual_types = set(platform_graph.objects(iri, RDF.type))
+        if actual_types != {expected_type}:
             findings.append(
                 OntologyFinding(
                     "ONT_TIER3_MARK_MISSING",
                     "ontology/platform.ttl",
-                    f"Tier-3 compatibility predicate `{iri}` must be typed `{expected_type}`",
+                    f"Tier-3 compatibility predicate `{iri}` rdf:type set {[str(x) for x in sorted(actual_types, key=str)]} != [{expected_type}]",
                 )
             )
-        if expected_range is not None and (iri, RDFS.range, expected_range) not in platform_graph:
+        expected_ranges = {expected_range} if expected_range is not None else set()
+        actual_ranges = set(platform_graph.objects(iri, RDFS.range))
+        if actual_ranges != expected_ranges:
             findings.append(
                 OntologyFinding(
                     "ONT_TIER3_MARK_MISSING",
                     "ontology/platform.ttl",
-                    f"Tier-3 compatibility predicate `{iri}` must declare rdfs:range `{expected_range}`",
+                    f"Tier-3 compatibility predicate `{iri}` rdfs:range set {[str(x) for x in sorted(actual_ranges, key=str)]} != {[str(x) for x in sorted(expected_ranges, key=str)]}",
                 )
             )
 
-    # Verify all five platform authority actions preserve exact Risk Class 2 / non-reversible / "unbekannt" semantics.
+    # Verify all five platform authority actions use canonical IRIs and preserve exact
+    # Risk Class 2 / non-reversible / "unbekannt" semantics.
     actions = sorted(platform_graph.subjects(RDF.type, FLEET.PlatformAction), key=str)
     declared_actions: list[str] = []
     for act in actions:
@@ -682,8 +820,17 @@ def check_schema_parity(
         risk_lit = platform_graph.value(act, FLEET.actionRiskClass)
         rev_lit = platform_graph.value(act, FLEET.actionReversible)
         obj_lit = platform_graph.value(act, FLEET.actionObjectKind)
-        if name_lit is not None:
-            declared_actions.append(str(name_lit))
+        if isinstance(name_lit, Literal):
+            name_str = str(name_lit)
+            declared_actions.append(name_str)
+            if act != FLEET[name_str]:
+                findings.append(
+                    OntologyFinding(
+                        "ONT_PLATFORM_ACTIONS_MISMATCH",
+                        "ontology/platform.ttl",
+                        f"PlatformAction `{act}` must use canonical IRI `{FLEET[name_str]}`",
+                    )
+                )
         if (
             not isinstance(risk_lit, Literal)
             or risk_lit.toPython() != 2
@@ -732,7 +879,9 @@ def validate_cross_tier_composition(
     except Exception as exc:  # noqa: BLE001
         return [OntologyFinding("ONT_TURTLE_SYNTAX", tier3_label, f"Tier-3 Turtle parse failed: {exc}")]
 
-    # Tier 3 must never declare subjects in Tier-1 (`k:`) or Tier-2 (`fleet:`) namespaces.
+    # Tier 3 must never declare subjects in Tier-1 (`k:`) or Tier-2 (`fleet:`) namespaces,
+    # and any Tier-1 (`k:`) reference in Tier 3 must resolve to a defined term in Tier 1.
+    tier1_defined = _collect_tier1_defined_terms(tier1)
     for s in set(tier3.subjects()):
         if isinstance(s, URIRef):
             s_iri = str(s)
@@ -750,6 +899,17 @@ def validate_cross_tier_composition(
                         "ONT_TIER3_NAMESPACE",
                         tier3_label,
                         f"Tier-3 subject `{s_iri}` lies outside declared enterprise namespace `{tier3_namespace}`",
+                    )
+                )
+
+    for _, p, o in tier3:
+        for role, term in (("predicate", p), ("object", o)):
+            if isinstance(term, URIRef) and str(term).startswith(K_NS) and term not in tier1_defined:
+                findings.append(
+                    OntologyFinding(
+                        "ONT_TIER1_REF_UNKNOWN",
+                        tier3_label,
+                        f"Tier-3 {role} references unknown Tier-1 kernel term `{term}`",
                     )
                 )
 
@@ -822,6 +982,15 @@ def validate_cross_tier_composition(
                         "ONT_TIER4_SCHEMA_DECLARATION",
                         f"{tier3_label}:tier4",
                         f"Tier-4 instance data must not declare schema/shape `{s}` of type `{o}`",
+                    )
+                )
+        for s, p, _ in tier4:
+            if p in TIER4_FORBIDDEN_SHAPE_PREDICATES:
+                findings.append(
+                    OntologyFinding(
+                        "ONT_TIER4_SCHEMA_DECLARATION",
+                        f"{tier3_label}:tier4",
+                        f"Tier-4 instance data must not use SHACL shape predicate `{p}` on `{s}`",
                     )
                 )
         merged += tier4
@@ -927,8 +1096,9 @@ def validate_repository(root: Path) -> list[OntologyFinding]:
     # 3. Disjoint-tier boundary guards and W7 universality across ALL discovered Tier-2 files.
     findings.extend(check_tier2_boundaries(root, tier2_files, tier1_graph))
 
-    # 4. 1-to-1 schema-to-ontology parity, sh:in closure, required shapes, and platform actions.
-    findings.extend(check_schema_parity(root, platform_graph, shapes_graph))
+    # 4. 1-to-1 schema-to-ontology parity, sh:in closure, required shapes, and platform actions
+    # across ALL discovered Tier-2 files.
+    findings.extend(check_schema_parity(root, merged_tier2, merged_tier2))
 
     # 5. Cross-tier composition for Enterprise A (`ex:`) + Tier 4, and Enterprise B (multi-enterprise reuse).
     if tier1_graph is not None and not findings:

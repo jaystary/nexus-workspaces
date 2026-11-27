@@ -337,6 +337,10 @@ fleet:schema a owl:AnnotationProperty ;
     rdfs:label "schema name"@en ;
     rdfs:comment "Contract schema identifier emitted by Tier-3 schema generators."@en .
 
+fleet:dokument a owl:AnnotationProperty ;
+    rdfs:label "document"@en ;
+    rdfs:comment "Generated contract document to which a shape with fleet:schema belongs (for example decide)."@en .
+
 fleet:sichtVon a owl:AnnotationProperty ;
     rdfs:label "view of class"@en ;
     rdfs:comment "Domain class whose instances or projections a SHACL NodeShape describes."@en .

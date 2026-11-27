@@ -255,9 +255,10 @@ fleet:PlatformActionShape a sh:NodeShape ;
 fleet:DatensatzVerweisShape a sh:NodeShape ;
     sh:targetClass fleet:DatensatzVerweis ;
     fleet:schema "RecordReference" ;
+    fleet:dokument "decide" ;
     fleet:sichtVon fleet:DatensatzVerweis ;
     sh:closed true ;
-    sh:ignoredProperties ( rdf:type rdfs:label rdfs:comment skos:definition ) ;
+    sh:ignoredProperties ( rdf:type ) ;
     sh:property [
         sh:path fleet:decideName ;
         sh:minCount 1 ;
@@ -265,7 +266,7 @@ fleet:DatensatzVerweisShape a sh:NodeShape ;
         sh:datatype xsd:string ;
         sh:minLength 1 ;
         sh:maxLength 253 ;
-        sh:pattern "^[!-~]+$" ;
+        sh:pattern "^[!-~]+(?![\\s\\S])" ;
     ] ;
     sh:property [
         sh:path fleet:decideRevision ;
@@ -273,7 +274,7 @@ fleet:DatensatzVerweisShape a sh:NodeShape ;
         sh:datatype xsd:string ;
         sh:minLength 1 ;
         sh:maxLength 256 ;
-        sh:pattern "^[!-~]+$" ;
+        sh:pattern "^[!-~]+(?![\\s\\S])" ;
     ] ;
     sh:property [
         sh:path fleet:decideDigest ;
@@ -281,5 +282,5 @@ fleet:DatensatzVerweisShape a sh:NodeShape ;
         sh:maxCount 1 ;
         sh:datatype xsd:string ;
         sh:maxLength 71 ;
-        sh:pattern "^sha256:[0-9a-f]{64}$" ;
+        sh:pattern "^sha256:[0-9a-f]{64}(?![\\s\\S])" ;
     ] .

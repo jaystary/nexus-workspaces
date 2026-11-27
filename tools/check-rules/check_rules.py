@@ -5079,8 +5079,18 @@ def line_has_aws_account(line: str) -> bool:
 def check_ontology_deps(root: Path, dep_entries: list[DepEntry]) -> list[Finding]:
     """Reconciles ontology/requirements.txt and Makefile ONTOLOGY_PIP_WHEEL against deps.txt."""
     findings: list[Finding] = []
-    req_path = root / "ontology" / "requirements.txt"
-    if not req_path.is_file():
+    ont_dir = root / "ontology"
+    req_path = ont_dir / "requirements.txt"
+    if not ont_dir.is_dir():
+        return findings
+    if not req_path.is_file() or req_path.is_symlink():
+        findings.append(
+            Finding(
+                "DEP_NOT_PINNED",
+                "ontology/requirements.txt",
+                "ontology/ exists without a regular pinned ontology/requirements.txt file",
+            )
+        )
         return findings
 
     tools_by_name = {e.name.lower(): e for e in dep_entries if e.kind == "tool"}
@@ -5115,6 +5125,14 @@ def check_ontology_deps(root: Path, dep_entries: list[DepEntry]) -> list[Finding
             findings.append(
                 Finding("DEP_PIN_MISMATCH", loc, f"ontology requirement `{pkg}=={ver}` differs from deps.txt pin `{entry.pin}`")
             )
+    if not seen_pkgs and not findings:
+        findings.append(
+            Finding(
+                "DEP_NOT_PINNED",
+                "ontology/requirements.txt",
+                "ontology/requirements.txt must declare at least one hash-pinned dependency",
+            )
+        )
 
     makefile_path = root / "Makefile"
     if makefile_path.is_file():

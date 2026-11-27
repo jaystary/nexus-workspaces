@@ -95,7 +95,7 @@ grep -c '^  - id:' harness/preflight-checks.yaml
 
 ```
 pull request opened
-  ├──► pre-ci (check-rules, check-tests, check-helm, check-rust, deny)
+  ├──► pre-ci (check-rules, check-tests, check-ontology, check-helm, check-rust, deny)
   │      └──► review by non-author ──► coordinator merges to main
   │
   ├──► [kernel pin bump]  ──► kernel-live (manual / workflow_call)

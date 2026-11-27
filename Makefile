@@ -52,15 +52,26 @@ ontology-deps-install:
 	case "$$deps_dir" in \
 		""|"/"|"."|".."|*[[:space:]]*) printf 'error: unsafe ONTOLOGY_DEPS_DIR: %s\n' "$$deps_dir" >&2; exit 2 ;; \
 	esac; \
+	case "/$$deps_dir/" in \
+		*/../*) printf 'error: ONTOLOGY_DEPS_DIR must not contain .. segments: %s\n' "$$deps_dir" >&2; exit 2 ;; \
+	esac; \
+	case "$$deps_dir" in \
+		/*) abs_deps_dir="$$deps_dir" ;; \
+		*) abs_deps_dir="$(CURDIR)/$$deps_dir" ;; \
+	esac; \
 	key=$$(python3 -c 'import hashlib, pathlib; h = hashlib.sha256(); h.update(pathlib.Path("ontology/requirements.txt").read_bytes()); h.update(b"$(ONTOLOGY_PIP_SHA256)"); print(h.hexdigest())'); \
-	stamp="$$deps_dir/installed-$$key"; \
-	if [ -f "$$stamp" ] && [ -d "$$deps_dir/site" ]; then \
-		exit 0; \
+	stamp="$$abs_deps_dir/installed-$$key"; \
+	site_dir="$$abs_deps_dir/site"; \
+	if [ -f "$$stamp" ] && [ -d "$$site_dir" ]; then \
+		if PYTHONPATH="$$site_dir" python3 -c 'import importlib.metadata as m, pathlib, re, sys, rdflib, pyshacl; site = pathlib.Path(sys.argv[1]).resolve(); found = {d.metadata["Name"].lower(): d.version for d in m.distributions(path=[str(site)])}; req = {}; [req.setdefault(k.group(1).lower(), k.group(2)) for line in pathlib.Path("ontology/requirements.txt").read_text(encoding="utf-8").splitlines() if (k := re.match(r"^([A-Za-z0-9_.-]+)==([A-Za-z0-9._+-]+)\s+--hash=sha256:[0-9a-f]{64}$$", line.strip()))]; bad = [(k, v, found.get(k)) for k, v in sorted(req.items()) if found.get(k) != v]; origins_ok = all(pathlib.Path(mod.__file__).resolve().is_relative_to(site) for mod in (rdflib, pyshacl)); sys.exit(0 if (req and not bad and origins_ok) else 1)' "$$site_dir" >/dev/null 2>&1; then \
+			exit 0; \
+		fi; \
 	fi; \
-	rm -rf "$$deps_dir" && mkdir -p "$$deps_dir"; \
-	curl -fsSL -o "$$deps_dir/pip.whl" "$(ONTOLOGY_PIP_WHEEL)"; \
-	python3 -c 'import hashlib, pathlib, sys; got = hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest(); sys.exit(0 if got == sys.argv[2] else f"pip.whl sha256 mismatch: {got}")' "$$deps_dir/pip.whl" "$(ONTOLOGY_PIP_SHA256)"; \
-	PIP_CONFIG_FILE=/dev/null python3 "$$deps_dir/pip.whl/pip" install --isolated -q --no-cache-dir --disable-pip-version-check --require-hashes --only-binary :all: --target "$$deps_dir/site" -r ontology/requirements.txt; \
+	mkdir -p "$$abs_deps_dir"; \
+	rm -rf "$$site_dir" "$$abs_deps_dir/pip.whl" "$$abs_deps_dir"/installed-*; \
+	curl -fsSL -o "$$abs_deps_dir/pip.whl" "$(ONTOLOGY_PIP_WHEEL)"; \
+	python3 -c 'import hashlib, pathlib, sys; got = hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest(); sys.exit(0 if got == sys.argv[2] else f"pip.whl sha256 mismatch: {got}")' "$$abs_deps_dir/pip.whl" "$(ONTOLOGY_PIP_SHA256)"; \
+	PIP_CONFIG_FILE=/dev/null python3 "$$abs_deps_dir/pip.whl/pip" install --isolated -q --no-cache-dir --disable-pip-version-check --require-hashes --only-binary :all: --target "$$site_dir" -r ontology/requirements.txt; \
 	touch "$$stamp"
 
 # Feature: WS-ONT-1. Strictly offline Tier-2 Platform Ontology & four-tier contract verification.
@@ -69,18 +80,29 @@ check-ontology:
 	@set -eu; \
 	extra_py="$(ONTOLOGY_PYTHONPATH)"; \
 	if [ -z "$$extra_py" ]; then \
+		deps_dir="$(ONTOLOGY_DEPS_DIR)"; \
+		case "$$deps_dir" in \
+			""|"/"|"."|".."|*[[:space:]]*) printf 'error: unsafe ONTOLOGY_DEPS_DIR: %s\n' "$$deps_dir" >&2; exit 2 ;; \
+		esac; \
+		case "/$$deps_dir/" in \
+			*/../*) printf 'error: ONTOLOGY_DEPS_DIR must not contain .. segments: %s\n' "$$deps_dir" >&2; exit 2 ;; \
+		esac; \
+		case "$$deps_dir" in \
+			/*) abs_deps_dir="$$deps_dir" ;; \
+			*) abs_deps_dir="$(CURDIR)/$$deps_dir" ;; \
+		esac; \
 		key=$$(python3 -c 'import hashlib, pathlib; h = hashlib.sha256(); h.update(pathlib.Path("ontology/requirements.txt").read_bytes()); h.update(b"$(ONTOLOGY_PIP_SHA256)"); print(h.hexdigest())'); \
-		stamp="$(ONTOLOGY_DEPS_DIR)/installed-$$key"; \
-		site_dir="$(CURDIR)/$(ONTOLOGY_DEPS_DIR)/site"; \
+		stamp="$$abs_deps_dir/installed-$$key"; \
+		site_dir="$$abs_deps_dir/site"; \
 		if [ ! -f "$$stamp" ] || [ ! -d "$$site_dir" ]; then \
 			printf 'error: pinned ontology dependencies missing or stale in %s; run `make ontology-deps-install` first\n' "$(ONTOLOGY_DEPS_DIR)" >&2; \
 			exit 1; \
 		fi; \
 		extra_py="$$site_dir"; \
 	fi; \
-	python3 -c 'import importlib.metadata as m, pathlib, re, sys; paths = [p for p in sys.argv[1].split(":") if p]; found = {d.metadata["Name"].lower(): d.version for d in m.distributions(path=paths)}; req = {}; [req.setdefault(k.group(1).lower(), k.group(2)) for line in pathlib.Path("ontology/requirements.txt").read_text(encoding="utf-8").splitlines() if (k := re.match(r"^([A-Za-z0-9_.-]+)==([A-Za-z0-9._+-]+)\s+--hash=sha256:[0-9a-f]{64}$$", line.strip()))]; bad = [(k, v, found.get(k)) for k, v in sorted(req.items()) if found.get(k) != v]; sys.exit(0 if not bad else f"error: ontology dependency pin mismatch in {sys.argv[1]}: {bad}; run `make ontology-deps-install`")' "$$extra_py"; \
-	PYTHONPATH="$$extra_py$${PYTHONPATH:+:$$PYTHONPATH}" python3 ontology/validate.py; \
-	PYTHONPATH="$$extra_py$${PYTHONPATH:+:$$PYTHONPATH}" python3 -m unittest discover -s ontology/tests -p 'test_*.py' -v
+	PYTHONPATH="$$extra_py" python3 -c 'import importlib.metadata as m, pathlib, re, sys, rdflib, pyshacl; raw_paths = [p for p in sys.argv[1].split(":") if p]; resolved_paths = [pathlib.Path(p).resolve() for p in raw_paths]; found = {d.metadata["Name"].lower(): d.version for d in m.distributions(path=raw_paths)}; req = {}; [req.setdefault(k.group(1).lower(), k.group(2)) for line in pathlib.Path("ontology/requirements.txt").read_text(encoding="utf-8").splitlines() if (k := re.match(r"^([A-Za-z0-9_.-]+)==([A-Za-z0-9._+-]+)\s+--hash=sha256:[0-9a-f]{64}$$", line.strip()))]; bad = [(k, v, found.get(k)) for k, v in sorted(req.items()) if found.get(k) != v]; sys.exit(f"error: ontology dependency pin mismatch in {sys.argv[1]}: {bad}; run `make ontology-deps-install`") if (not req or bad) else None; bad_origin = [(mod.__name__, mod.__file__) for mod in (rdflib, pyshacl) if not mod.__file__ or not any(pathlib.Path(mod.__file__).resolve().is_relative_to(rp) for rp in resolved_paths)]; sys.exit(0 if not bad_origin else f"error: ontology imports resolved outside pinned PYTHONPATH {sys.argv[1]}: {bad_origin}")' "$$extra_py"; \
+	PYTHONPATH="$$extra_py" python3 ontology/validate.py; \
+	PYTHONPATH="$$extra_py" python3 -m unittest discover -s ontology/tests -p 'test_*.py' -v
 
 check-helm:
 	@set -eu; \

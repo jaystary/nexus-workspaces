@@ -2234,6 +2234,14 @@ class RepositoryChecksTest(unittest.TestCase):
             bad_findings = check_rules.check_ontology_deps(root, dep_entries)
             self.assertIn("DEP_UNLISTED", {f.code for f in bad_findings})
 
+            # Missing or empty ontology/requirements.txt fails closed when ontology/ exists.
+            (root / "ontology" / "requirements.txt").write_text("# empty\n", encoding="utf-8")
+            empty_findings = check_rules.check_ontology_deps(root, dep_entries)
+            self.assertIn("DEP_NOT_PINNED", {f.code for f in empty_findings})
+            (root / "ontology" / "requirements.txt").unlink()
+            missing_findings = check_rules.check_ontology_deps(root, dep_entries)
+            self.assertIn("DEP_NOT_PINNED", {f.code for f in missing_findings})
+
             # Root .ontology-deps is ignored by hygiene, while nested .ontology-deps is still scanned.
             sample_arn = "arn:aws:iam::" + ("1234" * 3) + ":root\n"
             (root / ".ontology-deps").mkdir(parents=True, exist_ok=True)
