@@ -33,12 +33,38 @@
                 "adapterChart",
                 "spiffeHelperImage",
                 "podSecurityVersion",
-                "nodeSelector"
+                "nodeSelector",
+                "declared"
               ],
               "properties": {
                 "podSecurityVersion": {
                   "type": "string",
                   "pattern": "^v1\\.(?:29|[3-9][0-9])$"
+                },
+                "declared": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["name", "port"],
+                    "properties": {
+                      "name": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 45,
+                        "pattern": "^[a-z](?:[a-z0-9-]{0,43}[a-z0-9])?$"
+                      },
+                      "port": {
+                        "type": "integer",
+                        "minimum": 1024,
+                        "maximum": 65535
+                      },
+                      "kind": {
+                        "type": "string",
+                        "enum": ["reference-pg", "schema-pg", "schema-pg-rds", "gateway"]
+                      }
+                    }
+                  }
                 },
                 "nodeSelector": {
                   "type": "object",
@@ -816,7 +842,13 @@
             "coreTelemetry",
             "spiffeTrustBundleConfigMap",
             "credentialGateway",
-            "credentialGatewaySpiffeId"
+            "credentialGatewaySpiffeId",
+            "dnsPodSelectorKeys",
+            "controlPlaneNodeSelectorKeys",
+            "sharedNodeSelectorKeys",
+            "kernelPodSelectorKeys",
+            "adapterNodeSelectorKeys",
+            "credentialGatewayPodSelectorKeys"
           ],
           "properties": {
             "controller": { "type": "boolean" },
@@ -828,7 +860,13 @@
             "coreTelemetry": { "type": "boolean" },
             "spiffeTrustBundleConfigMap": { "type": "boolean" },
             "credentialGateway": { "type": "boolean" },
-            "credentialGatewaySpiffeId": { "type": "boolean" }
+            "credentialGatewaySpiffeId": { "type": "boolean" },
+            "dnsPodSelectorKeys": { "type": "array", "items": { "type": "string" } },
+            "controlPlaneNodeSelectorKeys": { "type": "array", "items": { "type": "string" } },
+            "sharedNodeSelectorKeys": { "type": "array", "items": { "type": "string" } },
+            "kernelPodSelectorKeys": { "type": "array", "items": { "type": "string" } },
+            "adapterNodeSelectorKeys": { "type": "array", "items": { "type": "string" } },
+            "credentialGatewayPodSelectorKeys": { "type": "array", "items": { "type": "string" } }
           }
         },
         "adapter": {

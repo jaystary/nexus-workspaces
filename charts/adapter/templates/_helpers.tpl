@@ -191,14 +191,14 @@
 {{- end -}}
 {{- if hasSuffix "m" $raw -}}
   {{- $mStr := trimSuffix "m" $raw -}}
-  {{- if gt (len $mStr) 15 -}}
+  {{- if gt (len $mStr) 18 -}}
     {{- fail (printf "%s (%q) overflows safe int64 millicore range" $field $raw) -}}
   {{- end -}}
   {{- printf "%d" (int64 $mStr) -}}
 {{- else if contains "." $raw -}}
   {{- $parts := splitList "." $raw -}}
   {{- $wholeStr := index $parts 0 -}}
-  {{- if gt (len $wholeStr) 12 -}}
+  {{- if gt (len $wholeStr) 15 -}}
     {{- fail (printf "%s (%q) overflows safe int64 millicore range" $field $raw) -}}
   {{- end -}}
   {{- $whole := int64 $wholeStr -}}
@@ -210,7 +210,7 @@
   {{- if eq $fracLen 1 -}}{{- $scale = 100 -}}{{- else if eq $fracLen 2 -}}{{- $scale = 10 -}}{{- end -}}
   {{- printf "%d" (add (mul $whole 1000) (mul $fracVal $scale)) -}}
 {{- else -}}
-  {{- if gt (len $raw) 12 -}}
+  {{- if or (gt (len $raw) 16) (gt (int64 $raw) (int64 9000000000000000)) -}}
     {{- fail (printf "%s (%q) overflows safe int64 millicore range" $field $raw) -}}
   {{- end -}}
   {{- printf "%d" (mul (int64 $raw) 1000) -}}
@@ -715,34 +715,33 @@ EOF
 {{- $_ := include "adapter.validateIntRange" (dict "field" "adapter.replicas" "value" $ad.replicas "min" 1 "max" 4) -}}
 {{- $_ := include "adapter.runAsUser" . -}}
 
-{{- /* SF1: enforce installation.core.adapters.declared[] parity (name, port, optional kind) when present. */ -}}
-{{- if hasKey $coreAdapters "declared" -}}
-  {{- $declaredList := index $coreAdapters "declared" -}}
-  {{- if not (kindIs "slice" $declaredList) -}}
-    {{- fail "installation.core.adapters.declared must be a list when present" -}}
-  {{- end -}}
-  {{- $declMatched := false -}}
-  {{- range $declEntry := $declaredList -}}
-    {{- if and (kindIs "map" $declEntry) (hasKey $declEntry "name") (eq (toString $declEntry.name) $adName) -}}
-      {{- $declMatched = true -}}
-      {{- $declPort := int64 (include "adapter.validateIntRange" (dict "field" "installation.core.adapters.declared[].port" "value" $declEntry.port "min" 1024 "max" 65535)) -}}
-      {{- if ne $declPort $adPort -}}
-        {{- fail (printf "adapter.port (%d) must match installation.core.adapters.declared[%q].port (%d)" $adPort $adName $declPort) -}}
-      {{- end -}}
-      {{- if hasKey $declEntry "kind" -}}
-        {{- if ne (toString $declEntry.kind) $kind -}}
-          {{- fail (printf "adapter.kind (%q) must match installation.core.adapters.declared[%q].kind (%q)" $kind $adName (toString $declEntry.kind)) -}}
-        {{- end -}}
+{{- /* SF1: enforce installation.core.adapters.declared[] parity (name, port, optional kind) unconditionally. */ -}}
+{{- if or (not (hasKey $coreAdapters "declared")) (not (kindIs "slice" (index $coreAdapters "declared"))) -}}
+  {{- fail "installation.core.adapters.declared is required and must be a list (SPEC.md section 8.5)" -}}
+{{- end -}}
+{{- $declaredList := index $coreAdapters "declared" -}}
+{{- $declMatched := false -}}
+{{- range $declEntry := $declaredList -}}
+  {{- if and (kindIs "map" $declEntry) (hasKey $declEntry "name") (eq (toString $declEntry.name) $adName) -}}
+    {{- $declMatched = true -}}
+    {{- $declPort := int64 (include "adapter.validateIntRange" (dict "field" "installation.core.adapters.declared[].port" "value" $declEntry.port "min" 1024 "max" 65535)) -}}
+    {{- if ne $declPort $adPort -}}
+      {{- fail (printf "adapter.port (%d) must match installation.core.adapters.declared[%q].port (%d)" $adPort $adName $declPort) -}}
+    {{- end -}}
+    {{- if hasKey $declEntry "kind" -}}
+      {{- if ne (toString $declEntry.kind) $kind -}}
+        {{- fail (printf "adapter.kind (%q) must match installation.core.adapters.declared[%q].kind (%q)" $kind $adName (toString $declEntry.kind)) -}}
       {{- end -}}
     {{- end -}}
   {{- end -}}
-  {{- if not $declMatched -}}
-    {{- fail (printf "adapter.name %q is not listed in installation.core.adapters.declared[]" $adName) -}}
-  {{- end -}}
+{{- end -}}
+{{- if not $declMatched -}}
+  {{- fail (printf "adapter.name %q is not listed in installation.core.adapters.declared[]" $adName) -}}
 {{- end -}}
 
 {{- /* M6: when rendered via Argo CD ApplicationSet valuesObject (_pinned present, non-null across StrategicMergePatch),
-       fail closed if lower-precedence valueFiles (binding.json/keys.json) inject any unpinned installation.* or adapter.* key. */ -}}
+       fail closed if lower-precedence valueFiles (binding.json/keys.json) inject any unpinned installation.* or adapter.* key,
+       including sibling keys inside free-form selector maps. */ -}}
 {{- if hasKey .Values "_pinned" -}}
   {{- $pinned := index .Values "_pinned" -}}
   {{- if not (kindIs "map" $pinned) -}}
@@ -759,7 +758,7 @@ EOF
     {{- fail "_pinned.installation and _pinned.adapter must be objects" -}}
   {{- end -}}
   {{- range $pik, $_ := $pinInst -}}
-    {{- if not (has $pik (list "controller" "delivery" "entryGateway" "entryDataPlane" "identity" "coreGateway" "coreTelemetry" "spiffeTrustBundleConfigMap" "credentialGateway" "credentialGatewaySpiffeId")) -}}
+    {{- if not (has $pik (list "controller" "delivery" "entryGateway" "entryDataPlane" "identity" "coreGateway" "coreTelemetry" "spiffeTrustBundleConfigMap" "credentialGateway" "credentialGatewaySpiffeId" "dnsPodSelectorKeys" "controlPlaneNodeSelectorKeys" "sharedNodeSelectorKeys" "kernelPodSelectorKeys" "adapterNodeSelectorKeys" "credentialGatewayPodSelectorKeys")) -}}
       {{- fail (printf "unexpected key _pinned.installation.%s" $pik) -}}
     {{- end -}}
   {{- end -}}
@@ -807,6 +806,48 @@ EOF
   {{- end -}}
   {{- if and (hasKey $coreAdapters "credentialGateway") (kindIs "map" $coreAdapters.credentialGateway) (hasKey $coreAdapters.credentialGateway "spiffeId") (not (index $pinInst "credentialGatewaySpiffeId")) -}}
     {{- fail "unpinned installation.core.adapters.credentialGateway.spiffeId detected (valueFile smuggling forbidden)" -}}
+  {{- end -}}
+  {{- $pinDnsSel := index $pinInst "dnsPodSelectorKeys" | default list -}}
+  {{- range $sk, $_ := $inst.host.dns.podSelector -}}
+    {{- if not (has $sk $pinDnsSel) -}}
+      {{- fail (printf "unpinned installation.host.dns.podSelector.%s detected (valueFile smuggling forbidden)" $sk) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $pinCpSel := index $pinInst "controlPlaneNodeSelectorKeys" | default list -}}
+  {{- if and (hasKey $inst "pools") (kindIs "map" $inst.pools) (hasKey $inst.pools "controlPlane") (kindIs "map" $inst.pools.controlPlane) (hasKey $inst.pools.controlPlane "nodeSelector") (kindIs "map" $inst.pools.controlPlane.nodeSelector) -}}
+    {{- range $sk, $_ := $inst.pools.controlPlane.nodeSelector -}}
+      {{- if not (has $sk $pinCpSel) -}}
+        {{- fail (printf "unpinned installation.pools.controlPlane.nodeSelector.%s detected (valueFile smuggling forbidden)" $sk) -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $pinShSel := index $pinInst "sharedNodeSelectorKeys" | default list -}}
+  {{- if and (hasKey $inst "pools") (kindIs "map" $inst.pools) (hasKey $inst.pools "shared") (kindIs "map" $inst.pools.shared) (hasKey $inst.pools.shared "nodeSelector") (kindIs "map" $inst.pools.shared.nodeSelector) -}}
+    {{- range $sk, $_ := $inst.pools.shared.nodeSelector -}}
+      {{- if not (has $sk $pinShSel) -}}
+        {{- fail (printf "unpinned installation.pools.shared.nodeSelector.%s detected (valueFile smuggling forbidden)" $sk) -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $pinKernSel := index $pinInst "kernelPodSelectorKeys" | default list -}}
+  {{- range $sk, $_ := $core.kernel.podSelector -}}
+    {{- if not (has $sk $pinKernSel) -}}
+      {{- fail (printf "unpinned installation.core.kernel.podSelector.%s detected (valueFile smuggling forbidden)" $sk) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $pinAdSel := index $pinInst "adapterNodeSelectorKeys" | default list -}}
+  {{- range $sk, $_ := $coreAdapters.nodeSelector -}}
+    {{- if not (has $sk $pinAdSel) -}}
+      {{- fail (printf "unpinned installation.core.adapters.nodeSelector.%s detected (valueFile smuggling forbidden)" $sk) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $pinCgwSel := index $pinInst "credentialGatewayPodSelectorKeys" | default list -}}
+  {{- if and (hasKey $coreAdapters "credentialGateway") (kindIs "map" $coreAdapters.credentialGateway) (hasKey $coreAdapters.credentialGateway "podSelector") (kindIs "map" $coreAdapters.credentialGateway.podSelector) -}}
+    {{- range $sk, $_ := $coreAdapters.credentialGateway.podSelector -}}
+      {{- if not (has $sk $pinCgwSel) -}}
+        {{- fail (printf "unpinned installation.core.adapters.credentialGateway.podSelector.%s detected (valueFile smuggling forbidden)" $sk) -}}
+      {{- end -}}
+    {{- end -}}
   {{- end -}}
   {{- if and (hasKey $ad "databaseStorage") (kindIs "map" $ad.databaseStorage) (hasKey $ad.databaseStorage "storageClassName") (not (index $pinAd "databaseStorageClassName")) -}}
     {{- fail "unpinned adapter.databaseStorage.storageClassName detected (valueFile smuggling forbidden)" -}}

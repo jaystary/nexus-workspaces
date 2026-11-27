@@ -1166,7 +1166,7 @@ class AdapterAndInstallationW1ChartTest(unittest.TestCase):
         policies = {n: inst_kn[("ValidatingAdmissionPolicy", n)] for n in a9_names}
         bindings = {n: inst_kn[("ValidatingAdmissionPolicyBinding", n)] for n in a9_names}
 
-        # --- A. kind: schema-pg (StatefulSet + bounded PVC <= 50Gi + btree_gist + pre-upgrade hooks) ---
+        # --- A. kind: schema-pg (StatefulSet + bounded PVC <= 50Gi + btree_gist + post-install/post-upgrade hooks) ---
         spg_vals = _schema_pg_values("nordwerk", lifecycle="active", replicas=2, level=1)
         rc_s, spg_docs, err_s = _helm_template(ADAPTER_CHART_DIR, spg_vals)
         self.assertEqual(rc_s, 0, msg=err_s)
@@ -1242,7 +1242,10 @@ class AdapterAndInstallationW1ChartTest(unittest.TestCase):
             ["schema-migrate", "--roles-prebootstrapped", "/etc/adapter-schema/schema-bundle.json"],
         )
         self.assertEqual(sf_kn[("ResourceQuota", "adapter-quota")]["spec"]["hard"]["requests.storage"], "1.5Gi")
-        self.assertIn("Mi", sf_kn[("ResourceQuota", "adapter-quota")]["spec"]["hard"]["requests.memory"])
+        # Exact fractional-memory ResourceQuota math (replicas=2 -> surge=3):
+        # requests: 3*(1536Mi+32Mi) + 128Mi + 2*64Mi = 4960Mi; limits: 3*(2560Mi+64Mi) + 512Mi + 2*128Mi = 8640Mi.
+        self.assertEqual(sf_kn[("ResourceQuota", "adapter-quota")]["spec"]["hard"]["requests.memory"], "4960Mi")
+        self.assertEqual(sf_kn[("ResourceQuota", "adapter-quota")]["spec"]["hard"]["limits.memory"], "8640Mi")
 
         # binding-adapter Deployment wired for serve-schema + wave 3 + extraCaller ingress + readOnly seal/assertion Secrets
         spg_dep = spg_kn[("Deployment", "binding-adapter")]
@@ -1537,18 +1540,18 @@ class AdapterAndInstallationW1ChartTest(unittest.TestCase):
                     msg=f"StrategicMergePatch -> charts/adapter failed for {label}: {proc_tp.stderr}",
                 )
 
-                # M6: Verify smuggled optional/sibling keys in lower-precedence binding.json FAIL CLOSED even after
-                # null-stripping StrategicMergePatch!
-                smuggle_payloads: list[tuple[str, dict[str, Any]]] = []
+                # M6: Verify smuggled optional/sibling keys (including all 6 free-form selector maps) in
+                # lower-precedence binding.json FAIL CLOSED even after null-stripping StrategicMergePatch!
+                smuggle_payloads: list[tuple[str, dict[str, Any], str]] = []
                 if label == "gateway-minimal":
                     smuggle_payloads.extend(
                         [
-                            ("gw-min-smuggle-env", {"adapter": {"env": {"SMUGGLED_KEY": "evil"}}}),
-                            ("gw-min-smuggle-hooks", {"adapter": {"hooks": {"enabled": True}}}),
-                            ("gw-min-smuggle-inst-controller", {"installation": {"controller": {"namespace": "rogue"}}}),
-                            ("gw-min-smuggle-inst-rogue", {"installation": {"rogueSection": {"x": "1"}}}),
+                            ("gw-min-smuggle-env", {"adapter": {"env": {"SMUGGLED_KEY": "evil"}}}, "valueFile smuggling forbidden"),
+                            ("gw-min-smuggle-hooks", {"adapter": {"hooks": {"enabled": True}}}, "'not' failed"),
+                            ("gw-min-smuggle-inst-controller", {"installation": {"controller": {"namespace": "rogue"}}}, "valueFile smuggling forbidden"),
+                            ("gw-min-smuggle-inst-rogue", {"installation": {"rogueSection": {"x": "1"}}}, "valueFile smuggling forbidden"),
                             (
-                                "gw-min-smuggle-cgw-spiffeId",
+                                "gw-min-smuggle-cgw-spiffe-id",
                                 {
                                     "installation": {
                                         "core": {
@@ -1560,31 +1563,80 @@ class AdapterAndInstallationW1ChartTest(unittest.TestCase):
                                         }
                                     }
                                 },
+                                "valueFile smuggling forbidden",
+                            ),
+                            (
+                                "gw-min-smuggle-dns-pod-selector",
+                                {"installation": {"host": {"dns": {"podSelector": {"evil": "yes"}}}}},
+                                "valueFile smuggling forbidden",
+                            ),
+                            (
+                                "gw-min-smuggle-cp-node-selector",
+                                {"installation": {"pools": {"controlPlane": {"nodeSelector": {"evil": "yes"}}}}},
+                                "valueFile smuggling forbidden",
+                            ),
+                            (
+                                "gw-min-smuggle-shared-node-selector",
+                                {"installation": {"pools": {"shared": {"nodeSelector": {"evil": "yes"}}}}},
+                                "valueFile smuggling forbidden",
+                            ),
+                            (
+                                "gw-min-smuggle-kernel-pod-selector",
+                                {"installation": {"core": {"kernel": {"podSelector": {"evil": "yes"}}}}},
+                                "valueFile smuggling forbidden",
+                            ),
+                            (
+                                "gw-min-smuggle-adapter-node-selector",
+                                {"installation": {"core": {"adapters": {"nodeSelector": {"evil": "yes"}}}}},
+                                "valueFile smuggling forbidden",
+                            ),
+                            (
+                                "gw-min-smuggle-cgw-pod-selector",
+                                {"installation": {"core": {"adapters": {"credentialGateway": {"podSelector": {"evil": "yes"}}}}}},
+                                "valueFile smuggling forbidden",
                             ),
                         ]
                     )
                 elif label == "gateway":
                     smuggle_payloads.append(
-                        ("gw-full-smuggle-sibling-env", {"adapter": {"env": {"SMUGGLED_SIBLING": "evil"}}})
+                        ("gw-full-smuggle-sibling-env", {"adapter": {"env": {"SMUGGLED_SIBLING": "evil"}}}, "valueFile smuggling forbidden")
                     )
                 elif label == "schema-pg-minimal":
                     smuggle_payloads.extend(
                         [
-                            ("spg-min-smuggle-storageClass", {"adapter": {"databaseStorage": {"storageClassName": "evil-sc"}}}),
-                            ("spg-min-smuggle-hooks", {"adapter": {"hooks": {"enabled": False}}}),
-                            ("spg-min-smuggle-catalogSecret", {"adapter": {"catalogSecret": {"name": "rogue-catalog-db", "key": "url"}}}),
-                            ("spg-min-smuggle-cgw", {"installation": {"core": {"adapters": {"credentialGateway": {"service": "evil/gw", "port": 9443, "podSelector": {"a": "b"}, "gatewayName": "gw"}}}}}),
+                            ("spg-min-smuggle-storage-class", {"adapter": {"databaseStorage": {"storageClassName": "evil-sc"}}}, "valueFile smuggling forbidden"),
+                            ("spg-min-smuggle-hooks", {"adapter": {"hooks": {"enabled": False}}}, "valueFile smuggling forbidden"),
+                            (
+                                "spg-min-smuggle-catalog-pair",
+                                {
+                                    "adapter": {
+                                        "catalogBundleConfigMap": {"name": "rogue-cat", "key": "cat.json"},
+                                        "catalogSecret": {"name": "rogue-catalog-db", "key": "url"},
+                                    }
+                                },
+                                "valueFile smuggling forbidden",
+                            ),
+                            ("spg-min-smuggle-cgw", {"installation": {"core": {"adapters": {"credentialGateway": {"service": "evil/gw", "port": 9443, "podSelector": {"a": "b"}, "gatewayName": "gw"}}}}}, "valueFile smuggling forbidden"),
                         ]
                     )
                 elif label == "schema-pg-rds-minimal":
                     smuggle_payloads.extend(
                         [
-                            ("rds-min-smuggle-hooks", {"adapter": {"hooks": {"enabled": True}}}),
-                            ("rds-min-smuggle-migrationSecret", {"adapter": {"migrationSecret": {"name": "rogue-owner-db", "key": "url"}}}),
-                            ("rds-min-smuggle-cgw", {"installation": {"core": {"adapters": {"credentialGateway": {"service": "evil/gw", "port": 9443, "podSelector": {"a": "b"}, "gatewayName": "gw"}}}}}),
+                            (
+                                "rds-min-smuggle-hooks-and-migration",
+                                {
+                                    "adapter": {
+                                        "hooks": {"enabled": True},
+                                        "migrationSecret": {"name": "rogue-owner-db", "key": "url"},
+                                    }
+                                },
+                                "valueFile smuggling forbidden",
+                            ),
+                            ("rds-min-smuggle-migration-secret", {"adapter": {"migrationSecret": {"name": "rogue-owner-db", "key": "url"}}}, "valueFile smuggling forbidden"),
+                            ("rds-min-smuggle-cgw", {"installation": {"core": {"adapters": {"credentialGateway": {"service": "evil/gw", "port": 9443, "podSelector": {"a": "b"}, "gatewayName": "gw"}}}}}, "valueFile smuggling forbidden"),
                         ]
                     )
-                for smug_name, smug_extra in smuggle_payloads:
+                for smug_name, smug_extra, expected_smug_err in smuggle_payloads:
                     smug_b = copy.deepcopy(binding_doc)
                     smug_b.update(smug_extra)
                     with tempfile.TemporaryDirectory() as td_smug:
@@ -1593,7 +1645,7 @@ class AdapterAndInstallationW1ChartTest(unittest.TestCase):
                         sb_path.write_text(json.dumps(smug_b), encoding="utf-8")
                         svo_path.write_text(yaml.safe_dump(val_obj, sort_keys=False), encoding="utf-8")
                         proc_smug = subprocess.run(
-                            ["helm", "template", f"smug-{smug_name}", str(ADAPTER_CHART_DIR), "-f", str(sb_path), "-f", str(svo_path)],
+                            ["helm", "template", "smug-test", str(ADAPTER_CHART_DIR), "-f", str(sb_path), "-f", str(svo_path)],
                             capture_output=True,
                             text=True,
                             check=False,
@@ -1603,8 +1655,15 @@ class AdapterAndInstallationW1ChartTest(unittest.TestCase):
                         0,
                         f"M6: smuggled binding.json payload `{smug_name}` MUST fail closed after StrategicMergePatch",
                     )
+                    self.assertNotIn("invalid release name", proc_smug.stderr)
+                    self.assertIn(
+                        expected_smug_err,
+                        proc_smug.stderr,
+                        f"M6: `{smug_name}` failed for unexpected reason: {proc_smug.stderr}",
+                    )
 
-        # SF2: templatePatch fail-closed checks on declared[] parity and closed per-kind .adapter keys.
+        # SF2 & M7/M6: templatePatch fail-closed checks on declared[] parity, closed per-kind .adapter keys,
+        # and explicit null values in hooks.* and optional installation.* fields.
         for tp_bad_label, tp_mut in (
             (
                 "missing-from-declared",
@@ -1628,6 +1687,34 @@ class AdapterAndInstallationW1ChartTest(unittest.TestCase):
                     c["adapter"].__setitem__("kind", "gateway"),
                     c["installation"]["core"]["adapters"]["declared"][0].__setitem__("kind", "gateway"),
                 ),
+            ),
+            (
+                "hooks-rolesPrebootstrapped-null",
+                lambda c: c["adapter"].__setitem__("hooks", {"rolesPrebootstrapped": None}),
+            ),
+            (
+                "hooks-enabled-null",
+                lambda c: c["adapter"].__setitem__("hooks", {"enabled": None}),
+            ),
+            (
+                "hooks-migrationDeadlineSeconds-null",
+                lambda c: c["adapter"].__setitem__("hooks", {"migrationDeadlineSeconds": None}),
+            ),
+            (
+                "hooks-unknown-key",
+                lambda c: c["adapter"].__setitem__("hooks", {"unknownHookKey": True}),
+            ),
+            (
+                "hooks-enabled-string-type",
+                lambda c: c["adapter"].__setitem__("hooks", {"enabled": "true"}),
+            ),
+            (
+                "installation-entry-gateway-null",
+                lambda c: c["installation"].__setitem__("entry", {"gateway": None}),
+            ),
+            (
+                "installation-core-spiffeTrustBundleConfigMap-null",
+                lambda c: c["installation"]["core"].__setitem__("spiffeTrustBundleConfigMap", None),
             ),
         ):
             with self.subTest(template_patch_refusal=tp_bad_label):
@@ -1980,8 +2067,9 @@ class AdapterAndInstallationW1ChartTest(unittest.TestCase):
             ("schema-pg-pvc-decimal-over-50Gi", spg_vals, lambda v: v["adapter"]["databaseStorage"].__setitem__("size", "50.0000000001Gi"), "<= 50Gi"),
             ("schema-pg-pvc-int64-overflow", spg_vals, lambda v: v["adapter"]["databaseStorage"].__setitem__("size", "99999999999999999999Gi"), "overflows int64"),
             ("schema-pg-pvc-53687091201-bytes", spg_vals, lambda v: v["adapter"]["databaseStorage"].__setitem__("size", "53687091201"), "byte quantity"),
-            ("gateway-limits-memory-4Ei-int64-wrap", _gateway_values("nordwerk"), lambda v: v["adapter"]["resources"]["limits"].__setitem__("memory", "4Ei"), "safe int64"),
-            ("gateway-limits-cpu-int64-overflow", _gateway_values("nordwerk"), lambda v: v["adapter"]["resources"]["limits"].__setitem__("cpu", "9999999999999999m"), "overflows safe int64"),
+            ("gateway-limits-memory-4Ei-int64-wrap", _gateway_values("nordwerk"), lambda v: v["adapter"]["resources"]["limits"].__setitem__("memory", "4Ei"), "safe int64 ResourceQuota"),
+            ("gateway-limits-cpu-19digit-cap", _gateway_values("nordwerk"), lambda v: v["adapter"]["resources"]["limits"].__setitem__("cpu", "9999999999999999999m"), "overflows safe int64"),
+            ("gateway-limits-cpu-post-surge-overflow", _gateway_values("nordwerk"), lambda v: v["adapter"]["resources"]["limits"].__setitem__("cpu", "5000000000000000"), "safe int64 ResourceQuota"),
             ("schema-pg-databaseSecret-passwordKey", spg_vals, lambda v: v["adapter"]["databaseSecret"].__setitem__("passwordKey", "pw"), "passwordKey is forbidden"),
             ("schema-pg-databaseSecret-bad-suffix", spg_vals, lambda v: v["adapter"]["databaseSecret"].__setitem__("name", "records-pg-db"), "-api-db"),
             ("schema-pg-migrationSecret-bad-suffix", spg_vals, lambda v: v["adapter"]["migrationSecret"].__setitem__("name", "db-mig"), "-owner-db"),
@@ -2018,6 +2106,12 @@ class AdapterAndInstallationW1ChartTest(unittest.TestCase):
                 "forbidden",
             ),
             (
+                "declared-omitted-sf1",
+                spg_vals,
+                lambda v: v["installation"]["core"]["adapters"].pop("declared"),
+                "installation.core.adapters.declared is required",
+            ),
+            (
                 "declared-missing-adapter-sf1",
                 spg_vals,
                 lambda v: v["installation"]["core"]["adapters"].__setitem__("declared", []),
@@ -2043,11 +2137,15 @@ class AdapterAndInstallationW1ChartTest(unittest.TestCase):
                 self.assertNotEqual(rc_b, 0, f"charts/adapter MUST fail closed on `{helm_label}`")
                 self.assertIn(expected_err, err_b, f"`{helm_label}` failed for unexpected reason: {err_b}")
 
-        # Schema-validated refusal for empty gateway env: {}
+        # Schema-validated refusal for empty gateway env: {} and omitted declared[] (SF1)
         gw_empty_env = _gateway_values("nordwerk")
         gw_empty_env["adapter"]["env"] = {}
         rc_ee, _, _ = _helm_template(ADAPTER_CHART_DIR, gw_empty_env)
         self.assertNotEqual(rc_ee, 0, "charts/adapter schema MUST reject empty adapter.env: {}")
+        spg_no_decl = copy.deepcopy(spg_vals)
+        spg_no_decl["installation"]["core"]["adapters"].pop("declared")
+        rc_nd, _, _ = _helm_template(ADAPTER_CHART_DIR, spg_no_decl)
+        self.assertNotEqual(rc_nd, 0, "charts/adapter schema MUST require installation.core.adapters.declared")
 
 
 if __name__ == "__main__":
