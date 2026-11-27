@@ -10,6 +10,7 @@ import base64
 import copy
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from fractions import Fraction
 import importlib.util
 import json
 from pathlib import Path
@@ -517,6 +518,51 @@ class _LazyVariables:
         return self._cache[name]
 
 
+_K8S_QTY_RE = re.compile(
+    r"^(?P<sign>[+-]?)(?P<num>(?:[0-9]+(?:\.[0-9]*)?)|(?:\.[0-9]+))(?P<exp>[eE][+-]?[0-9]+)?(?P<suf>Ki|Mi|Gi|Ti|Pi|Ei|n|u|m|k|M|G|T|P|E)?$"
+)
+_K8S_QTY_MULT: dict[str, Fraction] = {
+    "": Fraction(1),
+    "n": Fraction(1, 10**9),
+    "u": Fraction(1, 10**6),
+    "m": Fraction(1, 10**3),
+    "k": Fraction(10**3),
+    "M": Fraction(10**6),
+    "G": Fraction(10**9),
+    "T": Fraction(10**12),
+    "P": Fraction(10**15),
+    "E": Fraction(10**18),
+    "Ki": Fraction(1024),
+    "Mi": Fraction(1024**2),
+    "Gi": Fraction(1024**3),
+    "Ti": Fraction(1024**4),
+    "Pi": Fraction(1024**5),
+    "Ei": Fraction(1024**6),
+}
+
+
+@dataclass(frozen=True)
+class _CelQuantity:
+    value: Fraction
+
+
+def _parse_k8s_quantity(raw: Any) -> _CelQuantity | None:
+    if not isinstance(raw, str):
+        return None
+    m = _K8S_QTY_RE.match(raw)
+    if m is None:
+        return None
+    exp = m.group("exp") or ""
+    suf = m.group("suf") or ""
+    if exp and suf:
+        return None
+    base = Fraction(m.group("sign") + m.group("num"))
+    if exp:
+        power = int(exp[1:])
+        base = base * (Fraction(10) ** power) if power >= 0 else base / (Fraction(10) ** (-power))
+    return _CelQuantity(base * _K8S_QTY_MULT[suf])
+
+
 def _eval_has(arg_ast: tuple[Any, ...], env: dict[str, Any]) -> bool:
     if arg_ast[0] != "attr":
         raise CelEvalError(f"has() requires a field selection, got {arg_ast!r}")
@@ -654,6 +700,19 @@ def _eval_ast(node: tuple[Any, ...], env: dict[str, Any]) -> Any:
             if isinstance(val, str):
                 return val.encode("utf-8")
             raise CelEvalError(f"bytes() requires str or bytes, got {type(val)}")
+        if fn_name == "isQuantity":
+            if len(args) != 1:
+                raise CelEvalError("isQuantity() takes 1 argument")
+            val = _eval_ast(args[0], env)
+            return _parse_k8s_quantity(val) is not None
+        if fn_name == "quantity":
+            if len(args) != 1:
+                raise CelEvalError("quantity() takes 1 argument")
+            val = _eval_ast(args[0], env)
+            parsed = _parse_k8s_quantity(val)
+            if parsed is None:
+                raise CelEvalError(f"invalid Kubernetes quantity {val!r}")
+            return parsed
         raise CelEvalError(f"unsupported function {fn_name!r}")
     if op == "method":
         recv_ast, method, args = node[1], node[2], node[3]
@@ -716,6 +775,17 @@ def _eval_ast(node: tuple[Any, ...], env: dict[str, Any]) -> Any:
             if not isinstance(recv, str) or not isinstance(pattern, str):
                 raise CelEvalError("matches requires strings")
             return re.search(pattern, recv) is not None
+        if method in {"compareTo", "isGreaterThan", "isLessThan"}:
+            if not isinstance(recv, _CelQuantity) or len(args) != 1:
+                raise CelEvalError(f"{method} requires Quantity receiver and 1 Quantity arg")
+            other = _eval_ast(args[0], env)
+            if not isinstance(other, _CelQuantity):
+                raise CelEvalError(f"{method} requires Quantity arg, got {type(other)}")
+            if method == "compareTo":
+                return -1 if recv.value < other.value else (1 if recv.value > other.value else 0)
+            if method == "isGreaterThan":
+                return recv.value > other.value
+            return recv.value < other.value
         raise CelEvalError(f"unsupported method {method!r}")
     raise CelEvalError(f"unknown AST node {node!r}")
 
@@ -805,8 +875,9 @@ def evaluate_admission(
     if resource == "secrets":
         obj = _normalize_secret_for_admission(obj)
         old_obj = _normalize_secret_for_admission(old_obj)
-    # For Namespace resources, Kubernetes evaluates namespaceSelector against the Namespace's own labels.
-    if resource == "namespaces":
+    # For Namespace resources (and namespaces/status, namespaces/finalize), Kubernetes evaluates
+    # namespaceSelector against the Namespace's own labels.
+    if resource in {"namespaces", "namespaces/status", "namespaces/finalize"}:
         target_ns = old_obj if operation == "DELETE" else obj
         ns_labels = dict((target_ns or {}).get("metadata", {}).get("labels", {}) or {})
     else:
@@ -841,12 +912,20 @@ def evaluate_admission(
             "namespaceObject": namespace_obj,
             "request": req,
         }
+        # Mirror Kubernetes apiserver (pkg/admission/plugin/webhook/matchconditions/matcher.go:85):
+        # `namespaceObject` is strictly `nil` during `matchConditions` evaluation.
+        match_cond_env: dict[str, Any] = {
+            "object": obj,
+            "oldObject": old_obj,
+            "namespaceObject": None,
+            "request": req,
+        }
 
         # Evaluate matchConditions before variables/validations (Kubernetes spec semantics).
         skip = False
         for cond in policy["spec"].get("matchConditions", []):
             try:
-                res = _eval_ast(parse_cel(cond["expression"]), base_env)
+                res = _eval_ast(parse_cel(cond["expression"]), match_cond_env)
             except CelEvalError as exc:
                 if policy["spec"].get("failurePolicy", "Fail") == "Fail":
                     denials.append((policy_name, f"matchCondition error: {exc}"))
@@ -2321,6 +2400,204 @@ class InstallationPoliciesTests(unittest.TestCase):
             obj=pcap, namespace_obj=ns_gw, username=ctrl_user, request_namespace=gw_ns_name,
         )
         self.assertIn(vap_name, [d[0] for d in z_denials])
+
+    def test_a9_match_conditions_nil_namespace_object_and_pvc_binder_lifecycle(self) -> None:
+        """A9 (NW-1) regression tests:
+        - M1: matchConditions never dereference `namespaceObject` (Kubernetes passes nil during matchConditions),
+          so cluster-wide Pods/Services/PVCs in unrelated namespaces (`kube-system`, `default`, `stream-*`) are unaffected.
+        - M2: `data-schema-pg-db-0` PVC allows CREATE with unset volumeName and initial PV-binder UPDATE bind
+          (`"" -> "<pv>"`) strictly for kube-controller-manager / persistent-volume-binder while blocking non-binder
+          spoofing, rebinding, `storageClassName` mutation, and secondary PVC names.
+        - M3: `namespaces/status` and `namespaces/finalize` block adapter-kind mutation and label stripping.
+        """
+        cfg = copy.deepcopy(self.nordwerk_doc)
+        cfg["installation"]["core"]["adapters"] = {
+            "adapterChart": "oci://registry.nordwerk.example.org/mirror/nexus/adapter:0.1.0@sha256:" + ("a" * 64),
+            "spiffeHelperImage": "registry.nordwerk.example.org/mirror/spire/spiffe-helper:0.10.0@sha256:" + ("b" * 64),
+            "podSecurityVersion": "v1.32",
+            "nodeSelector": {"node-role.nordwerk.example.org/adapters": "true"},
+            "declared": [{"name": "records-pg", "port": 8444, "kind": "schema-pg"}],
+        }
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8") as fh:
+            yaml.safe_dump(cfg, fh, sort_keys=False)
+            vals_path = Path(fh.name)
+        try:
+            docs = render_chart(vals_path, release_name="nw-a9-lifecycle")
+        finally:
+            vals_path.unlink(missing_ok=True)
+        policies, bindings = split_policies_and_bindings(docs)
+        a9_names = (
+            "workspace-admission-a9-adapter-namespaces",
+            "workspace-admission-a9-adapter-pods",
+            "workspace-admission-a9-adapter-services",
+            "workspace-admission-a9-adapter-pvcs",
+        )
+        for name in a9_names:
+            self.assertIn(name, policies)
+            for cond in policies[name]["spec"].get("matchConditions", []):
+                self.assertNotIn("namespaceObject", cond["expression"], f"{name} matchCondition must not reference namespaceObject")
+
+        a9_policies = {n: policies[n] for n in a9_names}
+        a9_bindings = {n: bindings[n] for n in a9_names}
+
+        # M1: non-adapter namespaces (kube-system, default, stream-alpha) MUST pass matchConditions cleanly.
+        for ns_name in ("kube-system", "default", "stream-alpha"):
+            ns_obj = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": ns_name, "labels": {}}}
+            pod = {
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": "sys-pod", "namespace": ns_name},
+                "spec": {"serviceAccountName": "default", "containers": [{"name": "c", "image": "img"}]},
+            }
+            svc = {
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {"name": "sys-svc", "namespace": ns_name},
+                "spec": {"type": "NodePort", "ports": [{"port": 80}]},
+            }
+            pvc = {
+                "apiVersion": "v1",
+                "kind": "PersistentVolumeClaim",
+                "metadata": {"name": "arbitrary-pvc", "namespace": ns_name},
+                "spec": {"accessModes": ["ReadWriteMany"], "resources": {"requests": {"storage": "500Gi"}}},
+            }
+            self.assertEqual(evaluate_admission(a9_policies, a9_bindings, resource="pods", operation="CREATE", obj=pod, namespace_obj=ns_obj), [])
+            self.assertEqual(evaluate_admission(a9_policies, a9_bindings, resource="services", operation="CREATE", obj=svc, namespace_obj=ns_obj), [])
+            self.assertEqual(evaluate_admission(a9_policies, a9_bindings, resource="persistentvolumeclaims", operation="CREATE", obj=pvc, namespace_obj=ns_obj), [])
+
+        # M2: PVC lifecycle in adapter-records-pg (schema-pg).
+        prefix = cfg["installation"]["labelPrefix"]
+        spg_ns = {
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": {
+                "name": "adapter-records-pg",
+                "labels": {f"{prefix}/adapter": "records-pg", f"{prefix}/adapter-kind": "schema-pg"},
+            },
+        }
+        unbound_pvc = {
+            "apiVersion": "v1",
+            "kind": "PersistentVolumeClaim",
+            "metadata": {"name": "data-schema-pg-db-0", "namespace": "adapter-records-pg"},
+            "spec": {
+                "accessModes": ["ReadWriteOnce"],
+                "storageClassName": "gp3-retain",
+                "resources": {"requests": {"storage": "20Gi"}},
+            },
+        }
+        bound_pvc = copy.deepcopy(unbound_pvc)
+        bound_pvc["spec"]["volumeName"] = "pvc-00001111-2222-3333-4444-555566667777"
+
+        # Valid CREATE
+        self.assertEqual(
+            evaluate_admission(a9_policies, a9_bindings, resource="persistentvolumeclaims", operation="CREATE", obj=unbound_pvc, namespace_obj=spg_ns),
+            [],
+        )
+        # Valid initial bind UPDATE by both standard Kubernetes PV-binder principals
+        for binder in (
+            "system:serviceaccount:kube-system:persistent-volume-binder",
+            "system:kube-controller-manager",
+        ):
+            self.assertEqual(
+                evaluate_admission(
+                    a9_policies, a9_bindings, resource="persistentvolumeclaims", operation="UPDATE",
+                    obj=bound_pvc, old_obj=unbound_pvc, namespace_obj=spg_ns, username=binder,
+                ),
+                [],
+                f"A9 MUST allow initial PV bind for {binder}",
+            )
+        # Denied: CREATE with pre-populated volumeName
+        self.assertTrue(
+            evaluate_admission(a9_policies, a9_bindings, resource="persistentvolumeclaims", operation="CREATE", obj=bound_pvc, namespace_obj=spg_ns),
+        )
+        # Denied: non-binder spoofing initial volumeName bind on UPDATE
+        self.assertTrue(
+            evaluate_admission(
+                a9_policies, a9_bindings, resource="persistentvolumeclaims", operation="UPDATE",
+                obj=bound_pvc, old_obj=unbound_pvc, namespace_obj=spg_ns, username="system:serviceaccount:adapter-records-pg:binding-adapter",
+            ),
+        )
+        # Denied: mutating volumeName once already bound (even by PV binder)
+        rebound_pvc = copy.deepcopy(bound_pvc)
+        rebound_pvc["spec"]["volumeName"] = "pvc-evil-pv"
+        self.assertTrue(
+            evaluate_admission(
+                a9_policies, a9_bindings, resource="persistentvolumeclaims", operation="UPDATE",
+                obj=rebound_pvc, old_obj=bound_pvc, namespace_obj=spg_ns, username="system:kube-controller-manager",
+            ),
+        )
+        # Denied (M4): clearing a bound volumeName back to "" or omitting it (even by PV binder)
+        cleared_empty_pvc = copy.deepcopy(bound_pvc)
+        cleared_empty_pvc["spec"]["volumeName"] = ""
+        self.assertTrue(
+            evaluate_admission(
+                a9_policies, a9_bindings, resource="persistentvolumeclaims", operation="UPDATE",
+                obj=cleared_empty_pvc, old_obj=bound_pvc, namespace_obj=spg_ns, username="system:kube-controller-manager",
+            ),
+            "A9 MUST deny bound -> empty volumeName on UPDATE",
+        )
+        cleared_omitted_pvc = copy.deepcopy(bound_pvc)
+        cleared_omitted_pvc["spec"].pop("volumeName")
+        self.assertTrue(
+            evaluate_admission(
+                a9_policies, a9_bindings, resource="persistentvolumeclaims", operation="UPDATE",
+                obj=cleared_omitted_pvc, old_obj=bound_pvc, namespace_obj=spg_ns, username="system:kube-controller-manager",
+            ),
+            "A9 MUST deny bound -> omitted volumeName on UPDATE",
+        )
+        # Denied: mutating storageClassName on UPDATE (including absent <-> "")
+        sc_mut_pvc = copy.deepcopy(bound_pvc)
+        sc_mut_pvc["spec"]["storageClassName"] = "other-sc"
+        self.assertTrue(
+            evaluate_admission(
+                a9_policies, a9_bindings, resource="persistentvolumeclaims", operation="UPDATE",
+                obj=sc_mut_pvc, old_obj=bound_pvc, namespace_obj=spg_ns, username="system:kube-controller-manager",
+            ),
+        )
+        absent_sc_pvc = copy.deepcopy(unbound_pvc)
+        absent_sc_pvc["spec"].pop("storageClassName")
+        empty_sc_pvc = copy.deepcopy(absent_sc_pvc)
+        empty_sc_pvc["spec"]["storageClassName"] = ""
+        self.assertTrue(
+            evaluate_admission(
+                a9_policies, a9_bindings, resource="persistentvolumeclaims", operation="UPDATE",
+                obj=empty_sc_pvc, old_obj=absent_sc_pvc, namespace_obj=spg_ns, username="system:kube-controller-manager",
+            ),
+            "A9 MUST NOT conflate absent storageClassName with empty string on UPDATE",
+        )
+        self.assertTrue(
+            evaluate_admission(
+                a9_policies, a9_bindings, resource="persistentvolumeclaims", operation="UPDATE",
+                obj=absent_sc_pvc, old_obj=empty_sc_pvc, namespace_obj=spg_ns, username="system:kube-controller-manager",
+            ),
+            "A9 MUST NOT conflate empty string storageClassName with absent on UPDATE",
+        )
+        # Denied: second ordinal PVC name `data-schema-pg-db-1`
+        pvc_ord1 = copy.deepcopy(unbound_pvc)
+        pvc_ord1["metadata"]["name"] = "data-schema-pg-db-1"
+        self.assertTrue(
+            evaluate_admission(a9_policies, a9_bindings, resource="persistentvolumeclaims", operation="CREATE", obj=pvc_ord1, namespace_obj=spg_ns),
+        )
+
+        # M3: namespaces/status and namespaces/finalize MUST block label stripping / kind mutation.
+        mut_kind_ns = copy.deepcopy(spg_ns)
+        mut_kind_ns["metadata"]["labels"][f"{prefix}/adapter-kind"] = "gateway"
+        stripped_ns = copy.deepcopy(spg_ns)
+        stripped_ns["metadata"]["labels"].pop(f"{prefix}/adapter")
+        for subres in ("namespaces/status", "namespaces/finalize"):
+            self.assertTrue(
+                evaluate_admission(a9_policies, a9_bindings, resource=subres, operation="UPDATE", obj=mut_kind_ns, old_obj=spg_ns),
+                f"A9 MUST deny adapter-kind mutation on {subres}",
+            )
+            self.assertTrue(
+                evaluate_admission(a9_policies, a9_bindings, resource=subres, operation="UPDATE", obj=stripped_ns, old_obj=spg_ns),
+                f"A9 MUST deny adapter label strip on {subres}",
+            )
+            # Benignant status/finalizer update preserving labels is admitted.
+            self.assertEqual(
+                evaluate_admission(a9_policies, a9_bindings, resource=subres, operation="UPDATE", obj=spg_ns, old_obj=spg_ns),
+                [],
+            )
 
 
 if __name__ == "__main__":

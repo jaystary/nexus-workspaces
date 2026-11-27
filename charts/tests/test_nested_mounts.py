@@ -169,11 +169,21 @@ class NestedMountTests(unittest.TestCase):
         for chart, values in cases:
             label = f"{chart.name} {values.name if values else 'defaults'}"
             with self.subTest(case=label):
-                docs = helm_template(chart, chart.name, [yaml.safe_load(values.read_text(encoding="utf-8"))] if values else [])
+                val_doc = yaml.safe_load(values.read_text(encoding="utf-8")) if values else None
+                docs = helm_template(chart, chart.name, [val_doc] if val_doc is not None else [])
                 seen.setdefault(chart.name, set()).update(self.assert_no_nested(label, docs))
                 if chart == ADAPTER_CHART:
+                    adapter_kind = (val_doc or {}).get("adapter", {}).get("kind")
                     env = {e["name"]: e.get("value") for e in next(c for c in dict(pod_specs(docs))["Deployment/binding-adapter"]["containers"] if c["name"] == "adapter")["env"]}
-                    self.assertTrue(file_in_mount(docs, "Deployment/binding-adapter", "adapter", "db-ca", env["PGSSLROOTCERT"]), env["PGSSLROOTCERT"])
+                    if adapter_kind == "gateway":
+                        self.assertNotIn("PGSSLROOTCERT", env)
+                        self.assertTrue(file_in_mount(docs, "Deployment/binding-adapter", "adapter", "adapter-config", env["ADAPTER_BINDING"]), env["ADAPTER_BINDING"])
+                        self.assertTrue(file_in_mount(docs, "Deployment/binding-adapter", "adapter", "adapter-config", env["ADAPTER_KEYS"]), env["ADAPTER_KEYS"])
+                    else:
+                        self.assertTrue(file_in_mount(docs, "Deployment/binding-adapter", "adapter", "db-ca", env["PGSSLROOTCERT"]), env["PGSSLROOTCERT"])
+                        if adapter_kind in ("schema-pg", "schema-pg-rds"):
+                            self.assertTrue(file_in_mount(docs, "Deployment/binding-adapter", "adapter", "seal-key", env["ADAPTER_SEAL_KEY_FILE"]), env["ADAPTER_SEAL_KEY_FILE"])
+                            self.assertTrue(file_in_mount(docs, "Deployment/binding-adapter", "adapter", "assertion-keys", env["ADAPTER_ASSERTION_KEYS_FILE"]), env["ADAPTER_ASSERTION_KEYS_FILE"])
         self.assertTrue(all(seen.values()), f"a chart rendered no pod: {seen}")
 
     def test_installation_refuses_controller_mount_paths_that_nest(self) -> None:

@@ -1,0 +1,239 @@
+{{- /* Feature: WS-ENT-1 */ -}}
+{{- /* Post-install,post-upgrade (Argo CD Sync wave 1/2) schema-migrate and optional catalog-sync hook Jobs for schema-pg (default enabled) and schema-pg-rds (opt-in). */ -}}
+{{- include "adapter.requireInputs" . -}}
+{{- $ad := .Values.adapter -}}
+{{- if and (eq $ad.lifecycle "active") (eq (include "adapter.hooksEnabled" .) "true") }}
+{{- $ns := include "adapter.namespace" . -}}
+{{- $inst := .Values.installation -}}
+{{- $coreAdapters := $inst.core.adapters -}}
+{{- $runAsUser := int64 (include "adapter.runAsUser" .) -}}
+{{- $tols := $coreAdapters.tolerations | default list -}}
+{{- $migDeadline := int64 (include "adapter.migrationDeadline" .) -}}
+{{- $catDeadline := int64 (include "adapter.catalogSyncDeadline" .) -}}
+{{- $rolesPre := eq (include "adapter.rolesPrebootstrapped" .) "true" -}}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: schema-migrate
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "adapter.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: schema-migrate
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-weight: "1"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+    argocd.argoproj.io/hook: Sync
+    argocd.argoproj.io/sync-wave: "1"
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation,HookSucceeded
+spec:
+  backoffLimit: 3
+  ttlSecondsAfterFinished: 60
+  activeDeadlineSeconds: {{ $migDeadline }}
+  template:
+    metadata:
+      labels:
+        {{- include "adapter.schemaMigratePodLabels" . | nindent 8 }}
+    spec:
+      serviceAccountName: schema-migrate
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      priorityClassName: workspace-binding-adapter
+      restartPolicy: Never
+      hostNetwork: false
+      hostPID: false
+      hostIPC: false
+      shareProcessNamespace: false
+      nodeSelector:
+        {{- range $k := keys $coreAdapters.nodeSelector | sortAlpha }}
+        {{ $k | quote }}: {{ index $coreAdapters.nodeSelector $k | quote }}
+        {{- end }}
+      {{- if gt (len $tols) 0 }}
+      tolerations:
+        {{- toYaml $tols | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: {{ $runAsUser }}
+        runAsGroup: {{ $runAsUser }}
+        fsGroup: {{ $runAsUser }}
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: schema-migrate
+          image: {{ $ad.image | quote }}
+          imagePullPolicy: IfNotPresent
+          args:
+            - schema-migrate
+            {{- if $rolesPre }}
+            - --roles-prebootstrapped
+            {{- end }}
+            - {{ printf "/etc/adapter-schema/%s" $ad.schemaBundleConfigMap.key | quote }}
+          env:
+            - name: ADAPTER_PG
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $ad.migrationSecret.name | quote }}
+                  key: {{ $ad.migrationSecret.key | quote }}
+            - name: PGSSLMODE
+              value: verify-full
+            - name: PGSSLROOTCERT
+              value: {{ printf "/etc/adapter-db-ca/%s" $ad.databaseCaConfigMap.key | quote }}
+            - name: ADAPTER_SEAL_KEY_FILE
+              value: {{ printf "/etc/adapter-seal/%s" $ad.sealSecret.key | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+              ephemeral-storage: 16Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+              ephemeral-storage: 32Mi
+          volumeMounts:
+            - name: db-ca
+              mountPath: /etc/adapter-db-ca
+              readOnly: true
+            - name: seal-key
+              mountPath: /etc/adapter-seal
+              readOnly: true
+            - name: schema-bundle
+              mountPath: /etc/adapter-schema
+              readOnly: true
+      volumes:
+        - name: db-ca
+          configMap:
+            name: {{ $ad.databaseCaConfigMap.name | quote }}
+        - name: seal-key
+          secret:
+            secretName: {{ $ad.sealSecret.name | quote }}
+            defaultMode: 288
+        - name: schema-bundle
+          configMap:
+            name: {{ $ad.schemaBundleConfigMap.name | quote }}
+{{- if and (hasKey $ad "catalogBundleConfigMap") (not (kindIs "invalid" $ad.catalogBundleConfigMap)) }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: catalog-sync
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "adapter.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: catalog-sync
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-weight: "2"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+    argocd.argoproj.io/hook: Sync
+    argocd.argoproj.io/sync-wave: "2"
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation,HookSucceeded
+spec:
+  backoffLimit: 3
+  ttlSecondsAfterFinished: 60
+  activeDeadlineSeconds: {{ $catDeadline }}
+  template:
+    metadata:
+      labels:
+        {{- include "adapter.catalogSyncPodLabels" . | nindent 8 }}
+    spec:
+      serviceAccountName: catalog-sync
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      priorityClassName: workspace-binding-adapter
+      restartPolicy: Never
+      hostNetwork: false
+      hostPID: false
+      hostIPC: false
+      shareProcessNamespace: false
+      nodeSelector:
+        {{- range $k := keys $coreAdapters.nodeSelector | sortAlpha }}
+        {{ $k | quote }}: {{ index $coreAdapters.nodeSelector $k | quote }}
+        {{- end }}
+      {{- if gt (len $tols) 0 }}
+      tolerations:
+        {{- toYaml $tols | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: {{ $runAsUser }}
+        runAsGroup: {{ $runAsUser }}
+        fsGroup: {{ $runAsUser }}
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: catalog-sync
+          image: {{ $ad.image | quote }}
+          imagePullPolicy: IfNotPresent
+          args:
+            - catalog-sync
+            - {{ printf "/etc/adapter-schema/%s" $ad.schemaBundleConfigMap.key | quote }}
+            - {{ printf "/etc/adapter-catalog/%s" $ad.catalogBundleConfigMap.key | quote }}
+          env:
+            - name: ADAPTER_PG
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $ad.catalogSecret.name | quote }}
+                  key: {{ $ad.catalogSecret.key | quote }}
+            - name: PGSSLMODE
+              value: verify-full
+            - name: PGSSLROOTCERT
+              value: {{ printf "/etc/adapter-db-ca/%s" $ad.databaseCaConfigMap.key | quote }}
+            - name: ADAPTER_SEAL_KEY_FILE
+              value: {{ printf "/etc/adapter-seal/%s" $ad.sealSecret.key | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+              ephemeral-storage: 16Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+              ephemeral-storage: 32Mi
+          volumeMounts:
+            - name: db-ca
+              mountPath: /etc/adapter-db-ca
+              readOnly: true
+            - name: seal-key
+              mountPath: /etc/adapter-seal
+              readOnly: true
+            - name: schema-bundle
+              mountPath: /etc/adapter-schema
+              readOnly: true
+            - name: catalog-bundle
+              mountPath: /etc/adapter-catalog
+              readOnly: true
+      volumes:
+        - name: db-ca
+          configMap:
+            name: {{ $ad.databaseCaConfigMap.name | quote }}
+        - name: seal-key
+          secret:
+            secretName: {{ $ad.sealSecret.name | quote }}
+            defaultMode: 288
+        - name: schema-bundle
+          configMap:
+            name: {{ $ad.schemaBundleConfigMap.name | quote }}
+        - name: catalog-bundle
+          configMap:
+            name: {{ $ad.catalogBundleConfigMap.name | quote }}
+{{- end }}
+{{- end }}

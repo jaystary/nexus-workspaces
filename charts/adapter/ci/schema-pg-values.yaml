@@ -1,0 +1,127 @@
+# Feature: WS-ENT-1
+# Synthetic CI overlay supplying an active level-1 `kind: schema-pg` binding adapter with bounded PVC
+# and post-install,post-upgrade (Argo CD Sync wave 1/2) schema-migrate + catalog-sync hooks for `make check-helm`.
+installation:
+  name: default-installation
+  factory: default-factory
+  labelPrefix: workspace.example.invalid
+  registry:
+    url: oci://registry.example.invalid
+  host:
+    cniPolicyKind: CiliumNetworkPolicy
+    dns:
+      namespace: kube-system
+      podSelector:
+        k8s-app: kube-dns
+      port: 53
+  pools:
+    controlPlane:
+      nodeSelector:
+        workspace.example.invalid/pool: control-plane
+    shared:
+      nodeSelector:
+        workspace.example.invalid/pool: shared
+  core:
+    kernel:
+      service: core-system/kernel-node
+      port: 8443
+      podSelector:
+        app.kubernetes.io/name: kernel-node
+    trustDomain: workspace.example.invalid
+    kernelSpiffeId: spiffe://workspace.example.invalid/core/kernel
+    controllerSpiffeId: spiffe://workspace.example.invalid/core/controller
+    adapters:
+      adapterChart: oci://registry.example.invalid/charts/adapter:0.2.0@sha256:1111111111111111111111111111111111111111111111111111111111111111
+      spiffeHelperImage: registry.example.invalid/spiffe/spiffe-helper:0.12.3@sha256:58f28329f6be32ab5a80248931845157d858f0aebdf7e462217a43f019e3452f
+      podSecurityVersion: v1.35
+      declared:
+        - name: sample-schema-pg
+          port: 8443
+          kind: schema-pg
+      nodeSelector:
+        workspace.example.invalid/pool: core-system
+      tolerations: []
+
+adapter:
+  name: sample-schema-pg
+  lifecycle: active
+  kind: schema-pg
+  image: registry.example.invalid/adapters/schema-pg-adapter:1.0.0@sha256:2222222222222222222222222222222222222222222222222222222222222222
+  port: 8443
+  replicas: 2
+  runAsUser: 65532
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+      ephemeralStorage: 64Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi
+      ephemeralStorage: 256Mi
+  databaseImage: registry.example.invalid/library/postgres:18.0-alpine@sha256:e5d2edd28b1f8d40a0a6c0c9cdc545b19b56a0d5d88f94bc11a97d970d4700d0
+  databaseTarget:
+    service: adapter-sample-schema-pg/postgres
+    port: 5432
+  databaseStorage:
+    size: 20Gi
+  databaseSecret:
+    name: sample-api-db
+    key: url
+  databaseTlsSecret:
+    name: sample-db-tls
+  databaseCaConfigMap:
+    name: sample-db-ca
+    key: ca.pem
+  schemaBundleConfigMap:
+    name: sample-schema-bundle
+    key: schema-bundle.json
+  catalogBundleConfigMap:
+    name: sample-catalog-bundle
+    key: catalog.json
+  sealSecret:
+    name: sample-seal-key
+    key: key
+  assertionKeysSecret:
+    name: sample-assertion-keys
+    key: keys.json
+  migrationSecret:
+    name: sample-owner-db
+    key: url
+    passwordKey: password
+  catalogSecret:
+    name: sample-catalog-writer-db
+    key: url
+  hooks:
+    enabled: true
+    migrationDeadlineSeconds: 240
+    catalogSyncDeadlineSeconds: 240
+
+name: sample-schema-binding
+system: sample-records
+level: 1
+backends:
+  - level: 1
+    adapter: sample-schema-pg
+types:
+  - type: Sample:Record
+    class: 1
+    read: true
+    readAll: false
+    acts:
+      - action: CreateRecord
+        idempotency: key-header
+        reconcile: false
+        reversible: true
+failure:
+  timeout: 5000
+  retry:
+    max: 0
+contract: sha256:1111111111111111111111111111111111111111111111111111111111111111
+keys:
+  - id: cell-gate-1
+    scheme: ed25519
+    public: 22d10810db610559ff9bb65c36c44244832d024d996ed2fc1a11e34a68618add
+    kinds:
+      - gate
+    from: "2026-01-01T00:00:00Z"

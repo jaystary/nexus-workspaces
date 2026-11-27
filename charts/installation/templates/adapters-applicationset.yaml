@@ -72,8 +72,9 @@ spec:
     {{- if and (ne .adapter.lifecycle "active") (ne .adapter.lifecycle "disabled") -}}
       {{- fail (printf "invalid adapter.lifecycle %q (expected active or disabled)" .adapter.lifecycle) -}}
     {{- end -}}
-    {{- if ne .adapter.kind "reference-pg" -}}
-      {{- fail (printf "adapter.kind %q is refused fail-closed in W1 (#104): only kind: reference-pg is implemented" .adapter.kind) -}}
+    {{- $adKind := .adapter.kind -}}
+    {{- if and (ne $adKind "reference-pg") (ne $adKind "schema-pg") (ne $adKind "schema-pg-rds") (ne $adKind "gateway") -}}
+      {{- fail (printf "adapter.kind %q is refused fail-closed: admitted kinds are reference-pg, schema-pg, schema-pg-rds, and gateway (SPEC.md section 8.5)" $adKind) -}}
     {{- end -}}
     {{- if not (hasKey .installation "core") -}}
       {{- fail "installation.core is required for workspace-adapters" -}}
@@ -85,6 +86,47 @@ spec:
     {{- $coreAdapters := index $coreVal "adapters" -}}
     {{- if or (eq $coreAdapters nil) (ne (printf "%T" $coreAdapters) "map[string]interface {}") -}}
       {{- fail "installation.core.adapters must be a non-empty map" -}}
+    {{- end -}}
+    {{- $ad := .adapter -}}
+    {{- $adName := .adapter.name -}}
+    {{- $adPort := int .adapter.port -}}
+    {{- if or (not (hasKey $coreAdapters "declared")) (ne (printf "%T" (index $coreAdapters "declared")) "[]interface {}") -}}
+      {{- fail "installation.core.adapters.declared must be a list" -}}
+    {{- end -}}
+    {{- $declFound := false -}}
+    {{- range $decl := (index $coreAdapters "declared") -}}
+      {{- if and (eq (printf "%T" $decl) "map[string]interface {}") (hasKey $decl "name") (eq (toString (index $decl "name")) $adName) -}}
+        {{- $declFound = true -}}
+        {{- if or (not (hasKey $decl "port")) (ne (int (index $decl "port")) $adPort) -}}
+          {{- fail (printf "adapter.port (%d) disagrees with installation.core.adapters.declared port for %q" $adPort $adName) -}}
+        {{- end -}}
+        {{- if and (hasKey $decl "kind") (ne (index $decl "kind") nil) (ne (toString (index $decl "kind")) $adKind) -}}
+          {{- fail (printf "adapter.kind (%q) disagrees with installation.core.adapters.declared kind (%q) for %q" $adKind (toString (index $decl "kind")) $adName) -}}
+        {{- end -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if not $declFound -}}
+      {{- fail (printf "adapter %q is absent from installation.core.adapters.declared (W38)" $adName) -}}
+    {{- end -}}
+    {{- $allowedAdKeys := dict "name" true "lifecycle" true "kind" true "image" true "port" true "replicas" true "runAsUser" true "resources" true "extraCallers" true -}}
+    {{- if eq $adKind "reference-pg" -}}
+      {{- $allowedAdKeys = dict "name" true "lifecycle" true "kind" true "image" true "port" true "replicas" true "runAsUser" true "resources" true "extraCallers" true "schema" true "databaseImage" true "databaseTarget" true "databaseSecret" true "databaseTlsSecret" true "databaseCaConfigMap" true -}}
+    {{- else if eq $adKind "schema-pg" -}}
+      {{- $allowedAdKeys = dict "name" true "lifecycle" true "kind" true "image" true "port" true "replicas" true "runAsUser" true "resources" true "extraCallers" true "databaseImage" true "databaseTarget" true "databaseStorage" true "databaseSecret" true "databaseTlsSecret" true "databaseCaConfigMap" true "schemaBundleConfigMap" true "catalogBundleConfigMap" true "sealSecret" true "assertionKeysSecret" true "migrationSecret" true "catalogSecret" true "hooks" true -}}
+    {{- else if eq $adKind "schema-pg-rds" -}}
+      {{- $allowedAdKeys = dict "name" true "lifecycle" true "kind" true "image" true "port" true "replicas" true "runAsUser" true "resources" true "extraCallers" true "rdsTarget" true "databaseSecret" true "databaseCaConfigMap" true "schemaBundleConfigMap" true "catalogBundleConfigMap" true "sealSecret" true "assertionKeysSecret" true "migrationSecret" true "catalogSecret" true "hooks" true -}}
+    {{- else if eq $adKind "gateway" -}}
+      {{- $allowedAdKeys = dict "name" true "lifecycle" true "kind" true "image" true "port" true "replicas" true "runAsUser" true "resources" true "extraCallers" true "env" true -}}
+    {{- end -}}
+    {{- range $ak, $_ := $ad -}}
+      {{- if not (hasKey $allowedAdKeys $ak) -}}
+        {{- fail (printf "unexpected or forbidden top-level key adapter.%s for kind %q" $ak $adKind) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if eq $adKind "gateway" -}}
+      {{- if or (not (hasKey $coreAdapters "credentialGateway")) (eq (index $coreAdapters "credentialGateway") nil) (ne (printf "%T" (index $coreAdapters "credentialGateway")) "map[string]interface {}") -}}
+        {{- fail "installation.core.adapters.credentialGateway is required when adapter.kind is gateway" -}}
+      {{- end -}}
     {{- end -}}
     {{- $chartRef := index $coreAdapters "adapterChart" -}}
     {{- if not (regexMatch "^oci://.+:[^:/]+@sha256:[0-9a-f]{64}$" $chartRef) -}}
@@ -166,6 +208,13 @@ spec:
       {{- end -}}
       {{- $adapterTols = $rawTols -}}
     {{- end -}}
+    {{- $extraCallers := list -}}
+    {{- if hasKey .adapter "extraCallers" -}}
+      {{- $rawCallers := index .adapter "extraCallers" -}}
+      {{- if ne $rawCallers nil -}}
+        {{- $extraCallers = $rawCallers -}}
+      {{- end -}}
+    {{- end -}}
     spec:
       sources:
         - repoURL: {{ .installation.git.declarationRepo | quote }}
@@ -187,6 +236,113 @@ spec:
                 labelPrefix: {{ .installation.labelPrefix | quote }}
                 registry:
                   url: {{ .installation.registry.url | quote }}
+                {{- $hasInstCtrl := false }}
+                {{- if hasKey .installation "controller" }}
+                  {{- if eq (index .installation "controller") nil }}
+                    {{- fail "installation.controller must not be null" }}
+                  {{- end }}
+                  {{- if or (not (hasKey (index .installation "controller") "namespace")) (ne (printf "%T" (index (index .installation "controller") "namespace")) "string") }}
+                    {{- fail "installation.controller.namespace must be a non-null string" }}
+                  {{- end }}
+                  {{- $hasInstCtrl = true }}
+                controller:
+                  namespace: {{ index (index .installation "controller") "namespace" | quote }}
+                {{- end }}
+                {{- $hasInstDeliv := false }}
+                {{- if hasKey .installation "delivery" }}
+                  {{- if eq (index .installation "delivery") nil }}
+                    {{- fail "installation.delivery must not be null" }}
+                  {{- end }}
+                  {{- if or (not (hasKey (index .installation "delivery") "namespace")) (ne (printf "%T" (index (index .installation "delivery") "namespace")) "string") }}
+                    {{- fail "installation.delivery.namespace must be a non-null string" }}
+                  {{- end }}
+                  {{- $hasInstDeliv = true }}
+                delivery:
+                  namespace: {{ index (index .installation "delivery") "namespace" | quote }}
+                {{- end }}
+                {{- $hasEntryGw := false }}
+                {{- $hasEntryDp := false }}
+                {{- if hasKey .installation "entry" }}
+                  {{- if eq (index .installation "entry") nil }}
+                    {{- fail "installation.entry must not be null" }}
+                  {{- end }}
+                  {{- $entryMap := index .installation "entry" }}
+                  {{- if hasKey $entryMap "gateway" }}
+                    {{- if ne (printf "%T" (index $entryMap "gateway")) "string" }}
+                      {{- fail "installation.entry.gateway must be a non-null string" }}
+                    {{- end }}
+                    {{- $hasEntryGw = true }}
+                  {{- end }}
+                  {{- if hasKey $entryMap "dataPlaneNamespace" }}
+                    {{- if ne (printf "%T" (index $entryMap "dataPlaneNamespace")) "string" }}
+                      {{- fail "installation.entry.dataPlaneNamespace must be a non-null string" }}
+                    {{- end }}
+                    {{- $hasEntryDp = true }}
+                  {{- end }}
+                  {{- if or $hasEntryGw $hasEntryDp }}
+                entry:
+                    {{- if $hasEntryGw }}
+                  gateway: {{ index $entryMap "gateway" | quote }}
+                    {{- end }}
+                    {{- if $hasEntryDp }}
+                  dataPlaneNamespace: {{ index $entryMap "dataPlaneNamespace" | quote }}
+                    {{- end }}
+                  {{- end }}
+                {{- end }}
+                {{- $hasInstIdent := false }}
+                {{- if hasKey .installation "identity" }}
+                  {{- if eq (index .installation "identity") nil }}
+                    {{- fail "installation.identity must not be null" }}
+                  {{- end }}
+                  {{- if hasKey (index .installation "identity") "service" }}
+                    {{- if ne (printf "%T" (index (index .installation "identity") "service")) "string" }}
+                      {{- fail "installation.identity.service must be a non-null string" }}
+                    {{- end }}
+                    {{- $hasInstIdent = true }}
+                identity:
+                  service: {{ index (index .installation "identity") "service" | quote }}
+                  {{- end }}
+                {{- end }}
+                {{- if or (not (regexMatch "^map\\[" (printf "%T" .installation.host.dns.podSelector))) (eq (len .installation.host.dns.podSelector) 0) }}
+                  {{- fail "installation.host.dns.podSelector must be a non-empty map" }}
+                {{- end }}
+                {{- range $sk, $sv := .installation.host.dns.podSelector }}
+                  {{- if ne (printf "%T" $sv) "string" }}
+                    {{- fail (printf "installation.host.dns.podSelector[%q] must be a non-null string" $sk) }}
+                  {{- end }}
+                {{- end }}
+                {{- if or (not (regexMatch "^map\\[" (printf "%T" .installation.pools.controlPlane.nodeSelector))) (eq (len .installation.pools.controlPlane.nodeSelector) 0) }}
+                  {{- fail "installation.pools.controlPlane.nodeSelector must be a non-empty map" }}
+                {{- end }}
+                {{- range $sk, $sv := .installation.pools.controlPlane.nodeSelector }}
+                  {{- if ne (printf "%T" $sv) "string" }}
+                    {{- fail (printf "installation.pools.controlPlane.nodeSelector[%q] must be a non-null string" $sk) }}
+                  {{- end }}
+                {{- end }}
+                {{- if or (not (regexMatch "^map\\[" (printf "%T" .installation.pools.shared.nodeSelector))) (eq (len .installation.pools.shared.nodeSelector) 0) }}
+                  {{- fail "installation.pools.shared.nodeSelector must be a non-empty map" }}
+                {{- end }}
+                {{- range $sk, $sv := .installation.pools.shared.nodeSelector }}
+                  {{- if ne (printf "%T" $sv) "string" }}
+                    {{- fail (printf "installation.pools.shared.nodeSelector[%q] must be a non-null string" $sk) }}
+                  {{- end }}
+                {{- end }}
+                {{- if or (not (regexMatch "^map\\[" (printf "%T" .installation.core.kernel.podSelector))) (eq (len .installation.core.kernel.podSelector) 0) }}
+                  {{- fail "installation.core.kernel.podSelector must be a non-empty map" }}
+                {{- end }}
+                {{- range $sk, $sv := .installation.core.kernel.podSelector }}
+                  {{- if ne (printf "%T" $sv) "string" }}
+                    {{- fail (printf "installation.core.kernel.podSelector[%q] must be a non-null string" $sk) }}
+                  {{- end }}
+                {{- end }}
+                {{- if or (not (regexMatch "^map\\[" (printf "%T" $coreAdapters.nodeSelector))) (eq (len $coreAdapters.nodeSelector) 0) }}
+                  {{- fail "installation.core.adapters.nodeSelector must be a non-empty map" }}
+                {{- end }}
+                {{- range $sk, $sv := $coreAdapters.nodeSelector }}
+                  {{- if ne (printf "%T" $sv) "string" }}
+                    {{- fail (printf "installation.core.adapters.nodeSelector[%q] must be a non-null string" $sk) }}
+                  {{- end }}
+                {{- end }}
                 host:
                   cniPolicyKind: {{ .installation.host.cniPolicyKind | quote }}
                   dns:
@@ -203,6 +359,42 @@ spec:
                     service: {{ .installation.core.kernel.service | quote }}
                     port: {{ int .installation.core.kernel.port }}
                     podSelector: {{- .installation.core.kernel.podSelector | toYaml | nindent 18 }}
+                  {{- $hasCoreGw := false }}
+                  {{- if hasKey $coreVal "gateway" }}
+                    {{- if eq (index $coreVal "gateway") nil }}
+                      {{- fail "installation.core.gateway must not be null" }}
+                    {{- end }}
+                    {{- if hasKey (index $coreVal "gateway") "service" }}
+                      {{- if ne (printf "%T" (index (index $coreVal "gateway") "service")) "string" }}
+                        {{- fail "installation.core.gateway.service must be a non-null string" }}
+                      {{- end }}
+                      {{- $hasCoreGw = true }}
+                  gateway:
+                    service: {{ index (index $coreVal "gateway") "service" | quote }}
+                    {{- end }}
+                  {{- end }}
+                  {{- $hasCoreTel := false }}
+                  {{- if hasKey $coreVal "telemetry" }}
+                    {{- if eq (index $coreVal "telemetry") nil }}
+                      {{- fail "installation.core.telemetry must not be null" }}
+                    {{- end }}
+                    {{- if hasKey (index $coreVal "telemetry") "service" }}
+                      {{- if ne (printf "%T" (index (index $coreVal "telemetry") "service")) "string" }}
+                        {{- fail "installation.core.telemetry.service must be a non-null string" }}
+                      {{- end }}
+                      {{- $hasCoreTel = true }}
+                  telemetry:
+                    service: {{ index (index $coreVal "telemetry") "service" | quote }}
+                    {{- end }}
+                  {{- end }}
+                  {{- $hasCoreSpiffeCm := false }}
+                  {{- if hasKey $coreVal "spiffeTrustBundleConfigMap" }}
+                    {{- if ne (printf "%T" (index $coreVal "spiffeTrustBundleConfigMap")) "string" }}
+                      {{- fail "installation.core.spiffeTrustBundleConfigMap must be a non-null string" }}
+                    {{- end }}
+                    {{- $hasCoreSpiffeCm = true }}
+                  spiffeTrustBundleConfigMap: {{ index $coreVal "spiffeTrustBundleConfigMap" | quote }}
+                  {{- end }}
                   trustDomain: {{ .installation.core.trustDomain | quote }}
                   kernelSpiffeId: {{ .installation.core.kernelSpiffeId | quote }}
                   controllerSpiffeId: {{ .installation.core.controllerSpiffeId | quote }}
@@ -211,16 +403,44 @@ spec:
                     spiffeHelperImage: {{ $coreAdapters.spiffeHelperImage | quote }}
                     podSecurityVersion: {{ $coreAdapters.podSecurityVersion | quote }}
                     declared: {{- $coreAdapters.declared | toYaml | nindent 18 }}
+                    {{- $hasCgw := false }}
+                    {{- $hasCgwSpiffe := false }}
+                    {{- if hasKey $coreAdapters "credentialGateway" }}
+                      {{- if eq (index $coreAdapters "credentialGateway") nil }}
+                        {{- fail "installation.core.adapters.credentialGateway must not be null" }}
+                      {{- end }}
+                      {{- $cgwVal := index $coreAdapters "credentialGateway" }}
+                      {{- if or (not (hasKey $cgwVal "podSelector")) (not (regexMatch "^map\\[" (printf "%T" (index $cgwVal "podSelector")))) }}
+                        {{- fail "installation.core.adapters.credentialGateway.podSelector must be a non-empty map" }}
+                      {{- end }}
+                      {{- if eq (len (index $cgwVal "podSelector")) 0 }}
+                        {{- fail "installation.core.adapters.credentialGateway.podSelector must be a non-empty map" }}
+                      {{- end }}
+                      {{- range $sk, $sv := index $cgwVal "podSelector" }}
+                        {{- if ne (printf "%T" $sv) "string" }}
+                          {{- fail (printf "installation.core.adapters.credentialGateway.podSelector[%q] must be a non-null string" $sk) }}
+                        {{- end }}
+                      {{- end }}
+                      {{- if hasKey $cgwVal "spiffeId" }}
+                        {{- if ne (printf "%T" (index $cgwVal "spiffeId")) "string" }}
+                          {{- fail "installation.core.adapters.credentialGateway.spiffeId must be a non-null string" }}
+                        {{- end }}
+                        {{- $hasCgwSpiffe = true }}
+                      {{- end }}
+                      {{- $hasCgw = true }}
+                    credentialGateway: {{- $cgwVal | toYaml | nindent 18 }}
+                    {{- end }}
                     nodeSelector: {{- $coreAdapters.nodeSelector | toYaml | nindent 18 }}
                     tolerations: {{- $adapterTols | toYaml | nindent 18 }}
               adapter:
                 name: {{ .adapter.name | quote }}
                 lifecycle: {{ .adapter.lifecycle | quote }}
-                kind: {{ .adapter.kind | quote }}
+                kind: {{ $adKind | quote }}
                 image: {{ .adapter.image | quote }}
                 port: {{ int .adapter.port }}
                 replicas: {{ int .adapter.replicas }}
                 runAsUser: {{ $runAsUser }}
+                extraCallers: {{- $extraCallers | toYaml | nindent 18 }}
                 resources:
                   requests:
                     cpu: {{ .adapter.resources.requests.cpu | quote }}
@@ -230,19 +450,296 @@ spec:
                     cpu: {{ .adapter.resources.limits.cpu | quote }}
                     memory: {{ .adapter.resources.limits.memory | quote }}
                     ephemeralStorage: {{ .adapter.resources.limits.ephemeralStorage | quote }}
-                schema: {{ .adapter.schema | quote }}
-                databaseImage: {{ .adapter.databaseImage | quote }}
-                databaseTarget:
-                  service: {{ .adapter.databaseTarget.service | quote }}
-                  port: {{ int .adapter.databaseTarget.port }}
-                databaseSecret:
-                  name: {{ .adapter.databaseSecret.name | quote }}
-                  key: {{ .adapter.databaseSecret.key | quote }}
-                  passwordKey: {{ .adapter.databaseSecret.passwordKey | quote }}
-                databaseTlsSecret:
-                  name: {{ .adapter.databaseTlsSecret.name | quote }}
-                databaseCaConfigMap:
-                  name: {{ .adapter.databaseCaConfigMap.name | quote }}
-                  key: {{ .adapter.databaseCaConfigMap.key | quote }}
+                {{- $hasDbStorageSc := false }}
+                {{- $hasCatCm := false }}
+                {{- $hasCatSec := false }}
+                {{- $hasMigSec := false }}
+                {{- $hasHooks := false }}
+                {{- $hasHooksEnabled := false }}
+                {{- $hasHooksMigDl := false }}
+                {{- $hasHooksCatDl := false }}
+                {{- $hasHooksRolesPre := false }}
+                {{- $hasEnv := false }}
+                {{- $allowedHookKeys := dict "enabled" true "migrationDeadlineSeconds" true "catalogSyncDeadlineSeconds" true "rolesPrebootstrapped" true }}
+                {{- if eq $adKind "reference-pg" }}
+                {{- range $reqKey := list "schema" "databaseImage" "databaseTarget" "databaseSecret" "databaseTlsSecret" "databaseCaConfigMap" }}
+                  {{- if or (not (hasKey $ad $reqKey)) (eq (index $ad $reqKey) nil) }}
+                    {{- fail (printf "adapter.%s is required when adapter.kind is reference-pg" $reqKey) }}
+                  {{- end }}
+                {{- end }}
+                schema: {{ index $ad "schema" | quote }}
+                databaseImage: {{ index $ad "databaseImage" | quote }}
+                databaseTarget: {{- (index $ad "databaseTarget") | toYaml | nindent 18 }}
+                databaseSecret: {{- (index $ad "databaseSecret") | toYaml | nindent 18 }}
+                databaseTlsSecret: {{- (index $ad "databaseTlsSecret") | toYaml | nindent 18 }}
+                databaseCaConfigMap: {{- (index $ad "databaseCaConfigMap") | toYaml | nindent 18 }}
+                {{- else if eq $adKind "schema-pg" }}
+                {{- range $reqKey := list "databaseImage" "databaseTarget" "databaseStorage" "databaseSecret" "databaseTlsSecret" "databaseCaConfigMap" "schemaBundleConfigMap" "sealSecret" "assertionKeysSecret" "migrationSecret" }}
+                  {{- if or (not (hasKey $ad $reqKey)) (eq (index $ad $reqKey) nil) }}
+                    {{- fail (printf "adapter.%s is required when adapter.kind is schema-pg" $reqKey) }}
+                  {{- end }}
+                {{- end }}
+                {{- if hasKey (index $ad "databaseStorage") "storageClassName" }}
+                  {{- if ne (printf "%T" (index (index $ad "databaseStorage") "storageClassName")) "string" }}
+                    {{- fail "adapter.databaseStorage.storageClassName must be a non-null string" }}
+                  {{- end }}
+                  {{- $hasDbStorageSc = true }}
+                {{- end }}
+                {{- $hasMigSec = true }}
+                databaseImage: {{ index $ad "databaseImage" | quote }}
+                databaseTarget: {{- (index $ad "databaseTarget") | toYaml | nindent 18 }}
+                databaseStorage: {{- (index $ad "databaseStorage") | toYaml | nindent 18 }}
+                databaseSecret: {{- (index $ad "databaseSecret") | toYaml | nindent 18 }}
+                databaseTlsSecret: {{- (index $ad "databaseTlsSecret") | toYaml | nindent 18 }}
+                databaseCaConfigMap: {{- (index $ad "databaseCaConfigMap") | toYaml | nindent 18 }}
+                schemaBundleConfigMap: {{- (index $ad "schemaBundleConfigMap") | toYaml | nindent 18 }}
+                sealSecret: {{- (index $ad "sealSecret") | toYaml | nindent 18 }}
+                assertionKeysSecret: {{- (index $ad "assertionKeysSecret") | toYaml | nindent 18 }}
+                migrationSecret: {{- (index $ad "migrationSecret") | toYaml | nindent 18 }}
+                {{- if hasKey $ad "catalogBundleConfigMap" }}
+                  {{- if eq (index $ad "catalogBundleConfigMap") nil }}
+                    {{- fail "adapter.catalogBundleConfigMap must not be null" }}
+                  {{- end }}
+                  {{- $hasCatCm = true }}
+                catalogBundleConfigMap: {{- (index $ad "catalogBundleConfigMap") | toYaml | nindent 18 }}
+                {{- end }}
+                {{- if hasKey $ad "catalogSecret" }}
+                  {{- if eq (index $ad "catalogSecret") nil }}
+                    {{- fail "adapter.catalogSecret must not be null" }}
+                  {{- end }}
+                  {{- $hasCatSec = true }}
+                catalogSecret: {{- (index $ad "catalogSecret") | toYaml | nindent 18 }}
+                {{- end }}
+                {{- if hasKey $ad "hooks" }}
+                  {{- $hooksVal := index $ad "hooks" }}
+                  {{- if not (regexMatch "^map\\[" (printf "%T" $hooksVal)) }}
+                    {{- fail "adapter.hooks must be a non-null object" }}
+                  {{- end }}
+                  {{- $hasHooks = true }}
+                  {{- range $hk, $hv := $hooksVal }}
+                    {{- if not (hasKey $allowedHookKeys $hk) }}
+                      {{- fail (printf "unexpected key adapter.hooks.%s" $hk) }}
+                    {{- end }}
+                    {{- if eq $hv nil }}
+                      {{- fail (printf "adapter.hooks.%s must not be null" $hk) }}
+                    {{- end }}
+                  {{- end }}
+                  {{- if eq (len $hooksVal) 0 }}
+                hooks: {}
+                  {{- else }}
+                hooks:
+                    {{- if hasKey $hooksVal "enabled" }}
+                      {{- $hev := index $hooksVal "enabled" }}
+                      {{- if ne (printf "%T" $hev) "bool" }}
+                        {{- fail "adapter.hooks.enabled must be a boolean" }}
+                      {{- end }}
+                      {{- $hasHooksEnabled = true }}
+                  enabled: {{ if $hev }}true{{ else }}false{{ end }}
+                    {{- end }}
+                    {{- if hasKey $hooksVal "migrationDeadlineSeconds" }}
+                      {{- $hmv := index $hooksVal "migrationDeadlineSeconds" }}
+                      {{- $hmType := printf "%T" $hmv }}
+                      {{- if not (or (eq $hmType "int") (eq $hmType "int64") (eq $hmType "float64")) }}
+                        {{- fail "adapter.hooks.migrationDeadlineSeconds must be an integer in 30..=540" }}
+                      {{- end }}
+                      {{- if or (not (regexMatch "^[0-9]{2,3}$" (printf "%v" $hmv))) (lt (int $hmv) 30) (gt (int $hmv) 540) }}
+                        {{- fail "adapter.hooks.migrationDeadlineSeconds must be an integer in 30..=540" }}
+                      {{- end }}
+                      {{- $hasHooksMigDl = true }}
+                  migrationDeadlineSeconds: {{ int $hmv }}
+                    {{- end }}
+                    {{- if hasKey $hooksVal "catalogSyncDeadlineSeconds" }}
+                      {{- $hcv := index $hooksVal "catalogSyncDeadlineSeconds" }}
+                      {{- $hcType := printf "%T" $hcv }}
+                      {{- if not (or (eq $hcType "int") (eq $hcType "int64") (eq $hcType "float64")) }}
+                        {{- fail "adapter.hooks.catalogSyncDeadlineSeconds must be an integer in 30..=540" }}
+                      {{- end }}
+                      {{- if or (not (regexMatch "^[0-9]{2,3}$" (printf "%v" $hcv))) (lt (int $hcv) 30) (gt (int $hcv) 540) }}
+                        {{- fail "adapter.hooks.catalogSyncDeadlineSeconds must be an integer in 30..=540" }}
+                      {{- end }}
+                      {{- $hasHooksCatDl = true }}
+                  catalogSyncDeadlineSeconds: {{ int $hcv }}
+                    {{- end }}
+                    {{- if hasKey $hooksVal "rolesPrebootstrapped" }}
+                      {{- $hrv := index $hooksVal "rolesPrebootstrapped" }}
+                      {{- if ne (printf "%T" $hrv) "bool" }}
+                        {{- fail "adapter.hooks.rolesPrebootstrapped must be a boolean" }}
+                      {{- end }}
+                      {{- $hasHooksRolesPre = true }}
+                  rolesPrebootstrapped: {{ if $hrv }}true{{ else }}false{{ end }}
+                    {{- end }}
+                  {{- end }}
+                {{- end }}
+                {{- else if eq $adKind "schema-pg-rds" }}
+                {{- range $reqKey := list "rdsTarget" "databaseSecret" "databaseCaConfigMap" "schemaBundleConfigMap" "sealSecret" "assertionKeysSecret" }}
+                  {{- if or (not (hasKey $ad $reqKey)) (eq (index $ad $reqKey) nil) }}
+                    {{- fail (printf "adapter.%s is required when adapter.kind is schema-pg-rds" $reqKey) }}
+                  {{- end }}
+                {{- end }}
+                rdsTarget: {{- (index $ad "rdsTarget") | toYaml | nindent 18 }}
+                databaseSecret: {{- (index $ad "databaseSecret") | toYaml | nindent 18 }}
+                databaseCaConfigMap: {{- (index $ad "databaseCaConfigMap") | toYaml | nindent 18 }}
+                schemaBundleConfigMap: {{- (index $ad "schemaBundleConfigMap") | toYaml | nindent 18 }}
+                sealSecret: {{- (index $ad "sealSecret") | toYaml | nindent 18 }}
+                assertionKeysSecret: {{- (index $ad "assertionKeysSecret") | toYaml | nindent 18 }}
+                {{- if hasKey $ad "migrationSecret" }}
+                  {{- if eq (index $ad "migrationSecret") nil }}
+                    {{- fail "adapter.migrationSecret must not be null" }}
+                  {{- end }}
+                  {{- $hasMigSec = true }}
+                migrationSecret: {{- (index $ad "migrationSecret") | toYaml | nindent 18 }}
+                {{- end }}
+                {{- if hasKey $ad "catalogBundleConfigMap" }}
+                  {{- if eq (index $ad "catalogBundleConfigMap") nil }}
+                    {{- fail "adapter.catalogBundleConfigMap must not be null" }}
+                  {{- end }}
+                  {{- $hasCatCm = true }}
+                catalogBundleConfigMap: {{- (index $ad "catalogBundleConfigMap") | toYaml | nindent 18 }}
+                {{- end }}
+                {{- if hasKey $ad "catalogSecret" }}
+                  {{- if eq (index $ad "catalogSecret") nil }}
+                    {{- fail "adapter.catalogSecret must not be null" }}
+                  {{- end }}
+                  {{- $hasCatSec = true }}
+                catalogSecret: {{- (index $ad "catalogSecret") | toYaml | nindent 18 }}
+                {{- end }}
+                {{- if hasKey $ad "hooks" }}
+                  {{- $hooksVal := index $ad "hooks" }}
+                  {{- if not (regexMatch "^map\\[" (printf "%T" $hooksVal)) }}
+                    {{- fail "adapter.hooks must be a non-null object" }}
+                  {{- end }}
+                  {{- $hasHooks = true }}
+                  {{- range $hk, $hv := $hooksVal }}
+                    {{- if not (hasKey $allowedHookKeys $hk) }}
+                      {{- fail (printf "unexpected key adapter.hooks.%s" $hk) }}
+                    {{- end }}
+                    {{- if eq $hv nil }}
+                      {{- fail (printf "adapter.hooks.%s must not be null" $hk) }}
+                    {{- end }}
+                  {{- end }}
+                  {{- if eq (len $hooksVal) 0 }}
+                hooks: {}
+                  {{- else }}
+                hooks:
+                    {{- if hasKey $hooksVal "enabled" }}
+                      {{- $hev := index $hooksVal "enabled" }}
+                      {{- if ne (printf "%T" $hev) "bool" }}
+                        {{- fail "adapter.hooks.enabled must be a boolean" }}
+                      {{- end }}
+                      {{- $hasHooksEnabled = true }}
+                  enabled: {{ if $hev }}true{{ else }}false{{ end }}
+                    {{- end }}
+                    {{- if hasKey $hooksVal "migrationDeadlineSeconds" }}
+                      {{- $hmv := index $hooksVal "migrationDeadlineSeconds" }}
+                      {{- $hmType := printf "%T" $hmv }}
+                      {{- if not (or (eq $hmType "int") (eq $hmType "int64") (eq $hmType "float64")) }}
+                        {{- fail "adapter.hooks.migrationDeadlineSeconds must be an integer in 30..=540" }}
+                      {{- end }}
+                      {{- if or (not (regexMatch "^[0-9]{2,3}$" (printf "%v" $hmv))) (lt (int $hmv) 30) (gt (int $hmv) 540) }}
+                        {{- fail "adapter.hooks.migrationDeadlineSeconds must be an integer in 30..=540" }}
+                      {{- end }}
+                      {{- $hasHooksMigDl = true }}
+                  migrationDeadlineSeconds: {{ int $hmv }}
+                    {{- end }}
+                    {{- if hasKey $hooksVal "catalogSyncDeadlineSeconds" }}
+                      {{- $hcv := index $hooksVal "catalogSyncDeadlineSeconds" }}
+                      {{- $hcType := printf "%T" $hcv }}
+                      {{- if not (or (eq $hcType "int") (eq $hcType "int64") (eq $hcType "float64")) }}
+                        {{- fail "adapter.hooks.catalogSyncDeadlineSeconds must be an integer in 30..=540" }}
+                      {{- end }}
+                      {{- if or (not (regexMatch "^[0-9]{2,3}$" (printf "%v" $hcv))) (lt (int $hcv) 30) (gt (int $hcv) 540) }}
+                        {{- fail "adapter.hooks.catalogSyncDeadlineSeconds must be an integer in 30..=540" }}
+                      {{- end }}
+                      {{- $hasHooksCatDl = true }}
+                  catalogSyncDeadlineSeconds: {{ int $hcv }}
+                    {{- end }}
+                    {{- if hasKey $hooksVal "rolesPrebootstrapped" }}
+                      {{- $hrv := index $hooksVal "rolesPrebootstrapped" }}
+                      {{- if ne (printf "%T" $hrv) "bool" }}
+                        {{- fail "adapter.hooks.rolesPrebootstrapped must be a boolean" }}
+                      {{- end }}
+                      {{- $hasHooksRolesPre = true }}
+                  rolesPrebootstrapped: {{ if $hrv }}true{{ else }}false{{ end }}
+                    {{- end }}
+                  {{- end }}
+                {{- end }}
+                {{- else if eq $adKind "gateway" }}
+                {{- if hasKey $ad "env" }}
+                  {{- $envVal := index $ad "env" }}
+                  {{- if not (regexMatch "^map\\[" (printf "%T" $envVal)) }}
+                    {{- fail "adapter.env must be a non-null object" }}
+                  {{- end }}
+                  {{- if eq (len $envVal) 0 }}
+                    {{- fail "adapter.env must contain at least 1 entry when present" }}
+                  {{- end }}
+                  {{- range $ek, $ev := $envVal }}
+                    {{- if ne (printf "%T" $ev) "string" }}
+                      {{- fail (printf "adapter.env[%q] must be a non-null string" $ek) }}
+                    {{- end }}
+                  {{- end }}
+                  {{- $hasEnv = true }}
+                env: {{- $envVal | toYaml | nindent 18 }}
+                {{- end }}
+                {{- end }}
+              _pinned:
+                installation:
+                  controller: {{ if $hasInstCtrl }}true{{ else }}false{{ end }}
+                  delivery: {{ if $hasInstDeliv }}true{{ else }}false{{ end }}
+                  entryGateway: {{ if $hasEntryGw }}true{{ else }}false{{ end }}
+                  entryDataPlane: {{ if $hasEntryDp }}true{{ else }}false{{ end }}
+                  identity: {{ if $hasInstIdent }}true{{ else }}false{{ end }}
+                  coreGateway: {{ if $hasCoreGw }}true{{ else }}false{{ end }}
+                  coreTelemetry: {{ if $hasCoreTel }}true{{ else }}false{{ end }}
+                  spiffeTrustBundleConfigMap: {{ if $hasCoreSpiffeCm }}true{{ else }}false{{ end }}
+                  credentialGateway: {{ if $hasCgw }}true{{ else }}false{{ end }}
+                  credentialGatewaySpiffeId: {{ if $hasCgwSpiffe }}true{{ else }}false{{ end }}
+                  dnsPodSelectorKeys:
+                    {{- range $sk, $_ := .installation.host.dns.podSelector }}
+                    - {{ $sk | quote }}
+                    {{- end }}
+                  controlPlaneNodeSelectorKeys:
+                    {{- range $sk, $_ := .installation.pools.controlPlane.nodeSelector }}
+                    - {{ $sk | quote }}
+                    {{- end }}
+                  sharedNodeSelectorKeys:
+                    {{- range $sk, $_ := .installation.pools.shared.nodeSelector }}
+                    - {{ $sk | quote }}
+                    {{- end }}
+                  kernelPodSelectorKeys:
+                    {{- range $sk, $_ := .installation.core.kernel.podSelector }}
+                    - {{ $sk | quote }}
+                    {{- end }}
+                  adapterNodeSelectorKeys:
+                    {{- range $sk, $_ := $coreAdapters.nodeSelector }}
+                    - {{ $sk | quote }}
+                    {{- end }}
+                  {{- if $hasCgw }}
+                  credentialGatewayPodSelectorKeys:
+                    {{- range $sk, $_ := index (index $coreAdapters "credentialGateway") "podSelector" }}
+                    - {{ $sk | quote }}
+                    {{- end }}
+                  {{- else }}
+                  credentialGatewayPodSelectorKeys: []
+                  {{- end }}
+                adapter:
+                  databaseStorageClassName: {{ if $hasDbStorageSc }}true{{ else }}false{{ end }}
+                  catalogBundleConfigMap: {{ if $hasCatCm }}true{{ else }}false{{ end }}
+                  catalogSecret: {{ if $hasCatSec }}true{{ else }}false{{ end }}
+                  migrationSecret: {{ if $hasMigSec }}true{{ else }}false{{ end }}
+                  hooks: {{ if $hasHooks }}true{{ else }}false{{ end }}
+                  hooksEnabled: {{ if $hasHooksEnabled }}true{{ else }}false{{ end }}
+                  hooksMigrationDeadline: {{ if $hasHooksMigDl }}true{{ else }}false{{ end }}
+                  hooksCatalogSyncDeadline: {{ if $hasHooksCatDl }}true{{ else }}false{{ end }}
+                  hooksRolesPrebootstrapped: {{ if $hasHooksRolesPre }}true{{ else }}false{{ end }}
+                  env: {{ if $hasEnv }}true{{ else }}false{{ end }}
+                  {{- if $hasEnv }}
+                  envKeys:
+                    {{- range $ek, $_ := index $ad "env" }}
+                    - {{ $ek | quote }}
+                    {{- end }}
+                  {{- else }}
+                  envKeys: []
+                  {{- end }}
+                  extraCallersCount: {{ len $extraCallers }}
 `}}
 {{- end }}

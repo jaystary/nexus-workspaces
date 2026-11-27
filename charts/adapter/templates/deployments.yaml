@@ -1,37 +1,49 @@
 {{- /* Feature: WS-ENT-1 */ -}}
-{{- /* Hardened restricted Deployments for binding-adapter and in-namespace reference-pg-db (SPEC.md section 8.5). */ -}}
+{{- /* Hardened restricted Deployments for binding-adapter (all 4 kinds) and reference-pg-db (kind: reference-pg only; SPEC.md section 8.5). */ -}}
 {{- include "adapter.requireInputs" . -}}
 {{- $ns := include "adapter.namespace" . -}}
 {{- $inst := .Values.installation -}}
 {{- $ad := .Values.adapter -}}
+{{- $kind := $ad.kind -}}
 {{- $coreAdapters := $inst.core.adapters -}}
 {{- $active := eq $ad.lifecycle "active" -}}
 {{- $runAsUser := int64 (include "adapter.runAsUser" .) -}}
 {{- $prefix := $inst.labelPrefix -}}
 {{- $tols := $coreAdapters.tolerations | default list -}}
+{{- $extraCallerSids := include "adapter.extraCallerSpiffeIds" . -}}
 {{- $cfgChecksum := "disabled" -}}
 {{- $helperChecksum := "disabled" -}}
 {{- $initChecksum := "disabled" -}}
 {{- if $active -}}
   {{- $cfgChecksum = printf "%s\n%s" (include "adapter.bindingJson" .) (include "adapter.keysJson" .) | sha256sum -}}
   {{- $helperChecksum = include "adapter.spiffeHelperConf" . | sha256sum -}}
-  {{- $initChecksum = include "adapter.referencePgInitScript" . | sha256sum -}}
+  {{- if eq $kind "reference-pg" -}}
+    {{- $initChecksum = include "adapter.referencePgInitScript" . | sha256sum -}}
+  {{- end -}}
 {{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: binding-adapter
   namespace: {{ $ns | quote }}
+  {{- if and $active (eq (include "adapter.hooksEnabled" .) "true") }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "3"
+  {{- end }}
   labels:
     {{- include "adapter.commonLabels" . | nindent 4 }}
     app.kubernetes.io/component: binding-adapter
 spec:
   replicas: {{ if $active }}{{ int64 $ad.replicas }}{{ else }}0{{ end }}
   strategy:
+    {{- if and (eq $kind "gateway") (eq (int64 $ad.replicas) 1) }}
+    type: Recreate
+    {{- else }}
     type: RollingUpdate
     rollingUpdate:
       maxUnavailable: 0
       maxSurge: 1
+    {{- end }}
   selector:
     matchLabels:
       app.kubernetes.io/name: binding-adapter
@@ -144,6 +156,7 @@ spec:
         - name: adapter
           image: {{ $ad.image | quote }}
           imagePullPolicy: IfNotPresent
+          {{- if eq $kind "reference-pg" }}
           args:
             - serve
             - {{ printf "0.0.0.0:%d" (int64 $ad.port) | quote }}
@@ -152,11 +165,23 @@ spec:
             - {{ $ad.schema | quote }}
             - /var/run/adapter/svid
             - {{ $inst.core.kernelSpiffeId | quote }}
+          {{- else if or (eq $kind "schema-pg") (eq $kind "schema-pg-rds") }}
+          args:
+            - serve-schema
+            - {{ printf "0.0.0.0:%d" (int64 $ad.port) | quote }}
+            - {{ printf "/etc/adapter-schema/%s" $ad.schemaBundleConfigMap.key | quote }}
+            - /etc/adapter/binding.json
+            - /etc/adapter/keys.json
+            - /var/run/adapter/svid
+            - {{ $inst.core.kernelSpiffeId | quote }}
+            - {{ include "adapter.spiffeId" . | quote }}
+          {{- end }}
           ports:
             - name: adapter
               containerPort: {{ int64 $ad.port }}
               protocol: TCP
           env:
+            {{- if eq $kind "reference-pg" }}
             - name: ADAPTER_PG
               valueFrom:
                 secretKeyRef:
@@ -164,6 +189,58 @@ spec:
                   key: {{ $ad.databaseSecret.key | quote }}
             - name: PGSSLROOTCERT
               value: {{ printf "/etc/adapter-db-ca/%s" $ad.databaseCaConfigMap.key | quote }}
+            {{- else if or (eq $kind "schema-pg") (eq $kind "schema-pg-rds") }}
+            - name: ADAPTER_PG
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $ad.databaseSecret.name | quote }}
+                  key: {{ $ad.databaseSecret.key | quote }}
+            - name: PGSSLMODE
+              value: verify-full
+            - name: PGSSLROOTCERT
+              value: {{ printf "/etc/adapter-db-ca/%s" $ad.databaseCaConfigMap.key | quote }}
+            - name: ADAPTER_SEAL_KEY_FILE
+              value: {{ printf "/etc/adapter-seal/%s" $ad.sealSecret.key | quote }}
+            - name: ADAPTER_ASSERTION_KEYS_FILE
+              value: {{ printf "/etc/adapter-assertion-keys/%s" $ad.assertionKeysSecret.key | quote }}
+            {{- else if eq $kind "gateway" }}
+            {{- $cgw := $coreAdapters.credentialGateway }}
+            {{- $cgwParts := splitList "/" $cgw.service }}
+            {{- $cgwNs := index $cgwParts 0 }}
+            {{- $cgwSvc := index $cgwParts 1 }}
+            - name: ADAPTER_LISTEN
+              value: {{ printf "0.0.0.0:%d" (int64 $ad.port) | quote }}
+            - name: ADAPTER_BINDING
+              value: /etc/adapter/binding.json
+            - name: ADAPTER_BINDING_FILE
+              value: /etc/adapter/binding.json
+            - name: ADAPTER_KEYS
+              value: /etc/adapter/keys.json
+            - name: ADAPTER_KEYS_FILE
+              value: /etc/adapter/keys.json
+            - name: ADAPTER_STORE
+              value: /var/lib/adapter/idempotency.jsonl
+            - name: ADAPTER_SVID_DIR
+              value: /var/run/adapter/svid
+            - name: ADAPTER_KERNEL_SPIFFE_ID
+              value: {{ $inst.core.kernelSpiffeId | quote }}
+            - name: ADAPTER_CREDENTIAL_GATEWAY_URL
+              value: {{ printf "https://%s.%s.svc.cluster.local:%d" $cgwSvc $cgwNs (int64 $cgw.port) | quote }}
+            {{- if and (hasKey $cgw "spiffeId") (not (empty $cgw.spiffeId)) }}
+            - name: ADAPTER_CREDENTIAL_GATEWAY_SPIFFE_ID
+              value: {{ $cgw.spiffeId | quote }}
+            {{- end }}
+            {{- if and (hasKey $ad "env") (kindIs "map" $ad.env) }}
+            {{- range $ek := keys $ad.env | sortAlpha }}
+            - name: {{ $ek | quote }}
+              value: {{ index $ad.env $ek | quote }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
+            {{- if ne $extraCallerSids "" }}
+            - name: ADAPTER_EXTRA_CALLER_SPIFFE_IDS
+              value: {{ $extraCallerSids | quote }}
+            {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -199,9 +276,28 @@ spec:
             - name: spiffe-svid
               mountPath: /var/run/adapter/svid
               readOnly: true
+            {{- if eq $kind "reference-pg" }}
             - name: db-ca
               mountPath: /etc/adapter-db-ca
               readOnly: true
+            {{- else if or (eq $kind "schema-pg") (eq $kind "schema-pg-rds") }}
+            - name: db-ca
+              mountPath: /etc/adapter-db-ca
+              readOnly: true
+            - name: schema-bundle
+              mountPath: /etc/adapter-schema
+              readOnly: true
+            - name: seal-key
+              mountPath: /etc/adapter-seal
+              readOnly: true
+            - name: assertion-keys
+              mountPath: /etc/adapter-assertion-keys
+              readOnly: true
+            {{- else if eq $kind "gateway" }}
+            - name: adapter-store
+              mountPath: /var/lib/adapter
+              readOnly: false
+            {{- end }}
       volumes:
         - name: spiffe-workload-socket
           csi:
@@ -217,9 +313,31 @@ spec:
         - name: adapter-config
           configMap:
             name: adapter-config
+        {{- if eq $kind "reference-pg" }}
         - name: db-ca
           configMap:
             name: {{ $ad.databaseCaConfigMap.name | quote }}
+        {{- else if or (eq $kind "schema-pg") (eq $kind "schema-pg-rds") }}
+        - name: db-ca
+          configMap:
+            name: {{ $ad.databaseCaConfigMap.name | quote }}
+        - name: schema-bundle
+          configMap:
+            name: {{ $ad.schemaBundleConfigMap.name | quote }}
+        - name: seal-key
+          secret:
+            secretName: {{ $ad.sealSecret.name | quote }}
+            defaultMode: 288
+        - name: assertion-keys
+          secret:
+            secretName: {{ $ad.assertionKeysSecret.name | quote }}
+            defaultMode: 288
+        {{- else if eq $kind "gateway" }}
+        - name: adapter-store
+          emptyDir:
+            sizeLimit: 64Mi
+        {{- end }}
+{{- if eq $kind "reference-pg" }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -428,3 +546,4 @@ spec:
           configMap:
             name: reference-pg-init
             defaultMode: 365
+{{- end }}

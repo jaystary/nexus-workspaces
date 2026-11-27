@@ -373,6 +373,7 @@ pub struct UsageKindsSpec {
 pub struct DeclaredAdapterSpec {
     pub name: String,
     pub port: u16,
+    pub kind: Option<crate::adapter::AdapterKind>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2769,7 +2770,7 @@ fn validate_core_adapters(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<Cor
                 continue;
             };
             let before = ctx.findings.len();
-            ctx.check_closed_keys(item_obj, &ip, &["name", "port"]);
+            ctx.check_closed_keys(item_obj, &ip, &["name", "port", "kind"]);
             if ctx.findings.len() > before {
                 ok = false;
             }
@@ -2784,8 +2785,36 @@ fn validate_core_adapters(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<Cor
             let port = ctx
                 .require_u64_range(item_obj, &ip, "port", 1024, 65535)
                 .and_then(|n| u16::try_from(n).ok());
-            match (name, port) {
-                (Some(n), Some(pt)) => {
+            let mut kind_ok = true;
+            let kind = match item_obj.get("kind") {
+                Some(kv) => {
+                    let kp = join_pointer(&ip, "kind");
+                    match ctx.as_string(kv, &kp) {
+                        Some(s) => match crate::adapter::AdapterKind::parse(&s) {
+                            Some(k) => Some(k),
+                            None => {
+                                ctx.err_val(
+                                    &kp,
+                                    "schema-invalid-enum",
+                                    "schema",
+                                    format!(
+                                        "`{kp}` must be one of `reference-pg`, `schema-pg`, `schema-pg-rds`, or `gateway`, got `{s}` (`SPEC.md` §8.5)"
+                                    ),
+                                );
+                                kind_ok = false;
+                                None
+                            }
+                        },
+                        None => {
+                            kind_ok = false;
+                            None
+                        }
+                    }
+                }
+                None => None,
+            };
+            match (name, port, kind_ok) {
+                (Some(n), Some(pt), true) => {
                     if !seen.insert(n.clone()) {
                         ctx.err_val(
                             &join_pointer(&ip, "name"),
@@ -2795,7 +2824,11 @@ fn validate_core_adapters(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<Cor
                         );
                         ok = false;
                     } else {
-                        out.push(DeclaredAdapterSpec { name: n, port: pt });
+                        out.push(DeclaredAdapterSpec {
+                            name: n,
+                            port: pt,
+                            kind,
+                        });
                     }
                 }
                 _ => ok = false,

@@ -1,12 +1,13 @@
 {{- /* Feature: WS-ENT-1 */ -}}
-{{- /* Native-sidecar and reference-pg-db aware ResourceQuota + LimitRange (SPEC.md section 8.5). */ -}}
+{{- /* Per-kind native-sidecar, DB, and hook-Job aware ResourceQuota + LimitRange (SPEC.md section 8.5). */ -}}
 {{- include "adapter.requireInputs" . -}}
 {{- $ns := include "adapter.namespace" . -}}
 {{- $ad := .Values.adapter -}}
+{{- $kind := $ad.kind -}}
 {{- $active := eq $ad.lifecycle "active" -}}
 {{- $reps := int64 $ad.replicas -}}
 
-{{- /* Fixed chart resource pins: spiffe-helper (10m/32Mi/16Mi req, 100m/64Mi/32Mi lim), reference-pg-db (50m/128Mi/256Mi req, 500m/512Mi/1Gi lim). */ -}}
+{{- /* Fixed chart resource pins: spiffe-helper (10m/32Mi/16Mi req, 100m/64Mi/32Mi lim), in-ns PG (50m/128Mi/256Mi req, 500m/512Mi/1Gi lim), hook job (50m/64Mi/16Mi req, 250m/128Mi/32Mi lim). */ -}}
 {{- $helperReqCpu := int64 10 -}}
 {{- $helperLimCpu := int64 100 -}}
 {{- $helperReqMem := int64 33554432 -}}
@@ -17,6 +18,10 @@
 {{- $dbReqMem := int64 134217728 -}}
 {{- $dbLimMem := int64 536870912 -}}
 {{- $dbLimEph := int64 1073741824 -}}
+{{- $hookReqCpu := int64 50 -}}
+{{- $hookLimCpu := int64 250 -}}
+{{- $hookReqMem := int64 67108864 -}}
+{{- $hookLimMem := int64 134217728 -}}
 
 {{- $adReqCpu := int64 (include "adapter.cpuToMilli" (dict "field" "adapter.resources.requests.cpu" "value" $ad.resources.requests.cpu)) -}}
 {{- $adLimCpu := int64 (include "adapter.cpuToMilli" (dict "field" "adapter.resources.limits.cpu" "value" $ad.resources.limits.cpu)) -}}
@@ -24,20 +29,82 @@
 {{- $adLimMem := int64 (include "adapter.bytesToInt" (dict "field" "adapter.resources.limits.memory" "value" $ad.resources.limits.memory)) -}}
 {{- $adLimEph := int64 (include "adapter.bytesToInt" (dict "field" "adapter.resources.limits.ephemeralStorage" "value" $ad.resources.limits.ephemeralStorage)) -}}
 
+{{- /* Guard int64 headroom before native-sidecar addition and surge multiplication (zero wrap-around). */ -}}
+{{- $maxInt64 := int64 9223372036854775807 -}}
+{{- $surgePods := add $reps 1 -}}
+{{- $maxPodExtraLimMem := add $dbLimMem (mul 2 $hookLimMem) -}}
+{{- $maxPodExtraLimCpu := add $dbLimCpu (mul 2 $hookLimCpu) -}}
+{{- $maxSafeMemPerPod := sub (div (sub $maxInt64 $maxPodExtraLimMem) $surgePods) $helperLimMem -}}
+{{- $maxSafeCpuPerPod := sub (div (sub $maxInt64 $maxPodExtraLimCpu) $surgePods) $helperLimCpu -}}
+{{- $maxSafeEph := sub $maxInt64 $helperLimEph -}}
+{{- if or (gt $adReqCpu $maxSafeCpuPerPod) (gt $adLimCpu $maxSafeCpuPerPod) -}}
+  {{- fail "adapter.resources CPU quantity exceeds safe int64 ResourceQuota summation range" -}}
+{{- end -}}
+{{- if or (gt $adReqMem $maxSafeMemPerPod) (gt $adLimMem $maxSafeMemPerPod) -}}
+  {{- fail "adapter.resources memory quantity exceeds safe int64 ResourceQuota summation range" -}}
+{{- end -}}
+{{- if gt $adLimEph $maxSafeEph -}}
+  {{- fail "adapter.resources.limits.ephemeralStorage exceeds safe int64 LimitRange summation range" -}}
+{{- end -}}
+
 {{- /* K8s 1.29+ native sidecar peak per pod: max(adapter, svid-first) + svid. */ -}}
 {{- $podReqCpu := add (max $adReqCpu $helperReqCpu) $helperReqCpu -}}
 {{- $podLimCpu := add (max $adLimCpu $helperLimCpu) $helperLimCpu -}}
 {{- $podReqMem := add (max $adReqMem $helperReqMem) $helperReqMem -}}
 {{- $podLimMem := add (max $adLimMem $helperLimMem) $helperLimMem -}}
 
-{{- $surgePods := add $reps 1 -}}
-{{- $totalReqCpu := add (mul $surgePods $podReqCpu) $dbReqCpu -}}
-{{- $totalLimCpu := add (mul $surgePods $podLimCpu) $dbLimCpu -}}
-{{- $totalReqMem := add (mul $surgePods $podReqMem) $dbReqMem -}}
-{{- $totalLimMem := add (mul $surgePods $podLimMem) $dbLimMem -}}
+{{- $extraPods := int64 0 -}}
+{{- $extraReqCpu := int64 0 -}}
+{{- $extraLimCpu := int64 0 -}}
+{{- $extraReqMem := int64 0 -}}
+{{- $extraLimMem := int64 0 -}}
+{{- $pvcQuota := "0" -}}
+{{- $svcQuota := "1" -}}
+{{- $cmQuota := "5" -}}
+{{- $secQuota := "0" -}}
+{{- $podMaxEph := max (add $adLimEph $helperLimEph) (int64 67108864) -}}
+{{- $ctrMaxEph := max $adLimEph $helperLimEph -}}
 
-{{- $podMaxEph := max (add $adLimEph $helperLimEph) $dbLimEph -}}
-{{- $ctrMaxEph := max $adLimEph $dbLimEph -}}
+{{- if eq $kind "reference-pg" -}}
+  {{- $extraPods = int64 1 -}}
+  {{- $extraReqCpu = $dbReqCpu -}}
+  {{- $extraLimCpu = $dbLimCpu -}}
+  {{- $extraReqMem = $dbReqMem -}}
+  {{- $extraLimMem = $dbLimMem -}}
+  {{- $svcQuota = "2" -}}
+  {{- $cmQuota = "6" -}}
+  {{- $secQuota = "2" -}}
+  {{- $podMaxEph = max (add $adLimEph $helperLimEph) $dbLimEph -}}
+  {{- $ctrMaxEph = max $adLimEph $dbLimEph -}}
+{{- else if eq $kind "schema-pg" -}}
+  {{- $extraPods = int64 3 -}}
+  {{- $extraReqCpu = add $dbReqCpu (mul 2 $hookReqCpu) -}}
+  {{- $extraLimCpu = add $dbLimCpu (mul 2 $hookLimCpu) -}}
+  {{- $extraReqMem = add $dbReqMem (mul 2 $hookReqMem) -}}
+  {{- $extraLimMem = add $dbLimMem (mul 2 $hookLimMem) -}}
+  {{- $pvcQuota = "1" -}}
+  {{- $svcQuota = "2" -}}
+  {{- $cmQuota = "10" -}}
+  {{- $secQuota = "6" -}}
+  {{- $podMaxEph = max (add $adLimEph $helperLimEph) $dbLimEph -}}
+  {{- $ctrMaxEph = max $adLimEph $dbLimEph -}}
+{{- else if eq $kind "schema-pg-rds" -}}
+  {{- $extraPods = int64 2 -}}
+  {{- $extraReqCpu = mul 2 $hookReqCpu -}}
+  {{- $extraLimCpu = mul 2 $hookLimCpu -}}
+  {{- $extraReqMem = mul 2 $hookReqMem -}}
+  {{- $extraLimMem = mul 2 $hookLimMem -}}
+  {{- $svcQuota = "1" -}}
+  {{- $cmQuota = "10" -}}
+  {{- $secQuota = "6" -}}
+  {{- $podMaxEph = max (add $adLimEph $helperLimEph) (int64 67108864) -}}
+  {{- $ctrMaxEph = max $adLimEph (int64 33554432) -}}
+{{- end -}}
+
+{{- $totalReqCpu := add (mul $surgePods $podReqCpu) $extraReqCpu -}}
+{{- $totalLimCpu := add (mul $surgePods $podLimCpu) $extraLimCpu -}}
+{{- $totalReqMem := add (mul $surgePods $podReqMem) $extraReqMem -}}
+{{- $totalLimMem := add (mul $surgePods $podLimMem) $extraLimMem -}}
 apiVersion: v1
 kind: ResourceQuota
 metadata:
@@ -48,7 +115,7 @@ metadata:
 spec:
   hard:
     {{- if $active }}
-    pods: {{ printf "%d" (add $reps 2) | quote }}
+    pods: {{ printf "%d" (add $surgePods $extraPods) | quote }}
     requests.cpu: {{ printf "%dm" $totalReqCpu | quote }}
     limits.cpu: {{ printf "%dm" $totalLimCpu | quote }}
     requests.memory: {{ include "adapter.formatBytes" $totalReqMem | quote }}
@@ -60,12 +127,17 @@ spec:
     requests.memory: "0"
     limits.memory: "0"
     {{- end }}
-    persistentvolumeclaims: "0"
-    services: "2"
+    persistentvolumeclaims: {{ $pvcQuota | quote }}
+    {{- if eq $kind "schema-pg" }}
+    requests.storage: {{ $ad.databaseStorage.size | quote }}
+    {{- end }}
+    count/statefulsets.apps: {{ if eq $kind "schema-pg" }}"1"{{ else }}"0"{{ end }}
+    count/jobs.batch: {{ if and $active (or (eq $kind "schema-pg") (eq $kind "schema-pg-rds")) }}"2"{{ else }}"0"{{ end }}
+    services: {{ $svcQuota | quote }}
     services.loadbalancers: "0"
     services.nodeports: "0"
-    configmaps: "6"
-    secrets: "2"
+    configmaps: {{ $cmQuota | quote }}
+    secrets: {{ $secQuota | quote }}
 ---
 apiVersion: v1
 kind: LimitRange
@@ -80,5 +152,9 @@ spec:
       max:
         ephemeral-storage: {{ include "adapter.formatBytes" $podMaxEph | quote }}
     - type: Container
+      default:
+        ephemeral-storage: 32Mi
+      defaultRequest:
+        ephemeral-storage: 16Mi
       max:
         ephemeral-storage: {{ include "adapter.formatBytes" $ctrMaxEph | quote }}

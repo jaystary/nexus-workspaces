@@ -1185,7 +1185,7 @@ false
         {{- fail (printf "installation.core.adapters.declared[%d] must be an object" $idx) -}}
       {{- end -}}
       {{- range $dk, $_ := $item -}}
-        {{- if and (ne $dk "name") (ne $dk "port") -}}
+        {{- if and (ne $dk "name") (ne $dk "port") (ne $dk "kind") -}}
           {{- fail (printf "unexpected key installation.core.adapters.declared[%d].%s" $idx $dk) -}}
         {{- end -}}
       {{- end -}}
@@ -1200,6 +1200,12 @@ false
       {{- $dPort := int64 (include "installation.validatePort" (dict "name" (printf "installation.core.adapters.declared[%d].port" $idx) "value" (index $item "port"))) -}}
       {{- if lt $dPort 1024 -}}
         {{- fail (printf "installation.core.adapters.declared[%d].port must be in 1024..=65535, got %d" $idx $dPort) -}}
+      {{- end -}}
+      {{- if hasKey $item "kind" -}}
+        {{- $dKind := index $item "kind" -}}
+        {{- if or (not (kindIs "string" $dKind)) (not (has $dKind (list "reference-pg" "schema-pg" "schema-pg-rds" "gateway"))) -}}
+          {{- fail (printf "installation.core.adapters.declared[%d].kind must be one of reference-pg, schema-pg, schema-pg-rds, or gateway, got %v" $idx $dKind) -}}
+        {{- end -}}
       {{- end -}}
     {{- end -}}
 

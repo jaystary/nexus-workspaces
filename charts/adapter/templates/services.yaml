@@ -1,10 +1,9 @@
 {{- /* Feature: WS-ENT-1 */ -}}
-{{- /* ClusterIP Services for Service/adapter and in-namespace Service/<dbService> (SPEC.md section 8.5). */ -}}
+{{- /* ClusterIP Services for Service/adapter (all kinds) and in-namespace Service/<dbService> (reference-pg and schema-pg only). */ -}}
 {{- include "adapter.requireInputs" . -}}
 {{- $ns := include "adapter.namespace" . -}}
 {{- $ad := .Values.adapter -}}
 {{- $prefix := .Values.installation.labelPrefix -}}
-{{- $dbSvc := include "adapter.dbServiceName" . -}}
 apiVersion: v1
 kind: Service
 metadata:
@@ -24,6 +23,9 @@ spec:
       port: {{ int64 $ad.port }}
       targetPort: {{ int64 $ad.port }}
       protocol: TCP
+{{- if or (eq $ad.kind "reference-pg") (eq $ad.kind "schema-pg") }}
+{{- $dbSvc := include "adapter.dbServiceName" . }}
+{{- $dbAppName := ternary "reference-pg-db" "schema-pg-db" (eq $ad.kind "reference-pg") }}
 ---
 apiVersion: v1
 kind: Service
@@ -32,11 +34,11 @@ metadata:
   namespace: {{ $ns | quote }}
   labels:
     {{- include "adapter.commonLabels" . | nindent 4 }}
-    app.kubernetes.io/component: reference-pg-db
+    app.kubernetes.io/component: {{ $dbAppName | quote }}
 spec:
   type: ClusterIP
   selector:
-    app.kubernetes.io/name: reference-pg-db
+    app.kubernetes.io/name: {{ $dbAppName | quote }}
     app.kubernetes.io/instance: {{ $ad.name | quote }}
     {{ printf "%s/adapter" $prefix | quote }}: {{ $ad.name | quote }}
   ports:
@@ -44,3 +46,4 @@ spec:
       port: {{ int64 $ad.databaseTarget.port }}
       targetPort: {{ int64 $ad.databaseTarget.port }}
       protocol: TCP
+{{- end }}

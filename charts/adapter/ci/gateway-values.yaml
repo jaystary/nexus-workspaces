@@ -1,0 +1,101 @@
+# Feature: WS-ENT-1
+# Synthetic CI overlay supplying an active level-1 `kind: gateway` external protocol adapter with
+# zero Secrets and egress strictly confined to credentialGateway for `make check-helm`.
+installation:
+  name: default-installation
+  factory: default-factory
+  labelPrefix: workspace.example.invalid
+  registry:
+    url: oci://registry.example.invalid
+  host:
+    cniPolicyKind: CiliumNetworkPolicy
+    dns:
+      namespace: kube-system
+      podSelector:
+        k8s-app: kube-dns
+      port: 53
+  pools:
+    controlPlane:
+      nodeSelector:
+        workspace.example.invalid/pool: control-plane
+    shared:
+      nodeSelector:
+        workspace.example.invalid/pool: shared
+  core:
+    kernel:
+      service: core-system/kernel-node
+      port: 8443
+      podSelector:
+        app.kubernetes.io/name: kernel-node
+    trustDomain: workspace.example.invalid
+    kernelSpiffeId: spiffe://workspace.example.invalid/core/kernel
+    controllerSpiffeId: spiffe://workspace.example.invalid/core/controller
+    adapters:
+      adapterChart: oci://registry.example.invalid/charts/adapter:0.2.0@sha256:1111111111111111111111111111111111111111111111111111111111111111
+      spiffeHelperImage: registry.example.invalid/spiffe/spiffe-helper:0.12.3@sha256:58f28329f6be32ab5a80248931845157d858f0aebdf7e462217a43f019e3452f
+      podSecurityVersion: v1.35
+      declared:
+        - name: sample-gw
+          port: 8443
+          kind: gateway
+      credentialGateway:
+        service: cred-gw/adapter-cred-gw
+        port: 9443
+        podSelector:
+          app.kubernetes.io/name: adapter-cred-gw
+        gatewayName: adapter-cred-gw
+        spiffeId: spiffe://workspace.example.invalid/core/cred-gw
+      nodeSelector:
+        workspace.example.invalid/pool: core-system
+      tolerations: []
+
+adapter:
+  name: sample-gw
+  lifecycle: active
+  kind: gateway
+  image: registry.example.invalid/adapters/protocol-adapter:1.0.0@sha256:3333333333333333333333333333333333333333333333333333333333333333
+  port: 8443
+  # Single replica when relying on Pod-local ADAPTER_STORE scratch; durable multi-replica
+  # idempotency lives upstream at credentialGateway or via external idempotency keys (SPEC.md §8.5).
+  replicas: 1
+  runAsUser: 65532
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+      ephemeralStorage: 128Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi
+      ephemeralStorage: 256Mi
+  env:
+    TARGET_REALM: sample-realm
+
+name: sample-gw-binding
+system: sample-external
+level: 1
+backends:
+  - level: 1
+    adapter: sample-gw
+types:
+  - type: Sample:Account
+    class: 1
+    read: true
+    readAll: false
+    acts:
+      - action: SyncAccount
+        idempotency: key-header
+        reconcile: false
+        reversible: false
+failure:
+  timeout: 5000
+  retry:
+    max: 0
+contract: sha256:3333333333333333333333333333333333333333333333333333333333333333
+keys:
+  - id: cell-gate-1
+    scheme: ed25519
+    public: 22d10810db610559ff9bb65c36c44244832d024d996ed2fc1a11e34a68618add
+    kinds:
+      - gate
+    from: "2026-01-01T00:00:00Z"

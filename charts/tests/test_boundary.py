@@ -2620,6 +2620,71 @@ class ApplicationsRenderTests(unittest.TestCase):
         self.assertEqual(rendered_services & {t["to"] for t in vals["networking"]["replicateServices"]["toHost"]}, set())
 
 
+class NW1AdapterBoundaryTests(unittest.TestCase):
+    """NW-1 (#149) acceptance boundary proofs runnable directly via `pytest charts/tests/test_boundary.py`:
+    verifies `kind: schema-pg`, `kind: schema-pg-rds`, `kind: gateway`, and fail-closed refusals on
+    arbitrary adapter egress or undeclared `kind`."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        adapter_test_path = Path(__file__).resolve().parent / "test_adapter_chart.py"
+        spec = importlib.util.spec_from_file_location("nexus_nw1_adapter_tests", adapter_test_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        cls.adapter_mod = mod
+
+    def test_nw1_schema_pg_schema_pg_rds_and_gateway_boundary_and_fail_closed(self) -> None:
+        mod = self.adapter_mod
+        # Positive boundary renders for schema-pg (PVC <= 50Gi), schema-pg-rds (RDS TCP 5432), and gateway (zero Secrets).
+        spg_rc, spg_docs, spg_err = mod._helm_template(mod.ADAPTER_CHART_DIR, mod._schema_pg_values("nordwerk"))
+        self.assertEqual(spg_rc, 0, msg=spg_err)
+        self.assertTrue(any(d.get("kind") == "StatefulSet" and d["metadata"]["name"] == "schema-pg-db" for d in spg_docs))
+        self.assertTrue(any(d.get("kind") == "Job" and d["metadata"]["name"] == "schema-migrate" for d in spg_docs))
+
+        rds_rc, rds_docs, rds_err = mod._helm_template(mod.ADAPTER_CHART_DIR, mod._schema_pg_rds_values("suedlicht"))
+        self.assertEqual(rds_rc, 0, msg=rds_err)
+        rds_egress = next(d for d in rds_docs if d.get("kind") == "NetworkPolicy" and d["metadata"]["name"] == "allow-adapter-egress")
+        self.assertEqual(
+            rds_egress["spec"]["egress"],
+            [{"to": [{"ipBlock": {"cidr": "10.77.0.0/16"}}], "ports": [{"protocol": "TCP", "port": 5432}]}],
+        )
+
+        gw_rc, gw_docs, gw_err = mod._helm_template(mod.ADAPTER_CHART_DIR, mod._gateway_values("nordwerk", level=1))
+        self.assertEqual(gw_rc, 0, msg=gw_err)
+        gw_rq = next(d for d in gw_docs if d.get("kind") == "ResourceQuota")
+        self.assertEqual(gw_rq["spec"]["hard"]["secrets"], "0")
+
+        # Fail-closed refusals on arbitrary/public adapter egress (`0.0.0.0/0`, `/1` split, public IP, non-5432 port) and undeclared `kind`.
+        for bad_cidrs, cidr_label in (
+            (["0.0.0.0/0"], "0.0.0.0/0"),
+            (["0.0.0.0/1", "128.0.0.0/1"], "0.0.0.0/1 + 128.0.0.0/1 split"),
+            (["8.8.8.8/32"], "public 8.8.8.8/32"),
+            (["2001:db8::/32"], "public IPv6 2001:db8::/32"),
+            (["10.42.5.1/16"], "non-canonical IPv4 host bits 10.42.5.1/16"),
+            (["fd12::1/64"], "non-canonical IPv6 host bits fd12::1/64"),
+        ):
+            bad_wildcard = copy.deepcopy(mod._schema_pg_rds_values("suedlicht"))
+            bad_wildcard["adapter"]["rdsTarget"]["cidrs"] = bad_cidrs
+            rc_w, _, _ = mod._helm_template(mod.ADAPTER_CHART_DIR, bad_wildcard)
+            self.assertNotEqual(rc_w, 0, f"non-private {cidr_label} adapter egress must fail closed")
+
+        bad_port = copy.deepcopy(mod._schema_pg_rds_values("suedlicht"))
+        bad_port["adapter"]["rdsTarget"]["port"] = 443
+        rc_p, _, _ = mod._helm_template(mod.ADAPTER_CHART_DIR, bad_port)
+        self.assertNotEqual(rc_p, 0, "non-5432 RDS egress port must fail closed")
+
+        bad_kind = copy.deepcopy(mod._schema_pg_values("nordwerk"))
+        bad_kind["adapter"]["kind"] = "undeclared-kind"
+        rc_k, _, _ = mod._helm_template(mod.ADAPTER_CHART_DIR, bad_kind)
+        self.assertNotEqual(rc_k, 0, "undeclared adapter kind must fail closed")
+
+        bad_pvc = copy.deepcopy(mod._schema_pg_values("nordwerk"))
+        bad_pvc["adapter"]["databaseStorage"]["size"] = "51Gi"
+        rc_s, _, _ = mod._helm_template(mod.ADAPTER_CHART_DIR, bad_pvc)
+        self.assertNotEqual(rc_s, 0, "schema-pg PVC > 50Gi must fail closed")
+
+
 def _cpu_milli(qty: str) -> int:
     return int(qty[:-1]) if qty.endswith("m") else round(float(qty) * 1000)
 

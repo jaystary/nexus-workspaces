@@ -920,6 +920,16 @@
         },
         "port": {
           "$ref": "#/$defs/adapterPort"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "reference-pg",
+            "schema-pg",
+            "schema-pg-rds",
+            "gateway"
+          ],
+          "description": "Optional declared binding-adapter runtime kind (parity-checked against adapters/<name>/adapter.yaml when present; SPEC.md section 8.5)."
         }
       }
     },

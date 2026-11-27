@@ -131,6 +131,7 @@ for vap in \
   workspace-admission-a9-adapter-namespaces \
   workspace-admission-a9-adapter-pods \
   workspace-admission-a9-adapter-services \
+  workspace-admission-a9-adapter-pvcs \
   workspace-admission-delivery-secrets; do
   kubectl delete validatingadmissionpolicybinding "$vap" --ignore-not-found
   kubectl delete validatingadmissionpolicy "$vap" --ignore-not-found

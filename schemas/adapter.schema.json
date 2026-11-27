@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://schemas.workspace.example.org/v1/adapter.schema.json",
   "title": "Workspace Layer Binding Adapter Declaration",
-  "description": "Strict Draft 2020-12 schema for adapters/<adapter>/adapter.yaml (SPEC.md section 8.5, W1 / WS-ENT-1). Admits strictly kind: reference-pg and refuses kind: gateway fail-closed.",
+  "description": "Strict Draft 2020-12 schema for adapters/<adapter>/adapter.yaml (SPEC.md section 8.5, W1 / NW-1). Admits strictly kinds reference-pg, schema-pg, schema-pg-rds, and gateway with closed per-kind requirements and zero arbitrary egress.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -24,13 +24,7 @@
         "image",
         "port",
         "replicas",
-        "resources",
-        "schema",
-        "databaseImage",
-        "databaseTarget",
-        "databaseSecret",
-        "databaseTlsSecret",
-        "databaseCaConfigMap"
+        "resources"
       ],
       "properties": {
         "name": {
@@ -47,8 +41,13 @@
         },
         "kind": {
           "type": "string",
-          "const": "reference-pg",
-          "description": "Binding adapter runtime mode. Strictly reference-pg in W1 (#104); kind: gateway is refused fail-closed until implemented."
+          "enum": [
+            "reference-pg",
+            "schema-pg",
+            "schema-pg-rds",
+            "gateway"
+          ],
+          "description": "Binding adapter runtime mode: reference-pg (level 0 in-namespace simulated PostgreSQL emptyDir), schema-pg (level >= 0 in-namespace PostgreSQL StatefulSet + bounded <= 50Gi PVC + schema-pg-adapter), schema-pg-rds (level >= 0 managed PostgreSQL RDS TCP 5432 + ESO Secrets), or gateway (level >= 0 external protocol adapter routed strictly through credentialGateway with zero Secrets)."
         },
         "image": {
           "$ref": "#/$defs/pinnedImageRef",
@@ -77,34 +76,287 @@
           "$ref": "#/$defs/adapterResources",
           "description": "Explicit CPU, memory, and ephemeralStorage requests and limits for the adapter container."
         },
+        "extraCallers": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/extraCaller"
+          },
+          "description": "Optional list of 1..=8 non-stream, non-system host callers permitted to reach Service/adapter on adapter.port in addition to core.kernel."
+        },
         "schema": {
           "$ref": "#/$defs/pgSchemaName",
-          "description": "PostgreSQL schema name created by reference-pg-init and passed to reference-adapter."
+          "description": "PostgreSQL schema name created by reference-pg-init and passed to reference-adapter (kind: reference-pg only)."
         },
         "databaseImage": {
           "$ref": "#/$defs/pinnedImageRef",
           "not": {
             "pattern": "@sha256:0{64}$"
           },
-          "description": "Digest-pinned PostgreSQL container image mirrored under installation.registry.url for Deployment/reference-pg-db."
+          "description": "Digest-pinned PostgreSQL container image mirrored under installation.registry.url for in-namespace DB workloads (kinds reference-pg and schema-pg only)."
         },
         "databaseTarget": {
           "$ref": "#/$defs/databaseTarget",
-          "description": "In-namespace PostgreSQL Service coordinate and non-privileged port inside adapter-<name>."
+          "description": "In-namespace PostgreSQL Service coordinate and non-privileged port inside adapter-<name> (kinds reference-pg and schema-pg only)."
+        },
+        "databaseStorage": {
+          "$ref": "#/$defs/databaseStorage",
+          "description": "Bounded PVC storage specification (<= 50Gi ReadWriteOnce) for StatefulSet/schema-pg-db (kind: schema-pg only)."
+        },
+        "rdsTarget": {
+          "$ref": "#/$defs/rdsTarget",
+          "description": "Strictly scoped managed PostgreSQL RDS endpoint (FQDN, port 5432, private VPC CIDRs only) for kind: schema-pg-rds only."
         },
         "databaseSecret": {
           "$ref": "#/$defs/databaseSecret",
-          "description": "Host-provisioned Secret in adapter-<name> supplying ADAPTER_PG (key) and POSTGRES_PASSWORD (passwordKey) via secretKeyRef."
+          "description": "Host-provisioned runtime DB Secret in adapter-<name> supplying ADAPTER_PG (key) and, for kind: reference-pg, POSTGRES_PASSWORD (passwordKey); for schema-pg and schema-pg-rds must end with -api-db and omit passwordKey."
         },
         "databaseTlsSecret": {
           "$ref": "#/$defs/databaseTlsSecret",
-          "description": "Host-provisioned TLS Secret in adapter-<name> (distinct from databaseSecret.name) mounted read-only on reference-pg-db's prepare-tls initContainer."
+          "description": "Host-provisioned TLS Secret in adapter-<name> mounted read-only on prepare-tls initContainer (kinds reference-pg and schema-pg only)."
         },
         "databaseCaConfigMap": {
           "$ref": "#/$defs/databaseCaConfigMap",
-          "description": "Host-provisioned public CA ConfigMap in adapter-<name> mounted read-only for PostgreSQL TLS sslmode=verify-full."
+          "description": "Host-provisioned public CA ConfigMap in adapter-<name> mounted read-only for PostgreSQL TLS sslmode=verify-full (kinds reference-pg, schema-pg, and schema-pg-rds)."
+        },
+        "schemaBundleConfigMap": {
+          "$ref": "#/$defs/bundleConfigMap",
+          "description": "Host- or release-provisioned ConfigMap in adapter-<name> supplying schema-bundle.json (kinds schema-pg and schema-pg-rds only)."
+        },
+        "catalogBundleConfigMap": {
+          "$ref": "#/$defs/bundleConfigMap",
+          "description": "Optional ConfigMap in adapter-<name> supplying catalog.json for catalog-sync hook Job (kinds schema-pg and schema-pg-rds only)."
+        },
+        "sealSecret": {
+          "$ref": "#/$defs/sealSecret",
+          "description": "Host/ESO-provisioned Secret in adapter-<name> (*-seal-key) holding the 64 lower-hex transaction seal key mounted read-only as ADAPTER_SEAL_KEY_FILE (kinds schema-pg and schema-pg-rds only)."
+        },
+        "assertionKeysSecret": {
+          "$ref": "#/$defs/assertionKeysSecret",
+          "description": "Host/ESO-provisioned Secret in adapter-<name> (*-assertion-keys) holding the HMAC-SHA-256 request-assertion keyring mounted read-only as ADAPTER_ASSERTION_KEYS_FILE (kinds schema-pg and schema-pg-rds only)."
+        },
+        "migrationSecret": {
+          "$ref": "#/$defs/migrationSecret",
+          "description": "Host/ESO-provisioned owner DB Secret in adapter-<name> (*-owner-db or *-migration-db) supplying ADAPTER_PG strictly to schema-migrate (and POSTGRES_PASSWORD via passwordKey to schema-pg-db; never binding-adapter; kinds schema-pg and schema-pg-rds only)."
+        },
+        "catalogSecret": {
+          "$ref": "#/$defs/catalogSecret",
+          "description": "Optional host/ESO-provisioned catalog-writer DB Secret in adapter-<name> (catalog-writer-db, *-catalog-writer-db, or *-catalog-db) supplying ADAPTER_PG strictly to catalog-sync (never binding-adapter; kinds schema-pg and schema-pg-rds only)."
+        },
+        "hooks": {
+          "$ref": "#/$defs/adapterHooks",
+          "description": "Optional post-install,post-upgrade (Argo CD Sync wave 1/2) schema-migrate and catalog-sync hook Job settings (kinds schema-pg and schema-pg-rds only)."
+        },
+        "env": {
+          "$ref": "#/$defs/gatewayEnvMap",
+          "description": "Optional non-secret plain string runtime configuration environment variables for kind: gateway only (1..=16 entries; forbids ADAPTER_* and credential-like names)."
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "reference-pg"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "required": [
+              "schema",
+              "databaseImage",
+              "databaseTarget",
+              "databaseSecret",
+              "databaseTlsSecret",
+              "databaseCaConfigMap"
+            ],
+            "properties": {
+              "databaseSecret": {
+                "required": [
+                  "name",
+                  "key",
+                  "passwordKey"
+                ]
+              }
+            },
+            "not": {
+              "anyOf": [
+                { "required": ["databaseStorage"] },
+                { "required": ["rdsTarget"] },
+                { "required": ["schemaBundleConfigMap"] },
+                { "required": ["catalogBundleConfigMap"] },
+                { "required": ["sealSecret"] },
+                { "required": ["assertionKeysSecret"] },
+                { "required": ["migrationSecret"] },
+                { "required": ["catalogSecret"] },
+                { "required": ["hooks"] },
+                { "required": ["env"] }
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "schema-pg"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "required": [
+              "databaseImage",
+              "databaseTarget",
+              "databaseStorage",
+              "databaseSecret",
+              "databaseTlsSecret",
+              "databaseCaConfigMap",
+              "schemaBundleConfigMap",
+              "sealSecret",
+              "assertionKeysSecret",
+              "migrationSecret"
+            ],
+            "properties": {
+              "databaseSecret": {
+                "$ref": "#/$defs/apiDatabaseSecret"
+              },
+              "migrationSecret": {
+                "required": [
+                  "name",
+                  "key",
+                  "passwordKey"
+                ]
+              }
+            },
+            "not": {
+              "anyOf": [
+                { "required": ["schema"] },
+                { "required": ["rdsTarget"] },
+                { "required": ["env"] }
+              ]
+            },
+            "dependentRequired": {
+              "catalogBundleConfigMap": ["catalogSecret"],
+              "catalogSecret": ["catalogBundleConfigMap"]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "schema-pg-rds"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "required": [
+              "rdsTarget",
+              "databaseSecret",
+              "databaseCaConfigMap",
+              "schemaBundleConfigMap",
+              "sealSecret",
+              "assertionKeysSecret"
+            ],
+            "properties": {
+              "databaseSecret": {
+                "$ref": "#/$defs/apiDatabaseSecret"
+              },
+              "migrationSecret": {
+                "not": {
+                  "required": [
+                    "passwordKey"
+                  ]
+                }
+              }
+            },
+            "if": {
+              "properties": {
+                "hooks": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "enabled": {
+                      "const": true
+                    },
+                    "migrationDeadlineSeconds": {},
+                    "catalogSyncDeadlineSeconds": {},
+                    "rolesPrebootstrapped": {}
+                  },
+                  "required": [
+                    "enabled"
+                  ]
+                }
+              },
+              "required": [
+                "hooks"
+              ]
+            },
+            "then": {
+              "required": [
+                "migrationSecret"
+              ]
+            },
+            "not": {
+              "anyOf": [
+                { "required": ["schema"] },
+                { "required": ["databaseImage"] },
+                { "required": ["databaseTarget"] },
+                { "required": ["databaseStorage"] },
+                { "required": ["databaseTlsSecret"] },
+                { "required": ["env"] }
+              ]
+            },
+            "dependentRequired": {
+              "catalogBundleConfigMap": ["catalogSecret"],
+              "catalogSecret": ["catalogBundleConfigMap"]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "gateway"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                { "required": ["schema"] },
+                { "required": ["databaseImage"] },
+                { "required": ["databaseTarget"] },
+                { "required": ["databaseStorage"] },
+                { "required": ["rdsTarget"] },
+                { "required": ["databaseSecret"] },
+                { "required": ["databaseTlsSecret"] },
+                { "required": ["databaseCaConfigMap"] },
+                { "required": ["schemaBundleConfigMap"] },
+                { "required": ["catalogBundleConfigMap"] },
+                { "required": ["sealSecret"] },
+                { "required": ["assertionKeysSecret"] },
+                { "required": ["migrationSecret"] },
+                { "required": ["catalogSecret"] },
+                { "required": ["hooks"] }
+              ]
+            }
+          }
+        }
+      ]
     }
   },
   "$defs": {
@@ -119,11 +371,45 @@
       "minimum": 1024,
       "maximum": 65535
     },
+    "dnsLabel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 63,
+      "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+    },
     "dnsSubdomain": {
       "type": "string",
       "minLength": 1,
       "maxLength": 253,
       "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$"
+    },
+    "qualifiedDnsName": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 253,
+      "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
+    },
+    "privateVpcCidr": {
+      "type": "string",
+      "minLength": 7,
+      "maxLength": 43,
+      "oneOf": [
+        {
+          "pattern": "^10\\.(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){2}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/(?:3[0-2]|[12][0-9]|[89])$"
+        },
+        {
+          "pattern": "^172\\.(?:1[6-9]|2[0-9]|3[01])\\.(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/(?:3[0-2]|2[0-9]|1[2-9])$"
+        },
+        {
+          "pattern": "^192\\.168\\.(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/(?:3[0-2]|2[0-9]|1[6-9])$"
+        },
+        {
+          "pattern": "^100\\.(?:6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\\.(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/(?:3[0-2]|[12][0-9])$"
+        },
+        {
+          "pattern": "^[fF][cCdD][0-9a-fA-F]{2}:(?:(?:[0-9a-fA-F]{1,4}:){6}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){0,6}:|(?:[0-9a-fA-F]{1,4}:){0,5}:[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){0,4}:(?:[0-9a-fA-F]{1,4}:)[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){0,3}:(?:[0-9a-fA-F]{1,4}:){2}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){0,2}:(?:[0-9a-fA-F]{1,4}:){3}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){0,1}:(?:[0-9a-fA-F]{1,4}:){4}[0-9a-fA-F]{1,4}|:(?:[0-9a-fA-F]{1,4}:){5}[0-9a-fA-F]{1,4})/(?:12[0-8]|1[01][0-9]|[1-9][0-9]|[7-9])$"
+        }
+      ]
     },
     "secretKey": {
       "type": "string",
@@ -131,9 +417,9 @@
       "maxLength": 253,
       "pattern": "^[A-Za-z0-9._-]+$",
       "not": {
-        "enum": [
-          ".",
-          ".."
+        "anyOf": [
+          { "const": "." },
+          { "pattern": "^\\.\\." }
         ]
       }
     },
@@ -142,6 +428,56 @@
       "minLength": 1,
       "maxLength": 63,
       "pattern": "^[a-z_][a-z0-9_]{0,62}$"
+    },
+    "spiffeId": {
+      "type": "string",
+      "minLength": 12,
+      "maxLength": 2048,
+      "pattern": "^spiffe://[a-z0-9](?:[a-z0-9._-]{0,253}[a-z0-9])?(?:/(?:[A-Za-z0-9_-][A-Za-z0-9._-]*|\\.[A-Za-z0-9_-][A-Za-z0-9._-]*))+$"
+    },
+    "k8sLabelMap": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {
+        "type": "string",
+        "maxLength": 317
+      },
+      "patternProperties": {
+        "^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*/)?[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$": {
+          "type": "string",
+          "maxLength": 63,
+          "pattern": "^(?:[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?)?$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "extraCaller": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "namespace",
+        "podSelector"
+      ],
+      "properties": {
+        "namespace": {
+          "$ref": "#/$defs/dnsLabel",
+          "not": {
+            "anyOf": [
+              { "const": "default" },
+              { "pattern": "^stream-" },
+              { "pattern": "^adapter-" },
+              { "pattern": "^kube-" }
+            ]
+          }
+        },
+        "podSelector": {
+          "$ref": "#/$defs/k8sLabelMap",
+          "maxProperties": 16
+        },
+        "spiffeId": {
+          "$ref": "#/$defs/spiffeId"
+        }
+      }
     },
     "adapterNamespacedServiceName": {
       "type": "string",
@@ -222,13 +558,62 @@
         }
       }
     },
+    "databaseStorage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "size"
+      ],
+      "properties": {
+        "size": {
+          "$ref": "#/$defs/byteQuantity",
+          "description": "Bounded ReadWriteOnce PVC capacity for StatefulSet/schema-pg-db (strictly > 0 and <= 50Gi, enforced by check, charts/adapter, and A9)."
+        },
+        "storageClassName": {
+          "$ref": "#/$defs/dnsSubdomain",
+          "description": "Optional Kubernetes StorageClass name for the schema-pg-db PVC."
+        }
+      }
+    },
+    "rdsTarget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "host",
+        "port",
+        "cidrs"
+      ],
+      "properties": {
+        "host": {
+          "$ref": "#/$defs/qualifiedDnsName",
+          "not": {
+            "pattern": "^(?:[0-9]{1,3}\\.){3}[0-9]{1,3}$"
+          },
+          "description": "Exact managed RDS PostgreSQL hostname for Cilium L7 DNS matchName (zero wildcards, zero IP literals)."
+        },
+        "port": {
+          "type": "integer",
+          "const": 5432,
+          "description": "PostgreSQL TCP port pinned strictly to 5432 for managed RDS egress."
+        },
+        "cidrs": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/privateVpcCidr"
+          },
+          "description": "Strictly scoped private VPC CIDR blocks (1..=8 entries strictly inside 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, or fc00::/7)."
+        }
+      }
+    },
     "databaseSecret": {
       "type": "object",
       "additionalProperties": false,
       "required": [
         "name",
-        "key",
-        "passwordKey"
+        "key"
       ],
       "properties": {
         "name": {
@@ -242,6 +627,25 @@
         }
       }
     },
+    "apiDatabaseSecret": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "key"
+      ],
+      "properties": {
+        "name": {
+          "allOf": [
+            { "$ref": "#/$defs/dnsSubdomain" },
+            { "pattern": "^[a-z0-9].*-api-db$" }
+          ]
+        },
+        "key": {
+          "$ref": "#/$defs/secretKey"
+        }
+      }
+    },
     "databaseTlsSecret": {
       "type": "object",
       "additionalProperties": false,
@@ -250,9 +654,107 @@
       ],
       "properties": {
         "name": {
-          "$ref": "#/$defs/dnsSubdomain"
+          "allOf": [
+            { "$ref": "#/$defs/dnsSubdomain" },
+            { "pattern": "^[a-z0-9].*-tls$" }
+          ]
         }
       }
+    },
+    "sealSecret": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "key"
+      ],
+      "properties": {
+        "name": {
+          "allOf": [
+            { "$ref": "#/$defs/dnsSubdomain" },
+            { "pattern": "^[a-z0-9].*-seal-key$" }
+          ]
+        },
+        "key": {
+          "$ref": "#/$defs/secretKey"
+        }
+      }
+    },
+    "assertionKeysSecret": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "key"
+      ],
+      "properties": {
+        "name": {
+          "allOf": [
+            { "$ref": "#/$defs/dnsSubdomain" },
+            { "pattern": "^[a-z0-9].*-assertion-keys$" }
+          ]
+        },
+        "key": {
+          "$ref": "#/$defs/secretKey"
+        }
+      }
+    },
+    "migrationSecret": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "key"
+      ],
+      "properties": {
+        "name": {
+          "allOf": [
+            { "$ref": "#/$defs/dnsSubdomain" },
+            { "pattern": "^[a-z0-9].*-(?:owner|migration)-db$" }
+          ]
+        },
+        "key": {
+          "$ref": "#/$defs/secretKey"
+        },
+        "passwordKey": {
+          "$ref": "#/$defs/secretKey"
+        }
+      }
+    },
+    "catalogSecret": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "key"
+      ],
+      "properties": {
+        "name": {
+          "allOf": [
+            { "$ref": "#/$defs/dnsSubdomain" },
+            { "pattern": "^(?:catalog-writer-db|[a-z0-9].*-(?:catalog-writer|catalog)-db)$" }
+          ]
+        },
+        "key": {
+          "$ref": "#/$defs/secretKey"
+        }
+      }
+    },
+    "reservedConfigMapName": {
+      "allOf": [
+        { "$ref": "#/$defs/dnsSubdomain" },
+        {
+          "not": {
+            "enum": [
+              "adapter-config",
+              "adapter-spiffe-helper",
+              "reference-pg-init",
+              "schema-pg-init",
+              "kube-root-ca.crt"
+            ]
+          }
+        }
+      ]
     },
     "databaseCaConfigMap": {
       "type": "object",
@@ -263,18 +765,71 @@
       ],
       "properties": {
         "name": {
-          "$ref": "#/$defs/dnsSubdomain",
-          "not": {
-            "enum": [
-              "adapter-config",
-              "adapter-spiffe-helper",
-              "reference-pg-init",
-              "kube-root-ca.crt"
-            ]
-          }
+          "$ref": "#/$defs/reservedConfigMapName"
         },
         "key": {
           "$ref": "#/$defs/secretKey"
+        }
+      }
+    },
+    "bundleConfigMap": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "key"
+      ],
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/reservedConfigMapName"
+        },
+        "key": {
+          "$ref": "#/$defs/secretKey"
+        }
+      }
+    },
+    "adapterHooks": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Whether charts/adapter renders post-install,post-upgrade (Argo CD Sync wave 1/2) schema-migrate and optional catalog-sync hook Jobs (defaults to true for schema-pg, false for schema-pg-rds to prevent dual-writer collisions with host-managed ESO Sync hooks)."
+        },
+        "migrationDeadlineSeconds": {
+          "type": "integer",
+          "minimum": 30,
+          "maximum": 540
+        },
+        "catalogSyncDeadlineSeconds": {
+          "type": "integer",
+          "minimum": 30,
+          "maximum": 540
+        },
+        "rolesPrebootstrapped": {
+          "type": "boolean",
+          "description": "Whether schema-migrate passes --roles-prebootstrapped so host-provisioned LOGIN roles are preserved rather than altered to NOLOGIN (defaults to true for schema-pg-rds, false for schema-pg)."
+        }
+      }
+    },
+    "gatewayEnvMap": {
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 16,
+      "additionalProperties": false,
+      "patternProperties": {
+        "^[A-Z][A-Z0-9_]{0,63}$": {
+          "type": "string",
+          "maxLength": 256
+        }
+      },
+      "propertyNames": {
+        "not": {
+          "anyOf": [
+            { "pattern": "^ADAPTER_" },
+            { "pattern": "^PG" },
+            { "pattern": "(?:SECRET|PASSWORD|PASSWD|TOKEN|PRIVATE|CREDENTIAL|API_KEY|AUTH_KEY)" }
+          ]
         }
       }
     }
