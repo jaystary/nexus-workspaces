@@ -71,6 +71,7 @@ fn observe(case: Case) -> Result<Value, Box<dyn Error>> {
             "spentCents": result.spent_cents,
             "remainingCents": result.effective_remaining_cents,
             "incompleteSpend": result.incomplete_spend,
+            "provisional": result.provisional,
             "state": result.state.as_str(),
         }));
     }
