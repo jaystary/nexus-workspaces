@@ -2,13 +2,22 @@
 # Feature: WS10b
 """Sanitized AWS CUR 2.0 / Split Cost Allocation Data readback and K3 usage reconciler (SPEC.md §9; U13, W13, W21).
 
-Parses sanitized AWS CUR 2.0 / Split Cost Allocation Data (SCAD) CSV or JSON exports
-for all three host cost-attribution sources of SPEC.md §9:
-  1. Pod CPU/memory via `aws:eks:namespace` (`stream-<name>`)
-  2. Own-pool EC2 instances via Karpenter `karpenter.sh/nodepool` (`workspace-own-<name>`)
-     paired with `<labelPrefix>/stream` or `<labelPrefix>/pool`
-  3. EBS CSI volumes and snapshots via PVC namespace (`kubernetes.io/created-for/pvc/namespace`)
-     and/or `<labelPrefix>/stream`
+Parses sanitized AWS CUR 2.0 / Split Cost Allocation Data (SCAD) CSV or JSON exports —
+both raw/flat resource-tag exports and the 37-column BCM CUR 2.0 projection of
+SPEC.md §9.5 B2/B4 (`eks_namespace`, `karpenter_nodepool`, `installation_pvc`, `factory`,
+`cell`, `stream`, `eks_cluster`) — for all three host cost-attribution sources of SPEC.md §9:
+  1. Pod CPU/memory via `aws:eks:namespace` / `eks_namespace` (`stream-<name>`)
+  2. Own-pool EC2 instances via Karpenter `karpenter.sh/nodepool` / `karpenter_nodepool`
+     (`workspace-own-<name>`), without requiring `<labelPrefix>/stream` or `<labelPrefix>/pool`
+     EC2 tags (still checking conflicts when optional tags are present, and still rejecting
+     stream-tagged EC2 instances missing `karpenter.sh/nodepool`)
+  3. EBS CSI volumes, snapshots, and Karpenter root volumes via B4 order (`aws:eks:namespace`,
+     `karpenter.sh/nodepool` / `karpenter_nodepool`, `installation_pvc` of the form
+     `<installation>/<namespace>/<pvc-name>` via `fabrik.example.org/installation-pvc` or
+     `<labelPrefix>/installation-pvc`); in raw-CUR mode (when `labelPrefix != fabrik.example.org`),
+     legacy `kubernetes.io/created-for/pvc/namespace` and `<labelPrefix>/stream` tags are also
+     accepted with cross-tag conflict checks, while `fabrik.example.org/stream` is never read as a
+     Stream attribution key (SPEC.md §9.5 B4).
 
 Security & contract invariants:
   - Fail-closed sanitizer guard strictly rejects any unredacted 12-digit AWS account ID,
@@ -20,7 +29,10 @@ Security & contract invariants:
   - Per-(stream, hour_utc, resource_role) quantity parity check normalizes CUR usage units
     against `installation.core.usageKinds` within a stated tolerance (Vorschlag: 15%).
   - SCAD parent-EC2 / child-pod deduplication avoids double-counting own-pool costs when
-    `split_line_item_parent_resource_id` references an own-pool EC2 instance (unverified in U13).
+    `split_line_item_parent_resource_id` references an own-pool EC2 instance (AWS parent/child
+    sum identity verified on standing CUR 2.0 Parquet in docs/probe-results/scale-and-cost.md §3.3;
+    own-pool dedup branch pending live own-pool CUR readback), and runs a 5% parent-sum residual
+    check on own-pool parent EC2 instances whenever child SCAD lines report `split_line_item_unused_cost`.
 """
 
 from __future__ import annotations
@@ -40,9 +52,48 @@ from typing import Any
 import yaml
 
 STREAM_NAME_RE = re.compile(r"^[a-z](?:[a-z0-9-]{0,33}[a-z0-9])?$")
+DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+K8S_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$")
+# Strict K3 UTC hour format per SPEC.md §9.4 (`YYYY-MM-DDTHHZ`, allowing `:00` / `:00:00` before `Z`).
 UTC_HOUR_RE = re.compile(r"^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2})(?::00(?::00)?)?Z$")
+# CUR 2.0 Parquet-to-CSV/JSON export UTC timestamps (explicit UTC `Z`/`+00:00`/`-00:00`/`+0000`,
+# or naive UTC timestamps as AWS CUR 2.0 documents `line_item_usage_start_date` in UTC — exact
+# Parquet timezone serialization on the fresh 37-column delivery is *(unverified)* until PR 2).
+CUR_UTC_HOUR_RE = re.compile(
+    r"^([0-9]{4}-[0-9]{2}-[0-9]{2})(?:T([0-9]{2})(?::00(?::00(?:\.0+)?)?)?| ([0-9]{2}):00(?::00(?:\.0+)?)?)(?:Z|[+-]00:?00)?$"
+)
 OWN_NODEPOOL_PREFIX = "workspace-own-"  # Matches WS3b charts/boundary/templates/nodepool.yaml
+# shortcut: Installation base cost-allocation tag prefix (SPEC.md §9.5 B2/B4) is a fixed constant
+# matching the installation base's CUR export (`kosten.tf`); parameterize via installation.yaml
+# once a second installation base adopts a different base tag prefix.
+BASE_TAG_PREFIX = "fabrik.example.org"
+PROJECTED_TAG_COLUMNS: frozenset[str] = frozenset(
+    {
+        "factory",
+        "cell",
+        "stream",
+        "task",
+        "agent",
+        "eks_cluster",
+        "eks_namespace",
+        "karpenter_nodepool",
+        "installation_pvc",
+    }
+)
 DEFAULT_QUANTITY_TOLERANCE_RATIO: float = 0.15  # Vorschlag: 15% tolerance between CUR and K3
+SCAD_PARENT_RESIDUAL_TOLERANCE_RATIO: float = 0.05  # SPEC.md §9.2 scad_parent 5% acceptance gate
+# Matches installation base ledger `cur_integrity.sql` (`unsupported_commitment_allocation`, SPEC.md §9.7):
+# Savings Plan and RI amortisation lines fail closed until verified against real commitment data.
+UNSUPPORTED_COMMITMENT_LINE_TYPES: frozenset[str] = frozenset(
+    {
+        "discountedusage",
+        "rifee",
+        "savingsplancoveredusage",
+        "savingsplannegation",
+        "savingsplanrecurringfee",
+        "savingsplanupfrontfee",
+    }
+)
 
 # Exact K3 record allowlist (H7 / W21).
 ALLOWED_K3_KEYS: frozenset[str] = frozenset(
@@ -119,7 +170,7 @@ def _sanitize_cur_tag_key(tag_key: str) -> str:
 
 
 def parse_valid_utc_hour(raw: str) -> str:
-    """Validates a real calendar UTC hour (rejects impossible dates/hours) and returns YYYY-MM-DDTHHZ."""
+    """Validates a strict K3 calendar UTC hour (`YYYY-MM-DDTHH[:00[:00]]Z`, SPEC.md §9.4)."""
     m = UTC_HOUR_RE.match(raw.strip())
     if m is None:
         raise ValueError(f"invalid UTC hour timestamp {raw!r}")
@@ -128,6 +179,25 @@ def parse_valid_utc_hour(raw: str) -> str:
         datetime.strptime(prefix, "%Y-%m-%dT%H")
     except ValueError as exc:
         raise ValueError(f"impossible calendar UTC hour {raw!r}: {exc}") from exc
+    return f"{prefix}Z"
+
+
+def parse_cur_utc_hour(raw: str) -> str:
+    """Validates a CUR 2.0 export UTC hour (ISO-8601 UTC or naive UTC Parquet timestamp) -> YYYY-MM-DDTHHZ."""
+    text = raw.strip()
+    m = CUR_UTC_HOUR_RE.match(text)
+    if m is None:
+        raise ValueError(f"invalid CUR UTC hour timestamp {raw!r}")
+    # Reject bare `YYYY-MM-DDTHH` without `Z` or `:00` minutes to avoid ambiguous shorthand.
+    if m.group(2) is not None and len(text) == 13:
+        raise ValueError(f"invalid CUR UTC hour timestamp {raw!r}")
+    date_part = m.group(1)
+    hour_part = m.group(2) or m.group(3)
+    prefix = f"{date_part}T{hour_part}"
+    try:
+        datetime.strptime(prefix, "%Y-%m-%dT%H")
+    except ValueError as exc:
+        raise ValueError(f"impossible calendar CUR UTC hour {raw!r}: {exc}") from exc
     return f"{prefix}Z"
 
 
@@ -230,6 +300,8 @@ class CurLineItem:
     hour_utc: str | None
     tags: dict[str, str]
     resource_scope: str  # "workspace" | "installation" | "auto"
+    unused_cost: float | None = None
+    line_item_type: str = ""
 
 
 @dataclass(frozen=True)
@@ -287,6 +359,18 @@ class ReconciliationReport:
     passed: bool
 
 
+def _is_nan_or_inf(val: Any) -> bool:
+    return isinstance(val, float) and (math.isnan(val) or math.isinf(val))
+
+
+def _nonempty_field(val: Any) -> bool:
+    if val is None or _is_nan_or_inf(val):
+        return False
+    if isinstance(val, str):
+        return bool(val.strip())
+    return True
+
+
 def _extract_tags_from_row(row: dict[str, Any]) -> dict[str, str]:
     tags: dict[str, str] = {}
 
@@ -296,57 +380,98 @@ def _extract_tags_from_row(row: dict[str, Any]) -> dict[str, str]:
         if not isinstance(parsed, dict):
             raise ValueError("resource_tags JSON string must decode to an object")
         for k, v in parsed.items():
-            if v is not None and str(v).strip() != "":
+            if _nonempty_field(v):
                 tags[str(k)] = str(v).strip()
     elif isinstance(raw_tags, dict):
         for k, v in raw_tags.items():
-            if v is not None and str(v).strip() != "":
+            if _nonempty_field(v):
                 tags[str(k)] = str(v).strip()
 
     for col, val in row.items():
-        if val is None or str(val).strip() == "":
+        if not _nonempty_field(val):
             continue
         col_str = str(col)
+        col_low = col_str.lower()
+        sval = str(val).strip()
         if col_str.startswith("resource_tags_aws_"):
             suffix = col_str[len("resource_tags_aws_") :]
-            tags[f"aws:{suffix.replace('_', ':')}"] = str(val).strip()
-            tags[col_str.lower()] = str(val).strip()
+            tags.setdefault(f"aws:{suffix.replace('_', ':')}", sval)
+            tags[col_low] = sval
         elif col_str.startswith("resource_tags_user_"):
-            tags[col_str.lower()] = str(val).strip()
+            tags[col_low] = sval
+        elif col_low in PROJECTED_TAG_COLUMNS:
+            tags[col_low] = sval
 
     return tags
 
 
 def _to_float(val: Any, default: float = 0.0) -> float:
-    if val is None or val == "":
+    if val is None:
         return default
-    return float(val)
+    if isinstance(val, str):
+        stripped = val.strip()
+        if not stripped:
+            return default
+        parsed = float(stripped)
+    else:
+        parsed = float(val)
+    if math.isnan(parsed) or math.isinf(parsed):
+        raise ValueError(f"non-finite numeric value {val!r} in CUR row")
+    return parsed
 
 
 def _row_to_cur_line(row: dict[str, Any], idx: int) -> CurLineItem:
-    line_id = str(row.get("identity_line_item_id") or row.get("line_id") or f"line-{idx}")
-    product_code = str(row.get("line_item_product_code") or row.get("product_code") or "").strip()
-    usage_type = str(row.get("line_item_usage_type") or row.get("usage_type") or "").strip()
+    raw_line_id = row.get("identity_line_item_id")
+    if not _nonempty_field(raw_line_id):
+        raw_line_id = row.get("line_id")
+    line_id = str(raw_line_id).strip() if _nonempty_field(raw_line_id) else f"line-{idx}"
+    raw_prod = row.get("line_item_product_code")
+    if not _nonempty_field(raw_prod):
+        raw_prod = row.get("product_code")
+    product_code = str(raw_prod).strip() if _nonempty_field(raw_prod) else ""
+    raw_ut = row.get("line_item_usage_type")
+    if not _nonempty_field(raw_ut):
+        raw_ut = row.get("usage_type")
+    usage_type = str(raw_ut).strip() if _nonempty_field(raw_ut) else ""
+    raw_lt = row.get("line_item_line_item_type")
+    if not _nonempty_field(raw_lt):
+        raw_lt = row.get("line_type")
+    line_item_type = str(raw_lt).strip() if _nonempty_field(raw_lt) else ""
     split_usage = row.get("split_line_item_split_usage")
-    if split_usage not in (None, ""):
+    if _nonempty_field(split_usage):
         usage_amount = _to_float(split_usage)
     else:
-        usage_amount = _to_float(row.get("line_item_usage_amount", row.get("usage_amount", 0.0)))
+        raw_usage = row.get("line_item_usage_amount")
+        if not _nonempty_field(raw_usage):
+            raw_usage = row.get("usage_amount")
+        usage_amount = _to_float(raw_usage) if _nonempty_field(raw_usage) else 0.0
 
     split_cost = row.get("split_line_item_split_cost")
-    if split_cost not in (None, ""):
+    if _nonempty_field(split_cost):
         unblended_cost = _to_float(split_cost)
     else:
-        unblended_cost = _to_float(row.get("line_item_unblended_cost", row.get("unblended_cost", 0.0)))
+        raw_cost = row.get("line_item_unblended_cost")
+        if not _nonempty_field(raw_cost):
+            raw_cost = row.get("unblended_cost")
+        unblended_cost = _to_float(raw_cost) if _nonempty_field(raw_cost) else 0.0
 
-    resource_id = str(row.get("line_item_resource_id") or row.get("resource_id") or "").strip()
+    split_unused = row.get("split_line_item_unused_cost")
+    unused_cost = _to_float(split_unused) if _nonempty_field(split_unused) else None
+
+    raw_res_id = row.get("line_item_resource_id")
+    if not _nonempty_field(raw_res_id):
+        raw_res_id = row.get("resource_id")
+    resource_id = str(raw_res_id).strip() if _nonempty_field(raw_res_id) else ""
     parent_raw = row.get("split_line_item_parent_resource_id")
-    parent_resource_id = str(parent_raw).strip() if parent_raw not in (None, "") else None
+    parent_resource_id = str(parent_raw).strip() if _nonempty_field(parent_raw) else None
 
-    start_raw = row.get("line_item_usage_start_date") or row.get("hour_utc")
-    hour_utc = parse_valid_utc_hour(str(start_raw)) if start_raw not in (None, "") else None
+    start_raw = row.get("line_item_usage_start_date")
+    if not _nonempty_field(start_raw):
+        start_raw = row.get("hour_utc")
+    hour_utc = parse_cur_utc_hour(str(start_raw)) if _nonempty_field(start_raw) else None
 
-    scope = str(row.get("resource_scope") or "auto").strip().lower()
+    raw_scope = row.get("resource_scope")
+    scope = str(raw_scope).strip().lower() if _nonempty_field(raw_scope) else "auto"
     if scope not in {"auto", "workspace", "installation"}:
         raise ValueError(f"invalid resource_scope {scope!r} on line {line_id!r}")
     return CurLineItem(
@@ -360,6 +485,8 @@ def _row_to_cur_line(row: dict[str, Any], idx: int) -> CurLineItem:
         hour_utc=hour_utc,
         tags=_extract_tags_from_row(row),
         resource_scope=scope,
+        unused_cost=unused_cost,
+        line_item_type=line_item_type,
     )
 
 
@@ -540,6 +667,16 @@ def _installation_system_namespaces(installation: dict[str, Any]) -> set[str]:
     id_svc = installation["identity"].get("service")
     if isinstance(id_svc, str) and "/" in id_svc:
         ns_set.add(id_svc.split("/", 1)[0])
+    core = installation.get("core")
+    if isinstance(core, dict):
+        adapters_cfg = core.get("adapters")
+        if isinstance(adapters_cfg, dict):
+            for adapter in adapters_cfg.get("declared") or ():
+                if isinstance(adapter, dict) and isinstance(adapter.get("name"), str) and adapter["name"].strip():
+                    ns_set.add(f"adapter-{adapter['name'].strip()}")
+        for sched in core.get("schedulers") or ():
+            if isinstance(sched, dict) and isinstance(sched.get("name"), str) and sched["name"].strip():
+                ns_set.add(f"scheduler-{sched['name'].strip()}")
     return ns_set
 
 
@@ -550,6 +687,45 @@ def _lookup_tag(tags: dict[str, str], candidates: tuple[str, ...]) -> str | None
         if val:
             return val
     return None
+
+
+def _lookup_unique_tag(
+    tags: dict[str, str],
+    candidates: tuple[str, ...],
+) -> tuple[str | None, tuple[tuple[str, str], ...]]:
+    """Looks up a tag across candidate forms, returning conflicts fail-closed if distinct values disagree."""
+    lower_map = {k.lower(): v for k, v in tags.items()}
+    seen_keys: set[str] = set()
+    found: list[tuple[str, str]] = []
+    for cand in candidates:
+        low = cand.lower()
+        if low in seen_keys:
+            continue
+        seen_keys.add(low)
+        val = lower_map.get(low)
+        if val:
+            found.append((cand, val))
+    if not found:
+        return None, ()
+    distinct_vals = {v for _, v in found}
+    if len(distinct_vals) > 1:
+        return None, tuple(found)
+    return found[0][1], ()
+
+
+def _parse_installation_pvc(raw: str) -> tuple[str, str, str] | None:
+    """Parses `<installation>/<namespace>/<pvc-name>` per SPEC.md §9.5 B2/B4."""
+    parts = raw.split("/")
+    if len(parts) != 3:
+        return None
+    inst_part, ns_part, pvc_part = parts
+    if not (
+        DNS_LABEL_RE.match(inst_part)
+        and DNS_LABEL_RE.match(ns_part)
+        and K8S_NAME_RE.match(pvc_part)
+    ):
+        return None
+    return inst_part, ns_part, pvc_part
 
 
 def _stream_from_namespace(ns: str | None) -> str | None:
@@ -570,10 +746,34 @@ def _stream_from_own_nodepool(np_name: str | None) -> str | None:
     return None
 
 
+def _is_system_namespace(ns: str | None, system_namespaces: set[str]) -> bool:
+    """Checks declared system namespaces plus retired `adapter-*` / `scheduler-*` namespaces (SPEC.md §9.1/§9.7)."""
+    if not ns:
+        return False
+    if ns in system_namespaces:
+        return True
+    if (ns.startswith("adapter-") or ns.startswith("scheduler-")) and DNS_LABEL_RE.match(ns):
+        return True
+    return False
+
+
 def _classify_line_category(item: CurLineItem) -> str:
+    # Commitment line types are refused fail-closed earlier (`UNSUPPORTED_COMMITMENT_ALLOCATION`);
+    # non-usage billing adjustments (Tax, Credit, Refund, Fee, EdpDiscount, BundledDiscount,
+    # PrivateRateDiscount) stay `not_covered` while empty (legacy fixtures) or `Usage` enter attribution.
+    lt_lower = item.line_item_type.lower()
+    if lt_lower not in {"", "usage"}:
+        return "not_covered"
     ut_lower = item.usage_type.lower()
     prod_lower = item.product_code.lower()
-    if "datatransfer" in ut_lower or "natgateway" in ut_lower or "percluster" in ut_lower:
+    if (
+        "datatransfer" in ut_lower
+        or "natgateway" in ut_lower
+        or "percluster" in ut_lower
+        or "-aws-out-bytes" in ut_lower
+        or "-aws-in-bytes" in ut_lower
+        or prod_lower == "awsdatatransfer"
+    ):
         return "not_covered"
     # M3: EBS volumes AND EBS snapshots both belong to storage (never own_node).
     if (
@@ -584,11 +784,13 @@ def _classify_line_category(item: CurLineItem) -> str:
         or prod_lower == "amazonebs"
     ):
         return "storage"
+    tag_keys_lower = {k.lower() for k in item.tags}
     if (
         prod_lower == "amazoneks"
         or "eks-ec2-" in ut_lower
         or item.parent_resource_id is not None
-        or "aws:eks:namespace" in {k.lower() for k in item.tags}
+        or "aws:eks:namespace" in tag_keys_lower
+        or "eks_namespace" in tag_keys_lower
     ):
         return "pod_compute"
     if prod_lower == "amazonec2" or "boxusage" in ut_lower or "spotusage" in ut_lower:
@@ -624,11 +826,56 @@ def reconcile_cur_with_k3(
     if not (0.0 <= quantity_tolerance_ratio <= 1.0):
         raise ValueError(f"quantity_tolerance_ratio must be in [0.0, 1.0], got {quantity_tolerance_ratio!r}")
 
+    expected_inst_name = str(installation["name"])
+    expected_factory = str(installation["factory"])
     label_prefix = str(installation["labelPrefix"])
     stream_tag_key = f"{label_prefix}/stream"
     pool_tag_key = f"{label_prefix}/pool"
+    pvc_tag_key = f"{label_prefix}/installation-pvc"
+    inst_tag_key = f"{label_prefix}/installation"
+    factory_tag_key = f"{label_prefix}/factory"
     stream_tag_flat = f"resource_tags_user_{_sanitize_cur_tag_key(stream_tag_key)}"
     pool_tag_flat = f"resource_tags_user_{_sanitize_cur_tag_key(pool_tag_key)}"
+    pvc_tag_flat = f"resource_tags_user_{_sanitize_cur_tag_key(pvc_tag_key)}"
+    inst_tag_flat = f"resource_tags_user_{_sanitize_cur_tag_key(inst_tag_key)}"
+    factory_tag_flat = f"resource_tags_user_{_sanitize_cur_tag_key(factory_tag_key)}"
+
+    base_pvc_tag_key = f"{BASE_TAG_PREFIX}/installation-pvc"
+    base_pvc_tag_flat = f"resource_tags_user_{_sanitize_cur_tag_key(base_pvc_tag_key)}"
+    base_inst_tag_key = f"{BASE_TAG_PREFIX}/installation"
+    base_inst_tag_flat = f"resource_tags_user_{_sanitize_cur_tag_key(base_inst_tag_key)}"
+    base_factory_tag_key = f"{BASE_TAG_PREFIX}/factory"
+    base_factory_tag_flat = f"resource_tags_user_{_sanitize_cur_tag_key(base_factory_tag_key)}"
+    base_stream_tag_key = f"{BASE_TAG_PREFIX}/stream"
+    base_stream_tag_flat = f"resource_tags_user_{_sanitize_cur_tag_key(base_stream_tag_key)}"
+
+    installation_pvc_candidates = (
+        "installation_pvc",
+        base_pvc_tag_key,
+        f"user:{base_pvc_tag_key}",
+        base_pvc_tag_flat,
+        pvc_tag_key,
+        f"user:{pvc_tag_key}",
+        pvc_tag_flat,
+    )
+    cell_tag_candidates = (
+        "cell",
+        base_inst_tag_key,
+        f"user:{base_inst_tag_key}",
+        base_inst_tag_flat,
+        inst_tag_key,
+        f"user:{inst_tag_key}",
+        inst_tag_flat,
+    )
+    factory_tag_candidates = (
+        "factory",
+        base_factory_tag_key,
+        f"user:{base_factory_tag_key}",
+        base_factory_tag_flat,
+        factory_tag_key,
+        f"user:{factory_tag_key}",
+        factory_tag_flat,
+    )
     system_namespaces = _installation_system_namespaces(installation)
     tombstone_set = set(tombstones or set())
     usage_kinds_cfg = installation["core"]["usageKinds"]
@@ -643,6 +890,9 @@ def reconcile_cur_with_k3(
     cur_node_cost_by_stream: dict[str, float] = {}
     cur_storage_cost_by_stream: dict[str, float] = {}
     own_node_instance_ids_by_stream: dict[str, set[str]] = {}
+    own_node_parent_cost_by_id_hour: dict[tuple[str, str | None], float] = {}
+    scad_child_total_by_parent_hour: dict[tuple[str, str | None], float] = {}
+    scad_has_unused_by_parent_hour: set[tuple[str, str | None]] = set()
     pod_cost_items: list[tuple[str, str | None, float]] = []  # (stream, parent_resource_id, cost)
 
     cur_by_hour_role: dict[tuple[str, str, str], float] = {}
@@ -657,13 +907,79 @@ def reconcile_cur_with_k3(
     untagged_workspace_cost = 0.0
 
     for item in cur_items:
+        cell_tag, cell_conflicts = _lookup_unique_tag(item.tags, cell_tag_candidates)
+        if cell_conflicts:
+            workspace_lines += 1
+            untagged_workspace_lines += 1
+            untagged_workspace_cost += item.unblended_cost
+            anomalies.append(f"TAG_CONFLICT {item.line_id}: conflicting installation/cell tags {cell_conflicts!r}")
+            continue
+        if cell_tag is not None and cell_tag != expected_inst_name:
+            workspace_lines += 1
+            untagged_workspace_lines += 1
+            untagged_workspace_cost += item.unblended_cost
+            anomalies.append(
+                f"FOREIGN_INSTALLATION_ROW {item.line_id}: installation/cell tag {cell_tag!r} != {expected_inst_name!r}"
+            )
+            continue
+
+        # Matches ledger `cur_zeilen.sql:60` / `cur_integrity.sql:12`: installation cluster name equals installation.name (`cell`).
+        eks_cluster_tag, eks_cluster_conflicts = _lookup_unique_tag(
+            item.tags,
+            ("eks_cluster", "aws:eks:cluster-name", "resource_tags_aws_eks_cluster_name"),
+        )
+        if eks_cluster_conflicts:
+            workspace_lines += 1
+            untagged_workspace_lines += 1
+            untagged_workspace_cost += item.unblended_cost
+            anomalies.append(f"TAG_CONFLICT {item.line_id}: conflicting eks_cluster tags {eks_cluster_conflicts!r}")
+            continue
+        if eks_cluster_tag is not None and eks_cluster_tag != expected_inst_name:
+            workspace_lines += 1
+            untagged_workspace_lines += 1
+            untagged_workspace_cost += item.unblended_cost
+            anomalies.append(
+                f"FOREIGN_INSTALLATION_ROW {item.line_id}: eks_cluster tag {eks_cluster_tag!r} != {expected_inst_name!r}"
+            )
+            continue
+
+        # Enforced across all rows including pod lines per SPEC.md D10 (one Factory per installation).
+        factory_tag, factory_conflicts = _lookup_unique_tag(item.tags, factory_tag_candidates)
+        if factory_conflicts:
+            workspace_lines += 1
+            untagged_workspace_lines += 1
+            untagged_workspace_cost += item.unblended_cost
+            anomalies.append(f"TAG_CONFLICT {item.line_id}: conflicting factory tags {factory_conflicts!r}")
+            continue
+        if factory_tag is not None and factory_tag != expected_factory:
+            workspace_lines += 1
+            untagged_workspace_lines += 1
+            untagged_workspace_cost += item.unblended_cost
+            anomalies.append(
+                f"FOREIGN_FACTORY_ROW {item.line_id}: factory tag {factory_tag!r} != {expected_factory!r}"
+            )
+            continue
+
+        if item.line_item_type.lower() in UNSUPPORTED_COMMITMENT_LINE_TYPES:
+            workspace_lines += 1
+            untagged_workspace_lines += 1
+            untagged_workspace_cost += item.unblended_cost
+            anomalies.append(
+                f"UNSUPPORTED_COMMITMENT_ALLOCATION {item.line_id}: line_item_line_item_type={item.line_item_type!r} "
+                "is refused fail-closed until Savings Plan / RI amortisation is verified (SPEC.md §9.7)"
+            )
+            continue
+
         cat = _classify_line_category(item)
         if cat == "not_covered":
             not_covered_spec_lines += 1
             continue
 
-        eks_ns = _lookup_tag(item.tags, ("aws:eks:namespace", "resource_tags_aws_eks_namespace"))
-        pvc_ns = _lookup_tag(
+        eks_ns, eks_ns_conflicts = _lookup_unique_tag(
+            item.tags,
+            ("aws:eks:namespace", "resource_tags_aws_eks_namespace", "eks_namespace"),
+        )
+        pvc_ns, pvc_ns_conflicts = _lookup_unique_tag(
             item.tags,
             (
                 "kubernetes.io/created-for/pvc/namespace",
@@ -671,16 +987,52 @@ def reconcile_cur_with_k3(
                 "resource_tags_user_kubernetes_io_created_for_pvc_namespace",
             ),
         )
-        nodepool_tag = _lookup_tag(
+        installation_pvc_tag, installation_pvc_conflicts = _lookup_unique_tag(
             item.tags,
-            ("karpenter.sh/nodepool", "user:karpenter.sh/nodepool", "resource_tags_user_karpenter_sh_nodepool"),
+            installation_pvc_candidates,
         )
-        nodegroup_tag = _lookup_tag(
+        nodepool_tag, nodepool_conflicts = _lookup_unique_tag(
+            item.tags,
+            (
+                "karpenter.sh/nodepool",
+                "user:karpenter.sh/nodepool",
+                "resource_tags_user_karpenter_sh_nodepool",
+                "karpenter_nodepool",
+            ),
+        )
+        nodegroup_tag, nodegroup_conflicts = _lookup_unique_tag(
             item.tags,
             ("eks:nodegroup-name", "aws:eks:nodegroup-name", "resource_tags_aws_eks_nodegroup_name"),
         )
-        stream_tag = _lookup_tag(item.tags, (stream_tag_key, f"user:{stream_tag_key}", stream_tag_flat))
-        pool_tag = _lookup_tag(item.tags, (pool_tag_key, f"user:{pool_tag_key}", pool_tag_flat))
+        base_stream_tag, base_stream_conflicts = _lookup_unique_tag(
+            item.tags,
+            ("stream", base_stream_tag_key, f"user:{base_stream_tag_key}", base_stream_tag_flat),
+        )
+        if nodegroup_conflicts or base_stream_conflicts:
+            workspace_lines += 1
+            untagged_workspace_lines += 1
+            untagged_workspace_cost += item.unblended_cost
+            anomalies.append(
+                f"TAG_CONFLICT {item.line_id}: conflicting base tags "
+                f"(nodegroup={nodegroup_conflicts!r}, base_stream={base_stream_conflicts!r})"
+            )
+            continue
+        # SPEC.md §9.2 / W55: installation base tags its own infrastructure fabrik.example.org/stream=plattform.
+        is_base_platform_resource = base_stream_tag == "plattform" and "plattform" not in streams
+
+        # SPEC.md §9.5 B4: fabrik.example.org/stream is NEVER read as a Stream attribution key.
+        if label_prefix == BASE_TAG_PREFIX:
+            stream_tag, stream_conflicts = None, ()
+        else:
+            stream_tag, stream_conflicts = _lookup_unique_tag(
+                item.tags,
+                (stream_tag_key, f"user:{stream_tag_key}", stream_tag_flat),
+            )
+
+        pool_tag, pool_conflicts = _lookup_unique_tag(
+            item.tags,
+            (pool_tag_key, f"user:{pool_tag_key}", pool_tag_flat),
+        )
         # Disregard pool_tag values that are clearly installation shared/control-plane pool labels.
         pool_stream_tag = (
             pool_tag
@@ -693,7 +1045,34 @@ def reconcile_cur_with_k3(
             continue
 
         if cat == "pod_compute":
-            if eks_ns in system_namespaces:
+            if eks_ns_conflicts or stream_conflicts:
+                workspace_lines += 1
+                untagged_workspace_lines += 1
+                untagged_workspace_cost += item.unblended_cost
+                anomalies.append(
+                    f"TAG_CONFLICT {item.line_id}: conflicting pod compute tags "
+                    f"(eks_ns={eks_ns_conflicts!r}, stream={stream_conflicts!r})"
+                )
+                continue
+            if item.parent_resource_id is not None:
+                p_hr_key = (item.parent_resource_id, item.hour_utc)
+                scad_child_total_by_parent_hour[p_hr_key] = (
+                    scad_child_total_by_parent_hour.get(p_hr_key, 0.0)
+                    + item.unblended_cost
+                    + (item.unused_cost or 0.0)
+                )
+                if item.unused_cost is not None:
+                    scad_has_unused_by_parent_hour.add(p_hr_key)
+            if _is_system_namespace(eks_ns, system_namespaces):
+                if stream_tag is not None:
+                    workspace_lines += 1
+                    untagged_workspace_lines += 1
+                    untagged_workspace_cost += item.unblended_cost
+                    anomalies.append(
+                        f"TAG_CONFLICT {item.line_id}: system namespace aws:eks:namespace={eks_ns!r} "
+                        f"conflicts with {stream_tag_key}={stream_tag!r}"
+                    )
+                    continue
                 excluded_installation_lines += 1
                 continue
             workspace_lines += 1
@@ -726,17 +1105,34 @@ def reconcile_cur_with_k3(
             pod_cost_items.append((ns_stream, item.parent_resource_id, item.unblended_cost))
 
         elif cat == "own_node":
+            if nodepool_conflicts or stream_conflicts or pool_conflicts:
+                workspace_lines += 1
+                untagged_workspace_lines += 1
+                untagged_workspace_cost += item.unblended_cost
+                anomalies.append(
+                    f"TAG_CONFLICT {item.line_id}: conflicting own-pool EC2 tags "
+                    f"(nodepool={nodepool_conflicts!r}, stream={stream_conflicts!r}, pool={pool_conflicts!r})"
+                )
+                continue
             np_stream = _stream_from_own_nodepool(nodepool_tag)
+            has_own_prefix = bool(nodepool_tag and nodepool_tag.startswith(OWN_NODEPOOL_PREFIX))
             has_own_marker = (
                 np_stream is not None
+                or has_own_prefix
                 or stream_tag is not None
                 or pool_stream_tag is not None
                 or item.resource_scope == "workspace"
             )
-            # M3: Managed node groups & non-own Karpenter pools (shared/control-plane/core) are
-            # installation-level ("Not covered" per SPEC.md §9), NOT untagged Stream leaks.
+            # M3 & B4: Managed node groups, non-own Karpenter pools (shared/control-plane/core),
+            # EKS cluster base nodes (eks_cluster == installation.name in 37-column export), and
+            # installation-base plattform resources are installation-level overhead, NOT untagged Stream leaks.
             if not has_own_marker:
-                if nodegroup_tag is not None or nodepool_tag is not None:
+                if (
+                    nodegroup_tag is not None
+                    or nodepool_tag is not None
+                    or is_base_platform_resource
+                    or eks_cluster_tag == expected_inst_name
+                ):
                     excluded_installation_lines += 1
                     continue
                 # Completely unlabelled EC2 instance with neither nodegroup nor nodepool nor stream tag ->
@@ -750,7 +1146,17 @@ def reconcile_cur_with_k3(
                 continue
 
             workspace_lines += 1
-            # H2: accept <labelPrefix>/stream OR <labelPrefix>/pool alongside karpenter.sh/nodepool=workspace-own-<stream>.
+            if has_own_prefix and np_stream is None:
+                untagged_workspace_lines += 1
+                untagged_workspace_cost += item.unblended_cost
+                anomalies.append(
+                    f"INVALID_OWN_NODEPOOL {item.line_id}: malformed own-pool nodepool tag {nodepool_tag!r} "
+                    f"(expected {OWN_NODEPOOL_PREFIX}<valid-stream>)"
+                )
+                continue
+            # B4 (SPEC.md §9.5): Karpenter EC2 instances carry karpenter.sh/nodepool=workspace-own-<stream>
+            # (projected as karpenter_nodepool) without requiring <labelPrefix>/stream or <labelPrefix>/pool.
+            # If optional Stream/pool tags are also present, check all pairs for TAG_CONFLICT.
             label_candidates = {x for x in (stream_tag, pool_stream_tag) if x is not None}
             if len(label_candidates) > 1:
                 untagged_workspace_lines += 1
@@ -761,8 +1167,8 @@ def reconcile_cur_with_k3(
                 continue
             label_stream = next(iter(label_candidates), None)
 
-            if np_stream is not None and label_stream is not None:
-                if np_stream != label_stream:
+            if np_stream is not None:
+                if label_stream is not None and np_stream != label_stream:
                     untagged_workspace_lines += 1
                     untagged_workspace_cost += item.unblended_cost
                     anomalies.append(
@@ -778,14 +1184,11 @@ def reconcile_cur_with_k3(
                 cur_node_cost_by_stream[np_stream] = cur_node_cost_by_stream.get(np_stream, 0.0) + item.unblended_cost
                 if item.resource_id:
                     own_node_instance_ids_by_stream.setdefault(np_stream, set()).add(item.resource_id)
-            elif np_stream is not None and label_stream is None:
-                untagged_workspace_lines += 1
-                untagged_workspace_cost += item.unblended_cost
-                anomalies.append(
-                    f"PARTIAL_OWN_NODE_TAGS {item.line_id}: own-pool node carries karpenter.sh/nodepool={nodepool_tag!r} "
-                    f"but is missing {stream_tag_key}/{pool_tag_key}"
-                )
-            elif label_stream is not None and np_stream is None:
+                    p_hr_key = (item.resource_id, item.hour_utc)
+                    own_node_parent_cost_by_id_hour[p_hr_key] = (
+                        own_node_parent_cost_by_id_hour.get(p_hr_key, 0.0) + item.unblended_cost
+                    )
+            elif label_stream is not None:
                 untagged_workspace_lines += 1
                 untagged_workspace_cost += item.unblended_cost
                 anomalies.append(
@@ -800,27 +1203,202 @@ def reconcile_cur_with_k3(
                 )
 
         elif cat == "storage":
-            ns_val = pvc_ns or eks_ns
-            if ns_val in system_namespaces and stream_tag is None:
-                excluded_installation_lines += 1
-                continue
-            workspace_lines += 1
-            ns_stream = _stream_from_namespace(ns_val)
-            if ns_stream is not None and stream_tag is not None and ns_stream != stream_tag:
+            if (
+                installation_pvc_conflicts
+                or pvc_ns_conflicts
+                or eks_ns_conflicts
+                or nodepool_conflicts
+                or stream_conflicts
+            ):
+                workspace_lines += 1
                 untagged_workspace_lines += 1
                 untagged_workspace_cost += item.unblended_cost
                 anomalies.append(
-                    f"TAG_CONFLICT {item.line_id}: volume namespace={ns_val!r} conflicts with {stream_tag_key}={stream_tag!r}"
+                    f"TAG_CONFLICT {item.line_id}: conflicting storage tags "
+                    f"(installation_pvc={installation_pvc_conflicts!r}, pvc_ns={pvc_ns_conflicts!r}, "
+                    f"eks_ns={eks_ns_conflicts!r}, nodepool={nodepool_conflicts!r}, stream={stream_conflicts!r})"
                 )
                 continue
-            resolved = ns_stream or (stream_tag if stream_tag and STREAM_NAME_RE.match(stream_tag) else None)
-            if resolved is None:
+
+            np_stream = _stream_from_own_nodepool(nodepool_tag)
+            has_own_np_prefix = bool(nodepool_tag and nodepool_tag.startswith(OWN_NODEPOOL_PREFIX))
+            if has_own_np_prefix and np_stream is None:
+                workspace_lines += 1
                 untagged_workspace_lines += 1
                 untagged_workspace_cost += item.unblended_cost
                 anomalies.append(
-                    f"UNTAGGED_STREAM_RESOURCE {item.line_id}: EBS volume/snapshot missing stream-<name> PVC namespace or {stream_tag_key} tag"
+                    f"INVALID_OWN_NODEPOOL {item.line_id}: malformed own-pool nodepool tag {nodepool_tag!r} "
+                    f"on storage volume (expected {OWN_NODEPOOL_PREFIX}<valid-stream>)"
                 )
                 continue
+
+            if installation_pvc_tag is not None:
+                parsed_pvc = _parse_installation_pvc(installation_pvc_tag)
+                if parsed_pvc is None:
+                    workspace_lines += 1
+                    untagged_workspace_lines += 1
+                    untagged_workspace_cost += item.unblended_cost
+                    anomalies.append(
+                        f"INVALID_INSTALLATION_PVC {item.line_id}: malformed installation-pvc tag "
+                        f"{installation_pvc_tag!r} (expected <installation>/<namespace>/<pvc-name>)"
+                    )
+                    continue
+                pvc_inst, pvc_tag_ns, _pvc_name = parsed_pvc
+                if pvc_inst != expected_inst_name:
+                    workspace_lines += 1
+                    untagged_workspace_lines += 1
+                    untagged_workspace_cost += item.unblended_cost
+                    anomalies.append(
+                        f"FOREIGN_INSTALLATION_PVC {item.line_id}: installation-pvc={installation_pvc_tag!r} "
+                        f"names foreign installation {pvc_inst!r} (expected {expected_inst_name!r})"
+                    )
+                    continue
+                if pvc_ns is not None and pvc_ns != pvc_tag_ns:
+                    workspace_lines += 1
+                    untagged_workspace_lines += 1
+                    untagged_workspace_cost += item.unblended_cost
+                    anomalies.append(
+                        f"TAG_CONFLICT {item.line_id}: installation-pvc namespace={pvc_tag_ns!r} "
+                        f"conflicts with kubernetes.io/created-for/pvc/namespace={pvc_ns!r}"
+                    )
+                    continue
+                if eks_ns is not None and eks_ns != pvc_tag_ns:
+                    workspace_lines += 1
+                    untagged_workspace_lines += 1
+                    untagged_workspace_cost += item.unblended_cost
+                    anomalies.append(
+                        f"TAG_CONFLICT {item.line_id}: installation-pvc namespace={pvc_tag_ns!r} "
+                        f"conflicts with aws:eks:namespace={eks_ns!r}"
+                    )
+                    continue
+                if _is_system_namespace(pvc_tag_ns, system_namespaces):
+                    if stream_tag is not None or np_stream is not None:
+                        workspace_lines += 1
+                        untagged_workspace_lines += 1
+                        untagged_workspace_cost += item.unblended_cost
+                        anomalies.append(
+                            f"TAG_CONFLICT {item.line_id}: installation-pvc system namespace={pvc_tag_ns!r} "
+                            f"conflicts with Stream/own-pool tag ({stream_tag!r}, {nodepool_tag!r})"
+                        )
+                        continue
+                    excluded_installation_lines += 1
+                    continue
+                workspace_lines += 1
+                ns_stream = _stream_from_namespace(pvc_tag_ns)
+                if ns_stream is None:
+                    untagged_workspace_lines += 1
+                    untagged_workspace_cost += item.unblended_cost
+                    if stream_tag is not None or np_stream is not None:
+                        anomalies.append(
+                            f"TAG_CONFLICT {item.line_id}: installation-pvc namespace={pvc_tag_ns!r} "
+                            f"is not a Stream namespace but conflicts with Stream/own-pool tag ({stream_tag!r}, {nodepool_tag!r})"
+                        )
+                    else:
+                        anomalies.append(
+                            f"UNTAGGED_STREAM_RESOURCE {item.line_id}: installation-pvc={installation_pvc_tag!r} "
+                            f"namespace {pvc_tag_ns!r} is neither a system namespace nor stream-<name>"
+                        )
+                    continue
+                if stream_tag is not None and stream_tag != ns_stream:
+                    untagged_workspace_lines += 1
+                    untagged_workspace_cost += item.unblended_cost
+                    anomalies.append(
+                        f"TAG_CONFLICT {item.line_id}: installation-pvc={installation_pvc_tag!r} "
+                        f"(stream {ns_stream!r}) conflicts with {stream_tag_key}={stream_tag!r}"
+                    )
+                    continue
+                if np_stream is not None and np_stream != ns_stream:
+                    untagged_workspace_lines += 1
+                    untagged_workspace_cost += item.unblended_cost
+                    anomalies.append(
+                        f"TAG_CONFLICT {item.line_id}: installation-pvc={installation_pvc_tag!r} "
+                        f"(stream {ns_stream!r}) conflicts with karpenter.sh/nodepool={nodepool_tag!r}"
+                    )
+                    continue
+                resolved = ns_stream
+            else:
+                if pvc_ns is not None and eks_ns is not None and pvc_ns != eks_ns:
+                    workspace_lines += 1
+                    untagged_workspace_lines += 1
+                    untagged_workspace_cost += item.unblended_cost
+                    anomalies.append(
+                        f"TAG_CONFLICT {item.line_id}: kubernetes.io/created-for/pvc/namespace={pvc_ns!r} "
+                        f"conflicts with aws:eks:namespace={eks_ns!r}"
+                    )
+                    continue
+                ns_val = pvc_ns or eks_ns
+                if _is_system_namespace(ns_val, system_namespaces):
+                    if stream_tag is not None or np_stream is not None:
+                        workspace_lines += 1
+                        untagged_workspace_lines += 1
+                        untagged_workspace_cost += item.unblended_cost
+                        anomalies.append(
+                            f"TAG_CONFLICT {item.line_id}: system volume namespace={ns_val!r} "
+                            f"conflicts with Stream/own-pool tag ({stream_tag!r}, {nodepool_tag!r})"
+                        )
+                        continue
+                    excluded_installation_lines += 1
+                    continue
+                # B4 Karpenter node root volumes (no installation_pvc, no PVC/EKS namespace):
+                # - workspace-own-<x> root volume -> cost attributed to Stream <x>, kept out of K3 PVC quantity parity
+                #   (SPEC.md §9.4 counts persistent volumes only).
+                # - any other Karpenter nodepool (shared/control-plane) -> excluded installation overhead.
+                if ns_val is None and nodepool_tag is not None:
+                    if np_stream is not None:
+                        workspace_lines += 1
+                        if stream_tag is not None and stream_tag != np_stream:
+                            untagged_workspace_lines += 1
+                            untagged_workspace_cost += item.unblended_cost
+                            anomalies.append(
+                                f"TAG_CONFLICT {item.line_id}: karpenter.sh/nodepool={nodepool_tag!r} "
+                                f"conflicts with {stream_tag_key}={stream_tag!r}"
+                            )
+                            continue
+                        tagged_workspace_lines += 1
+                        tagged_workspace_cost += item.unblended_cost
+                        cur_storage_cost_by_stream[np_stream] = (
+                            cur_storage_cost_by_stream.get(np_stream, 0.0) + item.unblended_cost
+                        )
+                        continue
+                    if stream_tag is not None:
+                        workspace_lines += 1
+                        untagged_workspace_lines += 1
+                        untagged_workspace_cost += item.unblended_cost
+                        anomalies.append(
+                            f"TAG_CONFLICT {item.line_id}: shared karpenter.sh/nodepool={nodepool_tag!r} "
+                            f"conflicts with {stream_tag_key}={stream_tag!r}"
+                        )
+                        continue
+                    excluded_installation_lines += 1
+                    continue
+                if ns_val is None and stream_tag is None and is_base_platform_resource:
+                    excluded_installation_lines += 1
+                    continue
+                workspace_lines += 1
+                ns_stream = _stream_from_namespace(ns_val)
+                if ns_stream is not None and stream_tag is not None and ns_stream != stream_tag:
+                    untagged_workspace_lines += 1
+                    untagged_workspace_cost += item.unblended_cost
+                    anomalies.append(
+                        f"TAG_CONFLICT {item.line_id}: volume namespace={ns_val!r} conflicts with {stream_tag_key}={stream_tag!r}"
+                    )
+                    continue
+                resolved = ns_stream or (stream_tag if stream_tag and STREAM_NAME_RE.match(stream_tag) else None)
+                if resolved is not None and np_stream is not None and np_stream != resolved:
+                    untagged_workspace_lines += 1
+                    untagged_workspace_cost += item.unblended_cost
+                    anomalies.append(
+                        f"TAG_CONFLICT {item.line_id}: volume stream {resolved!r} conflicts with karpenter.sh/nodepool={nodepool_tag!r}"
+                    )
+                    continue
+                if resolved is None:
+                    untagged_workspace_lines += 1
+                    untagged_workspace_cost += item.unblended_cost
+                    anomalies.append(
+                        f"UNTAGGED_STREAM_RESOURCE {item.line_id}: EBS volume/snapshot missing installation-pvc, "
+                        f"karpenter.sh/nodepool, stream-<name> PVC namespace, or {stream_tag_key} tag"
+                    )
+                    continue
             tagged_workspace_lines += 1
             tagged_workspace_cost += item.unblended_cost
             cur_storage_by_stream[resolved] = cur_storage_by_stream.get(resolved, 0.0) + item.usage_amount
@@ -832,12 +1410,49 @@ def reconcile_cur_with_k3(
             not_covered_spec_lines += 1
 
     # M2: SCAD parent-EC2 / child-pod deduplication so own-pool costs are never double-counted.
+    # shortcut: SCAD 5% parent-sum residual gate below covers own-pool parent EC2 instances whose child
+    # SCAD rows report split_line_item_unused_cost (skipping legacy fixtures without unused_cost);
+    # extend to every parent instance-hour and fail closed on missing parent/unused_cost (matching
+    # cur_integrity.sql) before PR 2 claims full SPEC.md §9.2 parity.
     scad_dedup_count = 0
     dedup_pod_cost_by_stream: dict[str, float] = {}
+    own_node_owner_by_instance_id: dict[str, str] = {}
+    for owner_stream, inst_ids in own_node_instance_ids_by_stream.items():
+        for iid in sorted(inst_ids):
+            if iid in own_node_owner_by_instance_id and own_node_owner_by_instance_id[iid] != owner_stream:
+                anomalies.append(
+                    f"OWN_POOL_INSTANCE_CONFLICT {iid}: instance ID attributed to multiple own-pool Streams "
+                    f"({own_node_owner_by_instance_id[iid]!r}, {owner_stream!r})"
+                )
+            else:
+                own_node_owner_by_instance_id[iid] = owner_stream
+
+    for p_hr_key in sorted(scad_has_unused_by_parent_hour, key=lambda k: (k[0], k[1] or "")):
+        if p_hr_key in own_node_parent_cost_by_id_hour:
+            parent_cost = own_node_parent_cost_by_id_hour[p_hr_key]
+            child_total = scad_child_total_by_parent_hour[p_hr_key]
+            if parent_cost > 0.0:
+                residual_ratio = abs(child_total - parent_cost) / parent_cost
+                if residual_ratio > SCAD_PARENT_RESIDUAL_TOLERANCE_RATIO and not math.isclose(
+                    residual_ratio, SCAD_PARENT_RESIDUAL_TOLERANCE_RATIO, abs_tol=1e-9
+                ):
+                    anomalies.append(
+                        f"SCAD_PARENT_RESIDUAL_EXCEEDED {p_hr_key[0]}@{p_hr_key[1]}: "
+                        f"child SCAD (split+unused)={child_total:.6f} vs parent EC2={parent_cost:.6f} "
+                        f"(residual={residual_ratio:.1%} > {SCAD_PARENT_RESIDUAL_TOLERANCE_RATIO:.0%})"
+                    )
+
     for s_name, parent_id, cost in pod_cost_items:
         own_ids = own_node_instance_ids_by_stream.get(s_name, set())
         if parent_id and parent_id in own_ids:
             scad_dedup_count += 1
+            continue
+        if parent_id and parent_id in own_node_owner_by_instance_id:
+            owner = own_node_owner_by_instance_id[parent_id]
+            anomalies.append(
+                f"OWN_POOL_CROSS_STREAM_PARENT {parent_id}: pod of Stream {s_name!r} "
+                f"ran on own-pool node belonging to Stream {owner!r} (W22)"
+            )
             continue
         dedup_pod_cost_by_stream[s_name] = dedup_pod_cost_by_stream.get(s_name, 0.0) + cost
 
@@ -850,7 +1465,13 @@ def reconcile_cur_with_k3(
         hkey = (rec.stream, rec.hour_utc, rec.resource_role)
         k3_by_hour_role[hkey] = k3_by_hour_role.get(hkey, 0) + rec.quantity
 
-    cur_streams = set(cur_cpu_by_stream) | set(cur_mem_by_stream) | set(cur_node_by_stream) | set(cur_storage_by_stream)
+    cur_streams = (
+        set(cur_cpu_by_stream)
+        | set(cur_mem_by_stream)
+        | set(cur_node_by_stream)
+        | set(cur_storage_by_stream)
+        | set(cur_storage_cost_by_stream)
+    )
     k3_streams = set(k3_by_stream)
     declared_streams = set(streams)
 
