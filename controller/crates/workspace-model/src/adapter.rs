@@ -77,7 +77,7 @@ pub const RESERVED_ADAPTER_CONFIGMAPS: &[&str] = &[
 ];
 
 /// Valid `keys[].kinds[]` values matching `nexus_v2` `kernel-keys::Kind` (including `rule-release`
-/// from `nexus_v2#238` for DSSE-signed rule-set verification).
+/// from `nexus_v2#238` and `witness` from `nexus_v2#279`).
 pub const VALID_ADAPTER_KEY_KINDS: &[&str] = &[
     "gate",
     "fact-block",
@@ -85,6 +85,7 @@ pub const VALID_ADAPTER_KEY_KINDS: &[&str] = &[
     "report",
     "statement",
     "rule-release",
+    "witness",
 ];
 
 /// Canonical encodings of the eight small-order (torsion) points on Ed25519 (order 1, 2, 4, 8)
@@ -313,6 +314,7 @@ pub struct AdapterKeyEntry {
     pub kinds: BTreeSet<String>,
     pub from: String,
     pub until: Option<String>,
+    pub revoked_after: Option<String>,
 }
 
 /// Validated `adapters/<adapter>/keys.json` document (`SPEC.md` §8.5).
@@ -2977,7 +2979,15 @@ pub fn validate_adapter_keys_json(
             );
             continue;
         };
-        const KEY_FIELDS: [&str; 6] = ["id", "scheme", "public", "kinds", "from", "until"];
+        const KEY_FIELDS: [&str; 7] = [
+            "id",
+            "scheme",
+            "public",
+            "kinds",
+            "from",
+            "until",
+            "revokedAfter",
+        ];
         for k in k_obj.keys() {
             if !KEY_FIELDS.contains(&k.as_str()) {
                 push(
@@ -3087,7 +3097,7 @@ pub fn validate_adapter_keys_json(
                             "adapter-keys-invalid-kind",
                             "W6",
                             format!(
-                                "keys.json `keys[{idx}].kinds[{ki}]` must be one of `gate`, `fact-block`, `checkpoint`, `report`, `statement`, `rule-release`"
+                                "keys.json `keys[{idx}].kinds[{ki}]` must be one of `gate`, `fact-block`, `checkpoint`, `report`, `statement`, `rule-release`, `witness`"
                             ),
                         ),
                     }
@@ -3164,8 +3174,52 @@ pub fn validate_adapter_keys_json(
             },
         };
 
-        if let (Some(id), Some(public), Some((from_str, _)), Some(until_opt)) =
-            (id, public, from, until)
+        let revoked_after = match k_obj.get("revokedAfter") {
+            None => Some(None),
+            Some(v) => match v.as_str() {
+                Some(s) => match parse_rfc3339_utc_nanos(s) {
+                    Some(r_ts) => {
+                        if let Some((_, f_ts)) = from
+                            && r_ts < f_ts
+                        {
+                            push(
+                                "adapter-keys-invalid-window",
+                                "W6",
+                                format!(
+                                    "keys.json `keys[{idx}].revokedAfter` must be at or after `from` (`SPEC.md` §8.5)"
+                                ),
+                            );
+                            None
+                        } else {
+                            Some(Some(s.to_owned()))
+                        }
+                    }
+                    None => {
+                        push(
+                            "adapter-keys-invalid-timestamp",
+                            "W6",
+                            format!(
+                                "keys.json `keys[{idx}].revokedAfter` must be a valid RFC 3339 timestamp"
+                            ),
+                        );
+                        None
+                    }
+                },
+                None => {
+                    push(
+                        "adapter-keys-invalid-timestamp",
+                        "W6",
+                        format!(
+                            "keys.json `keys[{idx}].revokedAfter` must be a string when present"
+                        ),
+                    );
+                    None
+                }
+            },
+        };
+
+        if let (Some(id), Some(public), Some((from_str, _)), Some(until_opt), Some(revoked_opt)) =
+            (id, public, from, until, revoked_after)
         {
             entries.push(AdapterKeyEntry {
                 id,
@@ -3173,6 +3227,7 @@ pub fn validate_adapter_keys_json(
                 kinds,
                 from: from_str,
                 until: until_opt,
+                revoked_after: revoked_opt,
             });
         }
     }

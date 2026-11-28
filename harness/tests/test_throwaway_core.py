@@ -2466,6 +2466,7 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
                                 "public": pub_b,
                                 "kinds": ["rule-release"],
                                 "from": "2026-01-01T00:00:00Z",
+                                "revokedAfter": "2026-06-01T00:00:00Z",
                             }
                         ],
                     }
@@ -2474,15 +2475,16 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
             )
             loaded = render_mod.load_extra_keys([f1, f2])
             self.assertEqual(len(loaded), 2)
-            # Non-CellKeyList metadata (ownerRole, synthetic) is stripped cleanly.
+            # Non-CellKeyList metadata (ownerRole, synthetic) is stripped cleanly while `revokedAfter` is preserved.
             self.assertEqual(
                 set(loaded[0].keys()),
                 {"from", "id", "kinds", "public", "scheme", "until"},
             )
             self.assertEqual(
                 set(loaded[1].keys()),
-                {"from", "id", "kinds", "public", "scheme"},
+                {"from", "id", "kinds", "public", "revokedAfter", "scheme"},
             )
+            self.assertEqual(loaded[1]["revokedAfter"], "2026-06-01T00:00:00Z")
 
             _, vo, _, key_list_bytes = render_mod.build_core_artifacts(
                 base_kernel_values=self.kernel_vals,
@@ -2526,6 +2528,21 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
                     "null-until.json",
                     {"id": "key:regelautor/null-u", "scheme": "ed25519", "public": pub_a, "kinds": ["rule-release"], "from": "2026-01-01T00:00:00Z", "until": None},
                     "must not be null",
+                ),
+                (
+                    "null-revoked-after.json",
+                    {"id": "key:regelautor/null-r", "scheme": "ed25519", "public": pub_a, "kinds": ["rule-release"], "from": "2026-01-01T00:00:00Z", "revokedAfter": None},
+                    "must not be null",
+                ),
+                (
+                    "revoked-before-from.json",
+                    {"id": "key:regelautor/rev-before", "scheme": "ed25519", "public": pub_a, "kinds": ["rule-release"], "from": "2026-06-01T00:00:00Z", "revokedAfter": "2026-05-31T23:59:59Z"},
+                    "at or after from",
+                ),
+                (
+                    "revoked-bad-ts.json",
+                    {"id": "key:regelautor/rev-bad", "scheme": "ed25519", "public": pub_a, "kinds": ["rule-release"], "from": "2026-06-01T00:00:00Z", "revokedAfter": "2026-06-01T00:00:00+00:00"},
+                    "strict UTC RFC 3339",
                 ),
                 (
                     "bad-cal.json",

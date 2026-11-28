@@ -854,7 +854,7 @@ fn is_kernel_system_refusal_code(code: &str) -> bool {
 }
 
 /// Authorized key usage kinds matching `nexus_v2` `kernel-keys::Kind` (including `rule-release`
-/// from `nexus_v2#238` for DSSE-signed rule-set verification).
+/// from `nexus_v2#238` and `witness` from `nexus_v2#279`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CellKeyKind {
     Gate,
@@ -863,6 +863,7 @@ pub enum CellKeyKind {
     Report,
     Statement,
     RuleRelease,
+    Witness,
 }
 
 impl CellKeyKind {
@@ -876,6 +877,7 @@ impl CellKeyKind {
             "report" => Some(Self::Report),
             "statement" => Some(Self::Statement),
             "rule-release" => Some(Self::RuleRelease),
+            "witness" => Some(Self::Witness),
             _ => None,
         }
     }
@@ -892,6 +894,10 @@ pub struct CellKeyEntry {
     pub from_ms: i64,
     /// Optional exclusive validity end in Unix epoch milliseconds.
     pub until_ms: Option<i64>,
+    /// Optional KRL revocation cutoff in Unix epoch milliseconds (`>= from_ms`, `nexus_v2#279`):
+    /// signatures attested strictly before `revoked_after_ms` remain valid for historical replay;
+    /// signatures at or after `revoked_after_ms` are refused with `key-revoked`.
+    pub revoked_after_ms: Option<i64>,
 }
 
 impl CellKeyEntry {
@@ -904,6 +910,18 @@ impl CellKeyEntry {
         kinds: BTreeSet<CellKeyKind>,
         from_ms: i64,
         until_ms: Option<i64>,
+    ) -> Result<Self, KernelGateError> {
+        Self::new_with_revocation(id, public, kinds, from_ms, until_ms, None)
+    }
+
+    /// Constructs a validated [`CellKeyEntry`] with an optional `revokedAfter` KRL cutoff (`>= from_ms`).
+    pub fn new_with_revocation(
+        id: impl Into<String>,
+        public: [u8; 32],
+        kinds: BTreeSet<CellKeyKind>,
+        from_ms: i64,
+        until_ms: Option<i64>,
+        revoked_after_ms: Option<i64>,
     ) -> Result<Self, KernelGateError> {
         let id = id.into();
         if id.trim().is_empty() || id.bytes().any(|b| b.is_ascii_control()) {
@@ -924,6 +942,12 @@ impl CellKeyEntry {
                 reason: "`until` must be strictly later than `from`",
             });
         }
+        if revoked_after_ms.is_some_and(|revoked| revoked < from_ms) {
+            return Err(KernelGateError::InvalidConfig {
+                field: "cellKeyList.revokedAfter",
+                reason: "`revokedAfter` must be at or after `from`",
+            });
+        }
         let verifying_key = DalekVerifyingKey::from_bytes(&public)
             .ok()
             .filter(|k| !k.is_weak())
@@ -938,6 +962,7 @@ impl CellKeyEntry {
             kinds,
             from_ms,
             until_ms,
+            revoked_after_ms,
         })
     }
 
@@ -947,11 +972,22 @@ impl CellKeyEntry {
         self.kinds.contains(&kind)
     }
 
-    /// Returns `true` iff this key is valid at `at_ms` (`from <= at < until`).
+    /// Returns `true` iff `at_ms` falls at or after the key's `revokedAfter` KRL cutoff (`nexus_v2#279`).
+    #[must_use]
+    pub fn is_revoked_at(&self, at_ms: u64) -> bool {
+        self.revoked_after_ms
+            .is_some_and(|r| i64::try_from(at_ms).map_or(true, |a| a >= r))
+    }
+
+    /// Returns `true` iff this key is valid at attested/recorded admission time `at_ms`:
+    /// inside `[from, until)` and strictly before any `revokedAfter` KRL cutoff (`nexus_v2#279`).
     #[must_use]
     pub fn counts_at(&self, at_ms: u64) -> bool {
-        i64::try_from(at_ms)
-            .is_ok_and(|at| self.from_ms <= at && self.until_ms.is_none_or(|until| at < until))
+        i64::try_from(at_ms).is_ok_and(|at| {
+            self.from_ms <= at
+                && self.until_ms.is_none_or(|until| at < until)
+                && self.revoked_after_ms.is_none_or(|revoked| at < revoked)
+        })
     }
 
     /// Strictly verifies an Ed25519 signature over `message` under this public key (RFC 8032
@@ -964,10 +1000,17 @@ impl CellKeyEntry {
     }
 }
 
-/// Validated Cell Ed25519 key list matching `nexus_v2` `kernel-keys::KeyList` (`N19a`).
+/// Validated Cell Ed25519 key list matching `nexus_v2` `kernel-keys::KeyList` (`N19a`, `N62a`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CellKeyList {
     keys: Vec<CellKeyEntry>,
+}
+
+fn deserialize_non_null_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    String::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Deserialize)]
@@ -984,8 +1027,14 @@ struct RawCellKeyEntry {
     public: String,
     kinds: Vec<String>,
     from: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_non_null_string")]
     until: Option<String>,
+    #[serde(
+        default,
+        rename = "revokedAfter",
+        deserialize_with = "deserialize_non_null_string"
+    )]
+    revoked_after: Option<String>,
 }
 
 impl CellKeyList {
@@ -1088,8 +1137,26 @@ impl CellKeyList {
                 }
                 None => None,
             };
-            keys.push(CellKeyEntry::new(
-                entry.id, public, kinds, from_ms, until_ms,
+            let revoked_after_ms = match entry.revoked_after.as_deref() {
+                Some(raw_revoked) => {
+                    let ms = parse_utc_rfc3339_ms(raw_revoked, "cellKeyList.revokedAfter")?;
+                    if ms < from_ms {
+                        return Err(KernelGateError::InvalidConfig {
+                            field: "cellKeyList.revokedAfter",
+                            reason: "`revokedAfter` must be at or after `from`",
+                        });
+                    }
+                    Some(ms)
+                }
+                None => None,
+            };
+            keys.push(CellKeyEntry::new_with_revocation(
+                entry.id,
+                public,
+                kinds,
+                from_ms,
+                until_ms,
+                revoked_after_ms,
             )?);
         }
         Ok(Self { keys })
@@ -1106,7 +1173,8 @@ impl CellKeyList {
         Ok(Self { keys })
     }
 
-    /// Verifies `sig` over `message` under a key permitted for `kind` at `at_ms`.
+    /// Verifies `sig` over `message` under a key permitted for `kind` at `at_ms` (inside
+    /// `[from, until)` and strictly before any `revokedAfter` KRL cutoff, `nexus_v2#279`).
     ///
     /// When `key_id` is `Some(id)`, verifies strictly under that named key; when `None`, searches
     /// all keys permitted for `kind` and valid at `at_ms` (matching `kernel-keys::KeyList::verify`).
@@ -1122,6 +1190,9 @@ impl CellKeyList {
             let key = self.keys.iter().find(|k| k.id == id).ok_or("key-unknown")?;
             if !key.signs(kind) {
                 return Err("key-kind");
+            }
+            if key.is_revoked_at(at_ms) {
+                return Err("key-revoked");
             }
             if !key.counts_at(at_ms) {
                 return Err("key-time");
@@ -1149,6 +1220,12 @@ impl CellKeyList {
         }
         if !saw_kind {
             Err("key-kind")
+        } else if self
+            .keys
+            .iter()
+            .any(|k| k.signs(kind) && k.is_revoked_at(at_ms) && k.verifies(message, sig))
+        {
+            Err("key-revoked")
         } else if !saw_time {
             Err("key-time")
         } else {
@@ -2126,6 +2203,231 @@ mod tests {
                 .verify(CellKeyKind::Gate, None, &msg, rr_sig.as_ref(), now_ms)
                 .is_err(),
             "rule-release-only key must never verify a Gate receipt"
+        );
+    }
+
+    #[test]
+    fn cell_key_list_admits_witness_kind_and_enforces_revoked_after_cutoff() {
+        let rng = SystemRandom::new();
+        let active_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let active_kp = Ed25519KeyPair::from_pkcs8(active_pkcs8.as_ref()).unwrap();
+        let active_pub_hex: String = active_kp
+            .public_key()
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+
+        let rev_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let rev_kp = Ed25519KeyPair::from_pkcs8(rev_pkcs8.as_ref()).unwrap();
+        let rev_pub_hex: String = rev_kp
+            .public_key()
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+
+        let wit_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let wit_kp = Ed25519KeyPair::from_pkcs8(wit_pkcs8.as_ref()).unwrap();
+        let wit_pub_hex: String = wit_kp
+            .public_key()
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+
+        // 2026-06-01T00:00:00Z == 1_780_272_000_000 ms
+        let cutoff_ms: u64 =
+            u64::try_from(parse_utc_rfc3339_ms("2026-06-01T00:00:00Z", "t").unwrap()).unwrap();
+        let raw_json = format!(
+            r#"{{
+              "keys": [
+                {{
+                  "id": "node-active",
+                  "scheme": "ed25519",
+                  "public": "{active_pub_hex}",
+                  "kinds": ["gate"],
+                  "from": "2026-01-01T00:00:00Z"
+                }},
+                {{
+                  "id": "node-revoked",
+                  "scheme": "ed25519",
+                  "public": "{rev_pub_hex}",
+                  "kinds": ["gate", "rule-release"],
+                  "from": "2026-01-01T00:00:00Z",
+                  "until": "2028-01-01T00:00:00Z",
+                  "revokedAfter": "2026-06-01T00:00:00Z"
+                }},
+                {{
+                  "id": "witness-1",
+                  "scheme": "ed25519",
+                  "public": "{wit_pub_hex}",
+                  "kinds": ["witness"],
+                  "from": "2026-01-01T00:00:00Z",
+                  "revokedAfter": "2026-01-01T00:00:00Z"
+                }}
+              ]
+            }}"#
+        );
+        let key_list = CellKeyList::from_json_bytes(raw_json.as_bytes())
+            .expect("KeyList with witness kind and revokedAfter >= from must load cleanly");
+        assert!(key_list.keys[2].signs(CellKeyKind::Witness));
+        assert!(!key_list.keys[2].signs(CellKeyKind::Gate));
+
+        let msg = [0x33_u8; 32];
+        let rev_sig = rev_kp.sign(&msg);
+        let wit_sig = wit_kp.sign(&msg);
+
+        // Strictly before `revokedAfter` (historical replay) -> STILL VALID.
+        assert_eq!(
+            key_list
+                .verify(
+                    CellKeyKind::Gate,
+                    Some("node-revoked"),
+                    &msg,
+                    rev_sig.as_ref(),
+                    cutoff_ms - 1,
+                )
+                .unwrap(),
+            "node-revoked"
+        );
+        assert_eq!(
+            key_list
+                .verify(
+                    CellKeyKind::Gate,
+                    None,
+                    &msg,
+                    rev_sig.as_ref(),
+                    cutoff_ms - 1,
+                )
+                .unwrap(),
+            "node-revoked"
+        );
+
+        // At or after `revokedAfter` -> REFUSED with `key-revoked` (both named and unnamed, even
+        // when another active `gate` key exists in the list).
+        for at in [cutoff_ms, cutoff_ms + 1] {
+            assert_eq!(
+                key_list.verify(
+                    CellKeyKind::Gate,
+                    Some("node-revoked"),
+                    &msg,
+                    rev_sig.as_ref(),
+                    at,
+                ),
+                Err("key-revoked")
+            );
+            assert_eq!(
+                key_list.verify(CellKeyKind::Gate, None, &msg, rev_sig.as_ref(), at),
+                Err("key-revoked")
+            );
+        }
+
+        // `witness-1` has `revokedAfter == from` -> revoked immediately at `from` and forbidden for Gate.
+        let from_ms =
+            u64::try_from(parse_utc_rfc3339_ms("2026-01-01T00:00:00Z", "t").unwrap()).unwrap();
+        assert_eq!(
+            key_list.verify(
+                CellKeyKind::Witness,
+                Some("witness-1"),
+                &msg,
+                wit_sig.as_ref(),
+                from_ms,
+            ),
+            Err("key-revoked")
+        );
+        assert_eq!(
+            key_list.verify(
+                CellKeyKind::Gate,
+                Some("witness-1"),
+                &msg,
+                wit_sig.as_ref(),
+                from_ms,
+            ),
+            Err("key-kind")
+        );
+
+        // Negative load checks: `revokedAfter < from`, `"revokedAfter": null`, `"until": null`,
+        // and unknown kind `"witnes"` all fail closed.
+        for bad in [
+            format!(
+                r#"{{"keys":[{{"id":"k1","scheme":"ed25519","public":"{active_pub_hex}","kinds":["gate"],"from":"2026-06-01T00:00:00Z","revokedAfter":"2026-05-31T23:59:59Z"}}]}}"#
+            ),
+            format!(
+                r#"{{"keys":[{{"id":"k1","scheme":"ed25519","public":"{active_pub_hex}","kinds":["gate"],"from":"2026-06-01T00:00:00Z","revokedAfter":null}}]}}"#
+            ),
+            format!(
+                r#"{{"keys":[{{"id":"k1","scheme":"ed25519","public":"{active_pub_hex}","kinds":["gate"],"from":"2026-06-01T00:00:00Z","until":null}}]}}"#
+            ),
+            format!(
+                r#"{{"keys":[{{"id":"k1","scheme":"ed25519","public":"{active_pub_hex}","kinds":["witnes"],"from":"2026-06-01T00:00:00Z"}}]}}"#
+            ),
+        ] {
+            assert!(
+                CellKeyList::from_json_bytes(bad.as_bytes()).is_err(),
+                "invalid KeyList must fail closed: {bad}"
+            );
+        }
+
+        // Unnamed lookup must NOT claim `key-revoked` when a foreign key signed a list that only
+        // contains a revoked key (matches `kernel-keys` Refusal::KeyRevoked precision).
+        let revoked_only_json = format!(
+            r#"{{"keys":[{{"id":"only-rev","scheme":"ed25519","public":"{rev_pub_hex}","kinds":["gate"],"from":"2026-01-01T00:00:00Z","until":"2026-05-01T00:00:00Z","revokedAfter":"2026-06-01T00:00:00Z"}}]}}"#
+        );
+        let revoked_only = CellKeyList::from_json_bytes(revoked_only_json.as_bytes()).unwrap();
+        let foreign_sig = active_kp.sign(&msg);
+        assert_ne!(
+            revoked_only.verify(
+                CellKeyKind::Gate,
+                None,
+                &msg,
+                foreign_sig.as_ref(),
+                cutoff_ms
+            ),
+            Err("key-revoked"),
+            "foreign signature must not be misdiagnosed as key-revoked"
+        );
+        // `revokedAfter > until`: `[until, revokedAfter)` returns `key-time`, while `>= revokedAfter`
+        // and `u64::MAX` return `key-revoked`.
+        let until_ms =
+            u64::try_from(parse_utc_rfc3339_ms("2026-05-01T00:00:00Z", "t").unwrap()).unwrap();
+        assert_eq!(
+            revoked_only.verify(
+                CellKeyKind::Gate,
+                Some("only-rev"),
+                &msg,
+                rev_sig.as_ref(),
+                until_ms
+            ),
+            Err("key-time")
+        );
+        assert_eq!(
+            revoked_only.verify(CellKeyKind::Gate, None, &msg, rev_sig.as_ref(), until_ms),
+            Err("key-time")
+        );
+        assert_eq!(
+            revoked_only.verify(
+                CellKeyKind::Gate,
+                Some("only-rev"),
+                &msg,
+                rev_sig.as_ref(),
+                cutoff_ms
+            ),
+            Err("key-revoked")
+        );
+        assert_eq!(
+            revoked_only.verify(CellKeyKind::Gate, None, &msg, rev_sig.as_ref(), u64::MAX),
+            Err("key-revoked")
+        );
+        assert_eq!(
+            key_list.verify(
+                CellKeyKind::Gate,
+                Some("node-active"),
+                &msg,
+                foreign_sig.as_ref(),
+                u64::MAX
+            ),
+            Err("key-time")
         );
     }
 }

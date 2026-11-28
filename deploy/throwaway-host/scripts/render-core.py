@@ -393,6 +393,19 @@ def _normalize_rule_release_key(item: Any, *, source_label: str) -> dict[str, An
                 f"extra key {key_id!r} until ({item['until']!r}) must be strictly later than from ({item['from']!r})"
             )
         entry["until"] = str(item["until"])
+    if "revokedAfter" in item:
+        if item["revokedAfter"] is None:
+            raise ValueError(
+                f"extra key {key_id!r} revokedAfter must not be null (omit `revokedAfter` instead)"
+            )
+        revoked_dt = _parse_rfc3339_timestamp(
+            item["revokedAfter"], f"extra key {key_id!r} revokedAfter"
+        )
+        if revoked_dt < from_dt:
+            raise ValueError(
+                f"extra key {key_id!r} revokedAfter ({item['revokedAfter']!r}) must be at or after from ({item['from']!r})"
+            )
+        entry["revokedAfter"] = str(item["revokedAfter"])
     return entry
 
 
