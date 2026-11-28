@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-# Feature: WS-INST-4, WS-ENT-1, WS-ENT-2
+# Feature: WS-INST-4, WS-ENT-1, WS-ENT-2, WS8a
 """Deterministic renderer for throwaway-host W2 Argo CD Application/kernel and installation overlays.
 
 Reads the committed throwaway templates (`kernel-values.yaml`, `installation-kernel.yaml`,
 `controller-values.yaml`), validates all parameterized Factory/trust-domain/operator/adapter inputs
-fail-closed against `nexus_v2` (`e91d8e06`, chart `0.2.3`) and `workspaces/v1` rules, and writes:
+fail-closed against `nexus_v2` (`4e0317d5`, chart `0.2.12`) and `workspaces/v1` rules, and writes:
   1. `kernel-application.yaml`: multi-source Argo CD `Application/kernel` (Source 0 declaration repo
      `$declaration/kernel/enterprise.generated.yaml` beneath Source 1 OCI `nexus-kernel` chart
      `valuesObject`, matching `SPEC.md` §8.4 and E2E Property 6).
@@ -53,6 +53,8 @@ CAPABILITY_RE = re.compile(r"^[a-z0-9](?:[-a-z0-9_.]*[a-z0-9])?$")
 DATA_CLASS_RE = re.compile(r"^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?$")
 OPERATOR_TASK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
 STATUS_CONTEXT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,63}$")
+OIDC_CLIENT_ID_RE = re.compile(r"^[A-Za-z0-9._:@/-]{1,128}$")
+OIDC_SCOPE_RE = re.compile(r"^[A-Za-z0-9._:/-]+(?: [A-Za-z0-9._:/-]+)*$")
 PINNED_IMAGE_REF_RE = re.compile(
     r"^[a-z0-9](?:[-a-z0-9._]*[a-z0-9])?(?::[0-9]+)?(?:/[a-z0-9](?:[-a-z0-9._]*[a-z0-9])?)+(?::[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$"
 )
@@ -978,7 +980,9 @@ def build_core_artifacts(
     storage_class: str = "",
     snapshot_class: str = "",
     views_key_secret: str = "",
-    forge_token_secret: str = "",
+    kernel_service_account: str = "nexus-kernel",
+    kernel_oidc_client_id: str = "nexus-kernel",
+    kernel_oidc_scope: str = "",
     controller_git_token_secret: str = "",
     controller_oidc_scope: str = "",
     extra_gate_rules: Mapping[str, Any] | None = None,
@@ -1039,11 +1043,44 @@ def build_core_artifacts(
 
     for sec_label, sec_name in (
         ("views_key_secret", views_key_secret),
-        ("forge_token_secret", forge_token_secret),
         ("controller_git_token_secret", controller_git_token_secret),
     ):
         if sec_name and (len(sec_name) > 253 or not K8S_NAME_RE.fullmatch(sec_name)):
             raise ValueError(f"{sec_label} must be a valid Kubernetes Secret name, got {sec_name!r}")
+
+    if (
+        not kernel_service_account
+        or len(kernel_service_account) > 253
+        or not K8S_NAME_RE.fullmatch(kernel_service_account)
+        or kernel_service_account == "default"
+    ):
+        raise ValueError(
+            "kernel_service_account must be a dedicated non-default Kubernetes ServiceAccount name "
+            f"for forge.oidc (U24), got {kernel_service_account!r}"
+        )
+    if not OIDC_CLIENT_ID_RE.fullmatch(kernel_oidc_client_id):
+        raise ValueError(
+            f"kernel_oidc_client_id must be 1..128 non-whitespace OIDC client chars, got {kernel_oidc_client_id!r}"
+        )
+
+    def _validate_git_oidc_scope(raw_scope: str, label: str) -> None:
+        if not raw_scope:
+            return
+        tokens = raw_scope.split(" ")
+        if (
+            len(raw_scope) > 256
+            or not OIDC_SCOPE_RE.fullmatch(raw_scope)
+            or any(
+                tok.lower().startswith(("kc-admin-api", "realm-management"))
+                for tok in tokens
+            )
+        ):
+            raise ValueError(
+                f"invalid {label} {raw_scope!r}: must match ^[A-Za-z0-9._:/-]+(?: [A-Za-z0-9._:/-]+)*$ "
+                "(<= 256 chars) excluding kc-admin-api and realm-management"
+            )
+
+    _validate_git_oidc_scope(kernel_oidc_scope, "kernel_oidc_scope")
 
     kv: dict[str, Any] = copy.deepcopy(dict(base_kernel_values))
     for bad_top in FORBIDDEN_LAYER2_TOP_KEYS:
@@ -1063,6 +1100,9 @@ def build_core_artifacts(
     kern_spiffe = f"spiffe://{trust_domain}/{kern_path}"
 
     issuer = f"https://keycloak.{ns_id}.svc.cluster.local:8443/realms/{eff_realm}"
+    if (kv.get("secrets") or {}).get("forgeToken"):
+        raise ValueError("base kernel-values.yaml must leave secrets.forgeToken empty (U24)")
+
     kv["installation"]["trustDomain"] = trust_domain
     kv["installation"]["factory"] = factory
     kv["installation"]["kernel"] = kern_path
@@ -1075,14 +1115,23 @@ def build_core_artifacts(
     kv["forge"]["name"] = f"forgejo.{ns_git}.svc.cluster.local"
     kv["forge"]["repositories"] = [eff_decl_repo]
     kv["forge"]["declarations"] = eff_decl_repo
+    # Pin tokenEndpoint: "" in Layer 2 so Chart 0.2.12 always derives
+    # `<installation.issuer>/protocol/openid-connect/token` on the exact issuer origin.
+    kv["forge"]["oidc"] = {
+        "clientId": kernel_oidc_client_id,
+        "scope": kernel_oidc_scope,
+        "tokenEndpoint": "",
+    }
 
-    # Defence-in-depth Layer-2 pins (`SPEC.md` §8.4).
+    # Defence-in-depth Layer-2 pins (`SPEC.md` §§8.4, 14.1 U24): dedicated non-default
+    # ServiceAccount for projected forge.oidc JWT and static secrets.forgeToken retired.
     kv["input"] = ""
     kv["imagePullPolicy"] = "IfNotPresent"
+    kv["serviceAccount"] = kernel_service_account
     kv["signer"]["region"] = ""
     kv["signer"]["serviceKey"] = ""
     kv["secrets"]["viewsKey"] = views_key_secret
-    kv["secrets"]["forgeToken"] = forge_token_secret
+    kv["secrets"]["forgeToken"] = ""
 
     img_digest = str(kv["image"]).split("@", 1)[1]
     kv["image"] = f"localhost:{pull_proxy_nodeport}/nexus/kernel-node@{img_digest}"
@@ -1359,14 +1408,7 @@ def build_core_artifacts(
     if controller_git_token_secret:
         ctrl_overlay["gitTokenSecret"] = {"name": controller_git_token_secret, "key": "token"}
     if controller_oidc_scope:
-        if (
-            len(controller_oidc_scope) > 256
-            or "kc-admin-api" in controller_oidc_scope.split(" ")
-            or not re.fullmatch(r"[A-Za-z0-9._:/-]+(?: [A-Za-z0-9._:/-]+)*", controller_oidc_scope)
-        ):
-            raise ValueError(
-                f"invalid controller_oidc_scope {controller_oidc_scope!r}: must match ^[A-Za-z0-9._:/-]+(?: [A-Za-z0-9._:/-]+)*$ (<= 256 chars) excluding kc-admin-api"
-            )
+        _validate_git_oidc_scope(controller_oidc_scope, "controller_oidc_scope")
         ctrl_overlay["oidcScope"] = controller_oidc_scope
 
     full_inst_overlay = {
@@ -1429,7 +1471,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--storage-class", default="")
     parser.add_argument("--snapshot-class", default="")
     parser.add_argument("--views-key-secret", default="")
-    parser.add_argument("--forge-token-secret", default="")
+    parser.add_argument("--kernel-service-account", default="nexus-kernel")
+    parser.add_argument("--kernel-oidc-client-id", default="nexus-kernel")
+    parser.add_argument("--kernel-oidc-scope", default="")
     parser.add_argument("--controller-git-token-secret", default="")
     parser.add_argument("--controller-oidc-scope", default="")
     parser.add_argument("--extra-gate-rules-file", default="")
@@ -1505,7 +1549,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         storage_class=args.storage_class,
         snapshot_class=args.snapshot_class,
         views_key_secret=args.views_key_secret,
-        forge_token_secret=args.forge_token_secret,
+        kernel_service_account=args.kernel_service_account,
+        kernel_oidc_client_id=args.kernel_oidc_client_id,
+        kernel_oidc_scope=args.kernel_oidc_scope,
         controller_git_token_secret=args.controller_git_token_secret,
         controller_oidc_scope=args.controller_oidc_scope,
         extra_gate_rules=extra_gate_rules,

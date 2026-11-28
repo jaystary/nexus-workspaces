@@ -10,7 +10,7 @@
 # keeping the standalone (`usesKernel: false`) throwaway path untouched.
 #
 # Zero secrets, private keys, or host IPs are committed to Git: all DB URLs, CA bundles,
-# webhook HMAC keys, optional views/forge tokens, and key-stand-in Cell KeyLists are derived
+# webhook HMAC keys, optional views keys, and key-stand-in Cell KeyLists are derived
 # ephemerally at apply time.
 set -euo pipefail
 
@@ -57,7 +57,9 @@ WITH_SNAPSHOTS="${THROWAWAY_WITH_SNAPSHOTS:-0}"
 STORAGE_CLASS="${THROWAWAY_STORAGE_CLASS:-}"
 SNAPSHOT_CLASS="${THROWAWAY_SNAPSHOT_CLASS:-}"
 ENABLE_VIEWS_KEY="${THROWAWAY_ENABLE_VIEWS_KEY:-0}"
-FORGE_TOKEN_FILE="${THROWAWAY_FORGE_TOKEN_FILE:-}"
+KERNEL_SERVICE_ACCOUNT="${THROWAWAY_KERNEL_SERVICE_ACCOUNT:-nexus-kernel}"
+KERNEL_OIDC_CLIENT_ID="${THROWAWAY_KERNEL_OIDC_CLIENT_ID:-nexus-kernel}"
+KERNEL_OIDC_SCOPE="${THROWAWAY_KERNEL_OIDC_SCOPE:-}"
 CONTROLLER_GIT_TOKEN_FILE="${THROWAWAY_CONTROLLER_GIT_TOKEN_FILE:-}"
 CONTROLLER_OIDC_SCOPE="${THROWAWAY_CONTROLLER_OIDC_SCOPE:-}"
 # Never default to CONTROLLER_GIT_TOKEN_FILE: the controller identity must not be a repo admin
@@ -135,25 +137,48 @@ if [ -z "$KERNEL_CHART_DIR" ] && [ -z "$KERNEL_CHART_DIGEST" ]; then
   printf 'error: set KERNEL_CHART_DIR (checkout of nexus_v2 kernel/deploy/) or pre-pushed KERNEL_CHART_DIGEST\n' >&2
   exit 1
 fi
+if [ -n "${THROWAWAY_FORGE_TOKEN_FILE:-}" ]; then
+  printf 'error: THROWAWAY_FORGE_TOKEN_FILE is retired (#162, U24); configure Forgejo AuthorizedIntegration and THROWAWAY_KERNEL_OIDC_* instead\n' >&2
+  exit 1
+fi
+if ! RAW_SA="$KERNEL_SERVICE_ACCOUNT" RAW_CID="$KERNEL_OIDC_CLIENT_ID" python3 -c '
+import os, re, sys
+sa = os.environ["RAW_SA"]
+cid = os.environ["RAW_CID"]
+if not sa or sa == "default" or len(sa) > 253 or re.fullmatch(r"[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?", sa) is None:
+    print(f"error: THROWAWAY_KERNEL_SERVICE_ACCOUNT must be a dedicated non-default Kubernetes ServiceAccount name (got {sa!r})", file=sys.stderr)
+    sys.exit(1)
+if re.fullmatch(r"[A-Za-z0-9._:@/-]{1,128}", cid) is None:
+    print(f"error: invalid THROWAWAY_KERNEL_OIDC_CLIENT_ID={cid!r}", file=sys.stderr)
+    sys.exit(1)
+'; then
+  exit 1
+fi
+validate_git_oidc_scope() {
+  local var_name="$1"
+  local raw_val="$2"
+  [ -n "$raw_val" ] || return 0
+  if ! RAW_OIDC_SCOPE="$raw_val" python3 -c '
+import os, re, sys
+val = os.environ["RAW_OIDC_SCOPE"]
+tokens = val.split(" ")
+ok = (
+    len(val) <= 256
+    and re.fullmatch(r"[A-Za-z0-9._:/-]+(?: [A-Za-z0-9._:/-]+)*", val) is not None
+    and not any(t.lower().startswith(("kc-admin-api", "realm-management")) for t in tokens)
+)
+sys.exit(0 if ok else 1)
+'; then
+    printf 'error: invalid %s=%q (must match ^[A-Za-z0-9._:/-]+(?: [A-Za-z0-9._:/-]+)*$, <= 256 chars, excluding kc-admin-api and realm-management)\n' "$var_name" "$raw_val" >&2
+    exit 1
+  fi
+}
+validate_git_oidc_scope "THROWAWAY_KERNEL_OIDC_SCOPE" "$KERNEL_OIDC_SCOPE"
 if [ -n "$CONTROLLER_GIT_TOKEN_FILE" ] && [ -n "$CONTROLLER_OIDC_SCOPE" ]; then
   printf 'error: THROWAWAY_CONTROLLER_GIT_TOKEN_FILE and THROWAWAY_CONTROLLER_OIDC_SCOPE are mutually exclusive (U24)\n' >&2
   exit 1
 fi
-if [ -n "$CONTROLLER_OIDC_SCOPE" ]; then
-  if ! CONTROLLER_OIDC_SCOPE="$CONTROLLER_OIDC_SCOPE" python3 -c '
-import os, re, sys
-val = os.environ["CONTROLLER_OIDC_SCOPE"]
-ok = (
-    len(val) <= 256
-    and "kc-admin-api" not in val.split(" ")
-    and re.fullmatch(r"[A-Za-z0-9._:/-]+(?: [A-Za-z0-9._:/-]+)*", val) is not None
-)
-sys.exit(0 if ok else 1)
-'; then
-    printf 'error: invalid THROWAWAY_CONTROLLER_OIDC_SCOPE=%q (must match ^[A-Za-z0-9._:/-]+(?: [A-Za-z0-9._:/-]+)*$, <= 256 chars, excluding kc-admin-api)\n' "$CONTROLLER_OIDC_SCOPE" >&2
-    exit 1
-  fi
-fi
+validate_git_oidc_scope "THROWAWAY_CONTROLLER_OIDC_SCOPE" "$CONTROLLER_OIDC_SCOPE"
 if [ -n "$KERNEL_CHART_DIR" ] && [ ! -f "${KERNEL_CHART_DIR}/Chart.yaml" ]; then
   printf 'error: KERNEL_CHART_DIR=%q does not contain Chart.yaml\n' "$KERNEL_CHART_DIR" >&2
   exit 1
@@ -300,22 +325,18 @@ if [ "$ENABLE_VIEWS_KEY" = "1" ] || [ "$ENABLE_VIEWS_KEY" = "true" ]; then
   fi
 fi
 
-FORGE_TOKEN_SECRET=""
-if [ -n "$FORGE_TOKEN_FILE" ]; then
-  if [ ! -s "$FORGE_TOKEN_FILE" ]; then
-    printf 'error: THROWAWAY_FORGE_TOKEN_FILE=%q is missing or empty\n' "$FORGE_TOKEN_FILE" >&2
-    exit 1
-  fi
-  tr -d '\r\n' < "$FORGE_TOKEN_FILE" > "${TMPDIR_CORE}/forge-token"
-  if [ ! -s "${TMPDIR_CORE}/forge-token" ]; then
-    printf 'error: THROWAWAY_FORGE_TOKEN_FILE=%q contains only whitespace\n' "$FORGE_TOKEN_FILE" >&2
-    exit 1
-  fi
-  FORGE_TOKEN_SECRET="forge-token"
-  kubectl -n "$NS_CORE" create secret generic "$FORGE_TOKEN_SECRET" \
-    --from-file=token="${TMPDIR_CORE}/forge-token" \
-    --dry-run=client -o yaml | kubectl apply -f -
-fi
+# Dedicated non-default ServiceAccount for kernel K6 projected OIDC token exchange (`#162`, U24);
+# automountServiceAccountToken stays false so only the projected `forge-oidc` token volume is mounted.
+cat <<EOF | kubectl -n "$NS_CORE" apply -f -
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: "${KERNEL_SERVICE_ACCOUNT}"
+  labels:
+    app.kubernetes.io/part-of: throwaway-core
+    app.kubernetes.io/component: kernel-oidc
+automountServiceAccountToken: false
+EOF
 
 # Non-root read-only throwaway NodePort pull-through proxy (single-node throwaway host only;
 # never expose unauthenticated NodePorts on multi-homed production nodes). Stock k3s containerd
@@ -806,7 +827,9 @@ RENDER_ARGS=(
   --storage-class "$STORAGE_CLASS"
   --snapshot-class "$SNAPSHOT_CLASS"
   --views-key-secret "$VIEWS_KEY_SECRET"
-  --forge-token-secret "$FORGE_TOKEN_SECRET"
+  "--kernel-service-account=${KERNEL_SERVICE_ACCOUNT}"
+  "--kernel-oidc-client-id=${KERNEL_OIDC_CLIENT_ID}"
+  "--kernel-oidc-scope=${KERNEL_OIDC_SCOPE}"
   --controller-git-token-secret "$CTRL_GIT_TOKEN_SECRET"
   "--controller-oidc-scope=${CONTROLLER_OIDC_SCOPE}"
   --extra-gate-rules-file "$EXTRA_GATE_RULES_FILE"

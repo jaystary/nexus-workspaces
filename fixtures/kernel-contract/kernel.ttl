@@ -14,6 +14,7 @@
 #                   sh:datatype xsd:integer and sh:minInclusive n, n not negative, and
 #                     sh:maxInclusive m when the integer has a bound (without it: 2^53;
 #                     Feature: N30)
+#                   sh:datatype xsd:boolean: a JSON boolean flag (Feature: N26b).
 #                   sh:in ( "…" … ): a closed list of names. It becomes a Rust enum.
 #   data shape    a sh:NodeShape with k:typ (the record type), k:typVersion (its format
 #                 version, from 1), sh:closed true and any number of sh:property. It is
@@ -42,12 +43,22 @@ k:Name a sh:NodeShape ; sh:datatype xsd:string ; sh:pattern "^[A-Za-z0-9._:/@+-]
 # A payload by its digest, as the manifests write it (section 5.1).
 k:Reference a sh:NodeShape ; sh:datatype xsd:string ; sh:pattern "^sha256:[0-9a-f]{64}$" .
 
-# A subject by its keyed digest, never by its id (sections 3.6 and 8.4: `hmac-sha256`);
-# the 64 hex digits as `k:Reference` writes them *(Vorschlag)*.
+# A subject by its keyed digest, never by its id (sections 3.6 and 8.4: `hmac-sha256`).
+# Version 1 is 64 lower-case hex digits (kept unchanged for published v1 records, O33).
 k:SubjectDigest a sh:NodeShape ; sh:datatype xsd:string ; sh:pattern "^hmac-sha256:[0-9a-f]{64}$" .
+
+# Feature: N11c. Version 2 keyed HMAC subject digest: `hmac-sha256:v2:<kid>:<64-hex>` with a key
+# identifier of 1 to 32 ASCII `[A-Za-z0-9._-]` characters and a 64-hex lowercase MAC.
+k:SubjectDigestV2 a sh:NodeShape ; sh:datatype xsd:string ; sh:pattern "^hmac-sha256:v2:[A-Za-z0-9._-]{1,32}:[0-9a-f]{64}$" .
+
+# Feature: N11c. Strict union admitting either legacy v1 `k:SubjectDigest` or keyed v2 `k:SubjectDigestV2`.
+k:AnySubjectDigest a sh:NodeShape ; sh:or ( k:SubjectDigest k:SubjectDigestV2 ) .
 
 # A count. An instant is a count too, as the `Clock` port gives it *(Vorschlag)*.
 k:Count a sh:NodeShape ; sh:datatype xsd:integer ; sh:minInclusive 0 .
+
+# Feature: N26b. A boolean flag recorded on an outcome.
+k:Flag a sh:NodeShape ; sh:datatype xsd:boolean .
 
 # Feature: N7b. The revision of a question as `decide/v1` declares it: 1 to 256 visible
 # ASCII characters, `!` to `~`, no space (section 5.1).
@@ -208,12 +219,34 @@ k:FrageGestelltV3 a sh:NodeShape ; k:typ "frage.gestellt" ; k:typVersion 3 ; sh:
                 [ sh:path k:revision ; sh:node k:Revision ; sh:minCount 1 ; sh:maxCount 1 ] ,
                 [ sh:path k:fields ; sh:node k:Reference ; sh:maxCount 1 ] .
 
+# Feature: N11c. Version 4 adds optional `target_subject` (person-targeted Hold resolved via
+# explicit account<->person mapping) and `subject_ref` (self-approval exclusion under four eyes).
+k:FrageGestelltV4 a sh:NodeShape ; k:typ "frage.gestellt" ; k:typVersion 4 ; sh:closed true ;
+    sh:property [ sh:path k:hold ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:question ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:roles ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 16 ] ,
+                [ sh:path k:options ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 32 ] ,
+                [ sh:path k:deadline ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:revision ; sh:node k:Revision ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:fields ; sh:node k:Reference ; sh:maxCount 1 ] ,
+                [ sh:path k:target_subject ; sh:node k:AnySubjectDigest ; sh:maxCount 1 ] ,
+                [ sh:path k:subject_ref ; sh:node k:AnySubjectDigest ; sh:maxCount 1 ] .
+
 # The reason of an answer is content and stands by digest. `subject` is the answerer for the
 # four-eyes comparison; `role` is the role the answer is stored with (section 3.6,
-# Invariant 2) *(Vorschlag: as a member)*.
+# Invariant 2) *(Vorschlag: as a member)*. Version 1 stays unchanged (O33).
 k:FrageBeantwortetV1 a sh:NodeShape ; k:typ "frage.beantwortet" ; k:typVersion 1 ; sh:closed true ;
     sh:property [ sh:path k:hold ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
                 [ sh:path k:subject ; sh:node k:SubjectDigest ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:role ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:choice ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:reason ; sh:node k:Reference ; sh:maxCount 1 ] ,
+                [ sh:path k:time ; sh:node k:Count ; sh:maxCount 1 ] .
+
+# Feature: N11c. Version 2 admits versioned keyed `k:SubjectDigestV2` alongside legacy `k:SubjectDigest`.
+k:FrageBeantwortetV2 a sh:NodeShape ; k:typ "frage.beantwortet" ; k:typVersion 2 ; sh:closed true ;
+    sh:property [ sh:path k:hold ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:subject ; sh:node k:AnySubjectDigest ; sh:minCount 1 ; sh:maxCount 1 ] ,
                 [ sh:path k:role ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
                 [ sh:path k:choice ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
                 [ sh:path k:reason ; sh:node k:Reference ; sh:maxCount 1 ] ,
@@ -276,6 +309,21 @@ k:BeratungErgebnisV1 a sh:NodeShape ; k:typ "beratung.ergebnis" ; k:typVersion 1
                 [ sh:path k:answer ; sh:node k:Reference ; sh:maxCount 1 ] ,
                 [ sh:path k:cause ; sh:node k:Name ; sh:maxCount 1 ] ,
                 [ sh:path k:time ; sh:node k:Count ; sh:maxCount 1 ] .
+
+# Feature: N26b. Version 2 persists `outputChecked`, normalized `choice`, and (for decision
+# questions) `decisionChain` + `decisionSeq` on commit so `agent-step-done` delivery stays
+# deterministic across live template and question reloads (X1).
+k:BeratungErgebnisV2 a sh:NodeShape ; k:typ "beratung.ergebnis" ; k:typVersion 2 ; sh:closed true ;
+    sh:property [ sh:path k:key ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:event ; sh:node k:AdviceEvent ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:answer ; sh:node k:Reference ; sh:maxCount 1 ] ,
+                [ sh:path k:cause ; sh:node k:Name ; sh:maxCount 1 ] ,
+                [ sh:path k:time ; sh:node k:Count ; sh:maxCount 1 ] ,
+                [ sh:path k:outputChecked ; sh:node k:Flag ; sh:maxCount 1 ] ,
+                [ sh:path k:choice ; sh:node k:Count ; sh:maxCount 1 ] ,
+                [ sh:path k:decisionChain ; sh:node k:Name ; sh:maxCount 1 ] ,
+                [ sh:path k:decisionSeq ; sh:node k:Ordinal ; sh:maxCount 1 ] ,
+                [ sh:path k:dispatched ; sh:node k:Flag ; sh:maxCount 1 ] .
 
 k:EreignisZugestelltV1 a sh:NodeShape ; k:typ "ereignis.zugestellt" ; k:typVersion 1 ; sh:closed true ;
     sh:property [ sh:path k:event ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
@@ -431,6 +479,23 @@ k:HoldEroeffnetV4 a sh:NodeShape ; k:typ "hold.eroeffnet" ; k:typVersion 4 ; sh:
                 [ sh:path k:deadline ; sh:node k:Count ; sh:maxCount 1 ] ,
                 [ sh:path k:fields ; sh:node k:Reference ; sh:maxCount 1 ] ,
                 [ sh:path k:action ; sh:node k:Name ; sh:maxCount 1 ] .
+# Feature: N11c. Version 5 upgrades `starter` and `starters` to `k:AnySubjectDigest` (keyed HMAC)
+# and adds optional `target_subject` (person-targeted Hold) and `subject_ref` (self-approval
+# exclusion under `vier-augen`). Versions 1 to 4 stay unchanged (O33).
+k:HoldEroeffnetV5 a sh:NodeShape ; k:typ "hold.eroeffnet" ; k:typVersion 5 ; sh:closed true ;
+    sh:property [ sh:path k:run ; sh:node k:Name ; sh:maxCount 1 ] ,
+                [ sh:path k:key ; sh:node k:Name ; sh:maxCount 1 ] ,
+                [ sh:path k:roles ; sh:node k:Name ; sh:maxCount 16 ] ,
+                [ sh:path k:options ; sh:node k:Name ; sh:maxCount 32 ] ,
+                [ sh:path k:starter ; sh:node k:AnySubjectDigest ; sh:maxCount 1 ] ,
+                [ sh:path k:starters ; sh:node k:AnySubjectDigest ; sh:maxCount 64 ] ,
+                [ sh:path k:fork ; sh:node k:Reference ; sh:maxCount 1 ] ,
+                [ sh:path k:member ; sh:node k:Count ; sh:maxCount 1 ] ,
+                [ sh:path k:deadline ; sh:node k:Count ; sh:maxCount 1 ] ,
+                [ sh:path k:fields ; sh:node k:Reference ; sh:maxCount 1 ] ,
+                [ sh:path k:action ; sh:node k:Name ; sh:maxCount 1 ] ,
+                [ sh:path k:target_subject ; sh:node k:AnySubjectDigest ; sh:maxCount 1 ] ,
+                [ sh:path k:subject_ref ; sh:node k:AnySubjectDigest ; sh:maxCount 1 ] .
 
 # A lease of objects until an instant; its fence is the `chain_seq` of this record. 64
 # objects as today [measured: sfa/internal/lease/state.go:111].
@@ -552,8 +617,21 @@ k:VertretungAktiviertV1 a sh:NodeShape ; k:typ "vertretung.aktiviert" ; k:typVer
                 [ sh:path k:subject ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
                 [ sh:path k:from ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] .
 
+# Feature: N11c. Version 2 stores `account` as a versioned keyed `k:AnySubjectDigest`.
+k:VertretungAktiviertV2 a sh:NodeShape ; k:typ "vertretung.aktiviert" ; k:typVersion 2 ; sh:closed true ;
+    sh:property [ sh:path k:account ; sh:node k:AnySubjectDigest ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:subject ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:from ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] .
+
 k:NotfallGenutztV1 a sh:NodeShape ; k:typ "notfall.genutzt" ; k:typVersion 1 ; sh:closed true ;
     sh:property [ sh:path k:account ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:subject ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:day ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:review ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] .
+
+# Feature: N11c. Version 2 stores `account` as a versioned keyed `k:AnySubjectDigest`.
+k:NotfallGenutztV2 a sh:NodeShape ; k:typ "notfall.genutzt" ; k:typVersion 2 ; sh:closed true ;
+    sh:property [ sh:path k:account ; sh:node k:AnySubjectDigest ; sh:minCount 1 ; sh:maxCount 1 ] ,
                 [ sh:path k:subject ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
                 [ sh:path k:day ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
                 [ sh:path k:review ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] .
@@ -787,6 +865,12 @@ k:BlobVeroeffentlichtV1 a sh:NodeShape ; k:typ "blob.veroeffentlicht" ; k:typVer
                 [ sh:path k:bytes ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
                 [ sh:path k:subject ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] .
 
+# Feature: N11c. Version 2 stores `subject` as a versioned keyed `k:AnySubjectDigest`.
+k:BlobVeroeffentlichtV2 a sh:NodeShape ; k:typ "blob.veroeffentlicht" ; k:typVersion 2 ; sh:closed true ;
+    sh:property [ sh:path k:blob ; sh:node k:Reference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:bytes ; sh:node k:Count ; sh:minCount 1 ; sh:maxCount 1 ] ,
+                [ sh:path k:subject ; sh:node k:AnySubjectDigest ; sh:minCount 1 ; sh:maxCount 1 ] .
+
 # Feature: N32b. The records of the monitor on the chain of a question (REPORT.md section 7.4;
 # the names *(Vorschlag)*). A binding a calibration names, by attach point, capability and state
 # (none for `service`), with the accepted decisions of its batch and their disagreements with the
@@ -968,9 +1052,9 @@ k:StreamFortgesetztV1 a sh:NodeShape ; k:typ "stream.fortgesetzt" ; k:typVersion
 # may set, each from the fixed set the run index holds *(Vorschlag: the form)*. It is node input
 # (`views`, loaded by `kernel-load`), no record.
 
-# What a view is over: runs, which the kernel holds itself. Object types read through a binding
-# come with N21b.
-k:ViewOver a sh:NodeShape ; sh:in ( "run" ) .
+# What a view is over: runs, which the kernel holds itself (N21a), or domain object types read
+# through a binding (N21b).
+k:ViewOver a sh:NodeShape ; sh:in ( "run" "object" ) .
 
 # The fields of an item of a view over runs: its chain, its capability and version, its Stream,
 # the time it began, and its end.
@@ -979,8 +1063,18 @@ k:ViewField a sh:NodeShape ; sh:in ( "chain" "capability" "version" "stream" "be
 # The filters of a view over runs: the capabilities, and whether the run has ended.
 k:ViewFilter a sh:NodeShape ; sh:in ( "capability" "end" ) .
 
+# Feature: N21b. Temporal query mode of an object view (`bitemporal` admits `validAt`/`recordedAt`).
+k:ViewTemporal a sh:NodeShape ; sh:in ( "none" "bitemporal" ) .
+
+# Feature: N21b. Supported aggregate modes on an object view.
+k:ViewAggregate a sh:NodeShape ; sh:in ( "count" ) .
+
 k:ViewDeclaration a sh:NodeShape ; sh:closed true ;
     sh:property [ sh:path k:view ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 1 ] ,
                 [ sh:path k:over ; sh:node k:ViewOver ; sh:minCount 1 ; sh:maxCount 1 ] ,
-                [ sh:path k:fields ; sh:node k:ViewField ; sh:minCount 1 ; sh:maxCount 6 ] ,
-                [ sh:path k:filters ; sh:node k:ViewFilter ; sh:maxCount 2 ] .
+                [ sh:path k:objectType ; sh:node k:Name ; sh:maxCount 1 ] ,
+                [ sh:path k:binding ; sh:node k:Name ; sh:maxCount 1 ] ,
+                [ sh:path k:fields ; sh:node k:Name ; sh:minCount 1 ; sh:maxCount 64 ] ,
+                [ sh:path k:filters ; sh:node k:Name ; sh:maxCount 32 ] ,
+                [ sh:path k:temporal ; sh:node k:ViewTemporal ; sh:maxCount 1 ] ,
+                [ sh:path k:aggregates ; sh:node k:ViewAggregate ; sh:maxCount 4 ] .

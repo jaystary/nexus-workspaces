@@ -355,18 +355,18 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
 
     def test_kernel_values_satisfies_nexus_v2_schema_and_contract(self) -> None:
         kv = self.kernel_vals
-        # Vendored values.schema.json checksum matches kernel-pin.json (`e91d8e06`, chart `0.2.3`).
+        # Vendored values.schema.json checksum matches kernel-pin.json (`4e0317d5`, chart `0.2.12`).
         schema_sha = hashlib.sha256(KERNEL_VALUES_SCHEMA_FILE.read_bytes()).hexdigest()
         self.assertEqual(
             schema_sha,
             self.kernel_pin["chart"]["values_schema_sha256"],
             "fixtures/kernel-contract/kernel-values.schema.json SHA-256 drifted from kernel-pin.json",
         )
-        self.assertEqual(self.kernel_pin["short_commit"], "e91d8e06")
+        self.assertEqual(self.kernel_pin["short_commit"], "4e0317d5")
         self.assertEqual(
-            self.kernel_pin["commit"], "e91d8e064203493dc288b13484c86234a773a49c"
+            self.kernel_pin["commit"], "4e0317d54b25ed3db56f7dfbdfe918d3bb7e5358"
         )
-        self.assertEqual(self.kernel_pin["chart"]["version"], "0.2.3")
+        self.assertEqual(self.kernel_pin["chart"]["version"], "0.2.12")
 
         # Layer-2 `kernel-values.yaml` omits Layer-1 enterprise keys (`streams`,
         # `declarations.authority`, `declarations.calls`) so Argo CD valuesObject never
@@ -441,10 +441,15 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
             "chart renders declarations.svid itself (nexus_v2@84a131fe)",
         )
 
-        # Defence-in-depth pins (W2 / SPEC.md §8.4).
+        # Defence-in-depth pins (W2 / SPEC.md §8.4, #162 U24).
         self.assertEqual(kv["input"], "")
         self.assertEqual(kv["imagePullPolicy"], "IfNotPresent")
-        self.assertEqual(kv["serviceAccount"], "")
+        self.assertEqual(kv["serviceAccount"], "nexus-kernel")
+        self.assertEqual(
+            kv["forge"]["oidc"],
+            {"clientId": "nexus-kernel", "scope": "", "tokenEndpoint": ""},
+        )
+        self.assertEqual(kv["secrets"]["forgeToken"], "")
         self.assertEqual(kv["nodeSelector"], {})
         self.assertEqual(kv["tolerations"], [])
         self.assertEqual(kv["affinity"], {})
@@ -472,7 +477,7 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
         expected_kernel_digest = self.kernel_pin["binaries"]["image_manifest_digest"]
         self.assertEqual(
             expected_kernel_digest,
-            "sha256:bfd7a6f571f98d269fbcedb8b280efa472ef8551c411661de1ae58d5386c1236",
+            "sha256:04773737f7f70aa6cbd54da178e6d78bace98c937ec6991e77b6ab28094989cb",
         )
         self.assertEqual(
             kv["image"].split("@", 1)[1],
@@ -837,7 +842,7 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
         self.assertEqual(overlay_def["installation"]["factory"], "throwaway")
 
         # 2. Full `harbor` E2E Stages 1-4 coordinates (snapshots Property 14, operator rights,
-        # W1 binding adapter, optional viewsKey/forgeToken/controllerGitToken, Cilium + real Stream charts).
+        # W1 binding adapter, optional viewsKey/kernel OIDC/controllerGitToken, Cilium + real Stream charts).
         app_harbor, vals_harbor, overlay_harbor, _ = render_mod.build_core_artifacts(
             base_kernel_values=self.kernel_vals,
             base_installation_doc=self.inst_doc,
@@ -864,7 +869,9 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
             storage_class="csi-hostpath-retain",
             snapshot_class="csi-hostpath-snapclass",
             views_key_secret="kern-views-key",
-            forge_token_secret="forge-token",
+            kernel_service_account="nexus-kernel-sa",
+            kernel_oidc_client_id="nexus-kernel-harbor",
+            kernel_oidc_scope="forgejo-kernel-api",
             controller_git_token_secret="git-api-token",
             extra_gate_classes={"capabilities/vertragsfrist": 2},
         )
@@ -908,7 +915,16 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
         self.assertEqual(vals_harbor["forge"]["declarations"], "harbor/declarations")
         self.assertEqual(vals_harbor["forge"]["repositories"], ["harbor/declarations"])
         self.assertEqual(vals_harbor["secrets"]["viewsKey"], "kern-views-key")
-        self.assertEqual(vals_harbor["secrets"]["forgeToken"], "forge-token")
+        self.assertEqual(vals_harbor["secrets"]["forgeToken"], "")
+        self.assertEqual(vals_harbor["serviceAccount"], "nexus-kernel-sa")
+        self.assertEqual(
+            vals_harbor["forge"]["oidc"],
+            {
+                "clientId": "nexus-kernel-harbor",
+                "scope": "forgejo-kernel-api",
+                "tokenEndpoint": "",
+            },
+        )
         self.assertEqual(
             vals_harbor["declarations"]["gate"]["rules"]["classes"]["capabilities/vertragsfrist"],
             2,
@@ -3098,6 +3114,7 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
 
         for bad_kwargs in (
             {"controller_oidc_scope": "kc-admin-api"},
+            {"controller_oidc_scope": "realm-management"},
             {"controller_oidc_scope": "forgejo-api kc-admin-api"},
             {"controller_oidc_scope": "   "},
             {"controller_oidc_scope": "forgejo-api  extra"},
@@ -3115,6 +3132,115 @@ class ThrowawayCoreAndControllerTest(unittest.TestCase):
             with self.subTest(bad_kwargs=bad_kwargs):
                 with self.assertRaises(ValueError):
                     render_mod.build_core_artifacts(**common, **bad_kwargs)
+
+    def test_kernel_k6_oidc_wiring_and_fail_closed(self) -> None:
+        render_mod = _load_script_module("throwaway_render_core", SCRIPTS_DIR / "render-core.py")
+        base_kv = yaml.safe_load((DEPLOY_DIR / "kernel-values.yaml").read_text(encoding="utf-8"))
+        base_inst = yaml.safe_load(
+            (DEPLOY_DIR / "installation-kernel.yaml").read_text(encoding="utf-8")
+        )
+        common = dict(
+            base_kernel_values=base_kv,
+            base_installation_doc=base_inst,
+            pub_hex="ab" * 32,
+            chart_digest="sha256:" + "1" * 64,
+            controller_digest="sha256:" + "2" * 64,
+            boundary_chart_digest="sha256:" + "3" * 64,
+            vcluster_chart_digest="sha256:" + "4" * 64,
+            vcluster_ring1_chart_digest="sha256:" + "5" * 64,
+        )
+        _, kv_ok, _, _ = render_mod.build_core_artifacts(
+            **common,
+            kernel_service_account="nexus-kernel",
+            kernel_oidc_client_id="nexus-kernel",
+            kernel_oidc_scope="forgejo-kernel-api",
+        )
+        self.assertEqual(kv_ok["serviceAccount"], "nexus-kernel")
+        self.assertEqual(kv_ok["secrets"]["forgeToken"], "")
+        self.assertEqual(
+            kv_ok["forge"]["oidc"],
+            {
+                "clientId": "nexus-kernel",
+                "scope": "forgejo-kernel-api",
+                "tokenEndpoint": "",
+            },
+        )
+        merged_ok = _helm_coalesce_tables(KERNEL_CHART_LAYER0_DEFAULTS, kv_ok)
+        self.assertEqual(list(self.kernel_values_validator.iter_errors(merged_ok)), [])
+
+        # Base template carrying non-empty secrets.forgeToken must be refused fail-closed.
+        bad_base = copy.deepcopy(base_kv)
+        bad_base["secrets"]["forgeToken"] = "forge-token"
+        with self.assertRaises(ValueError):
+            render_mod.build_core_artifacts(**{**common, "base_kernel_values": bad_base})
+
+        for bad_kwargs in (
+            {"kernel_service_account": ""},
+            {"kernel_service_account": "default"},
+            {"kernel_service_account": "Bad_SA"},
+            {"kernel_oidc_client_id": ""},
+            {"kernel_oidc_client_id": "nexus kernel"},
+            {"kernel_oidc_scope": "kc-admin-api"},
+            {"kernel_oidc_scope": "KC-ADMIN-API:extra"},
+            {"kernel_oidc_scope": "realm-management"},
+            {"kernel_oidc_scope": "forgejo-kernel-api realm-management.read"},
+            {"kernel_oidc_scope": " forgejo-kernel-api"},
+            {"kernel_oidc_scope": "forgejo-kernel-api\n"},
+        ):
+            with self.subTest(bad_kwargs=bad_kwargs):
+                with self.assertRaises(ValueError):
+                    render_mod.build_core_artifacts(**common, **bad_kwargs)
+
+        # core-up.sh retires THROWAWAY_FORGE_TOKEN_FILE and rejects bad kernel OIDC env vars BEFORE kubectl.
+        core_up_path = SCRIPTS_DIR / "core-up.sh"
+        core_up_src = core_up_path.read_text(encoding="utf-8")
+        self.assertNotIn("--forge-token-secret", core_up_src)
+        self.assertNotIn("THROWAWAY_KERNEL_OIDC_TOKEN_ENDPOINT", core_up_src)
+        self.assertIn('"--kernel-oidc-scope=${KERNEL_OIDC_SCOPE}"', core_up_src)
+        for bad_env_key, bad_env_val in (
+            ("THROWAWAY_FORGE_TOKEN_FILE", "/tmp/legacy-forge-token"),
+            ("THROWAWAY_KERNEL_SERVICE_ACCOUNT", "default"),
+            ("THROWAWAY_KERNEL_SERVICE_ACCOUNT", "nexus-kernel\ninjected"),
+            ("THROWAWAY_KERNEL_OIDC_CLIENT_ID", "nexus kernel"),
+            ("THROWAWAY_KERNEL_OIDC_SCOPE", "kc-admin-api"),
+            ("THROWAWAY_KERNEL_OIDC_SCOPE", "realm-management"),
+            ("THROWAWAY_KERNEL_OIDC_SCOPE", "forgejo-kernel-api\nkc-admin-api"),
+        ):
+            with self.subTest(env_key=bad_env_key, env_val=bad_env_val), tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                fake_chart = td_path / "kernel-chart"
+                fake_chart.mkdir()
+                (fake_chart / "Chart.yaml").write_text("apiVersion: v2\nname: kernel\nversion: 0.2.12\n", encoding="utf-8")
+                fake_bin = td_path / "bin"
+                fake_bin.mkdir()
+                kubectl_log = td_path / "kubectl.log"
+                fake_kubectl = fake_bin / "kubectl"
+                fake_kubectl.write_text(
+                    f"#!/bin/sh\necho \"$@\" >> {kubectl_log}\nexit 99\n",
+                    encoding="utf-8",
+                )
+                fake_kubectl.chmod(0o755)
+                env = os.environ.copy()
+                env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+                env["KUBECONFIG"] = str(td_path / "kubeconfig")
+                env["CONTROLLER_IMAGE_DIGEST"] = "sha256:" + ("a" * 64)
+                env["KEY_STAND_IN_DIGEST"] = "sha256:" + ("b" * 64)
+                env["KERNEL_CHART_DIR"] = str(fake_chart)
+                env[bad_env_key] = bad_env_val
+                proc = subprocess.run(
+                    ["bash", str(core_up_path)],
+                    cwd=REPO_ROOT,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(proc.returncode, 0, msg=f"core-up.sh must reject {bad_env_key}={bad_env_val!r}")
+                self.assertIn(bad_env_key, proc.stderr)
+                self.assertFalse(
+                    kubectl_log.exists(),
+                    msg=f"core-up.sh called kubectl before rejecting {bad_env_key}={bad_env_val!r}",
+                )
 
 
 if __name__ == "__main__":

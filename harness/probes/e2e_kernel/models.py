@@ -15,8 +15,8 @@ from typing import Any, Mapping, Sequence
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_KERNEL_PIN_PATH = REPO_ROOT / "fixtures" / "kernel-contract" / "kernel-pin.json"
 DEFAULT_KERNEL_HANDOVER_ROOT = Path("/opt/nexus-kernel")
-PINNED_KERNEL_COMMIT = "e91d8e064203493dc288b13484c86234a773a49c"
-PINNED_KERNEL_SHORT = "e91d8e06"
+PINNED_KERNEL_COMMIT = "4e0317d54b25ed3db56f7dfbdfe918d3bb7e5358"
+PINNED_KERNEL_SHORT = "4e0317d5"
 PINNED_VCLUSTER_VERSION = "0.38.0"
 
 VALID_MODES: frozenset[str] = frozenset({"dual", "standalone", "kernel"})

@@ -1,7 +1,7 @@
-# Git API OIDC Bearer JWT Authentication (`#92`, `WS8a`, `U24`)
+# Git API OIDC Bearer JWT Authentication (`#92`, `#162`, `WS8a`, `U24`)
 
-Date: 2026-11-27
-Status: Decided and verified live against digest-pinned `quay.io/keycloak/keycloak:26.8.2` and `codeberg.org/forgejo/forgejo:17.0.1-rootless` over strict HTTPS (`make verify-git-jwt-live`).
+Date: 2026-11-27 (controller path, `#92`) & 2026-11-28 (kernel `K6` path, `#162`)
+Status: Decided and verified live at container + handed-over-binary level for BOTH `workspace-controller` and `nexus_v2` `kernel-node` (`K6`) against digest-pinned `quay.io/keycloak/keycloak:26.8.2` and `codeberg.org/forgejo/forgejo:17.0.1-rootless` over strict HTTPS (`make verify-git-jwt-live`). Full in-cluster throwaway-host deployment of the `K6` path (`core-up.sh` -> Argo CD `Chart 0.2.12` -> kubelet-projected `/var/run/nexus/forge-oidc/token` -> host Keycloak `kubernetes` IdP, which depends on `U5` token-reuse duration -> live `probe_u24_live`) remains *(unverified)* (`SPEC.md` §§14.1, 15).
 
 ## 1. Problem Statement (`U24`)
 
@@ -57,11 +57,16 @@ Because Forgejo `17.0.1` verifies external OIDC Bearer JWTs natively on `/api/v1
 
 1. `workspace-controller` already supports RFC 7523 client-assertion OIDC token exchange (`OidcClientAssertionTokenProvider`) with optional scope (`WORKSPACE_CONTROLLER_OIDC_SCOPE`, passed to both `PrGatePipeline` and `BudgetReconciler`).
 2. `charts/installation` exposes optional `controller.oidcScope` (default `""`):
-   - Validated fail-closed at Helm render time (`<= 256` chars, space-separated OAuth2 scope tokens, **refuses `kc-admin-api`** so the Git Bearer token can never carry Keycloak Admin API roles, and **mutually exclusive with `controller.gitTokenSecret.name`**).
+   - Validated fail-closed at Helm render time (`<= 256` chars, space-separated OAuth2 scope tokens, **refuses `kc-admin-api`** so the Git Bearer token can never request Keycloak Admin API scope, and **mutually exclusive with `controller.gitTokenSecret.name`**).
    - Renders `WORKSPACE_CONTROLLER_OIDC_SCOPE` when non-empty.
-3. `workspace-controller` enforces the same `kc-admin-api` refusal in Rust at startup (`PrGatePipeline` / env validation) as defense in depth.
+3. `workspace-controller` enforces the same `kc-admin-api` refusal in Rust at startup (`PrGatePipeline` / env validation), and `OidcClientAssertionTokenProvider` additionally refuses any exchanged Git JWT whose `scope` carries `kc-admin-api` or whose `resource_access` carries `realm-management` before transmission (`deploy/throwaway-host/` `render-core.py` / `core-up.sh` refuse both `kc-admin-api` and `realm-management` prefixes on both controller and kernel OIDC scopes).
 4. `controller.gitTokenSecret` remains supported strictly as an explicit opt-in fallback for deployments without an OIDC-capable Git API; zero static PATs are needed on Forgejo `17.0.1+`.
-5. On the kernel side (`nexus_v2` `K6` fact reader), external-IdP RFC 7523 Bearer JWT acquisition remains *(unverified)* (`SPEC.md` §14.1, tracked in `#162`; `deploy/throwaway-host/scripts/render-core.py` still passes `secrets.forgeToken`). Once `nexus_v2` wires RFC 7523 acquisition, Forgejo `AuthorizedIntegration` provides the target verification path for a second technical integration (e.g. `--claim-eq azp=<kernel-client-id> --scope read:repository,read:issue --repo <owner>/<declaration-repo>`).
+5. **Kernel `K6` code fact reader (`nexus_v2` chart `0.2.12` + `deploy/throwaway-host/`, `#162`):**
+   - `nexus_v2` (`4e0317d5`, PR `#286`, chart `0.2.12`) implements native RFC 7523 (`federated-jwt`) OIDC Bearer JWT acquisition in `kernel-node`'s `K6` forge reader (`forge.oidc.{clientId, scope, tokenEndpoint}`, mutually exclusive with `secrets.forgeToken`, requiring a dedicated non-`default` `serviceAccount`, mounting a 600 s projected ServiceAccount JWT at `/var/run/nexus/forge-oidc/token` with `audience: <installation.issuer>` and `edgeKeys.roots` at `/etc/nexus/edge-roots/ca.pem`, and refusing `kc-admin-api` / `realm-management` scopes).
+   - `deploy/throwaway-host/kernel-values.yaml`, `deploy/throwaway-host/scripts/render-core.py`, and `deploy/throwaway-host/scripts/core-up.sh` wire `serviceAccount: nexus-kernel` (`automountServiceAccountToken: false`) and `forge.oidc` (`THROWAWAY_KERNEL_SERVICE_ACCOUNT`, `THROWAWAY_KERNEL_OIDC_CLIENT_ID`, `THROWAWAY_KERNEL_OIDC_SCOPE`, with `forge.oidc.tokenEndpoint: ""` pinned in Layer 2 so Chart `0.2.12` always derives `<installation.issuer>/protocol/openid-connect/token`) while retiring static `ws-core/forge-token` (`secrets.forgeToken: ""` pinned in Layer 2; legacy `THROWAWAY_FORGE_TOKEN_FILE` refused fail-closed).
+   - On Forgejo `17.0.1`, register a second technical user (read-only collaborator on `<owner>/<declaration-repo>`, zero PAT) with a dedicated `AuthorizedIntegration`:
+     `forgejo admin user create-authorized-integration --username <kernel-user> --name nexus-kernel-k6-oidc --issuer <issuer> --claim-eq azp=<kernel-client-id> --scope read:repository,read:issue --repo <owner>/<declaration-repo>`
+     and map its single-value `aud = u:<uid>:<uuid>` onto a distinct optional Keycloak client scope (e.g. `forgejo-kernel-api`) for the `federated-jwt` kernel client.
 
 ### Forgejo (`deploy/throwaway-host`)
 
@@ -73,7 +78,11 @@ and trusts the standing identity CA bundle so Forgejo can validate `https://keyc
 
 ## 5. Live Verification (`make verify-git-jwt-live`)
 
-`make verify-git-jwt-live` runs `harness/verify-git-jwt-live.sh` against digest-pinned `quay.io/keycloak/keycloak:26.8.2` and `codeberg.org/forgejo/forgejo:17.0.1-rootless` over strict HTTPS with an ephemeral CA and zero static PATs or static client secrets, executing the Rust integration test `forgejo_keycloak_live_rfc7523_bearer_jwt_reads_repo_and_posts_statuses`:
+`make verify-git-jwt-live` runs `harness/verify-git-jwt-live.sh` against digest-pinned `quay.io/keycloak/keycloak:26.8.2` and `codeberg.org/forgejo/forgejo:17.0.1-rootless` over strict HTTPS with an ephemeral CA and zero static PATs or static client secrets, executing BOTH:
+1. `workspace-controller` Rust integration test `forgejo_keycloak_live_rfc7523_bearer_jwt_reads_repo_and_posts_statuses`, and
+2. Real handed-over `nexus_v2` `kernel-node` (`4e0317d5`, SHA-256 verified against `fixtures/kernel-contract/kernel-pin.json`) `K6` integration test `forgejo_keycloak_live_kernel_k6_rfc7523_bearer_jwt_evaluates_code_gate`:
+
+### Controller Path (`#92`)
 
 - **Positive controls (real `OidcClientAssertionTokenProvider` + real `ForgejoGitAdapter`):**
   - Exchanges an ephemeral RS256 SA client-assertion JWT at Keycloak `26.8.2` (`federated-jwt`, `scope=forgejo-api`, zero client secret) for a short-lived Bearer JWT carrying single `aud = u:<uid>:<uuid>` and `azp = workspace-controller`.
@@ -86,3 +95,17 @@ and trusts the standing identity CA bundle so Forgejo can validate `https://keyc
   - Valid `workspace-controller` `forgejo-api` token reading sibling private repo `fg-admin/other-secret` (even with collaborator access) -> Forgejo `HTTP 404` (`--repo` confinement).
   - Controller `OidcClientAssertionTokenProvider` rejects `kc-admin-api` / `realm-management` tokens locally before transmission; directly presenting that verified `kc-admin-api` token (which gets `HTTP 200` on Keycloak Admin API) to Forgejo `/api/v1` -> Forgejo `HTTP 401`.
   - Controller `forgejo-api` token presented to the same Keycloak Admin API URL -> Keycloak `HTTP 401`/`403`.
+
+### Kernel `K6` Path (`#162`)
+
+- **Positive controls (real `nexus_v2` `kernel-node` + `key-stand-in` + `HttpKernelGateClient` over SPIFFE TLS 1.3 mTLS):**
+  - Real `kernel-node` configured exclusively with `forge.oidc` (`client_id: nexus-kernel`, `scope: forgejo-kernel-api`, ephemeral RS256 SA client-assertion JWT file `kernel-sa.jwt` standing in for the kubelet-projected token, zero static PAT) exchanges its SA assertion at Keycloak `26.8.2` (`federated-jwt`, `supportsClientAssertionReuse` on an `oidc` IdP) for a short-lived Bearer JWT carrying single `aud = u:<uid>:<uuid>` and `azp = nexus-kernel`, reads live Forgejo `17.0.1` PR facts over strict HTTPS under `--scope read:repository,read:issue --repo fg-admin/declarations`, and returns an Ed25519-signed Gate receipt (`open: true`, `class: 2`) on the peer-approved PR and (`open: false`, `code-peer-approvals = verletzt`) on the unreviewed PR.
+- **Negative controls (all fail closed):**
+  - Read-only `--scope read:repository,read:issue` enforcement: presenting the kernel's `forgejo-kernel-api` JWT to `POST /repos/fg-admin/declarations/statuses/<sha>` -> Forgejo `HTTP 403`.
+  - Wrong `azp` (`client_id: wrong-client` with verified matching `aud == kernel_expected_aud` and `azp == wrong-client`) inside real `kernel-node` -> Gate evaluation fails closed (`open: false`, `code: facts-invalid`).
+  - Cross-repo `--repo` confinement (`fg-admin/other-secret`, even with `nexus-kernel` collaborator access, an approved PR, and listed in `forge.repositories`) inside real `kernel-node` -> Gate evaluation fails closed (`open: false`, `code: facts-invalid`).
+  - Forbidden admin scopes (`kc-admin-api`, `realm-management`) and mixed `forge.token` + `forge.oidc` -> real `kernel-node` exits non-zero within 5 s at startup with a `forge` config refusal on stderr.
+
+### Scope Boundary vs. In-Cluster Throwaway Host
+
+`make verify-git-jwt-live` proves the real `workspace-controller` code and real handed-over `nexus_v2@4e0317d5` `kernel-node` binary against live Keycloak `26.8.2` and Forgejo `17.0.1-rootless` containers using ephemeral script-signed SA assertion JWT files against an `oidc`-type Keycloak IdP. Full in-cluster deployment (`core-up.sh` -> Argo CD `Application/kernel` `Chart 0.2.12` -> kubelet-projected 600 s `/var/run/nexus/forge-oidc/token` -> host Keycloak `kubernetes` IdP, whose multi-exchange token-reuse window is tracked under `U5` -> throwaway Forgejo `AuthorizedIntegration` -> live `probe_u24_live` run) remains *(unverified)* (`SPEC.md` §§14.1, 15).

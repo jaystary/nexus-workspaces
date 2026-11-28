@@ -39,11 +39,11 @@ Zero TLS private keys, passwords, Forgejo tokens, host IPv4 addresses, or real i
 
 ---
 
-## Pinned `nexus_v2` Baseline (`e91d8e06`, Chart `0.2.3`)
+## Pinned `nexus_v2` Baseline (`4e0317d5`, Chart `0.2.12`)
 
-`deploy/throwaway-host/kernel-values.yaml` and `fixtures/kernel-contract/kernel-pin.json` pin `nexus_v2` commit `e91d8e064203493dc288b13484c86234a773a49c` (PR `#259`, chart `0.2.3`, multi-arch image index `sha256:bfd7a6f571f98d269fbcedb8b280efa472ef8551c411661de1ae58d5386c1236`):
+`deploy/throwaway-host/kernel-values.yaml` and `fixtures/kernel-contract/kernel-pin.json` pin `nexus_v2` commit `4e0317d54b25ed3db56f7dfbdfe918d3bb7e5358` (PR `#286`, chart `0.2.12`, multi-arch image index `sha256:04773737f7f70aa6cbd54da178e6d78bace98c937ec6991e77b6ab28094989cb`):
 
-- **Layer-2 defence-in-depth pins:** `input: ""`, `imagePullPolicy: IfNotPresent`, `shutdown`, `serviceAccount: ""`, `nodeSelector: {}`, `tolerations: []`, `affinity: {}`, `topologySpreadConstraints: []`, `edgeKeys.otherOrigin: false`, `modules.configMaps: []` (populated deterministically via `THROWAWAY_MODULES_DIR` and projected read-only at `/var/run/nexus/modules`, `#258`), `secrets.viewsKey: ""` (optional; set to `kern-views-key` when `THROWAWAY_ENABLE_VIEWS_KEY=1`), `forge.declarations`, `declarations.publish` (`authority/blobs`, `betrieb/authority`, `786423`), and `declarations.gate` carrying D21 + W2 + W1 file classes plus both `code` and `authority` rules.
+- **Layer-2 defence-in-depth pins:** `input: ""`, `imagePullPolicy: IfNotPresent`, `shutdown`, `serviceAccount: nexus-kernel` (dedicated non-`default` ServiceAccount for `forge.oidc`), `forge.oidc.{clientId, scope, tokenEndpoint}` (`secrets.forgeToken: ""` retired per `#162` / `U24`), `nodeSelector: {}`, `tolerations: []`, `affinity: {}`, `topologySpreadConstraints: []`, `edgeKeys.otherOrigin: false`, `modules.configMaps: []` (populated deterministically via `THROWAWAY_MODULES_DIR` and projected read-only at `/var/run/nexus/modules`, `#258`), `secrets.viewsKey: ""` (optional; set to `kern-views-key` when `THROWAWAY_ENABLE_VIEWS_KEY=1`), `forge.declarations`, `declarations.publish` (`authority/blobs`, `betrieb/authority`, `786423`), and `declarations.gate` carrying D21 + W2 + W1 file classes plus both `code` and `authority` rules.
 - **Layer-1 separation:** `kernel-values.yaml` deliberately omits `streams`, `declarations.authority`, and `declarations.calls` so Layer 2 never overwrites `$declaration/kernel/enterprise.generated.yaml`.
 - **Operator `installationCalls`:** Grants E2E acceptance operator rights (`checkpoint`, `checkpoint-proof`, `archive`, `budget`, `budgets`, `mode`, `set-mode`, `stream-open`, `flows`, `holds`, `signals`, plus per-capability `project`/`fold`/`records`/`release-history` and `c-<capability>` standing budget tasks when `THROWAWAY_OPERATOR_CAPABILITIES` is set).
 - **W1 `egress.adapters` sole writer (`SPEC.md` §8.5):** `kernel-values.yaml` defaults to `egress.adapters: []` (matching `installation-kernel.yaml` `core.adapters.declared: []`); when `THROWAWAY_ADAPTERS` is supplied (e.g. `bestand-adapter:8443`), `render-core.py` writes the exact matching `{name, port}` set into both `Application/kernel` `valuesObject` `egress.adapters` and the rendered `installation.core.adapters.declared` overlay.
@@ -62,7 +62,7 @@ Zero TLS private keys, passwords, Forgejo tokens, host IPv4 addresses, or real i
    # Default trust domain (`throwaway.example.invalid`), or pass THROWAWAY_TRUST_DOMAIN=harbor.example:
    make throwaway-base-up
    ```
-2. Push the pinned `nexus_v2@84a131fe` (`0.2.2-84a131f`) kernel archive and package `workspace-controller` and `key-stand-in` into the in-cluster registry:
+2. Push the pinned `nexus_v2@4e0317d5` (`0.2.12-4e0317d`) kernel archive and package `workspace-controller` and `key-stand-in` into the in-cluster registry:
    ```sh
    COMMIT=$(python3 -c 'import json; print(json.load(open("fixtures/kernel-contract/kernel-pin.json"))["commit"])')
    IMG_DIGEST=$(python3 -c 'import json; print(json.load(open("fixtures/kernel-contract/kernel-pin.json"))["binaries"]["image_manifest_digest"])')
@@ -91,7 +91,19 @@ Zero TLS private keys, passwords, Forgejo tokens, host IPv4 addresses, or real i
 
    kill "$PF_PID" 2>/dev/null || true
    ```
-3. Create the target Keycloak realm (`THROWAWAY_REALM`) and Forgejo declarations repository (`THROWAWAY_DECLARATION_REPO`, with an initial commit on `main`) in Keycloak and Forgejo.
+3. Create the target Keycloak realm (`THROWAWAY_REALM`) and Forgejo declarations repository (`THROWAWAY_DECLARATION_REPO`, with an initial commit on `main`) in Keycloak and Forgejo, and provision the zero-PAT `K6` OIDC binding (`#162`, `U24`, `docs/git-auth-selection.md`):
+   - In Keycloak (`THROWAWAY_REALM`), register a `federated-jwt` client matching `THROWAWAY_KERNEL_OIDC_CLIENT_ID` (default `nexus-kernel`) with `fullScopeAllowed: false`, `defaultClientScopes: ["basic"]`, bound to the host `kubernetes` IdP with `sub: system:serviceaccount:ws-core:<THROWAWAY_KERNEL_SERVICE_ACCOUNT>` (default `system:serviceaccount:ws-core:nexus-kernel`).
+   - In Forgejo, create a dedicated read-only technical collaborator on `<THROWAWAY_DECLARATION_REPO>` (zero static PAT) and register its `AuthorizedIntegration`:
+     ```sh
+     forgejo admin user create-authorized-integration \
+       --username <kernel-user> --name nexus-kernel-k6-oidc \
+       --issuer "https://keycloak.id-sys.svc.cluster.local:8443/realms/${THROWAWAY_REALM:-throwaway}" \
+       --claim-eq "azp=${THROWAWAY_KERNEL_OIDC_CLIENT_ID:-nexus-kernel}" \
+       --scope read:repository,read:issue \
+       --repo "${THROWAWAY_DECLARATION_REPO:-throwaway/declarations}"
+     ```
+   - Map the printed `aud = u:<uid>:<uuid>` via an `oidc-audience-mapper` onto an optional Keycloak client scope (e.g. `forgejo-kernel-api`) assigned to `nexus-kernel`, and pass `THROWAWAY_KERNEL_OIDC_SCOPE=forgejo-kernel-api` when running `core-up.sh` / `acceptance-up.sh`. Unless that audience mapper is attached as a default scope on the client, leaving `THROWAWAY_KERNEL_OIDC_SCOPE=""` omits the Forgejo audience claim and causes `K6` code Gates to fail closed with `facts-invalid`.
+   - Note: full in-cluster throwaway-host execution of this `K6` OIDC path (`core-up.sh` -> Argo CD `Chart 0.2.12` -> kubelet-projected `/var/run/nexus/forge-oidc/token` -> host Keycloak `kubernetes` IdP, which depends on `U5` token-reuse duration -> live `probe_u24_live`) remains *(unverified)* (`SPEC.md` §14.1); container + handed-over `kernel-node` binary proof is verified via `make verify-git-jwt-live`.
 4. Provide a separate Forgejo repository-admin token file via `THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE` (distinct from `THROWAWAY_CONTROLLER_GIT_TOKEN_FILE` so the controller identity is never a repo admin) so `core-up.sh` / `acceptance-up.sh` automatically registers the controller webhook (`http://workspace-controller.ws-ctrl.svc.cluster.local:8080/webhooks/git`, events `pull_request`, `pull_request_review`, `pull_request_approved`, `pull_request_rejected`, `pull_request_sync`, `push`) and branch protection on `main` (`apply_to_admins: true`, `enable_push: false`, `enable_status_check: true`, `status_check_contexts: ["workspace/check", "workspace/gate"]`, `block_on_outdated_branch: true`, `block_on_official_review_requests: false`). If `THROWAWAY_CONFIGURE_FORGEJO_HOOKS=0` was used or no admin token file was passed at bring-up (which prints a warning and skips step `[8/8]`), configure them idempotently afterwards with:
    ```sh
    kubectl -n git-sys get configmap git-ca -o jsonpath='{.data.ca\.pem}' > /tmp/git-ca.pem
@@ -143,6 +155,7 @@ THROWAWAY_OPERATOR_SUBJECT=operator \
 THROWAWAY_OPERATOR_CAPABILITIES=vertragsfrist,leistungsanfrage \
 THROWAWAY_ADAPTERS=bestand-adapter:8443 \
 THROWAWAY_GATE_RULES_FILE=/path/to/build/gate.json \
+THROWAWAY_KERNEL_OIDC_SCOPE=forgejo-kernel-api \
 THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE=/path/to/forgejo-admin.token \
 THROWAWAY_WITH_SNAPSHOTS=1 \
 THROWAWAY_WITH_GATEWAY=1 \
@@ -190,8 +203,11 @@ KEY_STAND_IN_DIGEST="$SIGNER_DIGEST" \
 | `THROWAWAY_STORAGE_CLASS` | `local-path-retain` (or `csi-hostpath-retain` with snapshots) | Control-plane PVC `StorageClass` |
 | `THROWAWAY_SNAPSHOT_CLASS` | `""` (or `csi-hostpath-snapclass` with snapshots) | `VolumeSnapshotClass` for Stream backup/restore (Property 14) |
 | `THROWAWAY_ENABLE_VIEWS_KEY` | `0` | Generate ephemeral `ws-core/kern-views-key` Secret (key `key`, 64-char hex) and wire `secrets.viewsKey` |
-| `THROWAWAY_FORGE_TOKEN_FILE` | `""` | Optional file containing Forgejo API token for `ws-core/forge-token` (`secrets.forgeToken`) |
-| `THROWAWAY_CONTROLLER_GIT_TOKEN_FILE` | `""` | Optional file containing Forgejo API token for `ws-ctrl/git-api-token` |
+| `THROWAWAY_KERNEL_SERVICE_ACCOUNT` | `nexus-kernel` | Dedicated non-`default` ServiceAccount in `ws-core` (`automountServiceAccountToken: false`) used by `nexus-kernel` `K6` projected `forge-oidc` JWT exchange (`#162`, `U24`) |
+| `THROWAWAY_KERNEL_OIDC_CLIENT_ID` | `nexus-kernel` | Keycloak `federated-jwt` OIDC client ID bound to `forge.oidc.clientId` and pinned on the Forgejo `AuthorizedIntegration` (`--claim-eq azp=<client-id> --scope read:repository,read:issue --repo <declaration-repo>`) |
+| `THROWAWAY_KERNEL_OIDC_SCOPE` | `""` *(set e.g. `forgejo-kernel-api` when Forgejo `aud` is on an optional Keycloak scope)* | OAuth2 scope requested by kernel `K6` `forge.oidc.scope` to obtain the Forgejo `AuthorizedIntegration` single-value `aud` (`forge.oidc.tokenEndpoint` is pinned to `""` in Layer 2 so Chart `0.2.12` always derives `<installation.issuer>/protocol/openid-connect/token`); refuses `kc-admin-api` and `realm-management` |
+| `THROWAWAY_CONTROLLER_GIT_TOKEN_FILE` | `""` | Optional fallback file containing Forgejo API token for `ws-ctrl/git-api-token` (mutually exclusive with `THROWAWAY_CONTROLLER_OIDC_SCOPE`; omit when using native Forgejo `AuthorizedIntegration`) |
+| `THROWAWAY_CONTROLLER_OIDC_SCOPE` | `""` | Optional OAuth2 scope (e.g. `forgejo-api`) for `workspace-controller` RFC 7523 Git API Bearer JWT exchange (`U24`; refuses `kc-admin-api` and `realm-management`) |
 | `THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE` | `""` | Separate Forgejo repo-admin token file (never falls back to `THROWAWAY_CONTROLLER_GIT_TOKEN_FILE`) used by `core-up.sh` to recreate the repository webhook and `apply_to_admins: true` branch protection on `THROWAWAY_DECLARATION_REVISION`; omitted prints a loud warning and skips step `[8/8]` unless `THROWAWAY_CONFIGURE_FORGEJO_HOOKS=1` |
 | `THROWAWAY_CONFIGURE_FORGEJO_HOOKS` | `auto` (`1` when `THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE` is provided and preflight enabled) | Set `0` to skip automatic Forgejo webhook and branch-protection setup in `core-up.sh`, or `1` to fail closed if `THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE` is unset |
 | `THROWAWAY_GIT_STATUS_CONTEXT` | `workspace` | Commit status context prefix enforced in Forgejo branch protection (`<context>/check`, `<context>/gate`) |

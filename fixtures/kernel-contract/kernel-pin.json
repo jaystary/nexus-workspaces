@@ -1,9 +1,9 @@
 {
   "schema": "nexus-workspaces/kernel-contract-pin/v1",
   "repository": "jaystary/nexus_v2",
-  "commit": "e91d8e064203493dc288b13484c86234a773a49c",
-  "short_commit": "e91d8e06",
-  "pr": 259,
+  "commit": "4e0317d54b25ed3db56f7dfbdfe918d3bb7e5358",
+  "short_commit": "4e0317d5",
+  "pr": 286,
   "merged_prs_included": [
     143,
     157,
@@ -40,30 +40,41 @@
     245,
     247,
     250,
+    255,
     257,
-    259
+    259,
+    266,
+    267,
+    268,
+    270,
+    271,
+    273,
+    276,
+    283,
+    285,
+    286
   ],
   "openapi": {
     "source_path": "kernel/crates/kernel-node/openapi.json",
     "version": "3.1.0",
-    "routes_count": 47,
-    "sha256": "070efb889a02831692f20acc8083dcfe21cce832e8f95bdda8b409fd815e4920",
+    "routes_count": 48,
+    "sha256": "17f3b1b3e853725d8dbf37036a1e924221af6f586d4a07054012e60e9b0e5fdb",
     "subset_path": "fixtures/kernel-contract/gate-openapi-subset.json",
     "subset_sha256": "fd3a240e1dbad5f2534205e51904afcc9d0ce51e8d551c4ac514322c0a27c966"
   },
   "binaries": {
     "handover_root": "/opt/nexus-kernel",
     "binary_handover_status": "bare-and-multi-arch-oci-handover",
-    "kernel_node_sha256": "abe761fb8bdcc845c0bf199f3ff2b0b4e18ac0e29da593bef30fff87ed922717",
-    "kernel_worker_sha256": "f37c06f1a2647de9c8bfae34fd3485c8f707641419703d2736d99d3312e6f6f6",
-    "key_stand_in_sha256": "06f083efc3bf695211a8341f2a65266663d87f4440419946ca5e77c937006cf8",
-    "decl_sha256": "9dfc841d68075f8fa11729bf21195aabaf6a606ad47567609a7360d6bec8ece4",
+    "kernel_node_sha256": "1315ae2b7ba7118e3dc70f3ec1438627e2cd4994efc92177066e3890111e4ddb",
+    "kernel_worker_sha256": "6df7491298ff02e3f0831dc1dc8b4e3bc83ca8167fdf26129a4f3dbae158f539",
+    "key_stand_in_sha256": "d78c7ab607e9169c0358a8a0930ca69ab3f32bd0bad5e6cdae7132ac82548e7a",
+    "decl_sha256": "7a2c85afe35b10b5884d29643bcda43c97f0bf400c26fdff96ec7babc24fd121",
     "image_handover_root": "/opt/nexus-kernel-image",
-    "image_tag": "0.2.2-84a131f",
-    "image_manifest_digest": "sha256:bfd7a6f571f98d269fbcedb8b280efa472ef8551c411661de1ae58d5386c1236",
+    "image_tag": "0.2.12-4e0317d",
+    "image_manifest_digest": "sha256:04773737f7f70aa6cbd54da178e6d78bace98c937ec6991e77b6ab28094989cb",
     "image_platform_digests": {
-      "linux/amd64": "sha256:2789d775a2ea60e8750ab46f432331e82694dee2230da31d5fa745814b9ca035",
-      "linux/arm64": "sha256:75335c6e51629cbcb8991dd3da68994e93401775f42eff3f2b1418e9c3900b30"
+      "linux/amd64": "sha256:2ed47a22246aabcb5cd8ac3458328163126f424de629476dd562d893f98d8046",
+      "linux/arm64": "sha256:51061504c0bbab5f72d5ce536da3dd48027820651c226bcdb075c60b322d6a0f"
     },
     "profile": "multi-arch-oci-image-handover"
   },
@@ -197,7 +208,24 @@
       ],
       "repository_format": "<owner>/<name> (exact casing preserved verbatim)",
       "sha_format": "lowercase hex (40 or 64 chars)",
-      "evidence_post_merge": "ignored for kind code; facts fetched from forge into evidenz.code"
+      "evidence_post_merge": "ignored for kind code; facts fetched from forge into evidenz.code",
+      "forge_oidc": {
+        "kernel_pr": 286,
+        "status": "merged_on_main",
+        "chart_fields": [
+          "forge.oidc.clientId",
+          "forge.oidc.scope",
+          "forge.oidc.tokenEndpoint"
+        ],
+        "service_account_required": true,
+        "mutually_exclusive_with": "secrets.forgeToken",
+        "projected_token_path": "/var/run/nexus/forge-oidc/token",
+        "edge_roots_path": "/etc/nexus/edge-roots/ca.pem",
+        "forbidden_scopes": [
+          "kc-admin-api",
+          "realm-management"
+        ]
+      }
     },
     "n13h_n13i_authority_gate": {
       "kernel_pr": 213,
@@ -236,13 +264,13 @@
   },
   "chart": {
     "source_path": "kernel/deploy",
-    "version": "0.2.3",
+    "version": "0.2.12",
     "values_schema_path": "fixtures/kernel-contract/kernel-values.schema.json",
-    "values_schema_sha256": "5fa64ed1cd6a3d305b8ea99c884a2f954817ccab3150cdc503fe7c389a54080a"
+    "values_schema_sha256": "0509a7f959e80bfe8bd4dd6f73aafed72872e3f7977823fc440e5e4b8e4b075d"
   },
   "vocabulary": {
     "source_path": "kernel/vocabulary/kernel.ttl",
     "vendored_path": "fixtures/kernel-contract/kernel.ttl",
-    "sha256": "8f47c2a1f067f005953f8d1e9d4bf08dcc58317b5b35b369a4a4a6da244e3433"
+    "sha256": "2298b765dd42bee0a428061cef8bcbbe20143a3226431de702e3012cb2c2d141"
   }
 }

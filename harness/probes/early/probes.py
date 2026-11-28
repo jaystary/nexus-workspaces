@@ -5855,7 +5855,8 @@ class DevHostExecutor:
         ctrl_ns = str(ctrl_cfg.get("namespace", ""))
         ctrl_sa = str(ctrl_cfg.get("serviceAccount", ""))
         ctrl_client_id = str(ctrl_cfg.get("identityClientId", ""))
-        issuer_url = str(id_cfg.get("issuer", "")).rstrip("/")
+        raw_issuer_url = str(id_cfg.get("issuer", ""))
+        issuer_url = raw_issuer_url.rstrip("/")
         sel = ctrl_cfg.get("podSelector") or {}
         sel_expr = ",".join(f"{k}={v}" for k, v in sel.items())
 
@@ -5927,11 +5928,218 @@ class DevHostExecutor:
                             ref = ef.get(ref_key)
                             if isinstance(ref, Mapping) and _matches_pat_token(ref.get("name")):
                                 return True
+                for vm in container.get("volumeMounts") or []:
+                    if isinstance(vm, Mapping):
+                        mp = str(vm.get("mountPath") or "").rstrip("/")
+                        if mp == "/var/run/nexus/forge-token" or mp.startswith("/var/run/nexus/forge-token/"):
+                            return True
+                        if _matches_pat_token(vm.get("name")):
+                            return True
             for vol in spec.get("volumes") or []:
-                if isinstance(vol, Mapping) and isinstance(vol.get("secret"), Mapping):
-                    if _matches_pat_token(vol["secret"].get("secretName")):
+                if isinstance(vol, Mapping):
+                    if _matches_pat_token(vol.get("name")):
                         return True
+                    if isinstance(vol.get("secret"), Mapping) and _matches_pat_token(
+                        vol["secret"].get("secretName")
+                    ):
+                        return True
+                    proj = vol.get("projected")
+                    if isinstance(proj, Mapping):
+                        for src in proj.get("sources") or []:
+                            if (
+                                isinstance(src, Mapping)
+                                and isinstance(src.get("secret"), Mapping)
+                                and _matches_pat_token(src["secret"].get("name"))
+                            ):
+                                return True
             return False
+
+        def _pod_has_valid_forge_oidc_volume(pod: Mapping[str, Any], expected_audience: str) -> bool:
+            if not expected_audience:
+                return False
+            spec = _extract_pod_spec(pod)
+            if spec.get("automountServiceAccountToken") is True:
+                return False
+            vol_ok = False
+            edge_roots_vol_ok = False
+            for vol in spec.get("volumes") or []:
+                if not isinstance(vol, Mapping):
+                    continue
+                vname = str(vol.get("name") or "")
+                if vname.startswith("kube-api-access-"):
+                    return False
+                if vname == "edge-roots":
+                    cm = vol.get("configMap")
+                    if isinstance(cm, Mapping) and str(cm.get("name") or "").strip():
+                        edge_roots_vol_ok = True
+                    continue
+                if vname != "forge-oidc":
+                    continue
+                proj = vol.get("projected")
+                if not isinstance(proj, Mapping):
+                    continue
+                for src in proj.get("sources") or []:
+                    if not isinstance(src, Mapping):
+                        continue
+                    sat = src.get("serviceAccountToken")
+                    if not isinstance(sat, Mapping):
+                        continue
+                    exp = sat.get("expirationSeconds")
+                    exp_ok = isinstance(exp, int) and not isinstance(exp, bool) and 1 <= exp <= 600
+                    if (
+                        sat.get("path") == "token"
+                        and sat.get("audience") == expected_audience
+                        and exp_ok
+                    ):
+                        vol_ok = True
+                        break
+            if not (vol_ok and edge_roots_vol_ok):
+                return False
+
+            node_has_oidc_mount = False
+            node_has_edge_roots_mount = False
+            for group, container in _collect_pod_containers(spec):
+                is_node = group == "containers.node"
+                for vm in container.get("volumeMounts") or []:
+                    if not isinstance(vm, Mapping):
+                        continue
+                    vm_name = vm.get("name")
+                    if vm_name == "forge-oidc":
+                        if not is_node:
+                            return False
+                        if (
+                            vm.get("mountPath") == "/var/run/nexus/forge-oidc"
+                            and vm.get("readOnly") is True
+                        ):
+                            node_has_oidc_mount = True
+                        else:
+                            return False
+                    elif (
+                        is_node
+                        and vm_name == "edge-roots"
+                        and vm.get("mountPath") == "/etc/nexus/edge-roots"
+                        and vm.get("readOnly") is True
+                    ):
+                        node_has_edge_roots_mount = True
+            return node_has_oidc_mount and node_has_edge_roots_mount
+
+        def _read_kernel_input_oidc(
+            pod: Mapping[str, Any], expected_token_endpoint: str
+        ) -> tuple[bool, bool, str, str, str]:
+            """Inspects mandatory `input` ConfigMap (single or #249 projected multi-part) on a kernel pod.
+
+            Returns `(ok, static_token_found, client_id, scope, token_endpoint)`.
+            Missing or unreadable `input` volumes fail closed (`ok == False`).
+            """
+            if not expected_token_endpoint or not kern_ns:
+                return False, False, "", "", ""
+            spec = _extract_pod_spec(pod)
+            single_cm = ""
+            projected_cms: list[str] = []
+            for vol in spec.get("volumes") or []:
+                if not isinstance(vol, Mapping) or vol.get("name") != "input":
+                    continue
+                cm = vol.get("configMap")
+                if isinstance(cm, Mapping) and cm.get("name"):
+                    single_cm = str(cm.get("name")).strip()
+                    break
+                proj = vol.get("projected")
+                if isinstance(proj, Mapping):
+                    for src in proj.get("sources") or []:
+                        if isinstance(src, Mapping) and isinstance(src.get("configMap"), Mapping):
+                            cname = str(src["configMap"].get("name") or "").strip()
+                            if cname:
+                                projected_cms.append(cname)
+                    if projected_cms:
+                        break
+            if not single_cm and not projected_cms:
+                return False, False, "", "", ""
+
+            raw_input: str | None = None
+            if single_cm:
+                cm_obj = self._kubectl_json("get", "configmap", single_cm, "-n", kern_ns)
+                if not isinstance(cm_obj, Mapping):
+                    return False, False, "", "", ""
+                val = (cm_obj.get("data") or {}).get("input.json")
+                if isinstance(val, str) and val.strip():
+                    raw_input = val
+            else:
+                manifest_obj = self._kubectl_json("get", "configmap", projected_cms[0], "-n", kern_ns)
+                if not isinstance(manifest_obj, Mapping):
+                    return False, False, "", "", ""
+                raw_manifest = (manifest_obj.get("data") or {}).get("manifest.json")
+                if not isinstance(raw_manifest, str):
+                    return False, False, "", "", ""
+                try:
+                    manifest = json.loads(raw_manifest)
+                except json.JSONDecodeError:
+                    return False, False, "", "", ""
+                if not isinstance(manifest, Mapping):
+                    return False, False, "", "", ""
+                parts_count = manifest.get("parts")
+                expected_digest = str(manifest.get("digest") or "")
+                if (
+                    not isinstance(parts_count, int)
+                    or isinstance(parts_count, bool)
+                    or parts_count <= 0
+                    or len(projected_cms) != parts_count + 1
+                ):
+                    return False, False, "", "", ""
+                buf = bytearray()
+                for idx in range(parts_count):
+                    part_cm = self._kubectl_json("get", "configmap", projected_cms[idx + 1], "-n", kern_ns)
+                    if not isinstance(part_cm, Mapping):
+                        return False, False, "", "", ""
+                    b64_chunk = (part_cm.get("binaryData") or {}).get(f"part-{idx:04d}")
+                    if not isinstance(b64_chunk, str):
+                        return False, False, "", "", ""
+                    try:
+                        buf.extend(base64.b64decode(b64_chunk, validate=True))
+                    except Exception:
+                        return False, False, "", "", ""
+                actual_digest = "sha256:" + hashlib.sha256(bytes(buf)).hexdigest()
+                if expected_digest != actual_digest:
+                    return False, False, "", "", ""
+                try:
+                    raw_input = bytes(buf).decode("utf-8")
+                except UnicodeDecodeError:
+                    return False, False, "", "", ""
+
+            if not raw_input or not raw_input.strip():
+                return False, False, "", "", ""
+            try:
+                parsed = json.loads(raw_input)
+            except json.JSONDecodeError:
+                return False, False, "", "", ""
+            if not isinstance(parsed, Mapping):
+                return False, False, "", "", ""
+            forge = parsed.get("forge")
+            if not isinstance(forge, Mapping):
+                return False, False, "", "", ""
+            if "token" in forge and forge.get("token"):
+                return False, True, "", "", ""
+            oidc = forge.get("oidc")
+            if not isinstance(oidc, Mapping):
+                return False, False, "", "", ""
+            if oidc.get("assertion_file") != "/var/run/nexus/forge-oidc/token":
+                return False, False, "", "", ""
+            if oidc.get("bundle") != "/etc/nexus/edge-roots/ca.pem":
+                return False, False, "", "", ""
+            token_ep = oidc.get("token_endpoint")
+            if not isinstance(token_ep, str) or token_ep != expected_token_endpoint:
+                return False, False, "", "", ""
+            cid_raw = oidc.get("client_id")
+            if not isinstance(cid_raw, str):
+                return False, False, "", "", ""
+            cid = cid_raw.strip()
+            if not cid or cid != cid_raw or any(ch.isspace() for ch in cid):
+                return False, False, "", "", ""
+            sc = oidc.get("scope", "")
+            if sc is None:
+                sc = ""
+            if not _is_valid_git_oidc_scope(sc):
+                return False, False, "", "", ""
+            return True, False, cid, str(sc), token_ep
 
         def _select_controller_container(spec: Mapping[str, Any]) -> Mapping[str, Any] | None:
             containers = [c for c in (spec.get("containers") or []) if isinstance(c, Mapping)]
@@ -5951,15 +6159,19 @@ class DevHostExecutor:
                     return True, env.get("value")
             return False, None
 
-        def _is_valid_controller_oidc_scope(raw_val: Any) -> bool:
+        def _is_valid_git_oidc_scope(raw_val: Any) -> bool:
             if not isinstance(raw_val, str):
                 return False
             if raw_val == "":
                 return True
+            tokens = raw_val.split(" ")
             return (
                 len(raw_val) <= 256
-                and "kc-admin-api" not in raw_val.split(" ")
                 and oidc_scope_re.fullmatch(raw_val) is not None
+                and not any(
+                    tok.lower().startswith(("kc-admin-api", "realm-management"))
+                    for tok in tokens
+                )
             )
 
         def _is_least_privilege_git_token(token: str) -> bool:
@@ -5980,13 +6192,16 @@ class DevHostExecutor:
             if scope_claim is not None:
                 if not isinstance(scope_claim, str):
                     return False
-                if "kc-admin-api" in scope_claim.split():
+                if any(
+                    tok.lower().startswith(("kc-admin-api", "realm-management"))
+                    for tok in scope_claim.split()
+                ):
                     return False
             resource_access = claims.get("resource_access")
             if resource_access is not None:
                 if not isinstance(resource_access, Mapping):
                     return False
-                if "realm-management" in resource_access:
+                if any(str(k).lower().startswith("realm-management") for k in resource_access):
                     return False
             return True
 
@@ -5996,16 +6211,24 @@ class DevHostExecutor:
         for p in ctrl_items:
             found_scope, raw_scope = _pod_controller_raw_env(p, "WORKSPACE_CONTROLLER_OIDC_SCOPE")
             if found_scope:
-                if not _is_valid_controller_oidc_scope(raw_scope):
+                if not _is_valid_git_oidc_scope(raw_scope):
                     ctrl_oidc_scope_valid = False
                     break
                 if raw_scope:
                     ctrl_oidc_scope = raw_scope
                     break
 
-        def _exchange_sa_oidc(sa: str, ns: str, client_id: str, scope: str = "") -> str:
+        def _exchange_sa_oidc(
+            sa: str,
+            ns: str,
+            client_id: str,
+            scope: str = "",
+            *,
+            token_endpoint: str = "",
+        ) -> str:
             if not (sa and ns and client_id and issuer_url):
                 return ""
+            eff_endpoint = token_endpoint or f"{issuer_url}/protocol/openid-connect/token"
             tok_res = self._kubectl("create", "token", sa, "-n", ns, "--audience", issuer_url)
             sa_jwt = tok_res.stdout.strip() if tok_res.returncode == 0 else ""
             if not sa_jwt:
@@ -6021,7 +6244,7 @@ class DevHostExecutor:
             ex_body = urlencode(form_params)
             ex_resp = self.http_requester(
                 "POST",
-                f"{issuer_url}/protocol/openid-connect/token",
+                eff_endpoint,
                 {"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
                 ex_body,
                 None,
@@ -6088,21 +6311,73 @@ class DevHostExecutor:
                 except json.JSONDecodeError:
                     readback_contexts = []
 
-        # Verify kernel K6 Git API read with a SEPARATE OIDC exchange using the kernel pod's ServiceAccount (H4).
+        # Verify kernel K6 Git API read with a SEPARATE OIDC exchange using the kernel pod's
+        # dedicated non-default ServiceAccount, projected `forge-oidc` token volume, `edge-roots`
+        # mount, and mandatory `input` ConfigMap `forge.oidc` block (`#162`, H4).
+        # shortcut: exchanges a fresh `kubectl create token --audience <issuer>` SA token from
+        # outside the pod rather than reading `/var/run/nexus/forge-oidc/token` from inside the
+        # running kernel container; pod-spec projection (`audience`, `expirationSeconds <= 600`,
+        # `path: token`, `node`-only readOnly mount) is verified statically above.
         k6_read_ok = False
         if api_url and owner and repo:
             if kern_cfg is not None:
-                if kern_items:
+                if kern_items and raw_issuer_url and issuer_url:
+                    expected_kern_ep = f"{issuer_url}/protocol/openid-connect/token"
                     kern_sa = str((kern_items[0].get("spec") or {}).get("serviceAccountName", "")).strip()
-                    kern_client_id = str(kern_cfg.get("identityClientId") or kern_sa).strip()
-                    kern_access_token = _exchange_sa_oidc(kern_sa, kern_ns, kern_client_id)
-                    if kern_access_token:
-                        k6_headers = {
-                            "Authorization": f"Bearer {kern_access_token}",
-                            "Accept": "application/json",
-                        }
-                        k6_resp = self.http_requester("GET", f"{api_url}/repos/{owner}/{repo}", k6_headers, None, None)
-                        k6_read_ok = k6_resp.status == 200
+                    all_kern_pods_ok = bool(kern_sa) and kern_sa != "default" and all(
+                        str((kp.get("spec") or {}).get("serviceAccountName", "")).strip() == kern_sa
+                        and _pod_has_valid_forge_oidc_volume(kp, raw_issuer_url)
+                        for kp in kern_items
+                    )
+                    kern_client_id = ""
+                    kern_oidc_scope = ""
+                    kern_token_endpoint = ""
+
+                    # Always inspect every kernel pod's `input` ConfigMap even if volume checks
+                    # failed so a static `forge.token` entry is still reported as U24_STATIC_PAT_USED.
+                    cm_seen = False
+                    for kp in kern_items:
+                        cm_ok, cm_static_tok, cm_client_id, cm_scope, cm_ep = _read_kernel_input_oidc(
+                            kp, expected_kern_ep
+                        )
+                        if cm_static_tok:
+                            used_static_pat = True
+                            all_kern_pods_ok = False
+                            break
+                        if not cm_ok:
+                            all_kern_pods_ok = False
+                            continue
+                        if not cm_seen:
+                            kern_client_id = cm_client_id
+                            kern_oidc_scope = cm_scope
+                            kern_token_endpoint = cm_ep
+                            cm_seen = True
+                        elif (cm_client_id, cm_scope, cm_ep) != (
+                            kern_client_id,
+                            kern_oidc_scope,
+                            kern_token_endpoint,
+                        ):
+                            all_kern_pods_ok = False
+                    if not cm_seen:
+                        all_kern_pods_ok = False
+
+                    if all_kern_pods_ok:
+                        kern_access_token = _exchange_sa_oidc(
+                            kern_sa,
+                            kern_ns,
+                            kern_client_id,
+                            scope=kern_oidc_scope,
+                            token_endpoint=kern_token_endpoint,
+                        )
+                        if kern_access_token:
+                            k6_headers = {
+                                "Authorization": f"Bearer {kern_access_token}",
+                                "Accept": "application/json",
+                            }
+                            k6_resp = self.http_requester(
+                                "GET", f"{api_url}/repos/{owner}/{repo}", k6_headers, None, None
+                            )
+                            k6_read_ok = k6_resp.status == 200
             elif oidc_token_ok and not self.stream_uses_kernel:
                 repo_resp = self.http_requester("GET", f"{api_url}/repos/{owner}/{repo}", ctrl_headers, None, None)
                 k6_read_ok = repo_resp.status == 200
