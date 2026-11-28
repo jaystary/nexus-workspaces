@@ -1,4 +1,4 @@
-{{- /* Feature: WS-UX-2, WS-UX-3a, WS-UX-4 */ -}}
+{{- /* Feature: WS-UX-2, WS-UX-3a, WS-UX-4, WS-UX-4a */ -}}
 {{- /* SPEC.md sections 4.4 (item 8), 5.2, 5.9 and 5.10: the login proxy, route and network rules of a Stream's applications and interactive terminal workbench. */ -}}
 {{- include "boundary.requireInputs" . -}}
 {{- if eq (include "boundary.includeStream" .) "true" }}
@@ -14,6 +14,8 @@
 {{- $termPath := "/terminal/" -}}
 {{- $termRoles := list -}}
 {{- $termAllowNativeAttach := true -}}
+{{- $hasDesktop := false -}}
+{{- $desktopPath := "/desktop/" -}}
 {{- if $hasTerminal -}}
   {{- $term = index $stream "terminal" -}}
   {{- $termNs = toString (index $term "namespace") -}}
@@ -25,6 +27,10 @@
   {{- $termRoles = index $term "roles" -}}
   {{- if hasKey $term "allowNativeAttach" -}}
     {{- $termAllowNativeAttach = index $term "allowNativeAttach" -}}
+  {{- end -}}
+  {{- $hasDesktop = eq (include "boundary.terminalDesktopEnabled" .) "true" -}}
+  {{- if $hasDesktop -}}
+    {{- $desktopPath = include "boundary.terminalDesktopPath" . -}}
   {{- end -}}
 {{- end -}}
 {{- $isolatedOrigin := and (hasKey $stream "isolatedConfirmationOrigin") (eq (index $stream "isolatedConfirmationOrigin") true) -}}
@@ -266,6 +272,9 @@ spec:
             - {{ printf "--skip-auth-route=GET=^%sws/attach/[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$" (regexQuoteMeta $termPath) | quote }}
             {{- end }}
             - {{ printf "--upstream=http://app-%s.%s.svc.cluster.local.:%d%s" $termSvc $ns $termPort $termPath | quote }}
+            {{- if $hasDesktop }}
+            - {{ printf "--upstream=http://app-%s.%s.svc.cluster.local.:%d%s" $termSvc $ns $termPort $desktopPath | quote }}
+            {{- end }}
             {{- end }}
             {{- if $hasCa }}
             - --provider-ca-file=/var/run/apps-login-ca/ca.crt
@@ -418,6 +427,23 @@ spec:
       backendRefs:
         - name: apps-login
           port: {{ $proxyPort }}
+    {{- if $hasDesktop }}
+    - matches:
+        - path:
+            type: PathPrefix
+            value: {{ $desktopPath | quote }}
+      {{- if $termAllowNativeAttach }}
+      filters:
+        - type: RequestHeaderModifier
+          requestHeaderModifier:
+            remove:
+              - X-Forwarded-Uri
+              - X-Original-URL
+      {{- end }}
+      backendRefs:
+        - name: apps-login
+          port: {{ $proxyPort }}
+    {{- end }}
     {{- end }}
 ---
 # Entry data plane -> login proxy port only.

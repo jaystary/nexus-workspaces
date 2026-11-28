@@ -1,6 +1,6 @@
 //! Typed declaration models and Draft 2020-12 schema-equivalent validators (`SPEC.md` §§4.1–4.3, 5.10, 8.5–8.7).
 //!
-//! Feature: WS4b, WS-ENT-1, WS-ENT-3, WS-ENT-4, WS-UX-3a
+//! Feature: WS4b, WS-ENT-1, WS-ENT-3, WS-ENT-4, WS-UX-3a, WS-UX-4a
 //!
 //! Enforces 1-to-1 parity with `schemas/{installation,stream,tombstones}.schema.json` using pure
 //! Rust validation with zero external schema-engine crates, attaching exact 1-based `(line, col)`
@@ -16,29 +16,29 @@ use crate::quantities::{
     CpuMillicores, ExactBytes, K8sVersion, MAX_BOARD_ITEM, MAX_CONTROL_PLANE_TOLERATIONS,
     MAX_LOGIN_REDIRECT_URIS, MAX_SAFE_MODEL_TOKENS, MAX_SANDBOXED_INSTANCE_FAMILIES, UrlSchemeKind,
     has_non_zero_sha256_digest, is_adapter_name, is_board_label, is_board_repo, is_cidr,
-    is_connect_rights_file, is_dns_label, is_dns_subdomain, is_ec2_instance_family,
-    is_entry_domain, is_factory_name, is_git_revision, is_group_claim, is_group_scheme,
-    is_https_redirect_uri, is_identity_client_id, is_identity_group_url_template, is_k8s_label_key,
-    is_k8s_label_value, is_k8s_taint_value, is_kernel_audience, is_login_redirect_uri,
-    is_mcp_scope, is_mcp_subject_dn, is_mcp_vendor_name, is_namespaced_dns_label,
-    is_namespaced_service_name, is_namespaced_subdomain, is_oci_chart_ref, is_offer_service_name,
-    is_pinned_image_ref, is_pod_security_version, is_provider_name, is_qualified_dns_name,
-    is_relative_repo_path, is_rfc1035_service_name, is_spiffe_id, is_status_context,
-    is_stream_name, is_trust_domain, is_url_path, is_usage_kind_name, is_valid_url,
-    is_workload_subject, parse_pem_ca_bundle, parse_ring_key,
+    is_connect_rights_file, is_desktop_work_volume_size, is_dns_label, is_dns_subdomain,
+    is_ec2_instance_family, is_entry_domain, is_factory_name, is_git_revision, is_group_claim,
+    is_group_scheme, is_https_redirect_uri, is_identity_client_id, is_identity_group_url_template,
+    is_k8s_label_key, is_k8s_label_value, is_k8s_taint_value, is_kernel_audience,
+    is_login_redirect_uri, is_mcp_scope, is_mcp_subject_dn, is_mcp_vendor_name,
+    is_namespaced_dns_label, is_namespaced_service_name, is_namespaced_subdomain, is_oci_chart_ref,
+    is_offer_service_name, is_pinned_image_ref, is_pod_security_version, is_provider_name,
+    is_qualified_dns_name, is_relative_repo_path, is_rfc1035_service_name, is_spiffe_id,
+    is_status_context, is_stream_name, is_trust_domain, is_url_path, is_usage_kind_name,
+    is_valid_url, is_workload_subject, parse_pem_ca_bundle, parse_ring_key,
 };
 use crate::scheduler::{
     CoreSchedulerRuntimeSpec, CoreSchedulerSpec, SchedulerAdapterTarget, SchedulerLifecycle,
 };
 use crate::strict_yaml::{SpanMap, join_index, join_pointer};
 use crate::{
-    DEFAULT_TERMINAL_IDLE_TIMEOUT_MINUTES, DEFAULT_TERMINAL_MAX_SESSIONS_PER_USER,
-    DEFAULT_TERMINAL_MAX_TOTAL_SESSIONS, DEFAULT_TERMINAL_PATH, DEFAULT_TERMINAL_WARM_POOL_SIZE,
-    MAX_APPLICATION_SERVICE_NAME_LEN, MAX_INTERNAL_GATEWAY_REQUEST_BYTES, MAX_MCP_CLOUD_CONNECTORS,
-    MAX_MCP_CLOUD_REDIRECT_URIS, MAX_MCP_MANAGED_REDIRECT_URIS, MAX_SCHEDULER_NAME_LEN,
-    MAX_TERMINAL_IDLE_TIMEOUT_MINUTES, MAX_TERMINAL_ROLES, MAX_TERMINAL_SESSIONS_PER_USER,
-    MAX_TERMINAL_TOTAL_SESSIONS, MAX_TERMINAL_WARM_POOL_SIZE, MIN_TERMINAL_IDLE_TIMEOUT_MINUTES,
-    WORKSPACE_SCHEMA_VERSION,
+    DEFAULT_DESKTOP_PATH, DEFAULT_TERMINAL_IDLE_TIMEOUT_MINUTES,
+    DEFAULT_TERMINAL_MAX_SESSIONS_PER_USER, DEFAULT_TERMINAL_MAX_TOTAL_SESSIONS,
+    DEFAULT_TERMINAL_PATH, DEFAULT_TERMINAL_WARM_POOL_SIZE, MAX_APPLICATION_SERVICE_NAME_LEN,
+    MAX_INTERNAL_GATEWAY_REQUEST_BYTES, MAX_MCP_CLOUD_CONNECTORS, MAX_MCP_CLOUD_REDIRECT_URIS,
+    MAX_MCP_MANAGED_REDIRECT_URIS, MAX_SCHEDULER_NAME_LEN, MAX_TERMINAL_IDLE_TIMEOUT_MINUTES,
+    MAX_TERMINAL_ROLES, MAX_TERMINAL_SESSIONS_PER_USER, MAX_TERMINAL_TOTAL_SESSIONS,
+    MAX_TERMINAL_WARM_POOL_SIZE, MIN_TERMINAL_IDLE_TIMEOUT_MINUTES, WORKSPACE_SCHEMA_VERSION,
 };
 
 /// Which declaration tree produced a finding.
@@ -132,7 +132,149 @@ pub struct StreamSpec {
     pub push_broker: Option<PushBrokerSpec>,
 }
 
-/// Validated `stream.terminal` block (`SPEC.md` §§4.3, 5.8, 5.9, 5.10, `WS-UX-3a`).
+/// Coding-agent execution placement for `stream.terminal.desktop.codexMode` (`SPEC.md` §5.10, `WS-UX-4a`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DesktopCodexMode {
+    Pod,
+    Tab,
+}
+
+impl DesktopCodexMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pod => "pod",
+            Self::Tab => "tab",
+        }
+    }
+}
+
+impl core::str::FromStr for DesktopCodexMode {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "pod" => Ok(Self::Pod),
+            "tab" => Ok(Self::Tab),
+            _ => Err("expected `pod` or `tab`"),
+        }
+    }
+}
+
+/// Browser storage mode for `stream.terminal.desktop.storageMode` (`SPEC.md` §5.10, `WS-UX-4a`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DesktopStorageMode {
+    Ephemeral,
+    BrowserCache,
+}
+
+impl DesktopStorageMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ephemeral => "ephemeral",
+            Self::BrowserCache => "browser-cache",
+        }
+    }
+}
+
+impl core::str::FromStr for DesktopStorageMode {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "ephemeral" => Ok(Self::Ephemeral),
+            "browser-cache" => Ok(Self::BrowserCache),
+            _ => Err("expected `ephemeral` or `browser-cache`"),
+        }
+    }
+}
+
+/// Routing judge mode for `stream.terminal.desktop.routingJudge` (`SPEC.md` §5.10, `WS-UX-4a`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DesktopRoutingJudge {
+    TableOnly,
+    GatewaySystemone,
+}
+
+impl DesktopRoutingJudge {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TableOnly => "table-only",
+            Self::GatewaySystemone => "gateway-systemone",
+        }
+    }
+}
+
+impl core::str::FromStr for DesktopRoutingJudge {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "table-only" => Ok(Self::TableOnly),
+            "gateway-systemone" => Ok(Self::GatewaySystemone),
+            _ => Err("expected `table-only` or `gateway-systemone`"),
+        }
+    }
+}
+
+/// Session work-volume persistence mode for `stream.terminal.desktop.workVolume.mode`
+/// (`SPEC.md` §5.10, `WS-UX-4a`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DesktopWorkVolumeMode {
+    Ephemeral,
+    PersistentPerUser,
+}
+
+impl DesktopWorkVolumeMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ephemeral => "ephemeral",
+            Self::PersistentPerUser => "persistent-per-user",
+        }
+    }
+}
+
+impl core::str::FromStr for DesktopWorkVolumeMode {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "ephemeral" => Ok(Self::Ephemeral),
+            "persistent-per-user" => Ok(Self::PersistentPerUser),
+            _ => Err("expected `ephemeral` or `persistent-per-user`"),
+        }
+    }
+}
+
+/// Validated `stream.terminal.desktop.workVolume` block (`SPEC.md` §§4.3, 5.10, `WS-UX-4a`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopWorkVolumeSpec {
+    pub mode: DesktopWorkVolumeMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<String>,
+}
+
+/// Validated `stream.terminal.desktop` block (`SPEC.md` §§4.3, 5.8, 5.9, 5.10, `WS-UX-4a`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamTerminalDesktopSpec {
+    pub enabled: bool,
+    pub path: String,
+    pub codex_mode: DesktopCodexMode,
+    pub storage_mode: DesktopStorageMode,
+    pub routing_judge: DesktopRoutingJudge,
+    pub work_volume: DesktopWorkVolumeSpec,
+}
+
+/// Validated `stream.terminal` block (`SPEC.md` §§4.3, 5.8, 5.9, 5.10, `WS-UX-3a`, `WS-UX-4a`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StreamTerminalSpec {
@@ -147,6 +289,8 @@ pub struct StreamTerminalSpec {
     pub idle_timeout_minutes: u64,
     pub allow_native_attach: bool,
     pub cockpit_split_pane: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop: Option<StreamTerminalDesktopSpec>,
 }
 
 /// Validated `stream.mcp` block (`SPEC.md` §§4.3, 5.7, 5.9, `UX-1a`).
@@ -1930,6 +2074,240 @@ pub fn is_terminal_path_overlapping_app(app_path: &str, terminal_path: &str) -> 
             && (terminal_path.starts_with(app_path) || app_path.starts_with(terminal_path)))
 }
 
+/// Returns `true` when `desktop_path` is a valid non-root desktop URL path prefix (`SPEC.md` §§5.9, 5.10).
+#[must_use]
+pub fn is_desktop_path(s: &str) -> bool {
+    s != "/" && is_application_path(s)
+}
+
+/// Returns `true` when `desktop_path` collides or overlaps with `terminal_path` (`SPEC.md` §5.10).
+///
+/// Neither `desktop.path` nor `terminal.path` may be `"/"` when `desktop` is declared, and
+/// exact matches or prefix nesting in either direction are rejected.
+#[must_use]
+pub fn is_desktop_path_overlapping_terminal(terminal_path: &str, desktop_path: &str) -> bool {
+    desktop_path == terminal_path
+        || desktop_path == "/"
+        || terminal_path == "/"
+        || desktop_path.starts_with(terminal_path)
+        || terminal_path.starts_with(desktop_path)
+}
+
+fn validate_stream_terminal_desktop(
+    ctx: &mut ValidatorCtx<'_>,
+    val: &Value,
+) -> Option<StreamTerminalDesktopSpec> {
+    let p = "/stream/terminal/desktop";
+    let obj = ctx.require_object(val, p)?;
+    ctx.check_closed_keys(
+        obj,
+        p,
+        &[
+            "enabled",
+            "path",
+            "codexMode",
+            "storageMode",
+            "routingJudge",
+            "workVolume",
+        ],
+    );
+
+    let enabled = match obj.get("enabled") {
+        Some(v) => match v.as_bool() {
+            Some(b) => Some(b),
+            None => {
+                ctx.err_val(
+                    &join_pointer(p, "enabled"),
+                    "schema-invalid-type",
+                    "schema",
+                    "`/stream/terminal/desktop/enabled` must be a boolean",
+                );
+                None
+            }
+        },
+        None => Some(false),
+    };
+
+    let path = match obj.get("path") {
+        Some(v) => {
+            let pp = join_pointer(p, "path");
+            ctx.as_string(v, &pp).and_then(|s| {
+                if is_desktop_path(&s) {
+                    Some(s)
+                } else {
+                    ctx.err_val(
+                        &pp,
+                        "schema-invalid-format",
+                        "schema",
+                        "`/stream/terminal/desktop/path` must be a non-root path starting and ending with `/`, <= 256 chars, holding only URL-safe segments without `.`/`..`, and not starting with `/oauth2/`",
+                    );
+                    None
+                }
+            })
+        }
+        None => Some(DEFAULT_DESKTOP_PATH.to_owned()),
+    };
+
+    let codex_mode = match obj.get("codexMode") {
+        Some(v) => {
+            let cp = join_pointer(p, "codexMode");
+            ctx.as_string(v, &cp)
+                .and_then(|s| match s.parse::<DesktopCodexMode>() {
+                    Ok(m) => Some(m),
+                    Err(_) => {
+                        ctx.err_val(
+                            &cp,
+                            "schema-invalid-enum",
+                            "schema",
+                            "`/stream/terminal/desktop/codexMode` must be one of `pod`, `tab`",
+                        );
+                        None
+                    }
+                })
+        }
+        None => Some(DesktopCodexMode::Pod),
+    };
+
+    let storage_mode = match obj.get("storageMode") {
+        Some(v) => {
+            let sp = join_pointer(p, "storageMode");
+            ctx.as_string(v, &sp)
+                .and_then(|s| match s.parse::<DesktopStorageMode>() {
+                    Ok(m) => Some(m),
+                    Err(_) => {
+                        ctx.err_val(
+                            &sp,
+                            "schema-invalid-enum",
+                            "schema",
+                            "`/stream/terminal/desktop/storageMode` must be one of `ephemeral`, `browser-cache`",
+                        );
+                        None
+                    }
+                })
+        }
+        None => Some(DesktopStorageMode::Ephemeral),
+    };
+
+    let routing_judge = match obj.get("routingJudge") {
+        Some(v) => {
+            let rp = join_pointer(p, "routingJudge");
+            ctx.as_string(v, &rp)
+                .and_then(|s| match s.parse::<DesktopRoutingJudge>() {
+                    Ok(m) => Some(m),
+                    Err(_) => {
+                        ctx.err_val(
+                            &rp,
+                            "schema-invalid-enum",
+                            "schema",
+                            "`/stream/terminal/desktop/routingJudge` must be one of `table-only`, `gateway-systemone`",
+                        );
+                        None
+                    }
+                })
+        }
+        None => Some(DesktopRoutingJudge::TableOnly),
+    };
+
+    let work_volume = match obj.get("workVolume") {
+        Some(v) => validate_desktop_work_volume(ctx, v),
+        None => Some(DesktopWorkVolumeSpec {
+            mode: DesktopWorkVolumeMode::Ephemeral,
+            size: None,
+        }),
+    };
+
+    Some(StreamTerminalDesktopSpec {
+        enabled: enabled?,
+        path: path?,
+        codex_mode: codex_mode?,
+        storage_mode: storage_mode?,
+        routing_judge: routing_judge?,
+        work_volume: work_volume?,
+    })
+}
+
+fn validate_desktop_work_volume(
+    ctx: &mut ValidatorCtx<'_>,
+    val: &Value,
+) -> Option<DesktopWorkVolumeSpec> {
+    let p = "/stream/terminal/desktop/workVolume";
+    let obj = ctx.require_object(val, p)?;
+    ctx.check_closed_keys(obj, p, &["mode", "size"]);
+
+    let mode = ctx.require_string(obj, p, "mode").and_then(|s| {
+        match s.parse::<DesktopWorkVolumeMode>() {
+            Ok(m) => Some(m),
+            Err(_) => {
+                ctx.err_val(
+                    &join_pointer(p, "mode"),
+                    "schema-invalid-enum",
+                    "schema",
+                    "`/stream/terminal/desktop/workVolume/mode` must be one of `ephemeral`, `persistent-per-user`",
+                );
+                None
+            }
+        }
+    });
+
+    let size = match (mode, obj.get("size")) {
+        (Some(DesktopWorkVolumeMode::PersistentPerUser), Some(v)) => {
+            let sp = join_pointer(p, "size");
+            ctx.as_string(v, &sp).and_then(|s| {
+                if is_desktop_work_volume_size(&s) {
+                    Some(Some(s))
+                } else {
+                    ctx.err_val(
+                        &sp,
+                        "schema-invalid-format",
+                        "schema",
+                        "`/stream/terminal/desktop/workVolume/size` must be a valid Kubernetes storage quantity bounded between `1Gi` and `100Gi` inclusive (`SPEC.md` §5.10)",
+                    );
+                    None
+                }
+            })
+        }
+        (Some(DesktopWorkVolumeMode::PersistentPerUser), None) => {
+            ctx.err_key(
+                p,
+                "schema-missing-field",
+                "schema",
+                "`/stream/terminal/desktop/workVolume/size` is required when `workVolume.mode` is `persistent-per-user` (`SPEC.md` §5.10)",
+            );
+            None
+        }
+        (Some(DesktopWorkVolumeMode::Ephemeral), Some(_)) => {
+            ctx.err_val(
+                &join_pointer(p, "size"),
+                "schema-forbidden-field",
+                "schema",
+                "`/stream/terminal/desktop/workVolume/size` must be omitted when `workVolume.mode` is `ephemeral` (`SPEC.md` §5.10)",
+            );
+            None
+        }
+        (Some(DesktopWorkVolumeMode::Ephemeral), None) => Some(None),
+        (None, Some(v)) => {
+            let sp = join_pointer(p, "size");
+            if let Some(s) = ctx.as_string(v, &sp)
+                && !is_desktop_work_volume_size(&s)
+            {
+                ctx.err_val(
+                    &sp,
+                    "schema-invalid-format",
+                    "schema",
+                    "`/stream/terminal/desktop/workVolume/size` must be a valid Kubernetes storage quantity bounded between `1Gi` and `100Gi` inclusive (`SPEC.md` §5.10)",
+                );
+            }
+            None
+        }
+        (None, None) => None,
+    };
+
+    Some(DesktopWorkVolumeSpec {
+        mode: mode?,
+        size: size?,
+    })
+}
+
 fn validate_stream_terminal(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<StreamTerminalSpec> {
     let p = "/stream/terminal";
     let obj = ctx.require_object(val, p)?;
@@ -1948,6 +2326,7 @@ fn validate_stream_terminal(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<S
             "idleTimeoutMinutes",
             "allowNativeAttach",
             "cockpitSplitPane",
+            "desktop",
         ],
     );
     let namespace = ctx.require_formatted_string(
@@ -2076,6 +2455,10 @@ fn validate_stream_terminal(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<S
         },
         None => Some(true),
     };
+    let desktop = match obj.get("desktop") {
+        Some(v) => validate_stream_terminal_desktop(ctx, v).map(Some),
+        None => Some(None),
+    };
 
     let mut bounds_ok = true;
     if let (Some(per_user), Some(total)) = (max_sessions_per_user, max_total_sessions)
@@ -2104,6 +2487,20 @@ fn validate_stream_terminal(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<S
         );
         bounds_ok = false;
     }
+    if let (Some(term_path), Some(Some(desk))) = (&path, &desktop)
+        && is_desktop_path_overlapping_terminal(term_path, &desk.path)
+    {
+        ctx.err_val(
+            "/stream/terminal/desktop/path",
+            "terminal-desktop-path-collision",
+            "W6",
+            format!(
+                "`/stream/terminal/desktop/path` `{}` collides or overlaps with `/stream/terminal/path` `{term_path}` (`SPEC.md` §5.10)",
+                desk.path
+            ),
+        );
+        bounds_ok = false;
+    }
     if !bounds_ok {
         return None;
     }
@@ -2120,6 +2517,7 @@ fn validate_stream_terminal(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<S
         idle_timeout_minutes: idle_timeout_minutes?,
         allow_native_attach: allow_native_attach?,
         cockpit_split_pane: cockpit_split_pane?,
+        desktop: desktop?,
     })
 }
 

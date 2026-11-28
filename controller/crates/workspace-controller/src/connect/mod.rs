@@ -1,6 +1,6 @@
-//! Self-service read-only Stream connect page subsystem (`SPEC.md` §§5.8, 5.10, `WS-UX-1`, `WS-UX-3a`).
+//! Self-service read-only Stream connect page subsystem (`SPEC.md` §§5.8, 5.10, `WS-UX-1`, `WS-UX-3a`, `WS-UX-4a`).
 //!
-//! Feature: WS-UX-1, WS-UX-3a
+//! Feature: WS-UX-1, WS-UX-3a, WS-UX-4a
 //!
 //! Runs behind a co-located `oauth2-proxy` (`v7.15.6`) sidecar container on a loopback-only
 //! internal read-only HTTP port (`127.0.0.1:<connect.controllerPort>`, default `8082`). Lists
@@ -58,14 +58,16 @@ pub use kubeconfig::{
     stream_entry_host, stream_kubeconfig_filename, stream_login_client_id, stream_server_url,
 };
 pub use links::{
-    AppLaunchLink, RightsFileLink, TerminalLaunchLink, build_account_console_url,
-    build_app_launch_url, build_identity_group_url, build_rights_file_link, build_sign_out_url,
-    is_safe_application_path, validate_safe_https_link,
+    AppLaunchLink, DesktopLaunchLink, RightsFileLink, TerminalLaunchLink,
+    build_account_console_url, build_app_launch_url, build_desktop_launch_url,
+    build_identity_group_url, build_rights_file_link, build_sign_out_url, is_safe_application_path,
+    validate_safe_https_link,
 };
 pub use store::{
-    ConnectStreamApplication, ConnectStreamRecord, ConnectStreamStore, ConnectStreamTerminal,
-    extract_public_ca_b64_from_access_secret, extract_public_ca_b64_from_kubeconfig_yaml,
-    parse_connect_stream_namespace, validate_and_canonicalize_public_ca_b64,
+    ConnectStreamApplication, ConnectStreamDesktop, ConnectStreamRecord, ConnectStreamStore,
+    ConnectStreamTerminal, extract_public_ca_b64_from_access_secret,
+    extract_public_ca_b64_from_kubeconfig_yaml, parse_connect_stream_namespace,
+    validate_and_canonicalize_public_ca_b64,
 };
 
 /// Typed errors for the self-service Stream connect page subsystem (never carry secret bytes).

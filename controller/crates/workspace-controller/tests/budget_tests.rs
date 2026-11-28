@@ -1905,6 +1905,7 @@ async fn connect_server_displays_budget_status_without_person_names_or_js() {
         name: sn.clone(),
         lifecycle: Lifecycle::Active,
         access: AccessMode::Gitops,
+        runtime: None,
         uses_kernel: true,
         applications: Vec::new(),
         application_roles: Vec::new(),

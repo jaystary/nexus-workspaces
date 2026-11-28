@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Feature: WS1c, WS-UX-3a
+# Feature: WS1c, WS-UX-3a, WS-UX-4a
 """Offline Helm render tests for charts/boundary and charts/vcluster-values (W1, W3, W7, W18, W20, W21, W23, W24, W32, W37)."""
 
 from __future__ import annotations
@@ -3092,6 +3092,239 @@ class ApplicationsRenderTests(unittest.TestCase):
                     extra_args=["--show-only", "templates/gateway.yaml", "--set", "renderScope=gateway"],
                 )
         self.assertIn("kube-system", str(gw_ctx.exception))
+
+    def test_stream_terminal_desktop_contract_routing_bit_identical_and_fail_closed(self) -> None:
+        term_base: dict[str, Any] = {
+            "namespace": "terminal-wb",
+            "service": "terminal-broker",
+            "port": 7681,
+            "roles": ["dev", "ops"],
+        }
+
+        # 1. Bit-identical regression: terminal WITHOUT desktop vs terminal WITH desktop.enabled: False
+        #    must produce byte-for-byte identical boundary and vcluster-values renders.
+        inst_no_desk, stream_no_desk = self._docs([APP_UI])
+        stream_no_desk["stream"]["applicationRoles"] = ["planung", "dev", "ops"]
+        stream_no_desk["stream"]["terminal"] = copy.deepcopy(term_base)
+        no_desk_docs, no_desk_vals = self._render(inst_no_desk, stream_no_desk)
+
+        inst_off, stream_off = self._docs([APP_UI])
+        stream_off["stream"]["applicationRoles"] = ["planung", "dev", "ops"]
+        stream_off["stream"]["terminal"] = dict(term_base, desktop={"enabled": False})
+        off_docs, off_vals = self._render(inst_off, stream_off)
+
+        self.assertEqual(off_docs, no_desk_docs)
+        self.assertEqual(off_vals, no_desk_vals)
+        no_desk_ns = self._by_key(no_desk_docs)[("Namespace", "stream-lagerplanung")]
+        self.assertNotIn("desktop", json.loads(no_desk_ns["metadata"]["annotations"][f"{NORDWERK_PREFIX}/terminal-json"]))
+
+        # 2. Enabled desktop with defaults: terminal-json summary, HTTPRoute PathPrefix + RequestHeaderModifier,
+        #    Deployment/apps-login --upstream, and preserved host-CNI isolation.
+        inst_on, stream_on = self._docs([APP_UI])
+        stream_on["stream"]["applicationRoles"] = ["planung", "dev", "ops"]
+        stream_on["stream"]["terminal"] = dict(term_base, desktop={"enabled": True})
+        on_docs, on_vals = self._render(inst_on, stream_on)
+        self.assertEqual(on_vals, no_desk_vals)
+        on_k = self._by_key(on_docs)
+
+        term_json = json.loads(
+            on_k[("Namespace", "stream-lagerplanung")]["metadata"]["annotations"][f"{NORDWERK_PREFIX}/terminal-json"]
+        )
+        self.assertEqual(
+            term_json["desktop"],
+            {
+                "codexMode": "pod",
+                "enabled": True,
+                "path": "/desktop/",
+                "routingJudge": "table-only",
+                "storageMode": "ephemeral",
+                "workVolume": {"mode": "ephemeral"},
+            },
+        )
+        on_args = on_k[("Deployment", "apps-login")]["spec"]["template"]["spec"]["containers"][0]["args"]
+        self.assertIn(
+            "--upstream=http://app-terminal-broker.stream-lagerplanung.svc.cluster.local.:7681/terminal/",
+            on_args,
+        )
+        self.assertIn(
+            "--upstream=http://app-terminal-broker.stream-lagerplanung.svc.cluster.local.:7681/desktop/",
+            on_args,
+        )
+        expected_strip_filters = [
+            {
+                "type": "RequestHeaderModifier",
+                "requestHeaderModifier": {"remove": ["X-Forwarded-Uri", "X-Original-URL"]},
+            }
+        ]
+        on_rules = on_k[("HTTPRoute", "apps-login")]["spec"]["rules"]
+        self.assertEqual(
+            [r["matches"][0]["path"]["value"] for r in on_rules],
+            ["/oauth2/", "/", "/terminal/", "/desktop/"],
+        )
+        for r in on_rules:
+            self.assertEqual(r.get("filters"), expected_strip_filters)
+        for np_name in (
+            "allow-app-terminal-broker",
+            "allow-terminal-session-ingress",
+            "allow-terminal-broker-to-sessions",
+            "allow-terminal-broker-to-control-plane",
+            "allow-control-plane-ingress-from-terminal-broker",
+        ):
+            self.assertIn(("NetworkPolicy", np_name), on_k)
+
+        # 3. Full explicit desktop options (custom path, tab, browser-cache on normal <= normal, gateway-systemone
+        #    with core, persistent-per-user 20Gi, allowNativeAttach: False omitting filters).
+        inst_full, stream_full = self._docs([])
+        stream_full["stream"]["dataClass"] = "normal"
+        stream_full["stream"]["terminal"] = dict(
+            term_base,
+            allowNativeAttach=False,
+            desktop={
+                "enabled": True,
+                "path": "/desk/",
+                "codexMode": "tab",
+                "storageMode": "browser-cache",
+                "routingJudge": "gateway-systemone",
+                "workVolume": {"mode": "persistent-per-user", "size": "20Gi"},
+            },
+        )
+        full_docs, _ = self._render(inst_full, stream_full)
+        full_k = self._by_key(full_docs)
+        full_term_json = json.loads(
+            full_k[("Namespace", "stream-lagerplanung")]["metadata"]["annotations"][f"{NORDWERK_PREFIX}/terminal-json"]
+        )
+        self.assertEqual(
+            full_term_json["desktop"],
+            {
+                "codexMode": "tab",
+                "enabled": True,
+                "path": "/desk/",
+                "routingJudge": "gateway-systemone",
+                "storageMode": "browser-cache",
+                "workVolume": {"mode": "persistent-per-user", "size": "20Gi"},
+            },
+        )
+        full_rules = full_k[("HTTPRoute", "apps-login")]["spec"]["rules"]
+        self.assertEqual([r["matches"][0]["path"]["value"] for r in full_rules], ["/oauth2/", "/terminal/", "/desk/"])
+        for r in full_rules:
+            self.assertNotIn("filters", r)
+        full_args = full_k[("Deployment", "apps-login")]["spec"]["template"]["spec"]["containers"][0]["args"]
+        self.assertIn(
+            "--upstream=http://app-terminal-broker.stream-lagerplanung.svc.cluster.local.:7681/desk/",
+            full_args,
+        )
+
+        # 4. Lifecycle: sleeping preserves desktop metadata & scales apps-login to 0; detached strips everything.
+        sleep_inst, sleep_stream = self._docs([])
+        sleep_stream["stream"]["lifecycle"] = "sleeping"
+        sleep_stream["stream"]["terminal"] = dict(term_base, desktop={"enabled": True})
+        sleep_docs, _ = self._render(sleep_inst, sleep_stream)
+        sleep_k = self._by_key(sleep_docs)
+        self.assertEqual(sleep_k[("Deployment", "apps-login")]["spec"]["replicas"], 0)
+        self.assertIn(
+            "desktop",
+            json.loads(
+                sleep_k[("Namespace", "stream-lagerplanung")]["metadata"]["annotations"][f"{NORDWERK_PREFIX}/terminal-json"]
+            ),
+        )
+
+        det_inst, det_stream = self._docs([])
+        det_stream["stream"]["lifecycle"] = "detached"
+        det_stream["stream"]["terminal"] = dict(term_base, desktop={"enabled": True})
+        det_docs, _ = self._render(det_inst, det_stream)
+        det_k = self._by_key(det_docs)
+        self.assertNotIn(("Deployment", "apps-login"), det_k)
+        self.assertNotIn(("HTTPRoute", "apps-login"), det_k)
+        self.assertNotIn(f"{NORDWERK_PREFIX}/terminal-json", det_k[("Namespace", "stream-lagerplanung")]["metadata"]["annotations"])
+
+        # 5. Standalone mode: browser-cache allowed at/below hostedModelClearance; refused above; gateway-systemone refused.
+        sa_inst, sa_stream = self._docs([])
+        sa_inst["installation"].pop("core", None)
+        sa_stream["stream"]["usesKernel"] = False
+        sa_stream["stream"]["dataClass"] = "normal"
+        sa_stream["stream"]["terminal"] = dict(
+            term_base,
+            desktop={"enabled": True, "storageMode": "browser-cache", "routingJudge": "table-only"},
+        )
+        sa_docs, _ = self._render(sa_inst, sa_stream)
+        self.assertIn(("HTTPRoute", "apps-login"), self._by_key(sa_docs))
+
+        # 6. Fail-closed negative matrix (path collisions, clearance, core-less routingJudge, workVolume, unknown keys).
+        def must_fail_desktop(
+            mutate: Any,
+            needle: str,
+            apps: list[dict[str, Any]] | None = None,
+            standalone: bool = False,
+        ) -> None:
+            i_doc, s_doc = self._docs(apps or [])
+            if apps:
+                s_doc["stream"]["applicationRoles"] = ["planung", "dev", "ops"]
+            if standalone:
+                i_doc["installation"].pop("core", None)
+                s_doc["stream"]["usesKernel"] = False
+            s_doc["stream"]["terminal"] = dict(term_base, desktop={"enabled": True})
+            mutate(i_doc["installation"], s_doc["stream"])
+            with self.assertRaises(AssertionError) as ctx:
+                self._render(i_doc, s_doc)
+            self.assertIn(needle, str(ctx.exception))
+
+        must_fail_desktop(lambda i, s: s["terminal"]["desktop"].__setitem__("path", "/"), "non-root")
+        must_fail_desktop(lambda i, s: s["terminal"].__setitem__("path", "/"), "collides or overlaps")
+        must_fail_desktop(lambda i, s: s["terminal"]["desktop"].__setitem__("path", "/terminal/"), "collides or overlaps")
+        must_fail_desktop(lambda i, s: s["terminal"]["desktop"].__setitem__("path", "/terminal/desk/"), "collides or overlaps")
+        must_fail_desktop(
+            lambda i, s: s["terminal"].update({"path": "/desktop/term/", "desktop": {"enabled": True, "path": "/desktop/"}}),
+            "collides or overlaps",
+        )
+        must_fail_desktop(lambda i, s: s["terminal"]["desktop"].__setitem__("path", "/oauth2/desk/"), "/oauth2/")
+        must_fail_desktop(
+            lambda i, s: s["terminal"]["desktop"].__setitem__("path", "/api/"),
+            "collides or overlaps",
+            apps=[APP_BFF],
+        )
+        must_fail_desktop(
+            lambda i, s: s["terminal"]["desktop"].__setitem__("path", "/api/desk/"),
+            "collides or overlaps",
+            apps=[APP_BFF],
+        )
+        must_fail_desktop(
+            lambda i, s: (
+                s.__setitem__("dataClass", "vertraulich"),
+                s["terminal"]["desktop"].__setitem__("storageMode", "browser-cache"),
+            ),
+            "hostedModelClearance",
+        )
+        must_fail_desktop(
+            lambda i, s: (
+                s.__setitem__("dataClass", "vertraulich"),
+                s["terminal"]["desktop"].__setitem__("storageMode", "browser-cache"),
+            ),
+            "hostedModelClearance",
+            standalone=True,
+        )
+        must_fail_desktop(
+            lambda i, s: s["terminal"]["desktop"].__setitem__("routingJudge", "gateway-systemone"),
+            "installation.core",
+            standalone=True,
+        )
+        must_fail_desktop(
+            lambda i, s: s["terminal"]["desktop"].__setitem__("workVolume", {"mode": "persistent-per-user"}),
+            "size is required",
+        )
+        must_fail_desktop(
+            lambda i, s: s["terminal"]["desktop"].__setitem__("workVolume", {"mode": "ephemeral", "size": "10Gi"}),
+            "must be omitted",
+        )
+        must_fail_desktop(
+            lambda i, s: s["terminal"]["desktop"].__setitem__("workVolume", {"mode": "persistent-per-user", "size": "512Mi"}),
+            "1Gi and 100Gi",
+        )
+        must_fail_desktop(
+            lambda i, s: s["terminal"]["desktop"].__setitem__("workVolume", {"mode": "persistent-per-user", "size": "101Gi"}),
+            "1Gi and 100Gi",
+        )
+        must_fail_desktop(lambda i, s: s["terminal"]["desktop"].__setitem__("extra", True), "unexpected property")
+        must_fail_desktop(lambda i, s: s["terminal"]["desktop"].__setitem__("codexMode", "host"), "pod or tab")
 
 
 class NW1AdapterBoundaryTests(unittest.TestCase):

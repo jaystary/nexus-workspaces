@@ -1,6 +1,6 @@
 //! Exact resource quantities, numeric Kubernetes semver, and schema-equivalent string validators.
 //!
-//! Feature: WS4b, WS-ENT-1
+//! Feature: WS4b, WS-ENT-1, WS-UX-4a
 //!
 //! All resource calculations use checked integer arithmetic (`u128`) with zero floating-point
 //! conversions so capacity sums never suffer precision drift or silent wrap-around.
@@ -9,8 +9,8 @@ use core::fmt;
 
 use crate::domain::{validate_dns_label, validate_rfc1035_label};
 use crate::{
-    MAX_ADAPTER_NAME_LEN, MAX_DNS_LABEL_LEN, MAX_FACTORY_NAME_LEN, MAX_OFFER_SERVICE_NAME_LEN,
-    MAX_STREAM_NAME_LEN,
+    MAX_ADAPTER_NAME_LEN, MAX_DESKTOP_WORK_VOLUME_BYTES, MAX_DNS_LABEL_LEN, MAX_FACTORY_NAME_LEN,
+    MAX_OFFER_SERVICE_NAME_LEN, MAX_STREAM_NAME_LEN, MIN_DESKTOP_WORK_VOLUME_BYTES,
 };
 
 /// Maximum safe integer allowed by the Draft 2020-12 schemas for `modelTokensPerDay` (`2^53 - 1`).
@@ -240,6 +240,33 @@ impl ExactBytes {
 impl fmt::Display for ExactBytes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}B", self.0)
+    }
+}
+
+/// Validates `stream.terminal.desktop.workVolume.size` (`SPEC.md` §§4.3, 5.10, `WS-UX-4a`):
+/// valid Kubernetes storage quantity strictly bounded in `1Gi..=100Gi` matching
+/// `schemas/stream.schema.json` `$defs/desktopWorkVolumeSize` (`Gi` with optional fraction,
+/// integer `Mi` `1024Mi..=102400Mi`, or integer `G` `2G..=107G`).
+#[must_use]
+pub fn is_desktop_work_volume_size(raw: &str) -> bool {
+    if raw.len() < 2 || raw.len() > 32 {
+        return false;
+    }
+    let Ok(parsed) = ExactBytes::parse(raw) else {
+        return false;
+    };
+    let bytes = parsed.whole_bytes();
+    if !(MIN_DESKTOP_WORK_VOLUME_BYTES..=MAX_DESKTOP_WORK_VOLUME_BYTES).contains(&bytes) {
+        return false;
+    }
+    if raw.ends_with("Gi") {
+        true
+    } else if let Some(num) = raw.strip_suffix("Mi") {
+        !num.contains('.')
+    } else if let Some(num) = raw.strip_suffix('G') {
+        !num.contains('.')
+    } else {
+        false
     }
 }
 

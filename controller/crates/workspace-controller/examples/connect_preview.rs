@@ -100,6 +100,7 @@ fn add_stream(
             name: sn,
             lifecycle,
             access,
+            runtime: None,
             uses_kernel,
             applications,
             application_roles,

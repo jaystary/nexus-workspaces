@@ -1,4 +1,4 @@
-//! Feature: WS-UX-1, WS-UX-3a
+//! Feature: WS-UX-1, WS-UX-3a, WS-UX-4a
 //!
 //! Offline integration test suite for the self-service read-only Stream connect page
 //! (`SPEC.md` §5.8, `D19`, `W7`, `W15`, `W31`, owner decision 2026-11-25).
@@ -242,6 +242,7 @@ fn sample_record(
         name: sn,
         lifecycle,
         access,
+        runtime: None,
         uses_kernel,
         applications: Vec::new(),
         application_roles: Vec::new(),
@@ -528,7 +529,7 @@ async fn connect_server_enforces_group_isolation_zero_secrets_valid_kubeconfig_a
         calls_before_c,
         "user with zero matching Stream groups must make zero Kubernetes API calls"
     );
-    assert!(page_c.body.contains("No accessible Streams"));
+    assert!(page_c.body.contains("No accessible Workspaces"));
     for hidden in ["orchard", "cedar", "birch", "detached-one", "linden"] {
         assert!(!page_c.body.contains(hidden));
     }
@@ -1312,6 +1313,7 @@ async fn connect_server_ws_ux3a_terminal_portal_launch_links_badges_and_isolatio
         roles: vec!["dev".to_owned()],
         allow_native_attach: true,
         cockpit_split_pane: true,
+        desktop: None,
     };
 
     let mut orchard = sample_record("orchard", Lifecycle::Active, AccessMode::Gitops, true);
@@ -1570,6 +1572,343 @@ async fn connect_server_ws_ux3a_terminal_portal_launch_links_badges_and_isolatio
         assert!(
             parsed_bad.terminal.is_none(),
             "tampered terminal-json must fail closed: {bad_json}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn connect_server_ws_ux4a_workspace_first_portal_desktop_and_kubectl_drawer() {
+    use workspace_controller::budget::{BudgetStatusCache, StreamBudgetCard};
+    use workspace_controller::connect::{
+        ConnectStreamApplication, ConnectStreamDesktop, ConnectStreamTerminal,
+        parse_connect_stream_namespace,
+    };
+    use workspace_model::budgets::{BudgetCurrency, BudgetState};
+    use workspace_model::declarations::{
+        DesktopCodexMode, DesktopRoutingJudge, DesktopStorageMode, DesktopWorkVolumeMode,
+    };
+    use workspace_model::domain::RuntimeKind;
+
+    let mk_desktop = |enabled: bool, path: &str| ConnectStreamDesktop {
+        enabled,
+        path: path.to_owned(),
+        codex_mode: DesktopCodexMode::Pod,
+        storage_mode: DesktopStorageMode::Ephemeral,
+        routing_judge: DesktopRoutingJudge::TableOnly,
+        work_volume_mode: DesktopWorkVolumeMode::PersistentPerUser,
+        work_volume_size: Some("20Gi".to_owned()),
+    };
+
+    let mk_terminal_with_desktop = |desktop: Option<ConnectStreamDesktop>| ConnectStreamTerminal {
+        service: "terminal-broker".to_owned(),
+        path: "/terminal/".to_owned(),
+        roles: vec!["dev".to_owned()],
+        allow_native_attach: true,
+        cockpit_split_pane: true,
+        desktop,
+    };
+
+    let mut meadow = sample_record("meadow", Lifecycle::Active, AccessMode::Gitops, false);
+    meadow.runtime = Some(RuntimeKind::Sandboxed);
+    meadow.application_roles = vec!["app-user".to_owned(), "dev".to_owned()];
+    meadow.applications = vec![ConnectStreamApplication {
+        service: "docs-ui".to_owned(),
+        path: "/docs/".to_owned(),
+    }];
+    meadow.terminal = Some(mk_terminal_with_desktop(Some(mk_desktop(
+        true,
+        "/desktop/",
+    ))));
+
+    let mut disabled_desk =
+        sample_record("term-only", Lifecycle::Active, AccessMode::Gitops, false);
+    disabled_desk.terminal = Some(mk_terminal_with_desktop(Some(mk_desktop(
+        false,
+        "/desktop/",
+    ))));
+
+    let mut sleeping_meadow = sample_record(
+        "sleep-meadow",
+        Lifecycle::Sleeping,
+        AccessMode::Gitops,
+        false,
+    );
+    sleeping_meadow.terminal = Some(mk_terminal_with_desktop(Some(mk_desktop(
+        true,
+        "/desktop/",
+    ))));
+
+    let mut suspended_meadow =
+        sample_record("susp-meadow", Lifecycle::Active, AccessMode::Gitops, false);
+    suspended_meadow.terminal = Some(mk_terminal_with_desktop(Some(mk_desktop(
+        true,
+        "/desktop/",
+    ))));
+
+    let store = Arc::new(MockConnectStore {
+        streams: vec![meadow, disabled_desk, sleeping_meadow, suspended_meadow],
+        secrets: BTreeMap::new(),
+        fail_get: false,
+        get_stream_calls: AtomicU64::new(0),
+        get_ca_calls: AtomicU64::new(0),
+    });
+    let budget_cache = BudgetStatusCache::new();
+    budget_cache.insert(
+        StreamName::parse("susp-meadow").unwrap(),
+        StreamBudgetCard {
+            board_item: 42,
+            allocation_key: "ALLOC-42".to_owned(),
+            currency: Some(BudgetCurrency::Eur),
+            month: "2026-11".to_owned(),
+            monthly_budget_cents: Some(50_000),
+            spent_cents: Some(50_000),
+            provisional: false,
+            state: BudgetState::Suspended,
+        },
+    );
+
+    let cfg = loopback_config(None, None, 443)
+        .with_app_domain(Some("apps.kestrel.example.org".to_owned()))
+        .unwrap();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let server =
+        ConnectServer::start_with_budget_cache(cfg, Arc::clone(&store), budget_cache, stop_rx)
+            .await
+            .unwrap();
+    let addr = server.local_addr();
+
+    // 1. Caller with BOTH gitops AND dev sees workspace-first hero actions (Open Desktop primary,
+    //    Open Terminal, Open docs-ui), metadata chips, AND collapsible `<details class="kubectl-drawer">`.
+    let resp_full = send_raw_http(
+        addr,
+        "GET / HTTP/1.1\r\nHost: connect.streams.kestrel.example.org\r\nX-Forwarded-User: full-1\r\nX-Forwarded-Groups: /kestrel/meadow/gitops,/kestrel/meadow/dev\r\n\r\n",
+    )
+    .await;
+    assert_eq!(resp_full.status, 200);
+    assert_security_headers(&resp_full);
+    assert!(!resp_full.body.contains("<script"));
+    assert!(resp_full.body.contains("Accessible Workspaces"));
+    assert!(
+        resp_full
+            .body
+            .contains("href=\"https://meadow.apps.kestrel.example.org/desktop/\"")
+    );
+    assert!(resp_full.body.contains("Open Desktop"));
+    assert!(resp_full.body.contains("Open Terminal"));
+    assert!(resp_full.body.contains("Open docs-ui"));
+    assert!(resp_full.body.contains("sandboxed"));
+    assert!(resp_full.body.contains("desktop: hybrid"));
+    assert!(resp_full.body.contains("codexMode: pod"));
+    assert!(resp_full.body.contains("storage: persistent (20Gi)"));
+    assert!(
+        resp_full
+            .body
+            .contains("<details class=\"kubectl-drawer\">")
+    );
+    assert!(resp_full.body.contains("href=\"/kubeconfig/meadow\""));
+    assert!(!contains_forbidden_secret_marker(&resp_full.body));
+    // O(k) targeted lookup: only 1 stream (`meadow`) queried, never unrelated streams.
+    assert_eq!(store.get_stream_calls.load(Ordering::Relaxed), 1);
+
+    // 2. Non-kubectl caller (`/kestrel/meadow/dev`) sees Desktop + Terminal + App hero CTAs,
+    //    ZERO kubectl drawer, ZERO kubectl quickstart prose, and 404 on `/kubeconfig/meadow`.
+    let resp_dev = send_raw_http(
+        addr,
+        "GET / HTTP/1.1\r\nHost: connect.streams.kestrel.example.org\r\nX-Forwarded-User: dev-2\r\nX-Forwarded-Groups: /kestrel/meadow/dev\r\n\r\n",
+    )
+    .await;
+    assert_eq!(resp_dev.status, 200);
+    assert_security_headers(&resp_dev);
+    let resp_dev_markup = resp_dev
+        .body
+        .split_once("</style>")
+        .expect("connect portal HTML must contain style block")
+        .1;
+    assert!(resp_dev_markup.contains("Open Desktop"));
+    assert!(resp_dev_markup.contains("Open Terminal"));
+    assert!(resp_dev_markup.contains("Open docs-ui"));
+    assert!(!resp_dev_markup.contains("<details class=\"kubectl-drawer\""));
+    assert!(!resp_dev_markup.contains("kubectl"));
+    assert!(!resp_dev_markup.contains("/kubeconfig/meadow"));
+    let resp_dev_kube = send_raw_http(
+        addr,
+        "GET /kubeconfig/meadow HTTP/1.1\r\nHost: connect.streams.kestrel.example.org\r\nX-Forwarded-User: dev-2\r\nX-Forwarded-Groups: /kestrel/meadow/dev\r\n\r\n",
+    )
+    .await;
+    assert_eq!(resp_dev_kube.status, 404);
+
+    // 3. App-only caller (`/kestrel/meadow/app-user`) MUST NOT see Open Desktop or Open Terminal.
+    let resp_app_only = send_raw_http(
+        addr,
+        "GET / HTTP/1.1\r\nHost: connect.streams.kestrel.example.org\r\nX-Forwarded-User: app-3\r\nX-Forwarded-Groups: /kestrel/meadow/app-user\r\n\r\n",
+    )
+    .await;
+    assert_eq!(resp_app_only.status, 200);
+    let resp_app_markup = resp_app_only
+        .body
+        .split_once("</style>")
+        .expect("connect portal HTML must contain style block")
+        .1;
+    assert!(resp_app_markup.contains("Open docs-ui"));
+    assert!(!resp_app_markup.contains("Open Desktop"));
+    assert!(!resp_app_markup.contains("Open Terminal"));
+    assert!(!resp_app_markup.contains("<details class=\"kubectl-drawer\""));
+
+    // 4. `desktop.enabled == false` never renders Open Desktop (only Open Terminal).
+    let resp_disabled = send_raw_http(
+        addr,
+        "GET / HTTP/1.1\r\nHost: connect.streams.kestrel.example.org\r\nX-Forwarded-User: dev-4\r\nX-Forwarded-Groups: /kestrel/term-only/dev\r\n\r\n",
+    )
+    .await;
+    assert_eq!(resp_disabled.status, 200);
+    assert!(resp_disabled.body.contains("Open Terminal"));
+    assert!(!resp_disabled.body.contains("Open Desktop"));
+    assert!(!resp_disabled.body.contains("desktop: hybrid"));
+
+    // 5. Sleeping & budget-suspended Streams render paused/suspended badges instead of clickable Desktop links.
+    let resp_inactive = send_raw_http(
+        addr,
+        "GET / HTTP/1.1\r\nHost: connect.streams.kestrel.example.org\r\nX-Forwarded-User: dev-5\r\nX-Forwarded-Groups: /kestrel/sleep-meadow/dev,/kestrel/susp-meadow/dev\r\n\r\n",
+    )
+    .await;
+    assert_eq!(resp_inactive.status, 200);
+    assert!(!resp_inactive.body.contains("Open Desktop"));
+    assert!(!resp_inactive.body.contains("Open Terminal"));
+    assert!(resp_inactive.body.contains("paused (sleeping)"));
+    assert!(resp_inactive.body.contains("suspended (budget)"));
+
+    let _ = stop_tx.send(true);
+    server.join(Duration::from_secs(2)).await;
+
+    // 6. Non-443 entryPort includes `:8443` in desktop launch URL.
+    let mut port_meadow = sample_record("meadow", Lifecycle::Active, AccessMode::Gitops, false);
+    port_meadow.terminal = Some(mk_terminal_with_desktop(Some(mk_desktop(
+        true,
+        "/desktop/",
+    ))));
+    let store_port = Arc::new(MockConnectStore {
+        streams: vec![port_meadow],
+        secrets: BTreeMap::new(),
+        fail_get: false,
+        get_stream_calls: AtomicU64::new(0),
+        get_ca_calls: AtomicU64::new(0),
+    });
+    let cfg_port = loopback_config(None, None, 8443)
+        .with_app_domain(Some("apps.kestrel.example.org".to_owned()))
+        .unwrap();
+    let (stop_tx2, stop_rx2) = watch::channel(false);
+    let server2 = ConnectServer::start(cfg_port, store_port, stop_rx2)
+        .await
+        .unwrap();
+    let resp_port = send_raw_http(
+        server2.local_addr(),
+        "GET / HTTP/1.1\r\nHost: connect.streams.kestrel.example.org\r\nX-Forwarded-User: dev-6\r\nX-Forwarded-Groups: /kestrel/meadow/dev\r\n\r\n",
+    )
+    .await;
+    assert_eq!(resp_port.status, 200);
+    assert!(
+        resp_port
+            .body
+            .contains("href=\"https://meadow.apps.kestrel.example.org:8443/desktop/\"")
+    );
+    let _ = stop_tx2.send(true);
+    server2.join(Duration::from_secs(2)).await;
+
+    // 7. Namespace annotation parser validates `desktop` inside `terminal-json` + `runtime` label
+    //    and fails closed on every tampered desktop payload.
+    let mut labels = BTreeMap::new();
+    labels.insert("ws.kestrel.example/stream".to_owned(), "meadow".to_owned());
+    labels.insert(
+        "ws.kestrel.example/installation".to_owned(),
+        "kestrel-eu".to_owned(),
+    );
+    labels.insert(
+        "ws.kestrel.example/lifecycle".to_owned(),
+        "active".to_owned(),
+    );
+    labels.insert("ws.kestrel.example/access".to_owned(), "gitops".to_owned());
+    labels.insert(
+        "ws.kestrel.example/uses-kernel".to_owned(),
+        "false".to_owned(),
+    );
+    labels.insert(
+        "ws.kestrel.example/runtime".to_owned(),
+        "sandboxed".to_owned(),
+    );
+    labels.insert("ws.kestrel.example/terminal".to_owned(), "true".to_owned());
+
+    let mk_ns = |term_json: &str| {
+        let mut anns = BTreeMap::new();
+        anns.insert(
+            "ws.kestrel.example/terminal-json".to_owned(),
+            term_json.to_owned(),
+        );
+        k8s_openapi::api::core::v1::Namespace {
+            metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+                name: Some("stream-meadow".to_owned()),
+                labels: Some(labels.clone()),
+                annotations: Some(anns),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    };
+
+    let valid_desktop_json = r#"{"allowNativeAttach":true,"cockpitSplitPane":true,"desktop":{"codexMode":"tab","enabled":true,"path":"/desktop/","routingJudge":"table-only","storageMode":"browser-cache","workVolume":{"mode":"persistent-per-user","size":"20Gi"}},"idleTimeoutMinutes":60,"maxSessionsPerUser":4,"maxTotalSessions":16,"path":"/terminal/","roles":["dev"],"service":"terminal-broker","warmPoolSize":3}"#;
+    let parsed_ok = parse_connect_stream_namespace(
+        "kestrel-eu",
+        "ws.kestrel.example/stream",
+        "ws.kestrel.example/installation",
+        "ws.kestrel.example/lifecycle",
+        "ws.kestrel.example/access",
+        "ws.kestrel.example/uses-kernel",
+        &mk_ns(valid_desktop_json),
+    )
+    .unwrap();
+    assert_eq!(parsed_ok.runtime, Some(RuntimeKind::Sandboxed));
+    let parsed_desk = parsed_ok
+        .terminal
+        .expect("terminal must parse")
+        .desktop
+        .expect("desktop must parse");
+    assert!(parsed_desk.enabled);
+    assert_eq!(parsed_desk.path, "/desktop/");
+    assert_eq!(parsed_desk.codex_mode, DesktopCodexMode::Tab);
+    assert_eq!(parsed_desk.storage_mode, DesktopStorageMode::BrowserCache);
+    assert_eq!(parsed_desk.routing_judge, DesktopRoutingJudge::TableOnly);
+    assert_eq!(
+        parsed_desk.work_volume_mode,
+        DesktopWorkVolumeMode::PersistentPerUser
+    );
+    assert_eq!(parsed_desk.work_volume_size.as_deref(), Some("20Gi"));
+
+    for bad_json in [
+        // desktop.enabled == false inside annotation is rejected fail-closed (annotation omits disabled desktop).
+        r#"{"allowNativeAttach":true,"cockpitSplitPane":true,"desktop":{"codexMode":"pod","enabled":false,"path":"/desktop/","routingJudge":"table-only","storageMode":"ephemeral","workVolume":{"mode":"ephemeral"}},"idleTimeoutMinutes":60,"maxSessionsPerUser":4,"maxTotalSessions":16,"path":"/terminal/","roles":["dev"],"service":"terminal-broker","warmPoolSize":3}"#,
+        // root path "/" forbidden.
+        r#"{"allowNativeAttach":true,"cockpitSplitPane":true,"desktop":{"codexMode":"pod","enabled":true,"path":"/","routingJudge":"table-only","storageMode":"ephemeral","workVolume":{"mode":"ephemeral"}},"idleTimeoutMinutes":60,"maxSessionsPerUser":4,"maxTotalSessions":16,"path":"/terminal/","roles":["dev"],"service":"terminal-broker","warmPoolSize":3}"#,
+        // overlapping path with terminal.path.
+        r#"{"allowNativeAttach":true,"cockpitSplitPane":true,"desktop":{"codexMode":"pod","enabled":true,"path":"/terminal/desktop/","routingJudge":"table-only","storageMode":"ephemeral","workVolume":{"mode":"ephemeral"}},"idleTimeoutMinutes":60,"maxSessionsPerUser":4,"maxTotalSessions":16,"path":"/terminal/","roles":["dev"],"service":"terminal-broker","warmPoolSize":3}"#,
+        // ephemeral workVolume with size rejected.
+        r#"{"allowNativeAttach":true,"cockpitSplitPane":true,"desktop":{"codexMode":"pod","enabled":true,"path":"/desktop/","routingJudge":"table-only","storageMode":"ephemeral","workVolume":{"mode":"ephemeral","size":"10Gi"}},"idleTimeoutMinutes":60,"maxSessionsPerUser":4,"maxTotalSessions":16,"path":"/terminal/","roles":["dev"],"service":"terminal-broker","warmPoolSize":3}"#,
+        // persistent-per-user out-of-range size rejected.
+        r#"{"allowNativeAttach":true,"cockpitSplitPane":true,"desktop":{"codexMode":"pod","enabled":true,"path":"/desktop/","routingJudge":"table-only","storageMode":"ephemeral","workVolume":{"mode":"persistent-per-user","size":"200Gi"}},"idleTimeoutMinutes":60,"maxSessionsPerUser":4,"maxTotalSessions":16,"path":"/terminal/","roles":["dev"],"service":"terminal-broker","warmPoolSize":3}"#,
+        // extra unknown key inside desktop object rejected.
+        r#"{"allowNativeAttach":true,"cockpitSplitPane":true,"desktop":{"codexMode":"pod","enabled":true,"extra":1,"path":"/desktop/","routingJudge":"table-only","storageMode":"ephemeral","workVolume":{"mode":"ephemeral"}},"idleTimeoutMinutes":60,"maxSessionsPerUser":4,"maxTotalSessions":16,"path":"/terminal/","roles":["dev"],"service":"terminal-broker","warmPoolSize":3}"#,
+    ] {
+        let parsed_bad = parse_connect_stream_namespace(
+            "kestrel-eu",
+            "ws.kestrel.example/stream",
+            "ws.kestrel.example/installation",
+            "ws.kestrel.example/lifecycle",
+            "ws.kestrel.example/access",
+            "ws.kestrel.example/uses-kernel",
+            &mk_ns(bad_json),
+        )
+        .unwrap();
+        assert!(
+            parsed_bad.terminal.is_none(),
+            "tampered desktop terminal-json must fail closed: {bad_json}"
         );
     }
 }
