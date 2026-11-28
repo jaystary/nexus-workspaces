@@ -2629,6 +2629,8 @@ class ApplicationsRenderTests(unittest.TestCase):
         self.assertFalse(any(a.startswith("--flush-interval") for a in apps_only_args))
         self.assertFalse(any(a.startswith("--upstream-timeout") for a in apps_only_args))
         self.assertFalse(any(a.startswith("--skip-auth-route") for a in apps_only_args))
+        for r in apps_only_k[("HTTPRoute", "apps-login")]["spec"]["rules"]:
+            self.assertNotIn("filters", r)
         self.assertNotIn(("NetworkPolicy", "allow-terminal-session-ingress"), apps_only_k)
         self.assertNotIn(("NetworkPolicy", "allow-terminal-broker-to-sessions"), apps_only_k)
         self.assertNotIn(("NetworkPolicy", "allow-terminal-broker-to-control-plane"), apps_only_k)
@@ -2689,7 +2691,7 @@ class ApplicationsRenderTests(unittest.TestCase):
         self.assertIn("--flush-interval=100ms", args)
         self.assertIn("--upstream-timeout=60s", args)
         self.assertIn("--skip-auth-strip-headers=true", args)
-        self.assertIn("--skip-auth-route=GET=^/terminal/ws/attach/[a-z0-9][a-z0-9-]{2,63}$", args)
+        self.assertIn("--skip-auth-route=GET=^/terminal/ws/attach/[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$", args)
         self.assertIn("--allowed-group=/nordwerk/lagerplanung/dev", args)
         self.assertIn("--allowed-group=/nordwerk/lagerplanung/ops", args)
         self.assertIn(
@@ -2697,12 +2699,19 @@ class ApplicationsRenderTests(unittest.TestCase):
             args,
         )
 
-        # HTTPRoute and CiliumNetworkPolicy DNS matchName include /terminal/ and app-terminal-broker.
-        route_paths = [
-            r["matches"][0]["path"]["value"]
-            for r in got[("HTTPRoute", "apps-login")]["spec"]["rules"]
+        # HTTPRoute and CiliumNetworkPolicy DNS matchName include /terminal/ and app-terminal-broker,
+        # and every HTTPRoute rule strips X-Forwarded-Uri / X-Original-URL when allowNativeAttach is true (R2-H1).
+        expected_strip_filters = [
+            {
+                "type": "RequestHeaderModifier",
+                "requestHeaderModifier": {"remove": ["X-Forwarded-Uri", "X-Original-URL"]},
+            }
         ]
+        term_rules = got[("HTTPRoute", "apps-login")]["spec"]["rules"]
+        route_paths = [r["matches"][0]["path"]["value"] for r in term_rules]
         self.assertEqual(route_paths, ["/oauth2/", "/terminal/"])
+        for r in term_rules:
+            self.assertEqual(r.get("filters"), expected_strip_filters)
         cni_dns = [
             entry["matchName"]
             for entry in got[("CiliumNetworkPolicy", "allow-apps-login-cni-egress")]["spec"]["egress"][0]["toPorts"][0]["rules"]["dns"]
@@ -2930,10 +2939,18 @@ class ApplicationsRenderTests(unittest.TestCase):
             ],
         )
         self.assertFalse(any(a.startswith("--skip-auth-route") for a in combo_args))
-        self.assertEqual(
-            [r["matches"][0]["path"]["value"] for r in combo_k[("HTTPRoute", "apps-login")]["spec"]["rules"]],
-            ["/oauth2/", "/", "/workbench/"],
-        )
+        combo_rules = combo_k[("HTTPRoute", "apps-login")]["spec"]["rules"]
+        self.assertEqual([r["matches"][0]["path"]["value"] for r in combo_rules], ["/oauth2/", "/", "/workbench/"])
+        for r in combo_rules:
+            self.assertNotIn("filters", r)
+        # Combined applications (/) + terminal WITH allowNativeAttach: True strips X-Forwarded-Uri/X-Original-URL on ALL rules (including /).
+        combo_native_stream = copy.deepcopy(combo_stream)
+        combo_native_stream["stream"]["terminal"]["allowNativeAttach"] = True
+        combo_native_docs, _ = self._render(combo_inst, combo_native_stream)
+        combo_native_rules = self._by_key(combo_native_docs)[("HTTPRoute", "apps-login")]["spec"]["rules"]
+        self.assertEqual([r["matches"][0]["path"]["value"] for r in combo_native_rules], ["/oauth2/", "/", "/workbench/"])
+        for r in combo_native_rules:
+            self.assertEqual(r.get("filters"), expected_strip_filters)
         self.assertEqual(combo_k[("ResourceQuota", "control-plane-quota")]["spec"]["hard"]["pods"], "5")
         combo_term_json = json.loads(
             combo_k[("Namespace", "stream-lagerplanung")]["metadata"]["annotations"][f"{NORDWERK_PREFIX}/terminal-json"]
@@ -2965,7 +2982,7 @@ class ApplicationsRenderTests(unittest.TestCase):
             ["--allowed-group=/nordwerk/lagerplanung/dev"],
         )
         self.assertIn(
-            f"--skip-auth-route=GET=^/term\\.v1/{'a' * 190}/ws/attach/[a-z0-9][a-z0-9-]{{2,63}}$",
+            f"--skip-auth-route=GET=^/term\\.v1/{'a' * 190}/ws/attach/[a-z0-9][a-z0-9-]{{1,61}}[a-z0-9]$",
             long_args,
         )
 
@@ -3072,7 +3089,7 @@ class ApplicationsRenderTests(unittest.TestCase):
                 render_boundary(
                     [inst_p, stream_p, proxy_p],
                     release_name="vc-lagerplanung",
-                    extra_args=["--show-only", "templates/gateway.yaml", "--set", "renderTarget=gateway"],
+                    extra_args=["--show-only", "templates/gateway.yaml", "--set", "renderScope=gateway"],
                 )
         self.assertIn("kube-system", str(gw_ctx.exception))
 
