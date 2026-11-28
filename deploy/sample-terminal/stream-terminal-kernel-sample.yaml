@@ -1,0 +1,39 @@
+# Feature: WS-UX-3c
+# Universal real-cluster Stream declaration with interactive per-person TUI workbench (`usesKernel: true` variant).
+# Copy to `streams/<name>.yaml` in a kernel-enabled installation's declaration repository (requires `installation.core`,
+# `installation.entry.appDomain`, and `installation.runtimes.sandboxed`).
+# Pair with `deploy/sample-terminal/terminal-workbench-values.yaml` keeping a non-`betrieb` `taskLabel` (host
+# admission rule A5, SPEC.md §5.5 & §5.10).
+schema: workspaces/v1
+stream:
+  name: terminal-kernel-sample
+  lifecycle: active
+  size: medium
+  pool: own
+  runtime: sandboxed
+  access: gitops
+  usesKernel: true
+  dataClass: normal
+  modelTokensPerDay: 2000000
+  delivery:
+    repo: https://git.example.invalid/sample-factory/terminal-kernel-sample.git
+    path: deploy
+    revision: main
+  offers: []
+  reaches: []
+  ring: 0
+  boardItem: 2
+  terminal:
+    namespace: workbench
+    service: terminal-broker
+    port: 7681
+    path: /terminal/
+    roles:
+      - developer
+      - gitops
+    maxSessionsPerUser: 4
+    maxTotalSessions: 16
+    warmPoolSize: 3
+    idleTimeoutMinutes: 60
+    allowNativeAttach: true
+    cockpitSplitPane: true

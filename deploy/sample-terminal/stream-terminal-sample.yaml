@@ -1,0 +1,40 @@
+# Feature: WS-UX-3c
+# Universal real-cluster Stream declaration with interactive per-person TUI workbench (`usesKernel: false`).
+# Copy to `streams/<name>.yaml` in your installation's declaration repository (requires `installation.entry.appDomain`
+# and `installation.runtimes.sandboxed`), set `stream.name`, `delivery.repo`, and `boardItem` for your installation,
+# and validate with `workspace-controller check`.
+# Note (SPEC.md §5.10): `access: gitops` prevents Stream administrators from holding `*/*/*` (`pods/exec`,
+# `secrets/get`) over co-tenant live terminal sessions inside the virtual cluster.
+schema: workspaces/v1
+stream:
+  name: terminal-sample
+  lifecycle: active
+  size: medium
+  pool: own
+  runtime: sandboxed
+  access: gitops
+  usesKernel: false
+  dataClass: normal
+  modelTokensPerDay: 2000000
+  delivery:
+    repo: https://git.example.invalid/sample-factory/terminal-sample.git
+    path: deploy
+    revision: main
+  offers: []
+  reaches: []
+  ring: 0
+  boardItem: 1
+  terminal:
+    namespace: workbench
+    service: terminal-broker
+    port: 7681
+    path: /terminal/
+    roles:
+      - developer
+      - gitops
+    maxSessionsPerUser: 4
+    maxTotalSessions: 16
+    warmPoolSize: 3
+    idleTimeoutMinutes: 60
+    allowNativeAttach: true
+    cockpitSplitPane: true
