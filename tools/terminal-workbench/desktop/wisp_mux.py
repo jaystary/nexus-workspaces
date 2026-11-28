@@ -116,9 +116,16 @@ WS_CLOSE_AUTH_EXPIRED = 4401
 # Strictly locked default virtual destinations (routed solely to caller's own bound pod)
 POD_EXEC_DEST = ("pod", 7682)
 POD_9P_DEST = ("pod", 5640)
+GATEWAY_PROXY_DEST = ("gateway", 8443)
 DEFAULT_ALLOWED_DESTINATIONS: dict[tuple[str, int], str] = {
     POD_EXEC_DEST: "exec",
     POD_9P_DEST: "9p",
+}
+# Opt-in virtual destination set used strictly when `codexMode == "tab"` (broker-locked gateway proxy).
+TAB_ALLOWED_DESTINATIONS: dict[tuple[str, int], str] = {
+    POD_EXEC_DEST: "exec",
+    POD_9P_DEST: "9p",
+    GATEWAY_PROXY_DEST: "gateway",
 }
 
 
@@ -280,10 +287,13 @@ class _LocalExecWispStream(WispUpstreamStream):
         tmp_dir: Path | None,
         on_data: OnStreamDataAsync,
         on_close: OnStreamCloseAsync,
+        *,
+        extra_env: Mapping[str, str] | None = None,
     ) -> None:
         self._stream_id = stream_id
         self._on_data = on_data
         self._on_close = on_close
+        self._extra_env = dict(extra_env) if extra_env else None
         self._on_consumed: OnStreamConsumedAsync | None = None
         self._decoder = ExecFrameDecoder(max_frame_bytes=MAX_EXEC_INBOUND_BYTES)
         self._in_queue = BoundedExecInputQueue()
@@ -325,6 +335,7 @@ class _LocalExecWispStream(WispUpstreamStream):
                 _send_frame,
                 home_dir=home_dir,
                 tmp_dir=tmp_dir,
+                extra_env=self._extra_env,
             )
         except asyncio.CancelledError:
             return
@@ -1294,14 +1305,200 @@ class WispMuxManager:
                 pass
 
 
+TabGatewayRelayFn = Callable[
+    [str, Mapping[str, str], bytes, Callable[[bytes], Awaitable[bool]]],
+    Awaitable[None],
+]
+
+
+class LockedTabGatewayWispStream(WispUpstreamStream):
+    """Broker-locked Wisp `gateway:8443` stream for `codexMode: tab` (WS-UX-4d, #185).
+
+    Parses one HTTP/1.1 POST request sent over the virtual Wisp stream, validates the short-lived
+    `Authorization: Bearer ngt1...` token against `verify_tab_token`, strips `Authorization` and
+    every client credential/identity header, and relays the clean request strictly to the caller's
+    own session pod's SPIFFE mTLS gateway forwarder.
+    """
+
+    MAX_HEADER_BYTES = 32768
+    MAX_BODY_BYTES = 10 * 1024 * 1024
+
+    def __init__(
+        self,
+        stream_id: int,
+        on_data: OnStreamDataAsync,
+        on_close: OnStreamCloseAsync,
+        *,
+        verify_tab_token: Callable[[str], None],
+        relay_fn: TabGatewayRelayFn,
+        allowed_paths: frozenset[str] | None = None,
+    ) -> None:
+        self._stream_id = stream_id
+        self._on_data = on_data
+        self._on_close = on_close
+        self._verify_tab_token = verify_tab_token
+        self._relay_fn = relay_fn
+        self._allowed_paths = allowed_paths
+        self._buf = bytearray()
+        self._dispatched = False
+        self._closed = False
+        self._task: asyncio.Task[None] | None = None
+
+    @staticmethod
+    def _is_safe_ascii_token(val: str) -> bool:
+        return bool(val) and val.isascii() and not any(ord(c) < 0x20 or ord(c) == 0x7F for c in val)
+
+    async def _reply_json_and_close(self, status: int, reason: str, message: str) -> None:
+        if self._closed:
+            return
+        body = json.dumps({"error": message}, separators=(",", ":")).encode("utf-8")
+        raw = (
+            f"HTTP/1.1 {status} {reason}\r\n"
+            "Content-Type: application/json; charset=utf-8\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "Cache-Control: no-store\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("ascii") + body
+        await self._on_data(self._stream_id, raw)
+        self._closed = True
+        await self._on_close(self._stream_id, WISP_CLOSE_VOLUNTARY)
+
+    async def write(self, data: bytes) -> None:
+        if self._closed or self._dispatched or not data:
+            return
+        self._buf.extend(data)
+        head_end = self._buf.find(b"\r\n\r\n")
+        if head_end < 0:
+            if len(self._buf) > self.MAX_HEADER_BYTES:
+                await self._reply_json_and_close(431, "Request Header Fields Too Large", "headers too large")
+            return
+        if head_end > self.MAX_HEADER_BYTES:
+            await self._reply_json_and_close(431, "Request Header Fields Too Large", "headers too large")
+            return
+
+        head_lines = bytes(self._buf[:head_end]).decode("iso-8859-1").split("\r\n")
+        if not head_lines:
+            await self._reply_json_and_close(400, "Bad Request", "malformed HTTP request")
+            return
+        req_parts = head_lines[0].split(" ")
+        if len(req_parts) != 3 or not req_parts[2].startswith("HTTP/1."):
+            await self._reply_json_and_close(400, "Bad Request", "malformed HTTP request line")
+            return
+        method, raw_target = req_parts[0].upper(), req_parts[1]
+        if not self._is_safe_ascii_token(raw_target):
+            await self._reply_json_and_close(400, "Bad Request", "invalid or non-ASCII request target")
+            return
+        headers: dict[str, str] = {}
+        for line in head_lines[1:]:
+            if ":" not in line:
+                await self._reply_json_and_close(400, "Bad Request", "malformed HTTP header")
+                return
+            k, v = line.split(":", 1)
+            kl = k.strip().lower()
+            val = v.strip()
+            if not self._is_safe_ascii_token(kl) or (val and not self._is_safe_ascii_token(val)):
+                await self._reply_json_and_close(400, "Bad Request", "invalid or non-ASCII HTTP header")
+                return
+            if kl == "transfer-encoding":
+                await self._reply_json_and_close(400, "Bad Request", "Transfer-Encoding refused on tab gateway stream")
+                return
+            if kl in {"content-length", "authorization", "x-api-key", "host"} and kl in headers:
+                await self._reply_json_and_close(400, "Bad Request", f"duplicate header {kl} refused")
+                return
+            headers[kl] = val
+
+        raw_cl = headers.get("content-length", "0")
+        if not (raw_cl.isascii() and raw_cl.isdigit()):
+            await self._reply_json_and_close(400, "Bad Request", "invalid Content-Length")
+            return
+        cl = int(raw_cl)
+        if cl < 0 or cl > self.MAX_BODY_BYTES:
+            await self._reply_json_and_close(413, "Payload Too Large", "request body exceeds size limit")
+            return
+
+        body_start = head_end + 4
+        if len(self._buf) < body_start + cl:
+            return
+        body = bytes(self._buf[body_start : body_start + cl])
+        self._buf.clear()
+        self._dispatched = True
+        self._task = asyncio.get_running_loop().create_task(self._dispatch(method, raw_target, headers, body))
+
+    async def _dispatch(self, method: str, raw_target: str, headers: dict[str, str], body: bytes) -> None:
+        if method != "POST":
+            await self._reply_json_and_close(405, "Method Not Allowed", "only POST is permitted on gateway:8443")
+            return
+        if "?" in raw_target or "#" in raw_target or "\\" in raw_target or "%" in raw_target or ".." in raw_target:
+            await self._reply_json_and_close(403, "Forbidden", "gateway path must not contain query/traversal")
+            return
+        if self._allowed_paths is not None and raw_target not in self._allowed_paths:
+            status = 403 if raw_target.startswith("/v1/hosted/") else 404
+            reason = "Forbidden" if status == 403 else "Not Found"
+            await self._reply_json_and_close(status, reason, f"gateway path {raw_target!r} is not permitted")
+            return
+        raw_auth = headers.get("authorization", "")
+        if not raw_auth.lower().startswith("bearer "):
+            await self._reply_json_and_close(401, "Unauthorized", "missing Bearer tab gateway token")
+            return
+        token = raw_auth[7:].strip()
+        try:
+            self._verify_tab_token(token)
+        except Exception as exc:  # noqa: BLE001
+            await self._reply_json_and_close(401, "Unauthorized", f"tab gateway token refused: {exc}")
+            return
+
+        # Unconditionally strip Authorization and sensitive headers before forwarding to pod SPIFFE sidecar.
+        clean_headers = {
+            k: v
+            for k, v in headers.items()
+            if k in {"content-type", "accept", "x-request-id", "traceparent", "tracestate"}
+        }
+
+        emitted_any = False
+
+        async def _emit(chunk: bytes) -> bool:
+            nonlocal emitted_any
+            if self._closed or not chunk:
+                return not self._closed
+            emitted_any = True
+            return await self._on_data(self._stream_id, chunk)
+
+        try:
+            await self._relay_fn(raw_target, clean_headers, body, _emit)
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:  # noqa: BLE001
+            if not self._closed and not emitted_any:
+                await self._reply_json_and_close(502, "Bad Gateway", f"tab gateway relay failed: {type(exc).__name__}")
+                return
+        finally:
+            if not self._closed:
+                self._closed = True
+                await self._on_close(self._stream_id, WISP_CLOSE_VOLUNTARY)
+
+    async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
+            try:
+                await self._task
+            except BaseException:
+                pass
+
+
 def build_local_stream_factory(
     work_root: Path,
     slot_id: str,
     *,
     home_dir: Path | None = None,
     tmp_dir: Path | None = None,
+    extra_env: Mapping[str, str] | None = None,
+    gateway_stream_factory: Callable[[int, OnStreamDataAsync, OnStreamCloseAsync], Awaitable[WispUpstreamStream]]
+    | None = None,
 ) -> StreamFactory:
-    """Builds a local in-process stream factory for `exec` (`pod:7682`) and `9p` (`pod:5640`)."""
+    """Builds a local in-process stream factory for `exec` (`pod:7682`), `9p` (`pod:5640`), and opt-in `gateway:8443`."""
 
     async def _factory(
         channel: str,
@@ -1310,9 +1507,20 @@ def build_local_stream_factory(
         on_close: OnStreamCloseAsync,
     ) -> WispUpstreamStream:
         if channel == "exec":
-            return _LocalExecWispStream(stream_id, work_root, slot_id, home_dir, tmp_dir, on_data, on_close)
+            return _LocalExecWispStream(
+                stream_id,
+                work_root,
+                slot_id,
+                home_dir,
+                tmp_dir,
+                on_data,
+                on_close,
+                extra_env=extra_env,
+            )
         if channel == "9p":
             return _LocalNinePWispStream(stream_id, work_root, on_data, on_close)
+        if channel == "gateway" and gateway_stream_factory is not None:
+            return await gateway_stream_factory(stream_id, on_data, on_close)
         raise WispDestinationBlockedError(f"unsupported local Wisp channel {channel!r}")
 
     return _factory
@@ -1320,8 +1528,11 @@ def build_local_stream_factory(
 
 def build_agent_ws_stream_factory(
     open_agent_ws: Callable[[str], Awaitable[AsyncWebSocketClient]],
+    *,
+    gateway_stream_factory: Callable[[int, OnStreamDataAsync, OnStreamCloseAsync], Awaitable[WispUpstreamStream]]
+    | None = None,
 ) -> StreamFactory:
-    """Builds a Kubernetes pod stream factory connecting strictly to the caller's own `session_agent`."""
+    """Builds a Kubernetes pod stream factory connecting strictly to the caller's own `session_agent` (+ opt-in tab gateway)."""
 
     async def _factory(
         channel: str,
@@ -1329,6 +1540,8 @@ def build_agent_ws_stream_factory(
         on_data: OnStreamDataAsync,
         on_close: OnStreamCloseAsync,
     ) -> WispUpstreamStream:
+        if channel == "gateway" and gateway_stream_factory is not None:
+            return await gateway_stream_factory(stream_id, on_data, on_close)
         if channel not in ("exec", "9p"):
             raise WispDestinationBlockedError(f"unsupported agent Wisp channel {channel!r}")
         ws_client = await open_agent_ws(channel)

@@ -3189,6 +3189,11 @@ class ApplicationsRenderTests(unittest.TestCase):
             "allow-control-plane-ingress-from-terminal-broker",
         ):
             self.assertIn(("NetworkPolicy", np_name), on_k)
+        # R2-H2: Desktop-enabled Streams allow broker -> gateway-bridge control port TCP 18081 alongside 7682.
+        sess_in_ports = {p["port"] for p in on_k[("NetworkPolicy", "allow-terminal-session-ingress")]["spec"]["ingress"][0]["ports"]}
+        broker_out_ports = {p["port"] for p in on_k[("NetworkPolicy", "allow-terminal-broker-to-sessions")]["spec"]["egress"][0]["ports"]}
+        self.assertEqual(sess_in_ports, {7682, 18081})
+        self.assertEqual(broker_out_ports, {7682, 18081})
 
         # 3. Full explicit desktop options (custom path, tab, browser-cache on normal <= normal, gateway-systemone
         #    with core, persistent-per-user 20Gi, allowNativeAttach: False omitting filters).

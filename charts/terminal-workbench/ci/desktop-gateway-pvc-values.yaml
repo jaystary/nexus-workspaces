@@ -1,0 +1,69 @@
+# Feature: WS-UX-4 — Desktop Gateway Bridge, Persistent /work PVC & Delegated Identity (WS-UX-4d, #185)
+# CI overlay enabling opt-in Hybrid Desktop with sidecar-isolated SPIFFE mTLS Responses gateway bridge,
+# persistent per-user /work RWO PVC (reclaimPolicy: Delete StorageClass), confidential RAM-only storage,
+# and pinned Git host.
+registry: registry.example.invalid
+labelPrefix: workspace.example.invalid
+factoryName: sample-factory
+groupScheme: "/{factory}/{stream}/{role}"
+streamName: sample-desktop-pvc
+taskLabel: terminal
+
+image:
+  repository: spiegel/nexus-workspaces/desktop-workbench
+  tag: 3.14.10-alpine3.24
+  digest: "sha256:4444444444444444444444444444444444444444444444444444444444444444"
+
+terminal:
+  namespace: terminal-workbench
+  service: terminal-broker
+  port: 7681
+  agentPort: 7682
+  path: /terminal/
+  roles:
+    - admin
+    - developer
+  maxSessionsPerUser: 1
+  maxTotalSessions: 16
+  warmPoolSize: 0
+  idleTimeoutMinutes: 60
+  maxWsLifetimeSeconds: 900
+  allowNativeAttach: true
+  cockpitSplitPane: true
+
+desktop:
+  enabled: true
+  path: /desktop/
+  codexMode: pod
+  storageMode: ephemeral
+  routingJudge: gateway-systemone
+  staticAssetsDir: /opt/terminal-workbench/desktop/static
+  workDir: /work
+  dataClass: confidential
+  hostedModelClearance: normal
+  dataClasses:
+    - public
+    - normal
+    - confidential
+  workVolume:
+    mode: persistent-per-user
+    size: 10Gi
+    storageClassName: gp3-delete
+  gateway:
+    enabled: true
+    url: https://model-gateway.edge-gw.svc.cluster.local:8443
+    loopbackPort: 18080
+    controlPort: 18081
+    spiffeMountPath: /var/run/spiffe
+    spiffeHelperImage: registry.example.invalid/spiegel/spiffe/spiffe-helper:0.12.3@sha256:58f28329f6be32ab5a80248931845157d858f0aebdf7e462217a43f019e3452f
+    trustDomain: trust.example.invalid
+    delegatedActorKeySecret: terminal-delegated-actor-key
+    delegatedActorAlg: EdDSA
+    egressNamespace: edge-gw
+    egressPodSelector:
+      app.kubernetes.io/name: agentgateway
+  git:
+    allowedHost: git.example.invalid
+    egressNamespace: git-sys
+    egressPodSelector:
+      app.kubernetes.io/name: forgejo

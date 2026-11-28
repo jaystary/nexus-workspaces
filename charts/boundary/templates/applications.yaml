@@ -658,8 +658,12 @@ spec:
       ports:
         - protocol: TCP
           port: 7682
+        {{- if $hasDesktop }}
+        - protocol: TCP
+          port: 18081
+        {{- end }}
 ---
-# Terminal broker -> terminal session PTY egress on TCP 7682 only (SPEC.md section 5.10).
+# Terminal broker -> terminal session PTY egress on TCP 7682 (plus gateway-bridge control TCP 18081 when desktop enabled, SPEC.md section 5.10).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -685,6 +689,10 @@ spec:
       ports:
         - protocol: TCP
           port: 7682
+        {{- if $hasDesktop }}
+        - protocol: TCP
+          port: 18081
+        {{- end }}
 ---
 # Terminal broker -> own control plane (API port 8443 TCP only, SPEC.md sections 5.2, 5.10).
 # Paired with vcluster.loft.sh/namespace NotIn [<terminal.namespace>] on allow-workload-to-control-plane

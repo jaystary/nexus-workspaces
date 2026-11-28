@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+# Feature: WS-UX-4 — Short-Lived Tab Gateway Token Helper (`nexus-gateway-token`, WS-UX-4d, #185)
+"""Zero-key token command invoked via `auth = {command = "nexus-gateway-token"}` in `codexMode: tab`.
+
+Security invariants (SPEC.md §§5.7, 5.10, D19, W5):
+  - Requests a short-lived (`<= 300 s`, strictly `human: false`) broker-minted `ngt1.*` token from
+    the authenticated `terminal-broker` session endpoint.
+  - Strictly memory-only: NEVER writes tokens or credentials to disk.
+  - Disables `HTTP(S)_PROXY` environment overrides and refuses HTTP 3xx redirects fail-closed.
+  - Refuses any response carrying `human != false`, missing `ngt1.` prefix, `expires_in > 300`,
+    or control characters.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ipaddress
+import json
+import os
+import re
+import sys
+from typing import Any, TextIO
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+SESSION_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$")
+MAX_TTL_SECONDS = 300
+
+
+class _NoRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        return None
+
+
+def _is_loopback_hostname(hostname: str) -> bool:
+    cleaned = hostname.strip().lower()
+    if cleaned == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(cleaned).is_loopback
+    except ValueError:
+        return False
+
+
+def _validate_broker_url(raw_url: str) -> tuple[str, str]:
+    cleaned = raw_url.strip().rstrip("/")
+    parsed = urlsplit(cleaned)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError(f"invalid broker URL {raw_url!r}")
+    if parsed.scheme == "http" and not _is_loopback_hostname(parsed.hostname):
+        raise ValueError(f"plaintext http:// broker URL is permitted only on strict loopback, got {raw_url!r}")
+    if parsed.username or parsed.password or "@" in parsed.netloc or parsed.query or parsed.fragment:
+        raise ValueError("broker URL must not contain userinfo, query, or fragment")
+    if ".." in parsed.path.split("/") or "\\" in parsed.path:
+        raise ValueError("broker URL path must not contain traversal segments")
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    return cleaned, origin
+
+
+def fetch_tab_gateway_token(
+    *,
+    broker_url: str,
+    session_id: str,
+    ttl_seconds: int = MAX_TTL_SECONDS,
+    cookie_header: str = "",
+    timeout: float = 5.0,
+) -> tuple[str, int]:
+    """Requests a short-lived (`<= 300 s`, `human: false`) `ngt1.*` token from `terminal-broker`."""
+    base_url, origin = _validate_broker_url(broker_url)
+    sid = session_id.strip()
+    if not SESSION_ID_RE.fullmatch(sid):
+        raise ValueError(f"invalid session_id {session_id!r}")
+    if type(ttl_seconds) is not int or not (1 <= ttl_seconds <= MAX_TTL_SECONDS):
+        raise ValueError(f"ttl_seconds must be an integer in 1..{MAX_TTL_SECONDS}")
+
+    endpoint = f"{base_url}/api/sessions/{sid}/gateway-token"
+    body = json.dumps({"ttl_seconds": ttl_seconds}, separators=(",", ":")).encode("utf-8")
+    headers: dict[str, str] = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "Origin": origin,
+        "X-Requested-With": "nexus-terminal-workbench",
+    }
+    if cookie_header.strip():
+        clean_cookie = cookie_header.strip()
+        if "\r" in clean_cookie or "\n" in clean_cookie:
+            raise ValueError("invalid control char in cookie")
+        headers["Cookie"] = clean_cookie
+
+    req = Request(endpoint, data=body, headers=headers, method="POST")
+    opener = build_opener(ProxyHandler({}), _NoRedirectHandler())
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            status = int(resp.status)
+            raw = resp.read(16384).decode("utf-8")
+    except HTTPError as err:
+        code = int(err.code)
+        try:
+            err.close()
+        except Exception:  # noqa: BLE001
+            pass
+        raise PermissionError(f"broker refused tab gateway token request (HTTP {code})") from err
+    except (URLError, TimeoutError, OSError) as exc:
+        raise ConnectionError(f"broker unreachable ({type(exc).__name__})") from exc
+
+    if status != 200:
+        raise PermissionError(f"unexpected broker HTTP status {status}")
+    data = json.loads(raw) if raw.strip() else {}
+    if not isinstance(data, dict):
+        raise ValueError("malformed broker token response")
+    if type(data.get("human")) is not bool or data.get("human") is not False:
+        raise PermissionError("refusing token response without strict human=false")
+    token = str(data.get("token") or "").strip()
+    if not token.startswith("ngt1.") or not token.isascii() or any(ord(c) < 0x20 or ord(c) == 0x7F for c in token):
+        raise PermissionError("broker returned malformed tab gateway token")
+    exp_in = data.get("expires_in")
+    if type(exp_in) is not int or not (1 <= exp_in <= MAX_TTL_SECONDS):
+        raise PermissionError("broker returned out-of-bounds token lifetime")
+    return token, exp_in
+
+
+def run_cli(
+    argv: list[str] | None = None,
+    *,
+    stdout: TextIO = sys.stdout,
+    stderr: TextIO = sys.stderr,
+) -> int:
+    parser = argparse.ArgumentParser(description="Fetch a short-lived non-human tab gateway session token.")
+    parser.add_argument("--broker-url", default=os.environ.get("NEXUS_BROKER_URL", ""))
+    parser.add_argument("--session-id", default=os.environ.get("NEXUS_SESSION_ID", ""))
+    parser.add_argument("--ttl-seconds", type=int, default=MAX_TTL_SECONDS)
+    parser.add_argument("--cookie", default=os.environ.get("NEXUS_SESSION_COOKIE", ""))
+    args = parser.parse_args(argv)
+
+    try:
+        token, _ttl = fetch_tab_gateway_token(
+            broker_url=args.broker_url,
+            session_id=args.session_id,
+            ttl_seconds=args.ttl_seconds,
+            cookie_header=args.cookie,
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"nexus-gateway-token: {exc}", file=stderr)
+        return 1
+
+    stdout.write(f"{token}\n")
+    stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(run_cli())

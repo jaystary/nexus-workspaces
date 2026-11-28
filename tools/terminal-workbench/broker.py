@@ -18,8 +18,8 @@ import shutil
 import signal
 import sys
 import time
-from typing import Any
-from urllib.parse import parse_qs, unquote
+from typing import Any, Awaitable, Callable, Mapping
+from urllib.parse import parse_qs, unquote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -44,9 +44,44 @@ from backends import (  # noqa: E402
 )
 from k8s_backend import KubernetesWarmPoolBackend, SessionPodConfig  # noqa: E402
 from session_agent import AGENT_DEFAULT_PORT  # noqa: E402
+from desktop.delegated_actor import (  # noqa: E402
+    DELEGATED_ACTOR_HEADER,
+    DelegatedActorError,
+    DelegatedActorSigner,
+    extract_unverified_exp,
+    load_delegated_actor_signer_from_file,
+)
+from desktop.gateway_bridge import (  # noqa: E402
+    TAB_TOKEN_MAX_TTL_SECONDS,
+    TabGatewayTokenError,
+    TabGatewayTokenManager,
+    allowed_paths_for_route_tier,
+    generate_agent_configs,
+    is_strict_loopback_ip,
+)
+from desktop.git_credential import (  # noqa: E402
+    FORBIDDEN_GIT_OVERRIDE_KEYS,
+    GitIdentityError,
+    GitPushGrantError,
+    GitPushGrantManager,
+    LoopbackGitCredentialServer,
+    build_git_credential_config,
+    build_git_identity_env,
+)
+from desktop.pvc_manager import PvcError, PvcNotFoundError  # noqa: E402
+from desktop.storage_guard import (  # noqa: E402
+    DesktopStoragePolicy,
+    StoragePolicyError,
+    enforce_desktop_storage_policy,
+)
 from desktop.wisp_mux import (  # noqa: E402
+    LockedTabGatewayWispStream,
+    OnStreamCloseAsync,
+    OnStreamDataAsync,
+    TAB_ALLOWED_DESTINATIONS,
     WispMuxManager,
     WispMuxSession,
+    WispUpstreamStream,
     build_agent_ws_stream_factory,
     build_local_stream_factory,
     compute_handover_seconds,
@@ -83,6 +118,7 @@ SINGLETON_HEADERS: frozenset[str] = frozenset(
         "cookie",
         "x-forwarded-proto",
         "x-forwarded-user",
+        "x-forwarded-email",
         "x-forwarded-preferred-username",
         "x-forwarded-groups",
         "x-nexus-attach-token",
@@ -150,6 +186,8 @@ DESKTOP_STATIC_MIME: dict[str, str] = {
 
 ALLOWED_DESKTOP_STORAGE_MODES: frozenset[str] = frozenset({"ephemeral", "browser-cache"})
 ALLOWED_DESKTOP_ROUTING_JUDGES: frozenset[str] = frozenset({"table-only", "gateway-systemone"})
+ALLOWED_DESKTOP_CODEX_MODES: frozenset[str] = frozenset({"pod", "tab"})
+ALLOWED_DESKTOP_WORK_VOLUME_MODES: frozenset[str] = frozenset({"ephemeral", "persistent-per-user"})
 
 
 class _BadRequestError(Exception):
@@ -185,6 +223,11 @@ class ManagedSession:
     warm_hit: bool
     reset_count: int = 0
     last_reset_ms: float | None = None
+    git_identity: dict[str, str] | None = None
+    git_cred_server: LoopbackGitCredentialServer | None = None
+    git_loopback_secret: str = ""
+    actor_refresh_task: asyncio.Task[None] | None = None
+    closed: bool = False
     clients: dict[str, ConnectedClient] = field(default_factory=dict)
     pending_wisp_connects: int = 0
     op_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -283,6 +326,18 @@ class TerminalBroker:
         desktop_static_dir: Path | None = None,
         desktop_storage_mode: str = "ephemeral",
         desktop_routing_judge: str = "table-only",
+        desktop_codex_mode: str = "pod",
+        desktop_data_class: str = "",
+        desktop_hosted_model_clearance: str | None = None,
+        desktop_data_classes: tuple[str, ...] = ("public", "normal", "confidential"),
+        desktop_work_volume_mode: str = "ephemeral",
+        spiffe_trust_domain: str = "",
+        allowed_git_host: str = "",
+        delegated_actor_key: bytes | None = None,
+        delegated_actor_signer: DelegatedActorSigner | None = None,
+        tab_gateway_token_key: bytes | None = None,
+        tab_gateway_forwarder_url: str | None = None,
+        enable_pod_control_push: bool = True,
     ) -> None:
         validate_dev_login_bind(host, authenticator.dev_login)
         if not (1 <= max_sessions_per_user <= 8):
@@ -297,6 +352,14 @@ class TerminalBroker:
             raise ValueError(f"invalid desktop_storage_mode {desktop_storage_mode!r}")
         if desktop_routing_judge not in ALLOWED_DESKTOP_ROUTING_JUDGES:
             raise ValueError(f"invalid desktop_routing_judge {desktop_routing_judge!r}")
+        if desktop_codex_mode not in ALLOWED_DESKTOP_CODEX_MODES:
+            raise ValueError(f"invalid desktop_codex_mode {desktop_codex_mode!r}")
+        if desktop_work_volume_mode not in ALLOWED_DESKTOP_WORK_VOLUME_MODES:
+            raise ValueError(f"invalid desktop_work_volume_mode {desktop_work_volume_mode!r}")
+        if desktop_work_volume_mode == "persistent-per-user" and max_sessions_per_user > 1:
+            raise ValueError(
+                "desktop_work_volume_mode='persistent-per-user' requires max_sessions_per_user == 1 (RWO single-attach)"
+            )
 
         self.host = host
         self.port = port
@@ -327,15 +390,85 @@ class TerminalBroker:
         )
         self.desktop_storage_mode = desktop_storage_mode
         self.desktop_routing_judge = desktop_routing_judge
+        self.desktop_codex_mode = desktop_codex_mode
+        self.desktop_work_volume_mode = desktop_work_volume_mode
+        self.spiffe_trust_domain = spiffe_trust_domain.strip()
+        self.allowed_git_host = allowed_git_host.strip()
+        self._enable_pod_control_push = bool(enable_pod_control_push)
+        self._tab_gateway_forwarder_url: str | None = None
+        if tab_gateway_forwarder_url is not None and tab_gateway_forwarder_url.strip():
+            parsed_fwd = urlsplit(tab_gateway_forwarder_url.strip())
+            if parsed_fwd.scheme != "http" or not parsed_fwd.hostname or not parsed_fwd.port:
+                raise ValueError(f"invalid tab_gateway_forwarder_url {tab_gateway_forwarder_url!r}")
+            if not is_strict_loopback_ip(parsed_fwd.hostname):
+                raise ValueError("tab_gateway_forwarder_url must target a strict loopback IP")
+            self._tab_gateway_forwarder_url = tab_gateway_forwarder_url.strip().rstrip("/")
+
+        # R1-M4: Fail-closed confidential RAM-only browser storage guard (never fail-open to "normal").
+        raw_dc = desktop_data_class.strip() if isinstance(desktop_data_class, str) else ""
+        if not raw_dc:
+            if desktop_storage_mode == "browser-cache":
+                raise StoragePolicyError(
+                    400,
+                    "explicit_data_class_required",
+                    "explicit desktop_data_class is required when storageMode is 'browser-cache'",
+                )
+            if not desktop_data_classes:
+                raise StoragePolicyError(400, "invalid_data_classes", "desktop_data_classes must be non-empty")
+            raw_dc = str(desktop_data_classes[-1]).strip()
+        norm_clearance = (
+            desktop_hosted_model_clearance.strip()
+            if isinstance(desktop_hosted_model_clearance, str) and desktop_hosted_model_clearance.strip()
+            else None
+        )
+        self._desktop_storage_policy: DesktopStoragePolicy = enforce_desktop_storage_policy(
+            stream_data_class=raw_dc,
+            hosted_model_clearance=norm_clearance,
+            data_classes=desktop_data_classes,
+            storage_mode=desktop_storage_mode,
+        )
+        self._route_tier: str = (
+            "self-hosted" if self._desktop_storage_policy.is_elevated_data_class else "hosted"
+        )
+        self._allowed_gateway_paths: frozenset[str] = allowed_paths_for_route_tier(self._route_tier)
 
         self._sessions: dict[str, ManagedSession] = {}
-        self._wisp_manager = WispMuxManager()
+        self._wisp_manager = WispMuxManager(
+            allowed_destinations=TAB_ALLOWED_DESTINATIONS if desktop_codex_mode == "tab" else None
+        )
+        self._actor_signer = (
+            delegated_actor_signer
+            if delegated_actor_signer is not None
+            else DelegatedActorSigner(
+                algorithm="HS256",
+                hmac_key=delegated_actor_key if delegated_actor_key is not None else secrets.token_bytes(32),
+            )
+        )
+        self._tab_token_mgr: TabGatewayTokenManager | None = None
+        if re.fullmatch(r"^[a-z](?:[a-z0-9-]{0,33}[a-z0-9])?$", self.stream_name):
+            self._tab_token_mgr = TabGatewayTokenManager(
+                signing_key=tab_gateway_token_key if tab_gateway_token_key is not None else secrets.token_bytes(32),
+                stream=self.stream_name,
+            )
+        self._git_push_grants: GitPushGrantManager | None = (
+            GitPushGrantManager(
+                allowed_git_host=self.allowed_git_host,
+                active_session_checker=self._is_active_session_owner,
+            )
+            if self.allowed_git_host
+            else None
+        )
         self._pending_claims_by_owner: dict[str, int] = {}
         self._pending_claims_total: int = 0
+        self._wiping_owners: set[str] = set()
         self._lock = asyncio.Lock()
         self._server: asyncio.AbstractServer | None = None
         self._reaper_task: asyncio.Task[None] | None = None
         self.bound_port: int = port
+
+    def _is_active_session_owner(self, session_id: str, owner_sub_hash: str) -> bool:
+        sess = self._sessions.get(session_id)
+        return sess is not None and sess.owner_sub_hash == owner_sub_hash
 
     async def start(self) -> None:
         await self.backend.start()
@@ -406,9 +539,137 @@ class TerminalBroker:
             except Exception:  # noqa: BLE001
                 pass
 
-    async def _teardown_session(self, sess: ManagedSession) -> None:
+    def _write_local_gitconfig(self, home_dir: Path) -> None:
+        if not self.allowed_git_host:
+            return
+        gitconfig = home_dir / ".gitconfig"
+        if not gitconfig.is_symlink():
+            content = build_git_credential_config(allowed_git_host=self.allowed_git_host)
+            fd = os.open(gitconfig, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            try:
+                handle = os.fdopen(fd, "w", encoding="utf-8")
+            except Exception:
+                os.close(fd)
+                raise
+            with handle:
+                handle.write(content)
+            os.chmod(gitconfig, 0o600)
+
+    def _ensure_actor_refresh_task(self, sess: ManagedSession, *, initial_delay: float = 240.0) -> None:
+        if (
+            not isinstance(self.backend, KubernetesWarmPoolBackend)
+            or not self._enable_pod_control_push
+            or not self.spiffe_trust_domain
+            or not self.backend.has_gateway_control_endpoint(sess.slot)
+        ):
+            return
+        if sess.actor_refresh_task is not None and not sess.actor_refresh_task.done():
+            sess.actor_refresh_task.cancel()
+        sess.actor_refresh_task = asyncio.create_task(
+            self._delegated_actor_refresh_loop(sess, initial_delay=initial_delay)
+        )
+
+    async def _push_session_runtime_to_pod(self, sess: ManagedSession) -> None:
+        """Pushes broker-signed `X-Nexus-Delegated-Actor` (`human: false`) to `gateway-bridge` and
+        verified `GIT_AUTHOR_*` unidirectionally to `session-agent` (decoupled with short retry backoff, R2-H4).
+        """
+        if isinstance(self.backend, KubernetesWarmPoolBackend):
+            if not self._enable_pod_control_push:
+                return
+            if self.spiffe_trust_domain and self.backend.has_gateway_control_endpoint(sess.slot):
+                initial_ok = False
+                try:
+                    assertion = self._actor_signer.mint(
+                        stream=self.stream_name,
+                        sub_hash=sess.owner_sub_hash,
+                        session_id=sess.session_id,
+                        trust_domain=self.spiffe_trust_domain,
+                    )
+                    exp_ts = extract_unverified_exp(assertion) or int(time.time() + 300)
+                    await self.backend.push_delegated_actor(sess.slot, assertion, exp_ts)
+                    initial_ok = True
+                except Exception:  # noqa: BLE001
+                    initial_ok = False
+                # R2-H4: Always start refresh loop (retrying every 5s if initial push failed!).
+                self._ensure_actor_refresh_task(sess, initial_delay=240.0 if initial_ok else 5.0)
+            if sess.git_identity or self.allowed_git_host:
+                try:
+                    await self.backend.push_session_context(
+                        sess.slot,
+                        git_identity=sess.git_identity,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            return
+
+        # Local backend: ensure host-pinned .gitconfig is present in slot home_dir.
+        if self._git_push_grants is not None and self.allowed_git_host and sess.git_cred_server is not None:
+            self._write_local_gitconfig(sess.slot.home_dir)
+
+    def _local_session_extra_env(self, sess: ManagedSession) -> dict[str, str] | None:
+        env: dict[str, str] = {}
+        if sess.git_identity:
+            env.update(sess.git_identity)
+        if sess.git_cred_server is not None and sess.git_loopback_secret:
+            env["NEXUS_GIT_CREDENTIAL_URL"] = sess.git_cred_server.endpoint_url
+            env["NEXUS_GIT_CREDENTIAL_TOKEN"] = sess.git_loopback_secret
+            env["NEXUS_SESSION_ID"] = sess.session_id
+            env["NEXUS_OWNER_SUB_HASH"] = sess.owner_sub_hash
+        return env or None
+
+    async def _delegated_actor_refresh_loop(
+        self,
+        sess: ManagedSession,
+        *,
+        initial_delay: float = 240.0,
+    ) -> None:
+        """Refreshes the pod sidecar's `X-Nexus-Delegated-Actor` every 240s (or every 5s on error, R2-H4)."""
+        next_delay = max(1.0, float(initial_delay))
+        try:
+            while not sess.closed:
+                await asyncio.sleep(next_delay)
+                if sess.closed:
+                    return
+                if not isinstance(self.backend, KubernetesWarmPoolBackend):
+                    return
+                if not self.backend.has_gateway_control_endpoint(sess.slot):
+                    return
+                try:
+                    assertion = self._actor_signer.mint(
+                        stream=self.stream_name,
+                        sub_hash=sess.owner_sub_hash,
+                        session_id=sess.session_id,
+                        trust_domain=self.spiffe_trust_domain,
+                    )
+                    exp_ts = extract_unverified_exp(assertion) or int(time.time() + 300)
+                    await self.backend.push_delegated_actor(sess.slot, assertion, exp_ts)
+                    next_delay = 240.0
+                except Exception:  # noqa: BLE001
+                    next_delay = 5.0
+        except asyncio.CancelledError:
+            return
+
+    async def _teardown_session(self, sess: ManagedSession, *, raise_on_destroy_error: bool = False) -> None:
+        sess.closed = True
+        if sess.actor_refresh_task is not None and not sess.actor_refresh_task.done():
+            sess.actor_refresh_task.cancel()
+            try:
+                await sess.actor_refresh_task
+            except BaseException:
+                pass
+            sess.actor_refresh_task = None
+        if sess.git_cred_server is not None:
+            try:
+                await sess.git_cred_server.shutdown()
+            except Exception:  # noqa: BLE001
+                pass
+            sess.git_cred_server = None
         clients = list(sess.clients.values())
         sess.clients.clear()
+        if self._tab_token_mgr is not None:
+            self._tab_token_mgr.revoke_session(sess.session_id)
+        if self._git_push_grants is not None:
+            self._git_push_grants.revoke_session(sess.session_id)
         try:
             await asyncio.wait_for(self._wisp_manager.close_for_session(sess.session_id), timeout=3.0)
         except Exception:  # noqa: BLE001
@@ -435,15 +696,14 @@ class TerminalBroker:
                 pass
 
         try:
-            # R2-H2: Bound client close in parallel so a stalled WS peer can never hang teardown.
             if clients:
                 await asyncio.gather(*(_close_one(c) for c in clients), return_exceptions=True)
         finally:
-            # R2-H2: Always destroy the backend slot/pod even if client teardown fails or is cancelled.
             try:
                 await self.backend.destroy_slot(sess.slot)
             except Exception:  # noqa: BLE001
-                pass
+                if raise_on_destroy_error:
+                    raise
 
     def _strip_base_path(self, raw_path: str) -> str:
         path = raw_path.split("?", 1)[0]
@@ -480,8 +740,9 @@ class TerminalBroker:
             "Permissions-Policy: camera=(), microphone=(), geolocation=()",
         ]
 
-    def _desktop_security_headers(self) -> list[str]:
-        return [
+    def _desktop_security_headers(self, *, clear_storage_boot: bool = False) -> list[str]:
+        pol = self._desktop_storage_policy
+        hdrs = [
             "Cross-Origin-Opener-Policy: same-origin",
             "Cross-Origin-Embedder-Policy: require-corp",
             "Cross-Origin-Resource-Policy: same-origin",
@@ -489,9 +750,20 @@ class TerminalBroker:
             "X-Frame-Options: DENY",
             "X-Content-Type-Options: nosniff",
             "Referrer-Policy: no-referrer",
-            "Cache-Control: no-store",
+            (
+                "Cache-Control: no-store, no-cache, must-revalidate, private"
+                if pol.ram_only
+                else "Cache-Control: private, no-cache"
+            ),
             "Permissions-Policy: camera=(), microphone=(), geolocation=()",
+            f"X-Nexus-Desktop-Storage-Mode: {pol.effective_mode}",
+            f"X-Nexus-Desktop-Ram-Only: {'true' if pol.ram_only else 'false'}",
         ]
+        if pol.ram_only:
+            hdrs.append("Pragma: no-cache")
+            if clear_storage_boot:
+                hdrs.append('Clear-Site-Data: "storage", "cache"')
+        return hdrs
 
     async def _send_response(
         self,
@@ -503,8 +775,13 @@ class TerminalBroker:
         content_type: str = "application/json; charset=utf-8",
         extra_headers: list[str] | None = None,
         desktop_headers: bool = False,
+        clear_storage_boot: bool = False,
     ) -> None:
-        sec_hdrs = self._desktop_security_headers() if desktop_headers else self._security_headers()
+        sec_hdrs = (
+            self._desktop_security_headers(clear_storage_boot=clear_storage_boot)
+            if desktop_headers
+            else self._security_headers()
+        )
         hdrs = [
             f"HTTP/1.1 {status} {reason}",
             f"Content-Type: {content_type}",
@@ -534,6 +811,7 @@ class TerminalBroker:
             403: "Forbidden",
             404: "Not Found",
             405: "Method Not Allowed",
+            409: "Conflict",
             413: "Payload Too Large",
             429: "Too Many Requests",
             500: "Internal Server Error",
@@ -696,7 +974,7 @@ class TerminalBroker:
                 await self._send_json(writer, exc.status, {"error": exc.message})
                 return
 
-            # 1b. Opt-in Hybrid Desktop routes under `<desktop.path>*` (strict COOP/COEP + Desktop CSP + locked Wisp mux).
+            # 1. Opt-in Hybrid Desktop routes under `<desktop.path>*` (strict COOP/COEP + Desktop CSP + locked Wisp mux).
             raw_path, _, raw_query = raw_target.partition("?")
             if self.desktop_enabled and (
                 raw_path == self.desktop_path or raw_path.startswith(self.desktop_path + "/")
@@ -879,6 +1157,10 @@ class TerminalBroker:
             if self.desktop_enabled:
                 caps["desktop_enabled"] = True
                 caps["desktop_path"] = f"{self.desktop_path}/"
+                caps["desktop_codex_mode"] = self.desktop_codex_mode
+                caps["desktop_storage_mode"] = self._desktop_storage_policy.effective_mode
+                caps["desktop_ram_only"] = self._desktop_storage_policy.ram_only
+                caps["desktop_work_volume_mode"] = self.desktop_work_volume_mode
             await _reply(
                 200,
                 {
@@ -896,6 +1178,135 @@ class TerminalBroker:
                     },
                 },
             )
+            return
+
+        if method == "GET" and path == "/api/desktop/config":
+            # L5: Serve strictly under `<desktop.path>api/desktop/config` so RAM-only desktop headers always apply.
+            if not self.desktop_enabled or not desktop_headers:
+                await _reply(404, {"error": "desktop config is served only under <desktop.path>api/desktop/config"})
+                return
+            cfg_payload: dict[str, object] = {
+                **self._desktop_storage_policy.runtime_config_dict(),
+                "codexMode": self.desktop_codex_mode,
+                "routingJudge": self.desktop_routing_judge,
+                "workVolumeMode": self.desktop_work_volume_mode,
+                "allowedGitHost": self.allowed_git_host or None,
+                "spiffeTrustDomain": self.spiffe_trust_domain or None,
+            }
+            if self.desktop_codex_mode == "tab":
+                route_tier = "self-hosted" if self._desktop_storage_policy.is_elevated_data_class else "hosted"
+                tab_cfgs = generate_agent_configs(codex_mode="tab", route_tier=route_tier)
+                cfg_payload["agentConfigs"] = {
+                    "configDirName": tab_cfgs.config_dir_name,
+                    "configRelPath": tab_cfgs.config_rel_path,
+                    "environmentsRelPath": tab_cfgs.environments_rel_path,
+                    "configToml": tab_cfgs.config_toml,
+                    "environmentsToml": tab_cfgs.environments_toml,
+                    "baseUrl": tab_cfgs.base_url,
+                }
+            await _reply(200, cfg_payload)
+            return
+
+        if method == "POST" and path == "/api/work-volume/wipe":
+            if not isinstance(self.backend, KubernetesWarmPoolBackend) or self.backend.pvc_manager is None:
+                await _reply(404, {"error": "persistent per-user work volume is not enabled"})
+                return
+            try:
+                req_data = json.loads(body.decode("utf-8")) if body else {}
+            except Exception:  # noqa: BLE001
+                await _reply(400, {"error": "invalid JSON body"})
+                return
+            if not isinstance(req_data, dict):
+                await _reply(400, {"error": "JSON body must be an object"})
+                return
+            try:
+                reject_client_owner_override(req_data)
+            except AuthError as exc:
+                await _reply(exc.status, {"error": exc.message})
+                return
+            confirm_phrase = str(req_data.get("confirm_phrase") or "")
+            req_pvc: str | None = None
+            if "pvc_name" in req_data:
+                raw_pvc = req_data.get("pvc_name")
+                if not isinstance(raw_pvc, str) or not raw_pvc.strip():
+                    await _reply(400, {"error": "pvc_name must be a non-empty string when supplied"})
+                    return
+                req_pvc = raw_pvc.strip()
+
+            # Verify ownership and confirmation BEFORE acquiring wipe lock or touching active pods.
+            try:
+                handle = await asyncio.to_thread(
+                    self.backend.pvc_manager.get_user_work_pvc,
+                    identity.owner_sub_hash,
+                    requested_pvc_name=req_pvc,
+                )
+            except PvcNotFoundError as exc:
+                await _reply(404, {"error": exc.message})
+                return
+            except PvcError as exc:
+                await _reply(exc.status, {"error": exc.message})
+                return
+
+            if confirm_phrase.strip() != f"WIPE {handle.pvc_name}":
+                await _reply(400, {"error": f"explicit confirmation phrase 'WIPE {handle.pvc_name}' required"})
+                return
+
+            # R1-M6: Serialize wipe per owner and block concurrent POST /api/sessions until PVC DELETE completes.
+            async with self._lock:
+                if identity.owner_sub_hash in self._wiping_owners:
+                    await _reply(409, {"error": "work volume wipe already in progress"})
+                    return
+                if self._pending_claims_by_owner.get(identity.owner_sub_hash, 0) > 0:
+                    await _reply(409, {"error": "session creation in progress; retry wipe shortly"})
+                    return
+                self._wiping_owners.add(identity.owner_sub_hash)
+                owned_sessions = [
+                    self._sessions.pop(sid)
+                    for sid, s in list(self._sessions.items())
+                    if s.owner_sub_hash == identity.owner_sub_hash
+                ]
+
+            try:
+                for s in owned_sessions:
+                    try:
+                        async with s.op_lock:
+                            await self._teardown_session(s, raise_on_destroy_error=True)
+                    except Exception as exc:  # noqa: BLE001
+                        await _reply(503, {"error": f"failed to detach active pod before wipe: {exc}"})
+                        return
+
+                # R2-M5: Always tear down any lingering owned persistent pod (including after a prior failed
+                # wipe retry!) and wait for 404 before issuing PVC DELETE.
+                try:
+                    await self.backend.teardown_owner_persistent_pods(identity.owner_sub_hash)
+                except Exception as exc:  # noqa: BLE001
+                    await _reply(503, {"error": f"failed to detach lingering persistent pod before wipe: {exc}"})
+                    return
+
+                try:
+                    res = await self.backend.wipe_user_work_pvc(
+                        identity.owner_sub_hash,
+                        confirm_phrase=confirm_phrase,
+                        requested_pvc_name=req_pvc,
+                    )
+                except PvcNotFoundError as exc:
+                    await _reply(404, {"error": exc.message})
+                    return
+                except PvcError as exc:
+                    await _reply(exc.status, {"error": exc.message})
+                    return
+                await _reply(
+                    200,
+                    {
+                        "action": res.action,
+                        "pvc_name": res.pvc_name,
+                        "pvc_deleted": res.pvc_deleted,
+                        "pvc_preserved": res.pvc_preserved,
+                    },
+                )
+            finally:
+                async with self._lock:
+                    self._wiping_owners.discard(identity.owner_sub_hash)
             return
 
         if method == "GET" and path == "/api/pool":
@@ -939,12 +1350,40 @@ class TerminalBroker:
                 except AuthError as exc:
                     await _reply(exc.status, {"error": exc.message})
                     return
+                for bad_git_key in parsed:
+                    if str(bad_git_key).lower() in FORBIDDEN_GIT_OVERRIDE_KEYS:
+                        await _reply(400, {"error": f"client-supplied Git identity field `{bad_git_key}` is forbidden"})
+                        return
                 req_data = parsed
+
+            # R1-M2 / L4: Only derive Git identity when allowed_git_host is configured, reject client overrides,
+            # and fall back to users.noreply.<allowed_git_host> if X-Forwarded-Email is malformed/IDN (L4).
+            git_identity_env: dict[str, str] | None = None
+            if self.allowed_git_host:
+                for hk in headers:
+                    if str(hk).lower() in FORBIDDEN_GIT_OVERRIDE_KEYS:
+                        await _reply(400, {"error": f"client-supplied Git identity header `{hk}` is forbidden"})
+                        return
+                fallback_dom = f"users.noreply.{self.allowed_git_host.split(':', 1)[0]}"
+                if self.auth.dev_login:
+                    git_identity_env = build_git_identity_env(identity, fallback_email_domain=fallback_dom)
+                else:
+                    try:
+                        git_identity_env = build_git_identity_env(
+                            identity,
+                            verified_headers=headers,
+                            fallback_email_domain=fallback_dom,
+                        )
+                    except GitIdentityError:
+                        git_identity_env = build_git_identity_env(identity, fallback_email_domain=fallback_dom)
 
             raw_title = str(req_data.get("title", "")).strip()
             title = raw_title[:48] if raw_title else ""
 
             async with self._lock:
+                if identity.owner_sub_hash in self._wiping_owners:
+                    await _reply(409, {"error": "work volume wipe in progress; retry after wipe completes"})
+                    return
                 user_sessions = [s for s in self._sessions.values() if s.owner_sub_hash == identity.owner_sub_hash]
                 pending_user = self._pending_claims_by_owner.get(identity.owner_sub_hash, 0)
                 if len(user_sessions) + pending_user >= self.max_sessions_per_user:
@@ -959,9 +1398,45 @@ class TerminalBroker:
                 if not title:
                     title = f"TUI #{len(user_sessions) + pending_user + 1}"
 
+            # R2-H4: On local backends, start per-session LoopbackGitCredentialServer BEFORE claim_slot
+            # so initial PTY/tmux shells inherit per-slot GIT_* + NEXUS_GIT_CREDENTIAL_* directly!
+            local_git_srv: LoopbackGitCredentialServer | None = None
+            local_git_secret = ""
+            local_extra_env: dict[str, str] = {}
+            if not isinstance(self.backend, KubernetesWarmPoolBackend):
+                if git_identity_env:
+                    local_extra_env.update(git_identity_env)
+                if self._git_push_grants is not None and self.allowed_git_host:
+                    local_git_secret = secrets.token_hex(32)
+                    local_git_srv = LoopbackGitCredentialServer(
+                        grant_manager=self._git_push_grants,
+                        channel_secret=local_git_secret,
+                        expected_session_id=session_id,
+                        expected_owner_sub_hash=identity.owner_sub_hash,
+                        bind_host="127.0.0.1",
+                        bind_port=0,
+                    )
+                    await local_git_srv.start()
+                    local_extra_env["NEXUS_GIT_CREDENTIAL_URL"] = local_git_srv.endpoint_url
+                    local_extra_env["NEXUS_GIT_CREDENTIAL_TOKEN"] = local_git_secret
+                    local_extra_env["NEXUS_SESSION_ID"] = session_id
+                    local_extra_env["NEXUS_OWNER_SUB_HASH"] = identity.owner_sub_hash
+
             try:
-                slot, warm_hit, latency_ms = await self.backend.claim_slot(identity.owner_sub_hash, session_id)
+                if isinstance(self.backend, (LocalTmuxBackend, LocalPtyBackend)):
+                    slot, warm_hit, latency_ms = await self.backend.claim_slot(
+                        identity.owner_sub_hash,
+                        session_id,
+                        extra_env=local_extra_env or None,
+                    )
+                else:
+                    slot, warm_hit, latency_ms = await self.backend.claim_slot(identity.owner_sub_hash, session_id)
             except Exception as exc:  # noqa: BLE001
+                if local_git_srv is not None:
+                    try:
+                        await local_git_srv.shutdown()
+                    except Exception:  # noqa: BLE001
+                        pass
                 async with self._lock:
                     cur_p = self._pending_claims_by_owner.get(identity.owner_sub_hash, 1) - 1
                     if cur_p <= 0:
@@ -983,7 +1458,32 @@ class TerminalBroker:
                 last_activity_at=now,
                 claim_latency_ms=latency_ms,
                 warm_hit=warm_hit,
+                git_identity=git_identity_env,
+                git_cred_server=local_git_srv,
+                git_loopback_secret=local_git_secret,
             )
+            # R2-H4 / L2: Push runtime context BEFORE exposing sess; clean up counters/slot/srv on error!
+            try:
+                await self._push_session_runtime_to_pod(sess)
+            except Exception as exc:  # noqa: BLE001
+                if local_git_srv is not None:
+                    try:
+                        await local_git_srv.shutdown()
+                    except Exception:  # noqa: BLE001
+                        pass
+                try:
+                    await self.backend.destroy_slot(slot)
+                except Exception:  # noqa: BLE001
+                    pass
+                async with self._lock:
+                    cur_p = self._pending_claims_by_owner.get(identity.owner_sub_hash, 1) - 1
+                    if cur_p <= 0:
+                        self._pending_claims_by_owner.pop(identity.owner_sub_hash, None)
+                    else:
+                        self._pending_claims_by_owner[identity.owner_sub_hash] = cur_p
+                    self._pending_claims_total = max(0, self._pending_claims_total - 1)
+                await _reply(503, {"error": f"failed to initialize session runtime context: {exc}"})
+                return
             async with self._lock:
                 cur_p = self._pending_claims_by_owner.get(identity.owner_sub_hash, 1) - 1
                 if cur_p <= 0:
@@ -999,8 +1499,12 @@ class TerminalBroker:
             rest = path[len("/api/sessions/") :]
             parts = rest.split("/")
             session_id = parts[0]
-            action = parts[1] if len(parts) == 2 else None
-            if len(parts) > 2 or not SESSION_ID_RE.fullmatch(session_id):
+            action = parts[1] if len(parts) >= 2 else None
+            sub_id = parts[2] if len(parts) == 3 else None
+            if len(parts) > 3 or not SESSION_ID_RE.fullmatch(session_id):
+                await _reply(404, {"error": "session not found"})
+                return
+            if len(parts) == 3 and action != "git-push-grant":
                 await _reply(404, {"error": "session not found"})
                 return
 
@@ -1027,6 +1531,18 @@ class TerminalBroker:
                     if self._sessions.get(session_id) is not sess:
                         await _reply(404, {"error": "session not found"})
                         return
+                    # R1-M1: Bump generation on Reset VM (invalidates pre-reset tokens while permitting fresh mints!).
+                    if self._tab_token_mgr is not None:
+                        self._tab_token_mgr.bump_session_generation(sess.session_id)
+                    if self._git_push_grants is not None:
+                        self._git_push_grants.revoke_session(sess.session_id)
+                    if sess.actor_refresh_task is not None and not sess.actor_refresh_task.done():
+                        sess.actor_refresh_task.cancel()
+                        try:
+                            await sess.actor_refresh_task
+                        except BaseException:
+                            pass
+                        sess.actor_refresh_task = None
                     prev_slot = sess.slot
                     prev_slot_id = prev_slot.slot_id
                     try:
@@ -1043,11 +1559,37 @@ class TerminalBroker:
                                 pass
                             c.attachment = None
                     try:
-                        new_slot, warm_hit, reset_ms = await self.backend.reset_slot(
-                            prev_slot, identity.owner_sub_hash, sess.session_id
-                        )
+                        if isinstance(self.backend, (LocalTmuxBackend, LocalPtyBackend)):
+                            new_slot, warm_hit, reset_ms = await self.backend.reset_slot(
+                                prev_slot,
+                                identity.owner_sub_hash,
+                                sess.session_id,
+                                extra_env=self._local_session_extra_env(sess),
+                            )
+                        else:
+                            new_slot, warm_hit, reset_ms = await self.backend.reset_slot(
+                                prev_slot, identity.owner_sub_hash, sess.session_id
+                            )
                     except Exception as exc:  # noqa: BLE001
-                        # M3: Reattach clients to previous slot so a failed reset never strands them detached!
+                        # R1-M3: In persistent-per-user mode, prev_slot was already deleted before replacement;
+                        # terminate session cleanly instead of reattaching to a deleted pod!
+                        if self.desktop_work_volume_mode == "persistent-per-user":
+                            async with self._lock:
+                                self._sessions.pop(session_id, None)
+                            await self._teardown_session(sess)
+                            await _reply(503, {"error": f"persistent VM reset failed; session terminated: {exc}"})
+                            return
+                        # R2-H4 + R3-M2: Restart actor refresh loop and best-effort wipe revoked pod grants on surviving prev_slot!
+                        self._ensure_actor_refresh_task(sess, initial_delay=5.0)
+                        if (
+                            isinstance(self.backend, KubernetesWarmPoolBackend)
+                            and self._enable_pod_control_push
+                            and self.allowed_git_host
+                        ):
+                            try:
+                                await self.backend.revoke_git_push_grant(prev_slot, revoke_all=True)
+                            except Exception:  # noqa: BLE001
+                                pass
                         for c in old_clients:
                             c.resetting = False
                             if not c.ws.closed:
@@ -1063,6 +1605,11 @@ class TerminalBroker:
                     sess.last_reset_ms = reset_ms
                     sess.warm_hit = warm_hit
                     sess.last_activity_at = time.time()
+                    # L2: Guard runtime push so a local .gitconfig OSError never leaves clients stuck resetting=True.
+                    try:
+                        await self._push_session_runtime_to_pod(sess)
+                    except Exception:  # noqa: BLE001
+                        pass
 
                     reset_event = json.dumps(
                         {
@@ -1131,6 +1678,140 @@ class TerminalBroker:
                         "cli_env_command": cli_env_cmd,
                     },
                 )
+                return
+
+            if action == "gateway-token" and method == "POST":
+                if not self.desktop_enabled or self.desktop_codex_mode != "tab":
+                    await _reply(403, {"error": "tab gateway tokens are only enabled when codexMode is 'tab'"})
+                    return
+                if self._tab_token_mgr is None:
+                    await _reply(503, {"error": "tab gateway token manager unavailable for stream name"})
+                    return
+                ttl_req = TAB_TOKEN_MAX_TTL_SECONDS
+                if body:
+                    try:
+                        parsed_gt = json.loads(body.decode("utf-8"))
+                    except Exception:  # noqa: BLE001
+                        await _reply(400, {"error": "invalid JSON body"})
+                        return
+                    if isinstance(parsed_gt, dict) and "ttl_seconds" in parsed_gt:
+                        if type(parsed_gt["ttl_seconds"]) is not int:
+                            await _reply(400, {"error": "ttl_seconds must be an integer"})
+                            return
+                        ttl_req = parsed_gt["ttl_seconds"]
+                try:
+                    tok, ttl = self._tab_token_mgr.mint_token(
+                        owner_sub_hash=identity.owner_sub_hash,
+                        session_id=sess.session_id,
+                        ttl_seconds=ttl_req,
+                    )
+                except (ValueError, TabGatewayTokenError) as exc:
+                    await _reply(400, {"error": str(exc)})
+                    return
+                await _reply(
+                    200,
+                    {
+                        "session_id": sess.session_id,
+                        "token": tok,
+                        "expires_in": ttl,
+                        "human": False,
+                    },
+                )
+                return
+
+            if action == "delegated-actor" and method == "POST":
+                if not self.spiffe_trust_domain:
+                    await _reply(400, {"error": "spiffe_trust_domain is not configured"})
+                    return
+                try:
+                    assertion = self._actor_signer.mint(
+                        stream=self.stream_name,
+                        sub_hash=identity.owner_sub_hash,
+                        session_id=sess.session_id,
+                        trust_domain=self.spiffe_trust_domain,
+                    )
+                except DelegatedActorError as exc:
+                    await _reply(400, {"error": exc.message})
+                    return
+                await _reply(
+                    200,
+                    {
+                        "header": DELEGATED_ACTOR_HEADER,
+                        "assertion": assertion,
+                        "human": False,
+                    },
+                )
+                return
+
+            if action == "git-push-grant" and sub_id is None and method == "POST":
+                if self._git_push_grants is None:
+                    await _reply(404, {"error": "in-workspace git push grants are not enabled"})
+                    return
+                try:
+                    req_grant = json.loads(body.decode("utf-8")) if body else {}
+                except Exception:  # noqa: BLE001
+                    await _reply(400, {"error": "invalid JSON body"})
+                    return
+                if not isinstance(req_grant, dict):
+                    await _reply(400, {"error": "JSON body must be an object"})
+                    return
+                try:
+                    reject_client_owner_override(req_grant)
+                    grant = self._git_push_grants.issue_push_grant(
+                        owner_sub_hash=identity.owner_sub_hash,
+                        session_id=sess.session_id,
+                        repository=str(req_grant.get("repository") or ""),
+                        credential_secret=str(req_grant.get("credential_secret") or ""),
+                        credential_username=str(req_grant.get("credential_username") or "oauth2"),
+                        scope=str(req_grant.get("scope") or "write:repository"),
+                        human_confirmed=req_grant.get("human_confirmed", False),  # type: ignore[arg-type]
+                        ttl_seconds=req_grant.get("ttl_seconds", 300),  # type: ignore[arg-type]
+                    )
+                except AuthError as exc:
+                    await _reply(exc.status, {"error": exc.message})
+                    return
+                except GitPushGrantError as exc:
+                    await _reply(exc.status, {"error": exc.code, "message": exc.message})
+                    return
+                # R2-C1: Unidirectionally push short-lived grant to pod session-agent over TCP 7682 (zero pod->broker!).
+                if isinstance(self.backend, KubernetesWarmPoolBackend) and self._enable_pod_control_push:
+                    ttl_rem = max(1, int(grant.expires_at - grant.issued_at))
+                    try:
+                        await self.backend.push_git_push_grant(
+                            sess.slot,
+                            grant_id=grant.grant_id,
+                            repository=grant.repository,
+                            credential_secret=grant.credential_secret,
+                            credential_username=grant.credential_username,
+                            scope=grant.scope,
+                            ttl_seconds=ttl_rem,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        self._git_push_grants.revoke_grant(
+                            grant.grant_id, identity.owner_sub_hash, session_id=sess.session_id
+                        )
+                        await _reply(503, {"error": f"failed to push git grant to session pod: {exc}"})
+                        return
+                await _reply(201, grant.to_public_dict())
+                return
+
+            if action == "git-push-grant" and sub_id is not None and method == "DELETE":
+                if self._git_push_grants is None:
+                    await _reply(404, {"error": "in-workspace git push grants are not enabled"})
+                    return
+                # R3-M2: Verify ownership/existence first, revoke inside pod BEFORE popping broker state
+                # so transient pod/network errors return 503 and remain retryable (never silently leaving pod live!).
+                if not self._git_push_grants.has_grant(sub_id, identity.owner_sub_hash, session_id=sess.session_id):
+                    await _reply(404, {"error": "push grant not found"})
+                    return
+                if isinstance(self.backend, KubernetesWarmPoolBackend) and self._enable_pod_control_push:
+                    try:
+                        await self.backend.revoke_git_push_grant(sess.slot, grant_id=sub_id)
+                    except Exception as exc:  # noqa: BLE001
+                        await _reply(503, {"error": f"failed to revoke git grant in session pod: {exc}"})
+                        return
+                self._git_push_grants.revoke_grant(sub_id, identity.owner_sub_hash, session_id=sess.session_id)
+                await _reply(200, {"revoked": True, "grant_id": sub_id})
                 return
 
         await _reply(404, {"error": "not found"})
@@ -1524,6 +2205,7 @@ class TerminalBroker:
                 self._render_desktop_index_html(),
                 content_type="text/html; charset=utf-8",
                 desktop_headers=True,
+                clear_storage_boot=True,
             )
             return False
 
@@ -1647,10 +2329,90 @@ class TerminalBroker:
                     sess.pending_wisp_connects += 1
                     reserved_wisp_slot = True
                 slot = sess.slot
+                gw_stream_factory: (
+                    Callable[[int, OnStreamDataAsync, OnStreamCloseAsync], Awaitable[WispUpstreamStream]] | None
+                ) = None
+                if self.desktop_codex_mode == "tab" and self._tab_token_mgr is not None:
+                    tab_mgr = self._tab_token_mgr
+                    owner_h = identity.owner_sub_hash
+                    sid_ref = sess.session_id
+
+                    def _verify_tab_tok(tok: str) -> None:
+                        tab_mgr.verify_token(tok, expected_owner_sub_hash=owner_h, expected_session_id=sid_ref)
+
+                    async def _relay_tab_gateway(
+                        target_path: str,
+                        clean_hdrs: Mapping[str, str],
+                        req_body: bytes,
+                        emit_chunk: Callable[[bytes], Awaitable[bool]],
+                    ) -> None:
+                        if target_path not in self._allowed_gateway_paths:
+                            raise PermissionError(f"gateway path {target_path!r} refused by W10 route tier")
+                        if isinstance(
+                            self.backend, KubernetesWarmPoolBackend
+                        ) and self.backend.has_gateway_control_endpoint(slot):
+                            await self.backend.proxy_tab_gateway_request(
+                                slot,
+                                path=target_path,
+                                headers=clean_hdrs,
+                                body=req_body,
+                                emit_chunk=emit_chunk,
+                            )
+                            return
+                        if self._tab_gateway_forwarder_url:
+                            parsed_fwd = urlsplit(self._tab_gateway_forwarder_url)
+                            assert parsed_fwd.hostname is not None and parsed_fwd.port is not None
+                            fwd_reader, fwd_writer = await asyncio.wait_for(
+                                asyncio.open_connection(parsed_fwd.hostname, parsed_fwd.port),
+                                timeout=10.0,
+                            )
+                            try:
+                                hdr_lines = [
+                                    f"POST {target_path} HTTP/1.1",
+                                    f"Host: {parsed_fwd.netloc}",
+                                    f"Content-Length: {len(req_body)}",
+                                    "Connection: close",
+                                ]
+                                for hk, hv in clean_hdrs.items():
+                                    hdr_lines.append(f"{hk}: {hv}")
+                                fwd_writer.write(("\r\n".join(hdr_lines) + "\r\n\r\n").encode("ascii") + req_body)
+                                await fwd_writer.drain()
+                                while True:
+                                    chunk = await asyncio.wait_for(fwd_reader.read(65536), timeout=300.0)
+                                    if not chunk:
+                                        break
+                                    if not await emit_chunk(chunk):
+                                        break
+                            finally:
+                                try:
+                                    fwd_writer.close()
+                                    await fwd_writer.wait_closed()
+                                except Exception:  # noqa: BLE001
+                                    pass
+                            return
+                        raise RuntimeError("no gateway forwarder available for tab gateway proxy")
+
+                    async def _make_gw_stream(
+                        stream_id: int,
+                        on_data: OnStreamDataAsync,
+                        on_close: OnStreamCloseAsync,
+                    ) -> WispUpstreamStream:
+                        return LockedTabGatewayWispStream(
+                            stream_id,
+                            on_data,
+                            on_close,
+                            verify_tab_token=_verify_tab_tok,
+                            relay_fn=_relay_tab_gateway,
+                            allowed_paths=self._allowed_gateway_paths,
+                        )
+
+                    gw_stream_factory = _make_gw_stream
+
                 if isinstance(self.backend, KubernetesWarmPoolBackend):
                     k8s_backend = self.backend
                     stream_factory = build_agent_ws_stream_factory(
-                        lambda channel: k8s_backend.open_desktop_channel(slot, channel)
+                        lambda channel: k8s_backend.open_desktop_channel(slot, channel),
+                        gateway_stream_factory=gw_stream_factory,
                     )
                 else:
                     stream_factory = build_local_stream_factory(
@@ -1658,6 +2420,8 @@ class TerminalBroker:
                         slot.slot_id,
                         home_dir=slot.home_dir,
                         tmp_dir=slot.tmp_dir,
+                        extra_env=self._local_session_extra_env(sess),
+                        gateway_stream_factory=gw_stream_factory,
                     )
 
                 accept = compute_accept_key(ws_key)
@@ -1842,8 +2606,40 @@ async def _run_broker(args: argparse.Namespace) -> int:
     desktop_static_dir = Path(str(raw_static_dir)) if raw_static_dir else None
     desktop_storage_mode = str(desktop_cfg.get("storageMode") or args.desktop_storage_mode or "ephemeral").strip()
     desktop_routing_judge = str(desktop_cfg.get("routingJudge") or args.desktop_routing_judge or "table-only").strip()
+    desktop_codex_mode = str(desktop_cfg.get("codexMode") or args.desktop_codex_mode or "pod").strip()
+    desktop_data_class = str(desktop_cfg.get("dataClass") or args.desktop_data_class or "").strip()
+    if "hostedModelClearance" in desktop_cfg:
+        raw_clearance = desktop_cfg.get("hostedModelClearance")
+    else:
+        raw_clearance = args.desktop_hosted_model_clearance
+    desktop_clearance = str(raw_clearance).strip() if raw_clearance is not None and str(raw_clearance).strip() else None
+    raw_classes = desktop_cfg.get("dataClasses")
+    if isinstance(raw_classes, list) and raw_classes:
+        desktop_data_classes = tuple(str(c).strip() for c in raw_classes if str(c).strip())
+    else:
+        desktop_data_classes = tuple(c.strip() for c in (args.desktop_data_classes or "").split(",") if c.strip()) or (
+            "public",
+            "normal",
+            "confidential",
+        )
+    wv_cfg = desktop_cfg.get("workVolume") if isinstance(desktop_cfg.get("workVolume"), dict) else {}
+    desktop_work_volume_mode = str(wv_cfg.get("mode") or args.desktop_work_volume_mode or "ephemeral").strip()
+    gw_cfg = desktop_cfg.get("gateway") if isinstance(desktop_cfg.get("gateway"), dict) else {}
+    spiffe_trust_domain = str(gw_cfg.get("trustDomain") or args.spiffe_trust_domain or "").strip()
+    actor_key_file = str(gw_cfg.get("delegatedActorKeyFile") or args.delegated_actor_key_file or "").strip()
+    actor_alg = str(gw_cfg.get("delegatedActorAlg") or args.delegated_actor_alg or "auto").strip()
+    git_cfg = desktop_cfg.get("git") if isinstance(desktop_cfg.get("git"), dict) else {}
+    allowed_git_host = str(git_cfg.get("allowedHost") or args.allowed_git_host or "").strip()
 
     try:
+        actor_signer: DelegatedActorSigner | None = None
+        if actor_key_file:
+            actor_signer = load_delegated_actor_signer_from_file(Path(actor_key_file), algorithm=actor_alg)
+        elif os.environ.get("NEXUS_CLUSTER_MODE") == "1" and desktop_enabled and bool(gw_cfg.get("enabled")):
+            raise ValueError(
+                "delegatedActorKeyFile (--delegated-actor-key-file / desktop.gateway.delegatedActorKeySecret) "
+                "is required in cluster mode when desktop.gateway.enabled is true (R2-M1)"
+            )
         auth = Authenticator(
             dev_login=args.dev_login,
             allowed_roles=allowed_roles,
@@ -1871,6 +2667,14 @@ async def _run_broker(args: argparse.Namespace) -> int:
             desktop_static_dir=desktop_static_dir,
             desktop_storage_mode=desktop_storage_mode,
             desktop_routing_judge=desktop_routing_judge,
+            desktop_codex_mode=desktop_codex_mode,
+            desktop_data_class=desktop_data_class,
+            desktop_hosted_model_clearance=desktop_clearance,
+            desktop_data_classes=desktop_data_classes,
+            desktop_work_volume_mode=desktop_work_volume_mode,
+            spiffe_trust_domain=spiffe_trust_domain,
+            allowed_git_host=allowed_git_host,
+            delegated_actor_signer=actor_signer,
         )
     except Exception as exc:  # noqa: BLE001
         print(f"error: invalid broker configuration: {exc}", file=sys.stderr)
@@ -1979,6 +2783,37 @@ def main(argv: list[str] | None = None) -> int:
         choices=("table-only", "gateway-systemone"),
         default=os.environ.get("NEXUS_DESKTOP_ROUTING_JUDGE", "table-only"),
     )
+    parser.add_argument(
+        "--desktop-agent-mode",
+        dest="desktop_codex_mode",
+        choices=("pod", "tab"),
+        default=os.environ.get("NEXUS_DESKTOP_CODEX_MODE", "pod"),
+    )
+    parser.add_argument("--desktop-data-class", default=os.environ.get("NEXUS_DESKTOP_DATA_CLASS", ""))
+    parser.add_argument(
+        "--desktop-hosted-model-clearance",
+        default=os.environ.get("NEXUS_DESKTOP_HOSTED_MODEL_CLEARANCE", ""),
+    )
+    parser.add_argument(
+        "--desktop-data-classes",
+        default=os.environ.get("NEXUS_DESKTOP_DATA_CLASSES", "public,normal,confidential"),
+    )
+    parser.add_argument(
+        "--desktop-work-volume-mode",
+        choices=("ephemeral", "persistent-per-user"),
+        default=os.environ.get("NEXUS_DESKTOP_WORK_VOLUME_MODE", "ephemeral"),
+    )
+    parser.add_argument("--spiffe-trust-domain", default=os.environ.get("NEXUS_SPIFFE_TRUST_DOMAIN", ""))
+    parser.add_argument(
+        "--delegated-actor-key-file",
+        default=os.environ.get("NEXUS_DELEGATED_ACTOR_KEY_FILE", ""),
+    )
+    parser.add_argument(
+        "--delegated-actor-alg",
+        choices=("auto", "HS256", "EdDSA"),
+        default=os.environ.get("NEXUS_DELEGATED_ACTOR_ALG", "auto"),
+    )
+    parser.add_argument("--allowed-git-host", default=os.environ.get("NEXUS_ALLOWED_GIT_HOST", ""))
     args = parser.parse_args(argv)
     return asyncio.run(_run_broker(args))
 

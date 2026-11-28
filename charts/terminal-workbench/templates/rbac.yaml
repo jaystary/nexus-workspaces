@@ -2,6 +2,9 @@
 {{- /* Narrow namespace-scoped Role + RoleBinding inside terminal.namespace ONLY (zero ClusterRole, write-only per-pod Secrets). */ -}}
 {{- include "terminal-workbench.validate" . -}}
 {{- $ns := include "terminal-workbench.namespace" . -}}
+{{- $desktop := .Values.desktop | default dict -}}
+{{- $wv := $desktop.workVolume | default dict -}}
+{{- $pvcRbac := and (eq ($desktop.enabled | default false) true) (eq (toString ($wv.mode | default "ephemeral")) "persistent-per-user") -}}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -19,6 +22,12 @@ rules:
     # C1: Broker writes per-pod 0440 (root:65532) agent-secret Secrets with Pod ownerReferences and deletes them on teardown;
     # ZERO get/list/watch/update/patch access to any Secret in the namespace.
     verbs: ["create", "delete"]
+  {{- if $pvcRbac }}
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    # WS-UX-4d (#185): Narrow namespace-scoped PVC RBAC strictly inside terminal.namespace for per-user work-<owner-sub-hash> RWO volumes.
+    verbs: ["get", "create", "delete"]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

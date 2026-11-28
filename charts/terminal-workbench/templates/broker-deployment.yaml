@@ -8,6 +8,12 @@
 {{- $task := toString (.Values.taskLabel | default "") -}}
 {{- $nodeSel := .Values.broker.nodeSelector | default dict -}}
 {{- $tols := .Values.broker.tolerations | default list -}}
+{{- $desktop := .Values.desktop | default dict -}}
+{{- $gw := $desktop.gateway | default dict -}}
+{{- $actorKeySecret := "" -}}
+{{- if and (eq ($desktop.enabled | default false) true) (eq ($gw.enabled | default false) true) -}}
+{{- $actorKeySecret = trim (toString ($gw.delegatedActorKeySecret | default "")) -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -120,6 +126,11 @@ spec:
             - name: config
               mountPath: /etc/terminal-workbench
               readOnly: true
+            {{- if ne $actorKeySecret "" }}
+            - name: delegated-actor-key
+              mountPath: /var/run/nexus-actor-key
+              readOnly: true
+            {{- end }}
       volumes:
         - name: tmp
           emptyDir:
@@ -128,3 +139,12 @@ spec:
         - name: config
           configMap:
             name: terminal-broker-config
+        {{- if ne $actorKeySecret "" }}
+        - name: delegated-actor-key
+          secret:
+            secretName: {{ $actorKeySecret | quote }}
+            defaultMode: 0440
+            items:
+              - key: key
+                path: key
+        {{- end }}

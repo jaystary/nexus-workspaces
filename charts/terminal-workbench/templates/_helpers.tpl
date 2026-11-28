@@ -136,6 +136,209 @@
 {{- if or (not (regexMatch "^/work(/[a-z0-9][a-z0-9._-]*)*$" $workDir)) (contains ".." $workDir) -}}
 {{- fail (printf "desktop.workDir %q must match ^/work(/[a-z0-9][a-z0-9._-]*)*$ without '..' segments" ($desktop.workDir | default "")) -}}
 {{- end -}}
+{{- /* WS-UX-4d (#185): codexMode, fail-closed confidential RAM-only storage guard, workVolume PVC bounds, sidecar SPIFFE gateway & Git host. */ -}}
+{{- $codexMode := toString ($desktop.codexMode | default "pod") -}}
+{{- if not (or (eq $codexMode "pod") (eq $codexMode "tab")) -}}
+{{- fail (printf "desktop.codexMode must be \"pod\" or \"tab\", got %q" $codexMode) -}}
+{{- end -}}
+{{- $dataClasses := $desktop.dataClasses | default (list "public" "normal" "confidential") -}}
+{{- if eq (len $dataClasses) 0 -}}
+{{- fail "desktop.dataClasses must be a non-empty ordered list" -}}
+{{- end -}}
+{{- $seenDc := dict -}}
+{{- range $dc := $dataClasses -}}
+{{- $dcStr := trim (toString $dc) -}}
+{{- if eq $dcStr "" -}}
+{{- fail "desktop.dataClasses entries must be non-empty strings" -}}
+{{- end -}}
+{{- if hasKey $seenDc $dcStr -}}
+{{- fail (printf "duplicate entry %q in desktop.dataClasses" $dcStr) -}}
+{{- end -}}
+{{- $_ := set $seenDc $dcStr true -}}
+{{- end -}}
+{{- $rawDataClass := trim (toString ($desktop.dataClass | default "")) -}}
+{{- if eq $rawDataClass "" -}}
+{{- if eq $storageMode "browser-cache" -}}
+{{- fail "desktop.dataClass must be explicitly declared when desktop.storageMode is \"browser-cache\" (R1-M4)" -}}
+{{- end -}}
+{{- $rawDataClass = trim (toString (last $dataClasses)) -}}
+{{- end -}}
+{{- $clearance := "" -}}
+{{- if hasKey $desktop "hostedModelClearance" -}}
+{{- if not (kindIs "invalid" $desktop.hostedModelClearance) -}}
+{{- $clearance = trim (toString $desktop.hostedModelClearance) -}}
+{{- end -}}
+{{- end -}}
+{{- $streamIdx := -1 -}}
+{{- $clearIdx := -1 -}}
+{{- range $idx, $dc := $dataClasses -}}
+{{- $dcStr := trim (toString $dc) -}}
+{{- if eq $dcStr $rawDataClass -}}{{- $streamIdx = $idx -}}{{- end -}}
+{{- if and (ne $clearance "") (eq $dcStr $clearance) -}}{{- $clearIdx = $idx -}}{{- end -}}
+{{- end -}}
+{{- if lt $streamIdx 0 -}}
+{{- fail (printf "desktop.dataClass %q is not listed in desktop.dataClasses" $rawDataClass) -}}
+{{- end -}}
+{{- if and (ne $clearance "") (lt $clearIdx 0) -}}
+{{- fail (printf "desktop.hostedModelClearance %q is not listed in desktop.dataClasses" $clearance) -}}
+{{- end -}}
+{{- if eq $storageMode "browser-cache" -}}
+{{- if ne $clearance "" -}}
+{{- if gt $streamIdx $clearIdx -}}
+{{- fail (printf "desktop.storageMode \"browser-cache\" is forbidden fail-closed for elevated dataClass %q above hostedModelClearance %q (RAM-only \"ephemeral\" required)" $rawDataClass $clearance) -}}
+{{- end -}}
+{{- else -}}
+{{- if not (or (eq $rawDataClass "public") (eq $rawDataClass "normal")) -}}
+{{- fail (printf "desktop.storageMode \"browser-cache\" is forbidden fail-closed in standalone mode for dataClass %q (RAM-only \"ephemeral\" required)" $rawDataClass) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $wv := $desktop.workVolume | default dict -}}
+{{- $wvMode := toString ($wv.mode | default "ephemeral") -}}
+{{- $wvSize := trim (toString ($wv.size | default "")) -}}
+{{- if not (or (eq $wvMode "ephemeral") (eq $wvMode "persistent-per-user")) -}}
+{{- fail (printf "desktop.workVolume.mode must be \"ephemeral\" or \"persistent-per-user\", got %q" $wvMode) -}}
+{{- end -}}
+{{- if and (eq $wvMode "ephemeral") (ne $wvSize "") -}}
+{{- fail "desktop.workVolume.size must be empty/omitted when desktop.workVolume.mode is \"ephemeral\"" -}}
+{{- end -}}
+{{- if eq $wvMode "persistent-per-user" -}}
+{{- if gt $warm 0 -}}
+{{- fail (printf "terminal.warmPoolSize must be 0 when desktop.workVolume.mode is \"persistent-per-user\" (R1-M3), got %d" $warm) -}}
+{{- end -}}
+{{- if gt $maxUser 1 -}}
+{{- fail (printf "terminal.maxSessionsPerUser must be 1 when desktop.workVolume.mode is \"persistent-per-user\" (RWO single-attach, R1-M3), got %d" $maxUser) -}}
+{{- end -}}
+{{- if eq $wvSize "" -}}
+{{- fail "desktop.workVolume.size (1Gi..100Gi) is required when desktop.workVolume.mode is \"persistent-per-user\"" -}}
+{{- end -}}
+{{- if regexMatch "^[1-9][0-9]*Gi$" $wvSize -}}
+{{- $giVal := int (trimSuffix "Gi" $wvSize) -}}
+{{- if or (lt $giVal 1) (gt $giVal 100) -}}
+{{- fail (printf "desktop.workVolume.size %q must be bounded within 1Gi..100Gi" $wvSize) -}}
+{{- end -}}
+{{- else if regexMatch "^[1-9][0-9]*Mi$" $wvSize -}}
+{{- $miVal := int (trimSuffix "Mi" $wvSize) -}}
+{{- if or (lt $miVal 1024) (gt $miVal 102400) -}}
+{{- fail (printf "desktop.workVolume.size %q must be bounded within 1Gi..100Gi" $wvSize) -}}
+{{- end -}}
+{{- else -}}
+{{- fail (printf "desktop.workVolume.size %q must be a valid Mi/Gi quantity bounded within 1Gi..100Gi" $wvSize) -}}
+{{- end -}}
+{{- end -}}
+{{- $gw := $desktop.gateway | default dict -}}
+{{- if eq ($gw.enabled | default false) true -}}
+{{- $gwUrl := trim (toString ($gw.url | default "")) -}}
+{{- if not (regexMatch "^https://[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*(:[0-9]{1,5})?$" $gwUrl) -}}
+{{- fail (printf "desktop.gateway.url %q must be an origin-only https://<host>[:<port>] URL (no path/userinfo/query)" $gwUrl) -}}
+{{- end -}}
+{{- $gwHostPort := trimPrefix "https://" $gwUrl -}}
+{{- if contains ":" $gwHostPort -}}
+{{- $gwUrlPort := int (last (splitList ":" $gwHostPort)) -}}
+{{- if or (lt $gwUrlPort 1) (gt $gwUrlPort 65535) -}}
+{{- fail (printf "desktop.gateway.url %q port must be in 1..65535" $gwUrl) -}}
+{{- end -}}
+{{- end -}}
+{{- $gwPort := int ($gw.loopbackPort | default 18080) -}}
+{{- if or (lt $gwPort 1) (gt $gwPort 65535) (eq $gwPort $port) (eq $gwPort $agentPort) -}}
+{{- fail (printf "desktop.gateway.loopbackPort must be 1..65535 and distinct from terminal ports, got %d" $gwPort) -}}
+{{- end -}}
+{{- $gwCtrlPort := int ($gw.controlPort | default 18081) -}}
+{{- if or (lt $gwCtrlPort 1) (gt $gwCtrlPort 65535) (eq $gwCtrlPort $port) (eq $gwCtrlPort $agentPort) (eq $gwCtrlPort $gwPort) -}}
+{{- fail (printf "desktop.gateway.controlPort must be 1..65535 and distinct from terminal/loopback ports, got %d" $gwCtrlPort) -}}
+{{- end -}}
+{{- $spiffeImg := trim (toString ($gw.spiffeHelperImage | default "")) -}}
+{{- if or (eq $spiffeImg "") (not (regexMatch "@sha256:[0-9a-f]{64}$" $spiffeImg)) (hasSuffix "@sha256:0000000000000000000000000000000000000000000000000000000000000000" $spiffeImg) -}}
+{{- fail (printf "desktop.gateway.spiffeHelperImage %q must carry a non-zero @sha256 digest pin when desktop.gateway.enabled is true" $spiffeImg) -}}
+{{- end -}}
+{{- $spiffeDir := trimSuffix "/" (toString ($gw.spiffeMountPath | default "/var/run/spiffe")) -}}
+{{- if or (eq $spiffeDir "") (not (hasPrefix "/" $spiffeDir)) (contains ".." $spiffeDir) (eq $spiffeDir "/tmp") (eq $spiffeDir "/home/nonroot") (eq $spiffeDir "/var/run/nexus-agent") (eq $spiffeDir "/var/run/nexus-gateway") (eq $spiffeDir "/var/run/nexus-actor-key") (eq $spiffeDir "/spiffe-workload-api") (eq $spiffeDir "/etc/spiffe-helper") (eq $spiffeDir $workDir) -}}
+{{- fail (printf "desktop.gateway.spiffeMountPath %q must be a non-root absolute path distinct from fixed pod mounts" ($gw.spiffeMountPath | default "")) -}}
+{{- end -}}
+{{- $td := trim (toString ($gw.trustDomain | default "")) -}}
+{{- if eq $td "" -}}
+{{- fail "desktop.gateway.trustDomain is required when desktop.gateway.enabled is true" -}}
+{{- end -}}
+{{- $expSpiffe := trim (toString ($gw.expectedSpiffeId | default "")) -}}
+{{- if and (ne $expSpiffe "") (not (hasPrefix "spiffe://" $expSpiffe)) -}}
+{{- fail (printf "desktop.gateway.expectedSpiffeId %q must start with spiffe://" $expSpiffe) -}}
+{{- end -}}
+{{- $actorKeySecret := trim (toString ($gw.delegatedActorKeySecret | default "")) -}}
+{{- if or (eq $actorKeySecret "") (gt (len $actorKeySecret) 253) (not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$" $actorKeySecret)) -}}
+{{- fail (printf "desktop.gateway.delegatedActorKeySecret %q is required and must be a valid RFC 1123 DNS subdomain Secret name when desktop.gateway.enabled is true (R2-M1)" $actorKeySecret) -}}
+{{- end -}}
+{{- $actorAlg := trim (toString ($gw.delegatedActorAlg | default "auto")) -}}
+{{- if not (or (eq $actorAlg "auto") (eq $actorAlg "EdDSA") (eq $actorAlg "HS256")) -}}
+{{- fail (printf "desktop.gateway.delegatedActorAlg must be \"auto\", \"EdDSA\", or \"HS256\", got %q" $actorAlg) -}}
+{{- end -}}
+{{- $gwEgressNs := trim (toString ($gw.egressNamespace | default "")) -}}
+{{- if and (ne $gwEgressNs "") (not (regexMatch "^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$" $gwEgressNs)) -}}
+{{- fail (printf "desktop.gateway.egressNamespace %q must be a valid RFC 1035 DNS label" $gwEgressNs) -}}
+{{- end -}}
+{{- range $cidr := ($gw.egressCidrs | default list) -}}
+{{- $cStr := trim (toString $cidr) -}}
+{{- $cParts := splitList "/" $cStr -}}
+{{- if or (ne (len $cParts) 2) (not (regexMatch "^[0-9a-fA-F:.]+$" (index $cParts 0))) (not (regexMatch "^(0|[1-9][0-9]*)$" (index $cParts 1))) -}}
+{{- fail (printf "desktop.gateway.egressCidrs entry %q must be a valid CIDR (L1)" $cStr) -}}
+{{- end -}}
+{{- $cIp := index $cParts 0 -}}
+{{- $cPfx := int (index $cParts 1) -}}
+{{- if or (and (contains ":" $cIp) (contains "." $cIp)) (regexMatch "(?i)^(:|0+:)+ffff:" $cIp) -}}
+{{- fail (printf "desktop.gateway.egressCidrs entry %q must not use IPv4-mapped IPv6 CIDR notation (L1-a)" $cStr) -}}
+{{- end -}}
+{{- if contains ":" $cIp -}}
+{{- if or (lt $cPfx 16) (gt $cPfx 128) -}}
+{{- fail (printf "desktop.gateway.egressCidrs IPv6 entry %q prefix must be in 16..128 (broad/wildcard CIDRs forbidden, L1)" $cStr) -}}
+{{- end -}}
+{{- else -}}
+{{- if or (lt $cPfx 8) (gt $cPfx 32) -}}
+{{- fail (printf "desktop.gateway.egressCidrs IPv4 entry %q prefix must be in 8..32 (broad/wildcard CIDRs forbidden, L1)" $cStr) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $git := $desktop.git | default dict -}}
+{{- $gitHost := trim (toString ($git.allowedHost | default "")) -}}
+{{- if ne $gitHost "" -}}
+{{- if or (not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+(:[0-9]{1,5})?$" $gitHost)) (regexMatch "^[0-9]+(\\.[0-9]+){3}(:[0-9]+)?$" $gitHost) -}}
+{{- fail (printf "desktop.git.allowedHost %q must be a valid DNS host[:port] (no scheme, wildcard, or raw IP)" $gitHost) -}}
+{{- end -}}
+{{- $gitHostOnly := first (splitList ":" $gitHost) -}}
+{{- if or (eq $gitHostOnly "localhost") (hasSuffix ".localhost" $gitHostOnly) -}}
+{{- fail (printf "desktop.git.allowedHost %q must not target localhost" $gitHost) -}}
+{{- end -}}
+{{- if contains ":" $gitHost -}}
+{{- $gitPort := int (last (splitList ":" $gitHost)) -}}
+{{- if or (lt $gitPort 1) (gt $gitPort 65535) -}}
+{{- fail (printf "desktop.git.allowedHost %q port must be in 1..65535" $gitHost) -}}
+{{- end -}}
+{{- end -}}
+{{- $gitEgressNs := trim (toString ($git.egressNamespace | default "")) -}}
+{{- if and (ne $gitEgressNs "") (not (regexMatch "^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$" $gitEgressNs)) -}}
+{{- fail (printf "desktop.git.egressNamespace %q must be a valid RFC 1035 DNS label" $gitEgressNs) -}}
+{{- end -}}
+{{- range $cidr := ($git.egressCidrs | default list) -}}
+{{- $cStr := trim (toString $cidr) -}}
+{{- $cParts := splitList "/" $cStr -}}
+{{- if or (ne (len $cParts) 2) (not (regexMatch "^[0-9a-fA-F:.]+$" (index $cParts 0))) (not (regexMatch "^(0|[1-9][0-9]*)$" (index $cParts 1))) -}}
+{{- fail (printf "desktop.git.egressCidrs entry %q must be a valid CIDR (L1)" $cStr) -}}
+{{- end -}}
+{{- $cIp := index $cParts 0 -}}
+{{- $cPfx := int (index $cParts 1) -}}
+{{- if or (and (contains ":" $cIp) (contains "." $cIp)) (regexMatch "(?i)^(:|0+:)+ffff:" $cIp) -}}
+{{- fail (printf "desktop.git.egressCidrs entry %q must not use IPv4-mapped IPv6 CIDR notation (L1-a)" $cStr) -}}
+{{- end -}}
+{{- if contains ":" $cIp -}}
+{{- if or (lt $cPfx 16) (gt $cPfx 128) -}}
+{{- fail (printf "desktop.git.egressCidrs IPv6 entry %q prefix must be in 16..128 (broad/wildcard CIDRs forbidden, L1)" $cStr) -}}
+{{- end -}}
+{{- else -}}
+{{- if or (lt $cPfx 8) (gt $cPfx 32) -}}
+{{- fail (printf "desktop.git.egressCidrs IPv4 entry %q prefix must be in 8..32 (broad/wildcard CIDRs forbidden, L1)" $cStr) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 

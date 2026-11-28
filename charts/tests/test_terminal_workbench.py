@@ -124,6 +124,7 @@ class TestTerminalWorkbenchChart(unittest.TestCase):
             CHART_DIR / "ci" / "default-values.yaml",
             CHART_DIR / "ci" / "kata-values.yaml",
             CHART_DIR / "ci" / "desktop-values.yaml",
+            CHART_DIR / "ci" / "desktop-gateway-pvc-values.yaml",
         ):
             rc, out, err = _helm_lint(vf)
             self.assertEqual(rc, 0, f"helm lint failed for {vf}: {out}\n{err}")
@@ -396,6 +397,228 @@ class TestTerminalWorkbenchChart(unittest.TestCase):
             rc_bad, _docs_bad, _err_bad = _helm_template(vals)
             self.assertNotEqual(rc_bad, 0, f"charts/terminal-workbench unexpectedly admitted {label}")
 
+    def test_desktop_gateway_pvc_rbac_csi_spiffe_and_fail_closed_guards(self) -> None:
+        # 1. Default & ephemeral desktop overlays MUST NOT grant PVC RBAC, spiffe-helper ConfigMap, or session egress NP.
+        for overlay_name in ("default-values.yaml", "desktop-values.yaml"):
+            rc_e, docs_e, err_e = _helm_template(CHART_DIR / "ci" / overlay_name)
+            self.assertEqual(rc_e, 0, f"{overlay_name} failed: {err_e}")
+            objs_e = _by_kind_name(docs_e)
+            role_e = objs_e[("Role", "terminal-broker-warm-pool")]
+            res_e = {tuple(r["resources"]) for r in role_e["rules"]}
+            self.assertNotIn(("persistentvolumeclaims",), res_e)
+            self.assertNotIn(("ConfigMap", "terminal-spiffe-helper"), objs_e)
+            self.assertNotIn(("NetworkPolicy", "allow-terminal-session-egress"), objs_e)
+
+        # 2. Persistent-per-user + SPIFFE gateway overlay adds narrow PVC RBAC (no list), spiffe-helper CM,
+        # narrow session egress NP, and UID-65533 sidecar isolation (zero csi.spiffe.io on user session-agent!).
+        rc, docs, err = _helm_template(CHART_DIR / "ci" / "desktop-gateway-pvc-values.yaml")
+        self.assertEqual(rc, 0, f"desktop-gateway-pvc-values.yaml failed: {err}")
+        objs = _by_kind_name(docs)
+        self.assertEqual([d for d in docs if d["kind"] in ("ClusterRole", "ClusterRoleBinding")], [])
+        role = objs[("Role", "terminal-broker-warm-pool")]
+        self.assertEqual(role["metadata"]["namespace"], "terminal-workbench")
+        rules_by_res = {tuple(r["resources"]): set(r["verbs"]) for r in role["rules"]}
+        self.assertEqual(rules_by_res[("persistentvolumeclaims",)], {"get", "create", "delete"})
+        self.assertNotIn("list", rules_by_res[("persistentvolumeclaims",)])
+
+        # Canonical spiffe-helper ConfigMap (SPEC.md:761)
+        cm_sh = objs[("ConfigMap", "terminal-spiffe-helper")]
+        helper_conf = cm_sh["data"]["helper.conf"]
+        self.assertIn('agent_address = "/spiffe-workload-api/spire-agent.sock"', helper_conf)
+        self.assertIn('svid_bundle_file_name = "svid_bundle.pem"', helper_conf)
+        self.assertIn("key_file_mode = 0600", helper_conf)
+
+        # R2-C1 + R2-H2: Zero terminal-session -> terminal-broker:7681 ingress/egress, and every
+        # non-DNS egress rule in allow-terminal-session-egress carries explicit `to:` selectors (never 0.0.0.0/0!).
+        np_broker_in = objs[("NetworkPolicy", "allow-terminal-broker-ingress")]
+        self.assertEqual(len(np_broker_in["spec"]["ingress"]), 1)
+        for rule in np_broker_in["spec"]["ingress"]:
+            for peer in rule.get("from", []):
+                sel = (peer.get("podSelector") or {}).get("matchLabels") or {}
+                self.assertNotEqual(sel.get("component"), "terminal-session")
+
+        np_egress = objs[("NetworkPolicy", "allow-terminal-session-egress")]
+        self.assertEqual(np_egress["spec"]["podSelector"]["matchLabels"], {"component": "terminal-session"})
+        egress_ports = {
+            (p["protocol"], p["port"])
+            for rule in np_egress["spec"]["egress"]
+            for p in rule.get("ports", [])
+        }
+        self.assertIn(("UDP", 53), egress_ports)
+        self.assertIn(("TCP", 53), egress_ports)
+        self.assertIn(("TCP", 8443), egress_ports)
+        self.assertIn(("TCP", 443), egress_ports)
+        self.assertNotIn(("TCP", 7681), egress_ports)
+        for rule in np_egress["spec"]["egress"]:
+            rule_ports = {p["port"] for p in rule.get("ports", [])}
+            if rule_ports != {53}:
+                self.assertTrue(rule.get("to"), f"non-DNS egress rule must carry explicit `to:` selector: {rule}")
+
+        np_iso = objs[("NetworkPolicy", "allow-terminal-session-isolation")]
+        iso_ports = {p["port"] for p in np_iso["spec"]["ingress"][0]["ports"]}
+        self.assertEqual(iso_ports, {7682, 18081})
+
+        # R2-M1: delegated-actor-key mounts at disjoint /var/run/nexus-actor-key (NEVER nested under /etc/terminal-workbench!).
+        dep = objs[("Deployment", "terminal-broker")]
+        broker_mounts = {m["name"]: m for m in dep["spec"]["template"]["spec"]["containers"][0]["volumeMounts"]}
+        self.assertEqual(broker_mounts["delegated-actor-key"]["mountPath"], "/var/run/nexus-actor-key")
+        self.assertIs(broker_mounts["delegated-actor-key"]["readOnly"], True)
+        broker_vols = {v["name"]: v for v in dep["spec"]["template"]["spec"]["volumes"]}
+        self.assertEqual(
+            broker_vols["delegated-actor-key"]["secret"]["items"],
+            [{"key": "key", "path": "key"}],
+        )
+
+        cfg = json.loads(objs[("ConfigMap", "terminal-broker-config")]["data"]["config.json"])
+        self.assertEqual(cfg["warmPoolSize"], 0)
+        self.assertEqual(cfg["maxSessionsPerUser"], 1)
+        self.assertEqual(cfg["desktop"]["codexMode"], "pod")
+        self.assertEqual(cfg["desktop"]["routeTier"], "self-hosted")
+        self.assertEqual(cfg["sessionPod"]["routeTier"], "self-hosted")
+        self.assertNotIn("brokerUrl", cfg["sessionPod"])
+        self.assertEqual(cfg["desktop"]["dataClass"], "confidential")
+        self.assertEqual(cfg["desktop"]["workVolume"]["mode"], "persistent-per-user")
+        self.assertEqual(cfg["desktop"]["workVolume"]["size"], "10Gi")
+        self.assertEqual(cfg["desktop"]["workVolume"]["storageClassName"], "gp3-delete")
+        self.assertIs(cfg["desktop"]["gateway"]["enabled"], True)
+        self.assertEqual(cfg["desktop"]["gateway"]["delegatedActorKeyFile"], "/var/run/nexus-actor-key/key")
+        self.assertEqual(cfg["desktop"]["gateway"]["delegatedActorAlg"], "EdDSA")
+        self.assertEqual(cfg["desktop"]["git"]["allowedHost"], "git.example.invalid")
+
+        pod_cfg = SessionPodConfig.from_config_dict(cfg)
+        self.assertEqual(pod_cfg.route_tier, "self-hosted")
+        manifest = build_warm_pod_manifest(
+            pod_name="term-work-a1b2c3d4-01",
+            namespace=cfg["namespace"],
+            secret_name="term-work-a1b2c3d4-01-secret",
+            pod_config=pod_cfg,
+            label_prefix=cfg["labelPrefix"],
+            work_pvc_name="work-a1b2c3d4e5f6",
+            owner_sub_hash="a1b2c3d4e5f6",
+            session_id="tui-desk01",
+        )
+        _assert_restricted_pod_spec(self, manifest["spec"], "desktop-gateway-pvc-pod")
+        # L4: OnRootMismatch avoids slow recursive chown on persistent /work PVC mounts.
+        self.assertEqual(manifest["spec"]["securityContext"]["fsGroupChangePolicy"], "OnRootMismatch")
+
+        vols = {v["name"]: v for v in manifest["spec"]["volumes"]}
+        containers_by_name = {c["name"]: c for c in manifest["spec"]["containers"]}
+        inits_by_name = {c["name"]: c for c in manifest["spec"].get("initContainers", [])}
+
+        # R1-C1 + R2-C1 + R2-H1: User session-agent (UID 65532) mounts ZERO SPIFFE volumes, receives --route-tier, and has NO --broker-url!
+        agent_c = containers_by_name["session-agent"]
+        agent_mounts = {m["name"]: m for m in agent_c["volumeMounts"]}
+        self.assertEqual(agent_c["securityContext"]["runAsUser"], 65532)
+        self.assertNotIn("--broker-url", agent_c["args"])
+        self.assertNotIn("--pod-name", agent_c["args"])
+        self.assertIn("--route-tier", agent_c["args"])
+        self.assertEqual(agent_c["args"][agent_c["args"].index("--route-tier") + 1], "self-hosted")
+        self.assertEqual(vols["user-work-pvc"]["persistentVolumeClaim"]["claimName"], "work-a1b2c3d4e5f6")
+        self.assertEqual(agent_mounts["user-work-pvc"]["mountPath"], "/work")
+        for forbidden_mount in ("spiffe-workload-socket", "spiffe-svid", "spiffe-helper-config", "gateway-control-secret"):
+            self.assertNotIn(forbidden_mount, agent_mounts)
+
+        # R1-C1 + L1: spiffe-helper initContainer + native sidecar exclusively mount csi.spiffe.io (UID/GID 65533).
+        self.assertEqual(set(inits_by_name.keys()), {"spiffe-svid-init", "spiffe-svid"})
+        self.assertEqual(inits_by_name["spiffe-svid"].get("restartPolicy"), "Always")
+        self.assertEqual(vols["spiffe-workload-socket"]["csi"]["driver"], "csi.spiffe.io")
+        self.assertIs(vols["spiffe-workload-socket"]["csi"]["readOnly"], True)
+        for init_c in inits_by_name.values():
+            self.assertEqual(init_c["securityContext"]["runAsUser"], 65533)
+            self.assertEqual(init_c["securityContext"]["runAsGroup"], 65533)
+            imounts = {m["name"]: m for m in init_c["volumeMounts"]}
+            self.assertEqual(imounts["spiffe-workload-socket"]["mountPath"], "/spiffe-workload-api")
+            self.assertIs(imounts["spiffe-workload-socket"]["readOnly"], True)
+            self.assertEqual(imounts["spiffe-svid"]["mountPath"], "/var/run/spiffe")
+
+        # R1-C1 + R2-H1 + L1: Dedicated gateway-bridge sidecar (UID/GID 65533) mounts ONLY read-only SVID emptyDir + control secret + --route-tier!
+        gw_c = containers_by_name["gateway-bridge"]
+        gw_mounts = {m["name"]: m for m in gw_c["volumeMounts"]}
+        self.assertEqual(gw_c["securityContext"]["runAsUser"], 65533)
+        self.assertEqual(gw_c["securityContext"]["runAsGroup"], 65533)
+        self.assertIn("--route-tier", gw_c["args"])
+        self.assertEqual(gw_c["args"][gw_c["args"].index("--route-tier") + 1], "self-hosted")
+        self.assertEqual(gw_mounts["spiffe-svid"]["mountPath"], "/var/run/spiffe")
+        self.assertIs(gw_mounts["spiffe-svid"]["readOnly"], True)
+        self.assertIs(gw_mounts["gateway-control-secret"]["readOnly"], True)
+        self.assertNotIn("spiffe-workload-socket", gw_mounts)
+        self.assertNotIn("user-work-pvc", gw_mounts)
+        self.assertNotIn("agent-secret", gw_mounts)
+
+        env_names = {e["name"] for e in agent_c["env"]}
+        self.assertNotIn("OPENAI_API_KEY", env_names)
+        self.assertNotIn("TYPESAFE_API_KEY", env_names)
+
+        # 3. Fail-closed chart guards (R1-M3, R1-M4, R1-M7, R1-C1).
+        base = yaml.safe_load((CHART_DIR / "ci" / "desktop-gateway-pvc-values.yaml").read_text(encoding="utf-8"))
+        for label, mut in (
+            ("confidential-browser-cache", lambda v: v["desktop"].__setitem__("storageMode", "browser-cache")),
+            (
+                "browser-cache-missing-dataclass",
+                lambda v: (
+                    v["desktop"].__setitem__("storageMode", "browser-cache"),
+                    v["desktop"].__setitem__("dataClass", ""),
+                ),
+            ),
+            ("duplicate-dataclasses", lambda v: v["desktop"].__setitem__("dataClasses", ["normal", "normal"])),
+            (
+                "standalone-confidential-browser-cache",
+                lambda v: (
+                    v["desktop"].__setitem__("hostedModelClearance", ""),
+                    v["desktop"].__setitem__("dataClass", "confidential"),
+                    v["desktop"].__setitem__("storageMode", "browser-cache"),
+                ),
+            ),
+            ("bad_codex_mode", lambda v: v["desktop"].__setitem__("codexMode", "remote-ssh")),
+            ("pvc-with-warm-pool", lambda v: v["terminal"].__setitem__("warmPoolSize", 1)),
+            ("pvc-with-multi-session-per-user", lambda v: v["terminal"].__setitem__("maxSessionsPerUser", 2)),
+            ("pvc-missing-size", lambda v: v["desktop"]["workVolume"].__setitem__("size", "")),
+            ("pvc-too-small", lambda v: v["desktop"]["workVolume"].__setitem__("size", "512Mi")),
+            ("pvc-too-large", lambda v: v["desktop"]["workVolume"].__setitem__("size", "101Gi")),
+            (
+                "ephemeral-with-size",
+                lambda v: (
+                    v["desktop"]["workVolume"].__setitem__("mode", "ephemeral"),
+                    v["desktop"]["workVolume"].__setitem__("size", "10Gi"),
+                ),
+            ),
+            ("gateway-http-url", lambda v: v["desktop"]["gateway"].__setitem__("url", "http://model-gateway:8080")),
+            ("gateway-url-with-path", lambda v: v["desktop"]["gateway"].__setitem__("url", "https://model-gateway.svc/v1")),
+            ("gateway-url-bad-port", lambda v: v["desktop"]["gateway"].__setitem__("url", "https://model-gateway.svc:70000")),
+            ("gateway-missing-spiffe-helper", lambda v: v["desktop"]["gateway"].__setitem__("spiffeHelperImage", "")),
+            ("gateway-missing-td", lambda v: v["desktop"]["gateway"].__setitem__("trustDomain", "")),
+            ("gateway-missing-actor-secret", lambda v: v["desktop"]["gateway"].__setitem__("delegatedActorKeySecret", "")),
+            ("gateway-invalid-actor-secret", lambda v: v["desktop"]["gateway"].__setitem__("delegatedActorKeySecret", "BAD_SECRET!")),
+            ("gateway-wildcard-egress-cidr", lambda v: v["desktop"]["gateway"].__setitem__("egressCidrs", ["0.0.0.0/0"])),
+            ("gateway-zero-prefix-cidr", lambda v: v["desktop"]["gateway"].__setitem__("egressCidrs", ["10.0.0.0/0"])),
+            ("gateway-leading-zero-cidr", lambda v: v["desktop"]["gateway"].__setitem__("egressCidrs", ["0.0.0.0/00"])),
+            ("gateway-overbroad-v4-cidr", lambda v: v["desktop"]["gateway"].__setitem__("egressCidrs", ["10.0.0.0/4"])),
+            ("gateway-overbroad-v6-cidr", lambda v: v["desktop"]["gateway"].__setitem__("egressCidrs", ["::0/0"])),
+            ("gateway-ipv4-mapped-v6-cidr", lambda v: v["desktop"]["gateway"].__setitem__("egressCidrs", ["::ffff:0.0.0.0/96"])),
+            ("gateway-ipv4-mapped-v6-hex-cidr", lambda v: v["desktop"]["gateway"].__setitem__("egressCidrs", ["::ffff:0:0/96"])),
+            ("gateway-spiffe-tmp", lambda v: v["desktop"]["gateway"].__setitem__("spiffeMountPath", "/tmp")),
+            ("git-raw-ip", lambda v: v["desktop"]["git"].__setitem__("allowedHost", "192.0.2.10")),
+            ("git-localhost", lambda v: v["desktop"]["git"].__setitem__("allowedHost", "git.localhost")),
+            ("git-bad-port", lambda v: v["desktop"]["git"].__setitem__("allowedHost", "git.example.invalid:70000")),
+            ("git-wildcard-egress-cidr", lambda v: v["desktop"]["git"].__setitem__("egressCidrs", ["::/0"])),
+            ("git-zero-prefix-cidr", lambda v: v["desktop"]["git"].__setitem__("egressCidrs", ["192.0.2.0/0"])),
+            ("git-ipv4-mapped-v6-cidr", lambda v: v["desktop"]["git"].__setitem__("egressCidrs", ["::ffff:0.0.0.0/96"])),
+        ):
+            cand = copy.deepcopy(base)
+            mut(cand)
+            rc_bad, _docs_bad, _err_bad = _helm_template(cand)
+            self.assertNotEqual(rc_bad, 0, f"charts/terminal-workbench unexpectedly admitted {label}")
+
+        # Verify explicit standalone hostedModelClearance="" + dataClass="normal" + storageMode="browser-cache" is admitted.
+        standalone_ok = copy.deepcopy(base)
+        standalone_ok["desktop"]["hostedModelClearance"] = ""
+        standalone_ok["desktop"]["dataClass"] = "normal"
+        standalone_ok["desktop"]["storageMode"] = "browser-cache"
+        rc_ok, docs_ok, err_ok = _helm_template(standalone_ok)
+        self.assertEqual(rc_ok, 0, f"standalone cleared browser-cache should pass: {err_ok}")
+        cfg_ok = json.loads(_by_kind_name(docs_ok)[("ConfigMap", "terminal-broker-config")]["data"]["config.json"])
+        self.assertEqual(cfg_ok["desktop"]["hostedModelClearance"], "")
+
     def test_containerfile_desktop_matches_deps_txt_pin_and_nonroot(self) -> None:
         desktop_cf = WORKBENCH_DIR / "Containerfile.desktop"
         text = desktop_cf.read_text(encoding="utf-8")
@@ -408,6 +631,19 @@ class TestTerminalWorkbenchChart(unittest.TestCase):
         self.assertIn(f"image | {repo} | {pin}", deps_text)
         self.assertIn("USER 65532:65532", text)
         self.assertIn("sha256sums.json", text)
+        for required_file in (
+            "desktop/delegated_actor.py",
+            "desktop/gateway_bridge.py",
+            "desktop/nexus-gateway-token",
+            "desktop/git_credential.py",
+            "desktop/git-credential-nexus",
+            "desktop/pvc_manager.py",
+            "desktop/storage_guard.py",
+            "/usr/local/bin/git-credential-nexus",
+            "/usr/local/bin/nexus-gateway-token",
+            "/usr/local/bin/nexus-exec",
+        ):
+            self.assertIn(required_file, text)
         for forbidden in ("apk add", "apt-get", "npm ", "pnpm ", "curl ", "wget ", "sshd"):
             self.assertNotIn(forbidden, text)
 
