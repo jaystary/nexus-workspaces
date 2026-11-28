@@ -1,0 +1,77 @@
+# Feature: WS-UX-4e
+# Example configuration for `make probe-desktop` (`python3 -m harness.probes.terminal run --desktop --config ...`).
+# Verifies the complete Hybrid Desktop user journey from upfront Keycloak login on `connect.<entry.domain>`
+# through Silent SSO into `/desktop/`, COOP/COEP + Desktop CSP, locked Wisp mux + `nexus-exec` + `9p2000.L` `/work`,
+# live 13m pre-expiry `/desktop/api/auth/ping` + dual-socket `HANDOVER`, multi-user uniform `404` isolation,
+# verified Git identity + host-pinned `git-credential-nexus`, signed `X-Nexus-Delegated-Actor` (`human: false`),
+# and zero-key Responses API + fail-safe SystemOne routing via `core.gateway`.
+#
+# Never store passwords, cookies, or secrets in YAML; supply them via environment variables at runtime.
+# Run against a real cluster ONLY with the owner's explicit approval (AGENTS.md).
+schema: terminal-acceptance-probe/v1
+# Optional upfront Connect Portal URL (`https://connect.<entry.domain>/`). When set, Check 1 verifies
+# upfront Keycloak login, authorized Stream card (`Open Desktop` + `Open Terminal`, zero JS/secrets/leakage),
+# and Check 2 verifies Silent SSO into `desktopUrl` with zero re-login prompt.
+connectUrl: https://connect.streams.example.invalid/
+terminalUrl: https://desktop-sample.apps.example.invalid/terminal/
+desktopUrl: https://desktop-sample.apps.example.invalid/desktop/
+streamName: desktop-sample
+# Optional Stream name that neither test user is authorized to access (must never appear on Connect Portal HTML
+# and must return HTTP 404 on `/kubeconfig/<unauthorizedStreamName>`).
+unauthorizedStreamName: restricted-other
+# Expected Hybrid Desktop contract settings matching `deploy/sample-terminal/stream-desktop-sample.yaml`.
+expectedStorageMode: ephemeral
+expectedWorkVolumeMode: persistent-per-user
+expectedCodexMode: pod
+expectedRoutingJudge: table-only
+# Set to `absent` (default for air-gapped/table-only Streams; verifies fail-safe pod degradation)
+# or `available` when the target cluster's `core.gateway` exposes `/v1/<tier>/systemone`.
+expectedSystemOneState: absent
+# Gateway model route tier (`hosted` default; set `self-hosted` on elevated/`confidential` Streams per W10).
+expectedRouteTier: hosted
+# Model alias configured on the target installation's `core.gateway` `/v1/<tier>/responses` route.
+responsesModel: sample-responses-model
+# Declared Git host/repo and SPIFFE trust domain for downstream identity checks (Check 6).
+expectedGitHost: git.example.invalid
+expectedGitRepo: sample-factory/desktop-sample
+spiffeTrustDomain: trust.example.invalid
+# Leave empty on live clusters so Check 6 runs Responses API, SystemOne, and `git-credential-nexus`
+# directly INSIDE the live session pod over Wisp `nexus-exec` (set loopback URLs only for local/offline harnesses).
+gatewayLoopbackUrl: ""
+# Preferred for live clusters: PEM Ed25519 public key for verifying EdDSA `X-Nexus-Delegated-Actor` signatures
+# without exposing any symmetric signing key on the operator workstation.
+delegatedActorPublicKeyFile: ""
+# Optional HS256 env var (offline test harnesses only; prefer `delegatedActorPublicKeyFile` on real clusters).
+delegatedActorHmacEnv: ""
+gitCredentialEndpoint: ""
+gitCredentialTokenEnv: ""
+# Keep `false` on real clusters unless using dedicated disposable probe accounts whose `/work` PVCs may be wiped.
+wipeTestPvcsOnCleanup: false
+# Fail closed if `connectUrl` is omitted or in-pod checks cannot run; set `true` only for explicit partial runs.
+allowSkipConnectPortal: false
+allowSkipInPodChecks: false
+# Optional sibling path on the same origin for X-Forwarded-Uri spoofing verification.
+siblingPath: ""
+# Optional PEM CA bundle for private-CA HTTPS/WSS verification (omit to use system trust store).
+caFile: ""
+# Read-only Kubernetes pod & PVC inspection inside the Stream's vCluster (`kubectl` via kubeconfig).
+terminalNamespace: workbench
+allowHttpOnly: false
+kubeconfig: ""
+labelPrefix: workspace.example.invalid
+expectedRuntimeClass: kata
+# Matches `stream-desktop-sample.yaml` (`warmPoolSize: 0` when `workVolume.mode: persistent-per-user`).
+expectedWarmPoolSize: 0
+timeoutSeconds: 15
+poolReplenishTimeoutSeconds: 20
+# Two distinct synthetic or test users authorized in `stream.terminal.roles` on the same Stream.
+userA:
+  username: sample-user-a
+  email: sample-user-a@example.invalid
+  passwordEnv: TERMINAL_PROBE_USER_A_PASSWORD
+  cookieEnv: ""
+userB:
+  username: sample-user-b
+  email: sample-user-b@example.invalid
+  passwordEnv: TERMINAL_PROBE_USER_B_PASSWORD
+  cookieEnv: ""

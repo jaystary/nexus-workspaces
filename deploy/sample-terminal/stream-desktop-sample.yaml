@@ -1,0 +1,60 @@
+# Feature: WS-UX-4e
+# Universal real-cluster Stream declaration with opt-in Hybrid Unkernel Desktop (`stream.terminal.desktop.enabled: true`).
+# Copy to `streams/<name>.yaml` in a kernel-enabled installation's declaration repository (requires `installation.core`,
+# `installation.entry.appDomain`, and `installation.runtimes.sandboxed`), set `stream.name`, `delivery.repo`, and
+# `boardItem` for your installation, and validate with `workspace-controller check`.
+# Notes (SPEC.md §§5.8, 5.10):
+# - `access: gitops` prevents Stream administrators from holding `*/*/*` (`pods/exec`, `secrets/get`) over co-tenant
+#   live desktop/terminal sessions inside the virtual cluster.
+# - `storageMode: ephemeral` keeps Unkernel strictly RAM-only in the browser (zero user bytes on laptop SSD), while
+#   `workVolume.mode: persistent-per-user` mounts a per-person KMS-encrypted RWO PVC (`work-<owner-sub-hash>`) at `/work`
+#   inside each user's isolated Kata microVM session pod.
+# - `codexMode: pod` runs coding-agent CLIs inside the isolated Kata pod via SPIFFE X.509-SVID mTLS to `core.gateway`
+#   with zero model-provider API keys in pod or browser tab.
+# - `routingJudge: table-only` works out-of-the-box in air-gapped environments (change to `gateway-systemone` when the
+#   installation's `core.gateway` exposes a SystemOne route).
+schema: workspaces/v1
+stream:
+  name: desktop-sample
+  lifecycle: active
+  size: medium
+  pool: own
+  runtime: sandboxed
+  access: gitops
+  usesKernel: true
+  dataClass: normal
+  modelTokensPerDay: 2000000
+  delivery:
+    repo: https://git.example.invalid/sample-factory/desktop-sample.git
+    path: deploy
+    revision: main
+  offers: []
+  reaches: []
+  ring: 0
+  boardItem: 3
+  terminal:
+    namespace: workbench
+    service: terminal-broker
+    port: 7681
+    path: /terminal/
+    roles:
+      - developer
+      - gitops
+    # `workVolume.mode: persistent-per-user` mounts one per-person RWO/RWOP PVC on demand:
+    # keep `maxSessionsPerUser: 1` (single pod per user avoiding multi-pod RWO mount conflicts)
+    # and `warmPoolSize: 0` (standing zero-credential warm pods cannot pre-bind a user's PVC).
+    maxSessionsPerUser: 1
+    maxTotalSessions: 16
+    warmPoolSize: 0
+    idleTimeoutMinutes: 60
+    allowNativeAttach: true
+    cockpitSplitPane: true
+    desktop:
+      enabled: true
+      path: /desktop/
+      codexMode: pod
+      storageMode: ephemeral
+      routingJudge: table-only
+      workVolume:
+        mode: persistent-per-user
+        size: 10Gi

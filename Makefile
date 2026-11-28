@@ -1,5 +1,5 @@
-# Feature: WS0b, WS-INST-1, WS-INST-3, WS-INST-4, WS-ONT-1. Offline verification entry points for local work and CI.
-.PHONY: pre-ci check-rules check-tests check-ontology ontology-deps-install check-helm check-rust deny deny-install helm-install verify-kernel-live verify-identity-live verify-git-jwt-live probe-identity-host probe-terminal e2e-sandbox kani-install kani-proofs controller-image-install controller-image terminal-workbench-image throwaway-base-up throwaway-base-down throwaway-core-up throwaway-core-down throwaway-snapshots-up throwaway-snapshots-down throwaway-gateway-up throwaway-gateway-down throwaway-acceptance-up throwaway-acceptance-down
+# Feature: WS0b, WS-INST-1, WS-INST-3, WS-INST-4, WS-ONT-1, WS-UX-4e. Offline verification entry points for local work and CI.
+.PHONY: pre-ci check-rules check-tests check-ontology ontology-deps-install check-helm check-rust deny deny-install helm-install verify-kernel-live verify-identity-live verify-git-jwt-live probe-identity-host probe-terminal probe-desktop e2e-sandbox kani-install kani-proofs controller-image-install controller-image terminal-workbench-image desktop-workbench-image throwaway-base-up throwaway-base-down throwaway-core-up throwaway-core-down throwaway-snapshots-up throwaway-snapshots-down throwaway-gateway-up throwaway-gateway-down throwaway-acceptance-up throwaway-acceptance-down
 
 export DENY_VERSION = 0.20.2
 DENY_SHA256_X86_64 = 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
@@ -463,6 +463,15 @@ TERMINAL_PROBE_EVIDENCE ?=
 probe-terminal:
 	python3 -m harness.probes.terminal run --config "$(TERMINAL_PROBE_CONFIG)" $(if $(TERMINAL_PROBE_EVIDENCE),--evidence "$(TERMINAL_PROBE_EVIDENCE)")
 
+# Feature: WS-UX-4e (#186). Real-cluster 6-check multi-user Hybrid Desktop E2E acceptance probe covering
+# upfront Connect Portal login, Silent SSO into /desktop/, COOP/COEP + Desktop CSP, locked Wisp mux +
+# nexus-exec + 9p2000.L /work + 13m pre-expiry HANDOVER, multi-user isolation, and downstream identity /
+# zero-key Responses API verification (strictly outside offline pre-ci; owner-approved clusters only).
+DESKTOP_PROBE_CONFIG ?= harness/probes/terminal/probe.desktop.example.yaml
+DESKTOP_PROBE_EVIDENCE ?=
+probe-desktop:
+	python3 -m harness.probes.terminal run --desktop --config "$(DESKTOP_PROBE_CONFIG)" $(if $(DESKTOP_PROBE_EVIDENCE),--evidence "$(DESKTOP_PROBE_EVIDENCE)")
+
 # Feature: WS-INST-1. Installs the pinned docker-buildx CLI plugin verified by SHA-256 digest.
 controller-image-install:
 	sh controller/scripts/buildx-install.sh
@@ -478,6 +487,11 @@ controller-image:
 # (linux/amd64, linux/arm64) non-root Terminal Workbench OCI image from `tools/terminal-workbench/Containerfile`.
 terminal-workbench-image:
 	sh tools/terminal-workbench/build-image.sh
+
+# Feature: WS-UX-4e (#186). Builds the multi-arch (linux/amd64, linux/arm64) non-root Hybrid Desktop
+# Workbench OCI image from `tools/terminal-workbench/Containerfile.desktop` with SHA-256 static bundle verification.
+desktop-workbench-image:
+	sh tools/terminal-workbench/build-image.sh --desktop
 
 # Feature: WS-INST-3. Declarative single-node throwaway-host base composition bring-up and teardown
 # (strictly outside offline `make pre-ci`; targets the cluster configured by KUBECONFIG).

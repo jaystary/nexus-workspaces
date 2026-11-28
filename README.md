@@ -62,7 +62,7 @@ On a single-node test cluster you provide, `make throwaway-base-up` puts the sha
 | write or change a Stream's declaration | [`declare-a-stream.md`](docs/guide/declare-a-stream.md) |
 | describe an installation in `installation.yaml` | [`installation.md`](docs/guide/installation.md) |
 | log in to a Stream; how workloads authenticate | [`authentication.md`](docs/guide/authentication.md) |
-| enable and use per-Stream interactive TUI workspaces | [`interactive-terminal.md`](docs/guide/interactive-terminal.md) |
+| enable and use per-Stream interactive TUI and Hybrid Desktop workspaces | [`interactive-terminal.md`](docs/guide/interactive-terminal.md) |
 | connect Streams to the kernel | [`with-the-kernel.md`](docs/guide/with-the-kernel.md) |
 | sleep, wake, snapshot, restore, upgrade, rotate keys, debug | [`operations.md`](docs/guide/operations.md) |
 | check that a host cluster is ready | [`docs/host-prerequisites.md`](docs/host-prerequisites.md) |

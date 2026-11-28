@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# Feature: WS-UX-3c
-"""Real-cluster multi-user acceptance probe for Nexus interactive terminal workbenches (SPEC.md §5.10).
+# Feature: WS-UX-3c, WS-UX-4e
+"""Real-cluster multi-user acceptance probe for Nexus interactive terminal & hybrid desktop workbenches (SPEC.md §§5.8, 5.10).
 
 Executes six fail-closed end-to-end verification checks against a real
 `https://<stream>.<appDomain>/terminal/` endpoint behind `apps-login` (Keycloak OIDC) +
@@ -76,7 +76,29 @@ SAFE_NS_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 ALLOWED_TOP_KEYS = frozenset(
     {
         "schema",
+        "connectUrl",
         "terminalUrl",
+        "desktopUrl",
+        "streamName",
+        "unauthorizedStreamName",
+        "expectedStorageMode",
+        "expectedWorkVolumeMode",
+        "expectedCodexMode",
+        "expectedRoutingJudge",
+        "expectedSystemOneState",
+        "expectedRouteTier",
+        "responsesModel",
+        "expectedGitHost",
+        "expectedGitRepo",
+        "spiffeTrustDomain",
+        "gatewayLoopbackUrl",
+        "delegatedActorPublicKeyFile",
+        "delegatedActorHmacEnv",
+        "gitCredentialEndpoint",
+        "gitCredentialTokenEnv",
+        "wipeTestPvcsOnCleanup",
+        "allowSkipConnectPortal",
+        "allowSkipInPodChecks",
         "siblingPath",
         "caFile",
         "terminalNamespace",
@@ -91,8 +113,16 @@ ALLOWED_TOP_KEYS = frozenset(
         "userB",
     }
 )
-ALLOWED_USER_KEYS = frozenset({"username", "passwordEnv", "cookieEnv"})
-FORBIDDEN_LITERAL_SECRET_KEYS = frozenset({"password", "cookie", "token", "secret"})
+ALLOWED_USER_KEYS = frozenset({"username", "email", "passwordEnv", "cookieEnv"})
+FORBIDDEN_LITERAL_SECRET_KEYS = frozenset(
+    {"password", "cookie", "token", "secret", "hmacKey", "delegatedActorKey", "gitCredentialToken"}
+)
+ALLOWED_STORAGE_MODES = frozenset({"ephemeral", "browser-cache"})
+ALLOWED_WORK_VOLUME_MODES = frozenset({"ephemeral", "persistent-per-user"})
+ALLOWED_CODEX_MODES = frozenset({"pod", "tab"})
+ALLOWED_ROUTING_JUDGES = frozenset({"table-only", "gateway-systemone"})
+ALLOWED_SYSTEMONE_STATES = frozenset({"absent", "available"})
+ALLOWED_ROUTE_TIERS = frozenset({"hosted", "self-hosted"})
 
 
 @dataclass(frozen=True)
@@ -102,6 +132,7 @@ class UserCredentialSpec:
     username: str
     password_env: str = ""
     cookie_env: str = ""
+    email: str = ""
 
     def resolve_password(self, env: Mapping[str, str] | None = None) -> str:
         src = os.environ if env is None else env
@@ -114,7 +145,7 @@ class UserCredentialSpec:
 
 @dataclass(frozen=True)
 class TerminalProbeConfig:
-    """Validated target parameters for the multi-user terminal acceptance probe."""
+    """Validated target parameters for the multi-user terminal and opt-in hybrid desktop acceptance probe."""
 
     terminal_url: str
     user_a: UserCredentialSpec
@@ -129,6 +160,29 @@ class TerminalProbeConfig:
     expected_warm_pool_size: int = 1
     timeout_seconds: float = 15.0
     pool_replenish_timeout_seconds: float = 20.0
+    desktop_enabled: bool = False
+    desktop_url: str = ""
+    connect_url: str = ""
+    stream_name: str = ""
+    unauthorized_stream_name: str = ""
+    expected_storage_mode: str = "ephemeral"
+    expected_work_volume_mode: str = "ephemeral"
+    expected_codex_mode: str = "pod"
+    expected_routing_judge: str = "table-only"
+    expected_systemone_state: str = "absent"
+    expected_route_tier: str = "hosted"
+    responses_model: str = ""
+    expected_git_host: str = ""
+    expected_git_repo: str = ""
+    spiffe_trust_domain: str = ""
+    gateway_loopback_url: str = ""
+    delegated_actor_public_key_file: str = ""
+    delegated_actor_hmac_env: str = ""
+    git_credential_endpoint: str = ""
+    git_credential_token_env: str = ""
+    wipe_test_pvcs_on_cleanup: bool = False
+    allow_skip_connect_portal: bool = False
+    allow_skip_in_pod_checks: bool = False
 
 
 @dataclass
@@ -257,6 +311,88 @@ def validate_probe_config(cfg: TerminalProbeConfig) -> list[str]:
     ):
         errors.append("userA.username and userB.username must be distinct users")
 
+    if cfg.desktop_url:
+        try:
+            _ds, _dh, _dp, _do, dpath, _dtls = _parse_terminal_url(cfg.desktop_url)
+            if not dpath or dpath == "/":
+                errors.append(f"desktopUrl must use a non-root path prefix, got {cfg.desktop_url!r}")
+        except ValueError as exc:
+            errors.append(str(exc).replace("terminalUrl", "desktopUrl"))
+
+    if cfg.connect_url:
+        try:
+            _parse_terminal_url(cfg.connect_url)
+        except ValueError as exc:
+            errors.append(str(exc).replace("terminalUrl", "connectUrl"))
+
+    if cfg.stream_name and not SAFE_NS_RE.fullmatch(cfg.stream_name):
+        errors.append(f"streamName is not a valid DNS label: {cfg.stream_name!r}")
+
+    if cfg.unauthorized_stream_name and not SAFE_NS_RE.fullmatch(cfg.unauthorized_stream_name):
+        errors.append(
+            f"unauthorizedStreamName is not a valid DNS label: {cfg.unauthorized_stream_name!r}"
+        )
+
+    if cfg.expected_storage_mode not in ALLOWED_STORAGE_MODES:
+        errors.append(f"expectedStorageMode must be in {sorted(ALLOWED_STORAGE_MODES)}, got {cfg.expected_storage_mode!r}")
+
+    if cfg.expected_work_volume_mode not in ALLOWED_WORK_VOLUME_MODES:
+        errors.append(
+            f"expectedWorkVolumeMode must be in {sorted(ALLOWED_WORK_VOLUME_MODES)}, got {cfg.expected_work_volume_mode!r}"
+        )
+
+    if cfg.expected_codex_mode not in ALLOWED_CODEX_MODES:
+        errors.append(f"expectedCodexMode must be in {sorted(ALLOWED_CODEX_MODES)}, got {cfg.expected_codex_mode!r}")
+
+    if cfg.expected_routing_judge not in ALLOWED_ROUTING_JUDGES:
+        errors.append(
+            f"expectedRoutingJudge must be in {sorted(ALLOWED_ROUTING_JUDGES)}, got {cfg.expected_routing_judge!r}"
+        )
+
+    if cfg.expected_systemone_state not in ALLOWED_SYSTEMONE_STATES:
+        errors.append(
+            f"expectedSystemOneState must be in {sorted(ALLOWED_SYSTEMONE_STATES)}, got {cfg.expected_systemone_state!r}"
+        )
+
+    if cfg.expected_route_tier not in ALLOWED_ROUTE_TIERS:
+        errors.append(
+            f"expectedRouteTier must be in {sorted(ALLOWED_ROUTE_TIERS)}, got {cfg.expected_route_tier!r}"
+        )
+
+    if cfg.responses_model and (
+        len(cfg.responses_model) > 128 or any(ord(c) < 0x20 or ord(c) == 0x7F for c in cfg.responses_model)
+    ):
+        errors.append(f"responsesModel has invalid characters or length: {cfg.responses_model!r}")
+
+    if cfg.delegated_actor_public_key_file and not Path(cfg.delegated_actor_public_key_file).is_file():
+        errors.append(f"delegatedActorPublicKeyFile does not exist: {cfg.delegated_actor_public_key_file}")
+
+    if cfg.desktop_enabled and not cfg.connect_url and not cfg.allow_skip_connect_portal:
+        errors.append(
+            "connectUrl is required in --desktop mode for upfront Connect Portal & Silent SSO verification "
+            "(or explicitly set allowSkipConnectPortal: true)"
+        )
+
+    if cfg.gateway_loopback_url:
+        try:
+            _gs, ghost, _gp, _go, _gpath, _gtls = _parse_terminal_url(cfg.gateway_loopback_url)
+            if not _is_loopback_host(ghost):
+                errors.append(
+                    f"gatewayLoopbackUrl must target a loopback host (127.0.0.1/::1/localhost), got {ghost!r}"
+                )
+        except ValueError as exc:
+            errors.append(str(exc).replace("terminalUrl", "gatewayLoopbackUrl"))
+
+    if cfg.git_credential_endpoint:
+        try:
+            _cs, chost, _cp, _co, _cpath, _ctls = _parse_terminal_url(cfg.git_credential_endpoint)
+            if not _is_loopback_host(chost):
+                errors.append(
+                    f"gitCredentialEndpoint must target a loopback host (127.0.0.1/::1/localhost), got {chost!r}"
+                )
+        except ValueError as exc:
+            errors.append(str(exc).replace("terminalUrl", "gitCredentialEndpoint"))
+
     return errors
 
 
@@ -274,14 +410,17 @@ def _parse_user_block(raw: Any, label: str) -> UserCredentialSpec:
         username=str(raw.get("username") or "").strip(),
         password_env=str(raw.get("passwordEnv") or "").strip(),
         cookie_env=str(raw.get("cookieEnv") or "").strip(),
+        email=str(raw.get("email") or "").strip(),
     )
 
 
-def load_probe_config(path: Path) -> TerminalProbeConfig:
+def load_probe_config(path: Path, *, force_desktop: bool = False) -> TerminalProbeConfig:
     """Loads and validates a `terminal-acceptance-probe/v1` YAML configuration file."""
     raw = yaml.safe_load(path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError("probe configuration root must be a YAML mapping")
+    for bad_top in sorted(set(raw.keys()) & FORBIDDEN_LITERAL_SECRET_KEYS):
+        raise ValueError(f"top-level literal secret {bad_top!r} is forbidden in probe config YAML")
     extra = sorted(set(raw.keys()) - ALLOWED_TOP_KEYS)
     if extra:
         raise ValueError(f"unexpected top-level key(s) in probe config: {extra}")
@@ -295,6 +434,19 @@ def load_probe_config(path: Path) -> TerminalProbeConfig:
     allow_http_only_raw = raw.get("allowHttpOnly", False)
     if not isinstance(allow_http_only_raw, bool):
         raise ValueError(f"allowHttpOnly must be a boolean, got {allow_http_only_raw!r}")
+    wipe_pvcs_raw = raw.get("wipeTestPvcsOnCleanup", False)
+    if not isinstance(wipe_pvcs_raw, bool):
+        raise ValueError(f"wipeTestPvcsOnCleanup must be a boolean, got {wipe_pvcs_raw!r}")
+    skip_portal_raw = raw.get("allowSkipConnectPortal", False)
+    if not isinstance(skip_portal_raw, bool):
+        raise ValueError(f"allowSkipConnectPortal must be a boolean, got {skip_portal_raw!r}")
+    skip_inpod_raw = raw.get("allowSkipInPodChecks", False)
+    if not isinstance(skip_inpod_raw, bool):
+        raise ValueError(f"allowSkipInPodChecks must be a boolean, got {skip_inpod_raw!r}")
+
+    desktop_url = str(raw.get("desktopUrl") or "").strip()
+    # Require explicit --desktop (force_desktop=True) so `make probe-terminal` never silently switches modes.
+    desktop_enabled = bool(force_desktop)
     cfg = TerminalProbeConfig(
         terminal_url=str(raw.get("terminalUrl") or "").strip(),
         user_a=user_a,
@@ -309,6 +461,29 @@ def load_probe_config(path: Path) -> TerminalProbeConfig:
         expected_warm_pool_size=int(raw.get("expectedWarmPoolSize", 1)),
         timeout_seconds=float(raw.get("timeoutSeconds", 15.0)),
         pool_replenish_timeout_seconds=float(raw.get("poolReplenishTimeoutSeconds", 20.0)),
+        desktop_enabled=desktop_enabled,
+        desktop_url=desktop_url,
+        connect_url=str(raw.get("connectUrl") or "").strip(),
+        stream_name=str(raw.get("streamName") or "").strip(),
+        unauthorized_stream_name=str(raw.get("unauthorizedStreamName") or "").strip(),
+        expected_storage_mode=str(raw.get("expectedStorageMode") or "ephemeral").strip(),
+        expected_work_volume_mode=str(raw.get("expectedWorkVolumeMode") or "ephemeral").strip(),
+        expected_codex_mode=str(raw.get("expectedCodexMode") or "pod").strip(),
+        expected_routing_judge=str(raw.get("expectedRoutingJudge") or "table-only").strip(),
+        expected_systemone_state=str(raw.get("expectedSystemOneState") or "absent").strip(),
+        expected_route_tier=str(raw.get("expectedRouteTier") or "hosted").strip(),
+        responses_model=str(raw.get("responsesModel") or "").strip(),
+        expected_git_host=str(raw.get("expectedGitHost") or "").strip(),
+        expected_git_repo=str(raw.get("expectedGitRepo") or "").strip(),
+        spiffe_trust_domain=str(raw.get("spiffeTrustDomain") or "").strip(),
+        gateway_loopback_url=str(raw.get("gatewayLoopbackUrl") or "").strip(),
+        delegated_actor_public_key_file=str(raw.get("delegatedActorPublicKeyFile") or "").strip(),
+        delegated_actor_hmac_env=str(raw.get("delegatedActorHmacEnv") or "").strip(),
+        git_credential_endpoint=str(raw.get("gitCredentialEndpoint") or "").strip(),
+        git_credential_token_env=str(raw.get("gitCredentialTokenEnv") or "").strip(),
+        wipe_test_pvcs_on_cleanup=wipe_pvcs_raw,
+        allow_skip_connect_portal=skip_portal_raw,
+        allow_skip_in_pod_checks=skip_inpod_raw,
     )
     errs = validate_probe_config(cfg)
     if errs:
@@ -454,6 +629,14 @@ def _require_https_if_tls(url: str, *, use_tls: bool, context: str) -> None:
         raise RuntimeError(f"refused plaintext scheme downgrade ({scheme!r}) during {context}")
 
 
+def _strip_url_query(raw_url: str) -> str:
+    """Strips query strings and fragments before interpolating any URL into error text or JSON reports."""
+    p = urlsplit(raw_url)
+    if p.scheme and p.netloc:
+        return f"{p.scheme}://{p.netloc}{p.path}"
+    return p.path or "<url>"
+
+
 def _resolve_oidc_redirect_target(
     client: _HttpClient,
     url: str,
@@ -468,8 +651,10 @@ def _resolve_oidc_redirect_target(
     status, hdrs, _ = client.request(url, headers=headers, jar=tmp_jar)
     loc = _first_header(hdrs, "location")
     if status != 302 or not loc:
+        safe_loc = _strip_url_query(loc) if loc else ""
         raise AssertionError(
-            f"{label} ({url}) expected HTTP 302 redirect to OIDC IdP, got HTTP {status} (Location={loc!r})"
+            f"{label} ({_strip_url_query(url)}) expected HTTP 302 redirect to OIDC IdP, "
+            f"got HTTP {status} (Location={safe_loc!r})"
         )
     target = urljoin(url, loc)
     _require_https_if_tls(target, use_tls=use_tls, context=label)
@@ -486,7 +671,7 @@ def _resolve_oidc_redirect_target(
             loc2 = _first_header(hdrs2, "location")
             if st2 != 302 or not loc2:
                 raise AssertionError(
-                    f"{label} /oauth2/ hop ({target}) expected HTTP 302 to OIDC IdP, got HTTP {st2}"
+                    f"{label} /oauth2/ hop ({_strip_url_query(target)}) expected HTTP 302 to OIDC IdP, got HTTP {st2}"
                 )
             target = urljoin(target, loc2)
             _require_https_if_tls(target, use_tls=use_tls, context=f"{label} /oauth2/ hop")
@@ -524,7 +709,7 @@ def authenticate_via_oidc(
             if status in (301, 302, 303, 307, 308):
                 loc = _first_header(hdrs, "location")
                 if not loc:
-                    raise RuntimeError(f"OIDC redirect from {cur_url} missing Location header")
+                    raise RuntimeError(f"OIDC redirect from {_strip_url_query(cur_url)} missing Location header")
                 cur_url = urljoin(cur_url, loc)
                 _require_https_if_tls(cur_url, use_tls=use_tls, context="OIDC login redirect")
                 continue
@@ -533,10 +718,10 @@ def authenticate_via_oidc(
                 form_page_url = cur_url
                 break
             raise RuntimeError(
-                f"unexpected HTTP {status} during OIDC login initiation at {cur_url}"
+                f"unexpected HTTP {status} during OIDC login initiation at {_strip_url_query(cur_url)}"
             )
         if not form_action:
-            raise RuntimeError(f"no OIDC login form found at {form_page_url}")
+            raise RuntimeError(f"no OIDC login form found at {_strip_url_query(form_page_url)}")
 
         post_url = urljoin(form_page_url, form_action)
         _require_https_if_tls(post_url, use_tls=use_tls, context="OIDC login form action")
@@ -1672,29 +1857,54 @@ def run_terminal_probe(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python3 -m harness.probes.terminal",
-        description="Real-cluster multi-user acceptance probe for Nexus interactive terminal workbenches.",
+        description="Real-cluster multi-user acceptance probe for Nexus interactive terminal and hybrid desktop workbenches.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_val = sub.add_parser("validate-config", help="Validate a probe YAML config offline (zero network calls).")
     p_val.add_argument("--config", required=True, type=Path, help="Path to terminal-acceptance-probe/v1 YAML file")
+    p_val.add_argument(
+        "--desktop",
+        action="store_true",
+        help="Validate configuration for the opt-in Hybrid Desktop E2E acceptance checks (WS-UX-4e).",
+    )
 
-    p_run = sub.add_parser("run", help="Run all 6 live multi-user acceptance checks against a real cluster.")
+    p_run = sub.add_parser("run", help="Run live multi-user acceptance checks against a real cluster.")
     p_run.add_argument("--config", required=True, type=Path, help="Path to terminal-acceptance-probe/v1 YAML file")
+    p_run.add_argument(
+        "--desktop",
+        action="store_true",
+        help="Run the 6 Hybrid Desktop E2E acceptance checks (Connect Portal, COOP/COEP, Wisp/9p/HANDOVER, isolation, downstream identity).",
+    )
     p_run.add_argument("--evidence", type=Path, default=None, help="Optional JSON file path to write probe report")
 
     args = parser.parse_args(argv)
     try:
-        cfg = load_probe_config(args.config)
+        cfg = load_probe_config(args.config, force_desktop=bool(args.desktop))
     except Exception as exc:  # noqa: BLE001
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
     if args.command == "validate-config":
-        print(json.dumps({"valid": True, "schema": PROBE_SCHEMA, "terminalUrl": cfg.terminal_url}))
+        summary: dict[str, Any] = {
+            "valid": True,
+            "schema": PROBE_SCHEMA,
+            "terminalUrl": cfg.terminal_url,
+            "desktopEnabled": cfg.desktop_enabled,
+        }
+        if cfg.desktop_enabled:
+            summary["desktopUrl"] = cfg.desktop_url or (f"{_parse_terminal_url(cfg.terminal_url)[3]}/desktop/")
+            if cfg.connect_url:
+                summary["connectUrl"] = cfg.connect_url
+        print(json.dumps(summary))
         return 0
 
-    report = run_terminal_probe(cfg)
+    if cfg.desktop_enabled:
+        from .desktop_probe import run_desktop_probe
+
+        report = run_desktop_probe(cfg)
+    else:
+        report = run_terminal_probe(cfg)
     rendered = json.dumps(report.to_dict(), indent=2, sort_keys=True)
     if args.evidence is not None:
         args.evidence.parent.mkdir(parents=True, exist_ok=True)

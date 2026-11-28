@@ -1,0 +1,160 @@
+# Feature: WS-UX-4e
+# Ready-to-apply Helm values deploying `charts/terminal-workbench/` with opt-in Hybrid Unkernel Desktop inside a
+# Stream's `terminal.namespace` (`workbench`) with Kata microVM session pods, per-user persistent `/work` PVCs,
+# SPIFFE X.509-SVID mTLS Responses gateway bridge, and exact parity to `stream-desktop-sample.yaml`.
+#
+# Usage (replace placeholders via `--set` or a Stream-specific GitOps overlay):
+#   helm upgrade --install terminal-workbench \
+#     oci://<registry>/spiegel/nexus-workspaces/charts/terminal-workbench \
+#     --namespace workbench --create-namespace \
+#     -f deploy/sample-terminal/desktop-workbench-values.yaml \
+#     --set registry=<registry-host> \
+#     --set labelPrefix=<installation.labelPrefix> \
+#     --set factoryName=<installation.factory> \
+#     --set streamName=<stream.name> \
+#     --set sessionPod.runtimeClassName=<installation.runtimes.sandboxed> \
+#     --set desktop.workVolume.storageClassName=<kms-rwo-delete-storage-class> \
+#     --set desktop.gateway.url=https://gateway.workspace.svc.cluster.local:<installation.core.gateway.port> \
+#     --set desktop.gateway.spiffeHelperImage=<registry>/spiegel/spiffe/spiffe-helper:0.12.3@sha256:58f28329f6be32ab5a80248931845157d858f0aebdf7e462217a43f019e3452f \
+#     --set desktop.gateway.trustDomain=<installation.core.trustDomain> \
+#     --set desktop.gateway.delegatedActorKeySecret=<ed25519-actor-signing-secret-name> \
+#     --set desktop.git.allowedHost=<declared-git-host> \
+#     --set image.tag=<commit-unique-tag-printed-by-push-terminal-artifacts.sh> \
+#     --set image.digest=sha256:<digest-printed-by-push-terminal-artifacts.sh>
+#
+# Full mirrored image form: `<registry>/spiegel/nexus-workspaces/desktop-workbench:3.14.10-alpine3.24-<git-sha12>@sha256:...`
+
+registry: registry.example.invalid
+labelPrefix: workspace.example.invalid
+factoryName: sample-factory
+groupScheme: "/{factory}/{stream}/{role}"
+streamName: desktop-sample
+# Non-`betrieb` Task label satisfying host admission rule A5 for `usesKernel: true` Streams (also safe on standalone Streams).
+taskLabel: terminal
+# Permanently disabled for real cluster deployments (charts/terminal-workbench fails closed if set to true).
+devLogin: false
+
+image:
+  repository: spiegel/nexus-workspaces/desktop-workbench
+  tag: 3.14.10-alpine3.24
+  # Intentionally empty so Helm fails closed until the operator supplies the real immutable `@sha256:...`
+  # multi-arch digest printed by `deploy/sample-terminal/push-terminal-artifacts.sh --flavor desktop`.
+  digest: ""
+  pullPolicy: IfNotPresent
+
+terminal:
+  namespace: workbench
+  service: terminal-broker
+  port: 7681
+  agentPort: 7682
+  path: /terminal/
+  roles:
+    - developer
+    - gitops
+  # Matches `stream-desktop-sample.yaml`: `persistent-per-user` mounts one per-person RWO/RWOP PVC on demand.
+  maxSessionsPerUser: 1
+  maxTotalSessions: 16
+  warmPoolSize: 0
+  idleTimeoutMinutes: 60
+  # Matches `apps-login` `--cookie-expire=15m` (SPEC.md §5.10); Hybrid Desktop performs 13m pre-expiry handover.
+  maxWsLifetimeSeconds: 900
+  allowNativeAttach: true
+  cockpitSplitPane: true
+
+broker:
+  # Single active broker owns warm-pool pods, per-pod Secrets, Wisp handover state, and attach tokens (SPEC.md §5.10).
+  replicas: 1
+  terminationGracePeriodSeconds: 30
+  nodeSelector: {}
+  tolerations: []
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+      ephemeral-storage: 64Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+      ephemeral-storage: 256Mi
+
+warmPool:
+  mode: broker-managed
+
+sessionPod:
+  # Match `installation.runtimes.sandboxed` (e.g. `kata` or `kata-clh-runtime-rs`).
+  runtimeClassName: kata
+  terminationGracePeriodSeconds: 15
+  activeDeadlineSeconds: 28800
+  scratchSizeLimit: 512Mi
+  nodeSelector: {}
+  tolerations: []
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+      ephemeral-storage: 64Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+      ephemeral-storage: 256Mi
+
+appsLogin:
+  # Leave empty inside a Stream vCluster where host `charts/boundary` enforces host-CNI ingress from `apps-login`.
+  namespace: ""
+  podSelector:
+    app.kubernetes.io/name: apps-login
+
+networkPolicy:
+  enabled: true
+  k8sApiPort: 8443
+  dnsPort: 53
+
+desktop:
+  enabled: true
+  path: /desktop/
+  codexMode: pod
+  storageMode: ephemeral
+  routingJudge: table-only
+  staticAssetsDir: /opt/terminal-workbench/desktop/static
+  workDir: /work
+  dataClass: normal
+  hostedModelClearance: normal
+  dataClasses:
+    - public
+    - normal
+    - confidential
+  workVolume:
+    mode: persistent-per-user
+    size: 10Gi
+    # Leave empty for the cluster's default StorageClass, or set via `--set desktop.workVolume.storageClassName=...`
+    # to a host-provisioned encrypted RWO/RWOP StorageClass with `reclaimPolicy: Delete` so user-initiated `Wipe /work`
+    # releases the backing volume rather than stranding a retained PV.
+    storageClassName: ""
+  gateway:
+    # Sidecar-isolated SPIFFE mTLS forwarder (`gateway-bridge`, UID 65533, loopback 127.0.0.1:18080 + HMAC control
+    # port 18081) targeting the Stream's replicated `workspace/gateway` over TLS 1.3 SPIFFE X.509-SVID mTLS
+    # (`spiffe-helper` reads `csi.spiffe.io` read-only; user `session-agent` container holds zero SVIDs or signing keys).
+    # Intentionally empty `url`, `spiffeHelperImage`, `trustDomain`, and `delegatedActorKeySecret` so Helm fails closed
+    # until the operator supplies the installation's real gateway, mirrored `spiffe-helper` digest, trust domain, and
+    # Ed25519 actor signing-key Secret (created inside `terminal.namespace` with key `key`).
+    enabled: true
+    url: ""
+    loopbackPort: 18080
+    controlPort: 18081
+    spiffeMountPath: /var/run/spiffe
+    spiffeHelperImage: ""
+    trustDomain: ""
+    expectedSpiffeId: ""
+    delegatedActorKeySecret: ""
+    delegatedActorAlg: auto
+    # Optional explicit virtual-NetworkPolicy egress peers (non-vCluster defense-in-depth; never 0.0.0.0/0).
+    egressNamespace: ""
+    egressPodSelector: {}
+    egressCidrs: []
+  git:
+    # Single declared HTTPS Git/Forgejo host pinned for memory-only `git-credential-nexus` (zero PATs on disk).
+    # Supply via `--set desktop.git.allowedHost=<declared-git-host>` matching `installation.git.declarationRepo`.
+    allowedHost: ""
+    egressNamespace: ""
+    egressPodSelector: {}
+    egressCidrs: []
