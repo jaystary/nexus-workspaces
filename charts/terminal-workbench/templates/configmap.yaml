@@ -21,8 +21,60 @@
   "tolerations" (.Values.sessionPod.tolerations | default list)
   "resources" (.Values.sessionPod.resources | default dict)
 -}}
+{{- $resolvedDataClass := "" -}}
+{{- $resolvedClearance := "" -}}
+{{- $dcList := list "public" "normal" "confidential" -}}
+{{- $routeTier := "hosted" -}}
 {{- if $desktopEnabled -}}
+{{- $dcList = $desktop.dataClasses | default (list "public" "normal" "confidential") -}}
+{{- $resolvedDataClass = trim (toString ($desktop.dataClass | default "")) -}}
+{{- if eq $resolvedDataClass "" -}}
+{{- $resolvedDataClass = trim (toString (last $dcList)) -}}
+{{- end -}}
+{{- if hasKey $desktop "hostedModelClearance" -}}
+{{- if not (kindIs "invalid" $desktop.hostedModelClearance) -}}
+{{- $resolvedClearance = trim (toString $desktop.hostedModelClearance) -}}
+{{- end -}}
+{{- end -}}
+{{- $sIdx := -1 -}}
+{{- $cIdx := -1 -}}
+{{- range $idx, $dc := $dcList -}}
+{{- $dcStr := trim (toString $dc) -}}
+{{- if eq $dcStr $resolvedDataClass -}}{{- $sIdx = $idx -}}{{- end -}}
+{{- if and (ne $resolvedClearance "") (eq $dcStr $resolvedClearance) -}}{{- $cIdx = $idx -}}{{- end -}}
+{{- end -}}
+{{- if ne $resolvedClearance "" -}}
+{{- if gt $sIdx $cIdx -}}{{- $routeTier = "self-hosted" -}}{{- end -}}
+{{- else -}}
+{{- if not (or (eq $resolvedDataClass "public") (eq $resolvedDataClass "normal")) -}}{{- $routeTier = "self-hosted" -}}{{- end -}}
+{{- end -}}
 {{- $_ := set $sessionPod "workDir" ($desktop.workDir | default "/work") -}}
+{{- $_ := set $sessionPod "codexMode" ($desktop.codexMode | default "pod") -}}
+{{- $_ := set $sessionPod "routeTier" $routeTier -}}
+{{- $wv := $desktop.workVolume | default dict -}}
+{{- if eq (toString ($wv.mode | default "ephemeral")) "persistent-per-user" -}}
+{{- $_ := set $sessionPod "workVolumeMode" "persistent-per-user" -}}
+{{- $_ := set $sessionPod "workVolumeSize" (toString $wv.size) -}}
+{{- if ne (trim (toString ($wv.storageClassName | default ""))) "" -}}
+{{- $_ := set $sessionPod "workVolumeStorageClass" (trim (toString $wv.storageClassName)) -}}
+{{- end -}}
+{{- end -}}
+{{- $gw := $desktop.gateway | default dict -}}
+{{- if eq ($gw.enabled | default false) true -}}
+{{- $_ := set $sessionPod "gatewayUrl" (trim (toString $gw.url)) -}}
+{{- $_ := set $sessionPod "gatewayLoopbackPort" (int ($gw.loopbackPort | default 18080)) -}}
+{{- $_ := set $sessionPod "gatewayControlPort" (int ($gw.controlPort | default 18081)) -}}
+{{- $_ := set $sessionPod "spiffeMountPath" (toString ($gw.spiffeMountPath | default "/var/run/spiffe")) -}}
+{{- $_ := set $sessionPod "spiffeHelperImage" (trim (toString $gw.spiffeHelperImage)) -}}
+{{- $_ := set $sessionPod "spiffeTrustDomain" (trim (toString $gw.trustDomain)) -}}
+{{- if ne (trim (toString ($gw.expectedSpiffeId | default ""))) "" -}}
+{{- $_ := set $sessionPod "expectedGatewaySpiffeId" (trim (toString $gw.expectedSpiffeId)) -}}
+{{- end -}}
+{{- end -}}
+{{- $git := $desktop.git | default dict -}}
+{{- if ne (trim (toString ($git.allowedHost | default ""))) "" -}}
+{{- $_ := set $sessionPod "allowedGitHost" (trim (toString $git.allowedHost)) -}}
+{{- end -}}
 {{- end -}}
 {{- $cfg := dict
   "namespace" $ns
@@ -47,13 +99,38 @@
   "sessionPod" $sessionPod
 -}}
 {{- if $desktopEnabled -}}
+{{- $wv := $desktop.workVolume | default dict -}}
+{{- $gw := $desktop.gateway | default dict -}}
+{{- $git := $desktop.git | default dict -}}
+{{- $gwOut := dict
+  "enabled" (eq ($gw.enabled | default false) true)
+  "url" (trim (toString ($gw.url | default "")))
+  "loopbackPort" (int ($gw.loopbackPort | default 18080))
+  "controlPort" (int ($gw.controlPort | default 18081))
+  "spiffeMountPath" (toString ($gw.spiffeMountPath | default "/var/run/spiffe"))
+  "spiffeHelperImage" (trim (toString ($gw.spiffeHelperImage | default "")))
+  "trustDomain" (trim (toString ($gw.trustDomain | default "")))
+  "expectedSpiffeId" (trim (toString ($gw.expectedSpiffeId | default "")))
+  "delegatedActorAlg" (trim (toString ($gw.delegatedActorAlg | default "auto")))
+-}}
+{{- if ne (trim (toString ($gw.delegatedActorKeySecret | default ""))) "" -}}
+{{- $_ := set $gwOut "delegatedActorKeyFile" "/var/run/nexus-actor-key/key" -}}
+{{- end -}}
 {{- $desktopCfg := dict
   "enabled" true
   "path" ($desktop.path | default "/desktop/")
+  "codexMode" ($desktop.codexMode | default "pod")
+  "routeTier" $routeTier
   "storageMode" ($desktop.storageMode | default "ephemeral")
   "routingJudge" ($desktop.routingJudge | default "table-only")
   "staticAssetsDir" ($desktop.staticAssetsDir | default "/opt/terminal-workbench/desktop/static")
   "workDir" ($desktop.workDir | default "/work")
+  "dataClass" $resolvedDataClass
+  "hostedModelClearance" $resolvedClearance
+  "dataClasses" $dcList
+  "workVolume" (dict "mode" (toString ($wv.mode | default "ephemeral")) "size" (trim (toString ($wv.size | default ""))) "storageClassName" (trim (toString ($wv.storageClassName | default ""))))
+  "gateway" $gwOut
+  "git" (dict "allowedHost" (trim (toString ($git.allowedHost | default ""))))
 -}}
 {{- $_ := set $cfg "desktop" $desktopCfg -}}
 {{- end -}}

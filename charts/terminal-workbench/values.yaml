@@ -88,12 +88,45 @@ networkPolicy:
   k8sApiPort: 8443
   dnsPort: 53
 
-# Optional Hybrid Unkernel Desktop runtime (WS-UX-4c, #184).
+# Optional Hybrid Unkernel Desktop runtime (WS-UX-4c #184, WS-UX-4d #185).
 # Disabled by default so existing WS-UX-3 Terminal Workbench renders remain bit-identical.
 desktop:
   enabled: false
   path: /desktop/
+  codexMode: pod
   storageMode: ephemeral
   routingJudge: table-only
   staticAssetsDir: /opt/terminal-workbench/desktop/static
   workDir: /work
+  # Fail-closed empty default: storageMode: browser-cache requires an explicit dataClass, while
+  # storageMode: ephemeral defaults to the highest sensitivity class in dataClasses (R1-M4).
+  dataClass: ""
+  hostedModelClearance: ""
+  dataClasses:
+    - public
+    - normal
+    - confidential
+  workVolume:
+    mode: ephemeral
+    size: ""
+    storageClassName: ""
+  gateway:
+    enabled: false
+    url: ""
+    loopbackPort: 18080
+    controlPort: 18081
+    spiffeMountPath: /var/run/spiffe
+    spiffeHelperImage: ""
+    trustDomain: ""
+    expectedSpiffeId: ""
+    delegatedActorKeySecret: ""
+    delegatedActorAlg: auto
+    # Optional explicit virtual-NetworkPolicy egress peers (non-vCluster defense-in-depth; never 0.0.0.0/0).
+    egressNamespace: ""
+    egressPodSelector: {}
+    egressCidrs: []
+  git:
+    allowedHost: ""
+    egressNamespace: ""
+    egressPodSelector: {}
+    egressCidrs: []

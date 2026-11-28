@@ -12,6 +12,25 @@
 {{- $dnsPort := int (.Values.networkPolicy.dnsPort | default 53) -}}
 {{- $appsLoginNs := toString (.Values.appsLogin.namespace | default "") -}}
 {{- $appsLoginSel := .Values.appsLogin.podSelector | default dict -}}
+{{- $desktop := .Values.desktop | default dict -}}
+{{- $desktopEnabled := eq ($desktop.enabled | default false) true -}}
+{{- $gw := $desktop.gateway | default dict -}}
+{{- $gwEnabled := and $desktopEnabled (eq ($gw.enabled | default false) true) -}}
+{{- $gwCtrlPort := int ($gw.controlPort | default 18081) -}}
+{{- $gwEgressPort := 443 -}}
+{{- if $gwEnabled -}}
+{{- $gwHostPort := trimPrefix "https://" (trim (toString ($gw.url | default ""))) -}}
+{{- if contains ":" $gwHostPort -}}
+{{- $gwEgressPort = int (last (splitList ":" $gwHostPort)) -}}
+{{- end -}}
+{{- end -}}
+{{- $git := $desktop.git | default dict -}}
+{{- $gitHost := trim (toString ($git.allowedHost | default "")) -}}
+{{- $gitEnabled := and $desktopEnabled (ne $gitHost "") -}}
+{{- $gitEgressPort := 443 -}}
+{{- if and $gitEnabled (contains ":" $gitHost) -}}
+{{- $gitEgressPort = int (last (splitList ":" $gitHost)) -}}
+{{- end -}}
 # 0. Default deny-all ingress and egress inside terminal.namespace.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -86,6 +105,10 @@ spec:
       ports:
         - protocol: TCP
           port: {{ $agentPort }}
+        {{- if $gwEnabled }}
+        - protocol: TCP
+          port: {{ $gwCtrlPort }}
+        {{- end }}
     - ports:
         - protocol: TCP
           port: {{ $k8sApiPort }}
@@ -120,4 +143,88 @@ spec:
       ports:
         - protocol: TCP
           port: {{ $agentPort }}
+        {{- if $gwEnabled }}
+        - protocol: TCP
+          port: {{ $gwCtrlPort }}
+        {{- end }}
+{{- $gwEgressNs := trim (toString ($gw.egressNamespace | default "")) -}}
+{{- $gwEgressSel := $gw.egressPodSelector | default dict -}}
+{{- $gwEgressCidrs := $gw.egressCidrs | default list -}}
+{{- $gwHasExplicitTo := or (ne $gwEgressNs "") (gt (len $gwEgressSel) 0) (gt (len $gwEgressCidrs) 0) -}}
+{{- $gitEgressNs := trim (toString ($git.egressNamespace | default "")) -}}
+{{- $gitEgressSel := $git.egressPodSelector | default dict -}}
+{{- $gitEgressCidrs := $git.egressCidrs | default list -}}
+{{- $gitHasExplicitTo := or (ne $gitEgressNs "") (gt (len $gitEgressSel) 0) (gt (len $gitEgressCidrs) 0) -}}
+{{- if or $gwEnabled $gitEnabled }}
+---
+# 4. Scoped terminal-session egress (DNS + explicit peer-selected SPIFFE gateway / Git HTTPS; never 0.0.0.0/0, never broker:7681; WS-UX-4d, #185).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-terminal-session-egress
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "terminal-workbench.commonLabels" . | nindent 4 }}
+    component: terminal-session
+spec:
+  podSelector:
+    matchLabels:
+      component: terminal-session
+  policyTypes:
+    - Egress
+  egress:
+    - ports:
+        - protocol: UDP
+          port: {{ $dnsPort }}
+        - protocol: TCP
+          port: {{ $dnsPort }}
+    {{- if and $gwEnabled $gwHasExplicitTo }}
+    - to:
+        {{- if or (ne $gwEgressNs "") (gt (len $gwEgressSel) 0) }}
+        - {{- if ne $gwEgressNs "" }}
+          namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $gwEgressNs | quote }}
+          {{- end }}
+          {{- if gt (len $gwEgressSel) 0 }}
+          podSelector:
+            matchLabels:
+              {{- range $k := keys $gwEgressSel | sortAlpha }}
+              {{ $k | quote }}: {{ index $gwEgressSel $k | quote }}
+              {{- end }}
+          {{- end }}
+        {{- end }}
+        {{- range $cidr := $gwEgressCidrs }}
+        - ipBlock:
+            cidr: {{ $cidr | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ $gwEgressPort }}
+    {{- end }}
+    {{- if and $gitEnabled $gitHasExplicitTo }}
+    - to:
+        {{- if or (ne $gitEgressNs "") (gt (len $gitEgressSel) 0) }}
+        - {{- if ne $gitEgressNs "" }}
+          namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $gitEgressNs | quote }}
+          {{- end }}
+          {{- if gt (len $gitEgressSel) 0 }}
+          podSelector:
+            matchLabels:
+              {{- range $k := keys $gitEgressSel | sortAlpha }}
+              {{ $k | quote }}: {{ index $gitEgressSel $k | quote }}
+              {{- end }}
+          {{- end }}
+        {{- end }}
+        {{- range $cidr := $gitEgressCidrs }}
+        - ipBlock:
+            cidr: {{ $cidr | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ $gitEgressPort }}
+    {{- end }}
+{{- end }}
 {{- end }}

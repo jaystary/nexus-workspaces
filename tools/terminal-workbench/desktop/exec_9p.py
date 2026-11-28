@@ -463,8 +463,9 @@ def build_exec_env(
     *,
     home_dir: Path | None = None,
     tmp_dir: Path | None = None,
+    extra_env: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
-    """Builds a sanitized, secret-free execution environment merged with safe caller vars."""
+    """Builds a sanitized, secret-free execution environment merged with safe caller vars and trusted session env."""
     safe_home = home_dir.resolve() if home_dir is not None else work_root.resolve()
     safe_tmp = tmp_dir.resolve() if tmp_dir is not None else Path("/tmp")
     env: dict[str, str] = {
@@ -495,6 +496,14 @@ def build_exec_env(
                 continue
             env[key] = val
             count += 1
+    # Apply trusted session-scoped variables AFTER user_env so caller cannot spoof Git author or credential channel.
+    if extra_env:
+        for raw_k, raw_v in extra_env.items():
+            key = str(raw_k)
+            val = str(raw_v)
+            if not key or "\x00" in key or "=" in key or "\x00" in val:
+                continue
+            env[key] = val
     return env
 
 
@@ -524,6 +533,7 @@ async def run_exec_channel(
     *,
     home_dir: Path | None = None,
     tmp_dir: Path | None = None,
+    extra_env: Mapping[str, str] | None = None,
 ) -> None:
     """Executes one non-root remote command over framed `exec` callbacks (supports pipe & PTY)."""
     first = await recv_frame()
@@ -570,7 +580,14 @@ async def run_exec_channel(
 
     raw_env = spec.get("env")
     user_env = raw_env if isinstance(raw_env, dict) else None
-    env = build_exec_env(work_root, slot_id, user_env, home_dir=home_dir, tmp_dir=tmp_dir)
+    env = build_exec_env(
+        work_root,
+        slot_id,
+        user_env,
+        home_dir=home_dir,
+        tmp_dir=tmp_dir,
+        extra_env=extra_env,
+    )
     env["PWD"] = str(cwd)
 
     use_tty = bool(spec.get("tty", False))

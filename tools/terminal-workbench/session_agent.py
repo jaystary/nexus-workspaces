@@ -4,16 +4,21 @@
 
 Security invariants:
   - Runs with zero Kubernetes API privileges (`automountServiceAccountToken: false`).
+  - NEVER mounts `csi.spiffe.io` or reads SPIFFE SVID private keys in cluster pods; those are
+    isolated in dedicated `spiffe-svid-*` and `gateway-bridge` sidecar containers (UID 65533).
   - Loads its unique per-pod shared secret from a read-only Secret volume (`--secret-file`,
-    mounted `0440` `root:65532` under kubelet `fsGroup: 65532` — safe because each pod gets a
-    unique secret, holds zero K8s privileges, and latches immutably to one owner; env fallback is
-    kept strictly for standalone offline tests).
+    mounted `0440` `root:65532` under kubelet `fsGroup: 65532`).
   - On Linux, invokes `prctl(PR_SET_DUMPABLE, 0)` before spawning any user shell so same-UID child
     processes cannot read `/proc/1/{environ,mem}` or `ptrace` the agent process, and installs a
     `SIGCHLD` reaper so PID 1 never accumulates zombie children.
   - Verifies strict integer timestamp + single-use nonce + HMAC-SHA256 broker headers on every
-    `WS /pty` upgrade, and permanently latches the first verified `(owner_sub_hash, session_id)`
-    for the pod lifetime (refusing any other owner/session with `403 Forbidden`).
+    `WS /pty`, `/exec`, `/9p`, and `POST /session-context` request, and permanently latches the
+    first verified `(owner_sub_hash, session_id)` for the pod lifetime.
+  - For Git push grants (`WS-UX-4d`), runs a memory-only `GitPushGrantManager` +
+    `LoopbackGitCredentialServer` on `127.0.0.1:0` with a fresh per-session loopback secret
+    (NEVER exposing the pod's `agent-secret`), accepting unidirectional broker-pushed grants and
+    revocations on TCP `7682` (`POST /git-push-grant`, `POST /git-push-grant/revoke`) with ZERO
+    pod-to-broker network path, and writes `~/.gitconfig` ONLY when the loopback server is live.
 """
 
 from __future__ import annotations
@@ -28,12 +33,14 @@ import math
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import signal
 import sys
 import tempfile
 import time
-from typing import Mapping
+from typing import Any, Awaitable, Callable, Mapping
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -59,6 +66,21 @@ from desktop.exec_9p import (  # noqa: E402
     run_exec_channel,
     unregister_tracked_child,
 )
+from desktop.gateway_bridge import (  # noqa: E402
+    DEFAULT_LOOPBACK_PORT,
+    SpiffeGatewayForwarder,
+    generate_agent_configs,
+    resolve_spiffe_bundle_path,
+    write_agent_configs,
+)
+from desktop.git_credential import (  # noqa: E402
+    GitCredentialResult,
+    GitPushGrantError,
+    GitPushGrantManager,
+    LoopbackGitCredentialServer,
+    build_git_credential_config,
+    normalize_declared_git_host,
+)
 from ws_protocol import (  # noqa: E402
     AsyncWebSocketServerConn,
     OP_BINARY,
@@ -77,6 +99,25 @@ OWNER_HASH_RE = re.compile(r"^[0-9a-f]{12}$")
 SESSION_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$")
 NONCE_RE = re.compile(r"^[0-9a-fA-F]{16,64}$")
 TIMESTAMP_RE = re.compile(r"^[0-9]{9,12}$")
+ALLOWED_GIT_IDENTITY_ENV_KEYS: frozenset[str] = frozenset(
+    {"GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"}
+)
+SINGLE_VALUE_AGENT_HEADERS: frozenset[str] = frozenset(
+    {
+        "content-length",
+        "transfer-encoding",
+        "x-nexus-agent-timestamp",
+        "x-nexus-agent-nonce",
+        "x-nexus-agent-signature",
+        "x-nexus-session-id",
+        "x-nexus-owner-hash",
+    }
+)
+
+
+class _NoRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        return None
 
 
 def harden_process_dumpable() -> bool:
@@ -93,6 +134,7 @@ def harden_process_dumpable() -> bool:
 
 def _install_sigchld_reaper() -> None:
     """Reaps ONLY untracked orphaned grandchildren when session_agent runs as container PID 1 (R1-M3)."""
+
     def _reap(_signum: int, _frame: object) -> None:
         reap_untracked_zombies()
 
@@ -110,9 +152,21 @@ def compute_agent_signature(
     owner_sub_hash: str,
     *,
     channel: str = "pty",
+    route: str | None = None,
+    body: bytes | None = None,
 ) -> str:
-    """Computes the canonical HMAC-SHA256 proof binding broker -> session_agent request headers."""
-    payload = f"{channel}:{timestamp}:{nonce}:{session_id}:{owner_sub_hash}".encode("utf-8")
+    """Computes the canonical HMAC-SHA256 proof binding broker -> session_agent request headers.
+
+    For HTTP control routes (`channel="control"`), binds both exact HTTP `route` and `sha256(body)`
+    so route swaps or body tampering on plaintext TCP 7682 fail closed (R3-M1).
+    """
+    if route is not None or body is not None:
+        body_sha = hashlib.sha256(body or b"").hexdigest()
+        payload = f"{channel}:{timestamp}:{nonce}:{session_id}:{owner_sub_hash}:{route or ''}:{body_sha}".encode(
+            "utf-8"
+        )
+    else:
+        payload = f"{channel}:{timestamp}:{nonce}:{session_id}:{owner_sub_hash}".encode("utf-8")
     return hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
 
 
@@ -130,14 +184,48 @@ class SessionAgentServer:
         work_dir: Path | None = None,
         workspace_template: Path | None = None,
         backend_mode: str = "auto",
+        codex_mode: str = "pod",
+        gateway_url: str = "",
+        gateway_loopback_port: int = DEFAULT_LOOPBACK_PORT,
+        gateway_server_hostname: str | None = None,
+        spiffe_dir: Path | None = None,
+        spiffe_trust_domain: str = "",
+        delegated_actor_fn: Callable[[], str] | None = None,
+        allowed_git_host: str = "",
+        route_tier: str = "hosted",
+        git_credential_resolver: Callable[[str, str, str, str, str], Awaitable[GitCredentialResult]] | None = None,
+        git_credential_eraser: Callable[[str, str, str], Awaitable[int]] | None = None,
     ) -> None:
         if not secret and secret_file is not None:
             secret = Path(secret_file).read_text(encoding="utf-8").strip()
         if not secret or len(secret) < 32:
             raise ValueError("session_agent requires a non-empty per-pod secret (>= 32 chars)")
+        if codex_mode not in ("pod", "tab"):
+            raise ValueError(f"unsupported codex_mode {codex_mode!r}")
+        if route_tier not in ("hosted", "self-hosted"):
+            raise ValueError(f"unsupported route_tier {route_tier!r}")
         self.host = host
         self.port = port
         self._secret = secret
+        self.codex_mode = codex_mode
+        self.gateway_url = gateway_url.strip()
+        self.gateway_loopback_port = int(gateway_loopback_port)
+        self.gateway_server_hostname = gateway_server_hostname
+        self.spiffe_dir = Path(spiffe_dir) if spiffe_dir is not None else None
+        self.spiffe_trust_domain = spiffe_trust_domain.strip()
+        self._delegated_actor_fn = delegated_actor_fn
+        self.allowed_git_host = normalize_declared_git_host(allowed_git_host) if allowed_git_host.strip() else ""
+        self.route_tier = route_tier
+        self._git_credential_resolver = git_credential_resolver
+        self._git_credential_eraser = git_credential_eraser
+
+        self.gateway_forwarder: SpiffeGatewayForwarder | None = None
+        self.git_credential_server: LoopbackGitCredentialServer | None = None
+        self._local_git_grants: GitPushGrantManager | None = None
+        self._git_loopback_secret: str = ""
+        self._git_identity_env: dict[str, str] = {}
+        self._session_extra_env: dict[str, str] = {}
+
         self._owns_scratch = scratch_dir is None
         if scratch_dir is None:
             self.scratch_dir = Path(tempfile.mkdtemp(prefix="nexus-agent-"))
@@ -179,12 +267,8 @@ class SessionAgentServer:
         for k in expired:
             self._seen_nonces.pop(k, None)
 
-    def _verify_broker_headers(
-        self,
-        headers: Mapping[str, str],
-        *,
-        channel: str = "pty",
-    ) -> tuple[str, str]:
+    def _precheck_broker_headers(self, headers: Mapping[str, str]) -> tuple[str, str, str, str, str, float]:
+        """Validates required broker auth header presence, format, and skew BEFORE reading POST bodies."""
         lower = {k.lower(): v.strip() for k, v in headers.items()}
         ts_str = lower.get("x-nexus-agent-timestamp", "")
         nonce = lower.get("x-nexus-agent-nonce", "")
@@ -208,9 +292,27 @@ class SessionAgentServer:
         now = time.time()
         if abs(now - ts_val) > MAX_CLOCK_SKEW_SECONDS:
             raise PermissionError("401:agent request timestamp outside allowed skew window")
+        return ts_str, nonce, sig, session_id, owner_hash, now
+
+    def _verify_broker_headers(
+        self,
+        headers: Mapping[str, str],
+        *,
+        channel: str = "pty",
+        route: str | None = None,
+        body: bytes | None = None,
+    ) -> tuple[str, str]:
+        ts_str, nonce, sig, session_id, owner_hash, now = self._precheck_broker_headers(headers)
 
         expected_sig = compute_agent_signature(
-            self._secret, ts_str, nonce, session_id, owner_hash, channel=channel
+            self._secret,
+            ts_str,
+            nonce,
+            session_id,
+            owner_hash,
+            channel=channel,
+            route=route,
+            body=body,
         )
         if not hmac.compare_digest(sig.lower().encode("utf-8"), expected_sig.lower().encode("utf-8")):
             raise PermissionError("401:invalid broker HMAC-SHA256 signature")
@@ -223,7 +325,6 @@ class SessionAgentServer:
             self._seen_nonces.pop(oldest, None)
         self._seen_nonces[nonce] = now
 
-        # Enforce immutable single-owner latch for the entire lifetime of this pod.
         if self._latched_owner is not None:
             if not hmac.compare_digest(
                 self._latched_owner.encode("utf-8"), owner_hash.encode("utf-8")
@@ -234,19 +335,126 @@ class SessionAgentServer:
 
         return session_id, owner_hash
 
+    async def _ensure_git_credential_server(self, owner_hash: str, session_id: str) -> None:
+        if self.git_credential_server is not None or not self.allowed_git_host:
+            return
+        # Dedicated per-session loopback secret (NEVER exposes pod `self._secret` to user shells!).
+        self._git_loopback_secret = secrets.token_hex(32)
+        if self._git_credential_resolver is not None:
+            srv = LoopbackGitCredentialServer(
+                resolve_fn=self._git_credential_resolver,
+                erase_fn=self._git_credential_eraser,
+                channel_secret=self._git_loopback_secret,
+                expected_session_id=session_id,
+                expected_owner_sub_hash=owner_hash,
+                bind_host="127.0.0.1",
+                bind_port=0,
+            )
+        else:
+            # R2-C1: Unidirectional broker -> pod push grants held strictly in-memory inside session_agent
+            # (PR_SET_DUMPABLE=0, zero pod -> broker network path!).
+            if self._local_git_grants is None:
+                self._local_git_grants = GitPushGrantManager(
+                    allowed_git_host=self.allowed_git_host,
+                    active_session_checker=lambda sid, owner: (
+                        self._latched_session_id is not None
+                        and self._latched_owner is not None
+                        and hmac.compare_digest(sid.encode("utf-8"), self._latched_session_id.encode("utf-8"))
+                        and hmac.compare_digest(owner.encode("utf-8"), self._latched_owner.encode("utf-8"))
+                    ),
+                )
+            srv = LoopbackGitCredentialServer(
+                grant_manager=self._local_git_grants,
+                channel_secret=self._git_loopback_secret,
+                expected_session_id=session_id,
+                expected_owner_sub_hash=owner_hash,
+                bind_host="127.0.0.1",
+                bind_port=0,
+            )
+        await srv.start()
+        self.git_credential_server = srv
+
+    def _refresh_session_env(self, owner_hash: str, session_id: str) -> None:
+        env: dict[str, str] = {}
+        for k, v in self._git_identity_env.items():
+            if k in ALLOWED_GIT_IDENTITY_ENV_KEYS and v:
+                env[k] = v
+        if self.git_credential_server is not None:
+            env["NEXUS_GIT_CREDENTIAL_URL"] = self.git_credential_server.endpoint_url
+            env["NEXUS_GIT_CREDENTIAL_TOKEN"] = self._git_loopback_secret
+            env["NEXUS_SESSION_ID"] = session_id
+            env["NEXUS_OWNER_SUB_HASH"] = owner_hash
+        self._session_extra_env = env
+
+    def _probe_gateway_loopback_ready_sync(self) -> tuple[bool, int]:
+        if self.gateway_forwarder is not None:
+            return True, self.gateway_forwarder.bound_port
+        if not self.gateway_url or self.gateway_loopback_port <= 0:
+            return False, self.gateway_loopback_port
+        req = Request(f"http://127.0.0.1:{self.gateway_loopback_port}/healthz", method="GET")
+        opener = build_opener(ProxyHandler({}), _NoRedirectHandler())
+        try:
+            with opener.open(req, timeout=0.5) as resp:
+                return int(resp.status) == 200, self.gateway_loopback_port
+        except Exception:  # noqa: BLE001
+            return False, self.gateway_loopback_port
+
+    async def _ensure_slot_locked(self, owner_hash: str, session_id: str) -> SlotHandle:
+        if self._latched_owner is not None:
+            if self._latched_owner != owner_hash or self._latched_session_id != session_id:
+                raise PermissionError("403:session pod is permanently latched to another owner/session")
+        else:
+            self._latched_owner = owner_hash
+            self._latched_session_id = session_id
+        await self._ensure_git_credential_server(owner_hash, session_id)
+        self._refresh_session_env(owner_hash, session_id)
+        if self._slot is None:
+            if isinstance(self.backend, (LocalTmuxBackend, LocalPtyBackend)):
+                slot, _warm, _ms = await self.backend.claim_slot(
+                    owner_hash, session_id, extra_env=self._session_extra_env or None
+                )
+            else:
+                slot, _warm, _ms = await self.backend.claim_slot(owner_hash, session_id)
+            if slot._pty_proc is not None and slot._pty_proc.pid:
+                register_tracked_child(slot._pty_proc.pid)
+            self._slot = slot
+            await self._provision_slot_runtime_configs(slot)
+        elif isinstance(self.backend, LocalTmuxBackend) and self._session_extra_env:
+            await asyncio.to_thread(self.backend.update_slot_env_sync, self._slot, self._session_extra_env)
+        return self._slot
+
     async def _ensure_slot(self, owner_hash: str, session_id: str) -> SlotHandle:
         async with self._lock:
-            if self._latched_owner is not None:
-                if self._latched_owner != owner_hash or self._latched_session_id != session_id:
-                    raise PermissionError("403:session pod is permanently latched to another owner/session")
-            if self._slot is None:
-                slot, _warm, _ms = await self.backend.claim_slot(owner_hash, session_id)
-                if slot._pty_proc is not None and slot._pty_proc.pid:
-                    register_tracked_child(slot._pty_proc.pid)
-                self._slot = slot
-                self._latched_owner = owner_hash
-                self._latched_session_id = session_id
-            return self._slot
+            return await self._ensure_slot_locked(owner_hash, session_id)
+
+    async def _provision_slot_runtime_configs(self, slot: SlotHandle) -> None:
+        """Writes zero-key pod-mode TOML configs ONLY when the loopback forwarder is live, and
+        writes host-pinned `.gitconfig` ONLY when the loopback Git credential server is live.
+        """
+        if self.gateway_url and self.codex_mode == "pod":
+            gw_ready, port = await asyncio.to_thread(self._probe_gateway_loopback_ready_sync)
+            if gw_ready:
+                configs = generate_agent_configs(
+                    codex_mode="pod",
+                    route_tier=self.route_tier,
+                    loopback_port=port,
+                    workdir=str(self._resolve_work_root(slot)),
+                )
+                write_agent_configs(slot.home_dir, configs)
+
+        if self.allowed_git_host and self.git_credential_server is not None:
+            gitconfig = slot.home_dir / ".gitconfig"
+            if not gitconfig.is_symlink():
+                content = build_git_credential_config(allowed_git_host=self.allowed_git_host)
+                fd = os.open(gitconfig, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                try:
+                    handle = os.fdopen(fd, "w", encoding="utf-8")
+                except Exception:
+                    os.close(fd)
+                    raise
+                with handle:
+                    handle.write(content)
+                os.chmod(gitconfig, 0o600)
 
     async def _send_http(
         self,
@@ -287,21 +495,163 @@ class SessionAgentServer:
                 return
             method, target = parts[0].upper(), parts[1].split("?", 1)[0]
             headers: dict[str, str] = {}
+            seen_lower: set[str] = set()
             for line in lines[1:]:
                 if ":" in line:
                     k, v = line.split(":", 1)
-                    headers[k.strip()] = v.strip()
+                    ks = k.strip()
+                    kl = ks.lower()
+                    if kl in SINGLE_VALUE_AGENT_HEADERS and kl in seen_lower:
+                        await self._send_http(
+                            writer,
+                            400,
+                            "Bad Request",
+                            json.dumps({"error": f"duplicate header {kl} refused"}).encode("utf-8"),
+                        )
+                        return
+                    seen_lower.add(kl)
+                    headers[ks] = v.strip()
 
             if method == "GET" and target in ("/healthz", "/readyz"):
-                payload = json.dumps(
-                    {
-                        "status": "ok",
-                        "backend": self.backend.backend_name,
-                        "latched": self._latched_owner is not None,
-                        "clients": self._active_clients,
-                    }
-                ).encode("utf-8")
+                health: dict[str, Any] = {
+                    "status": "ok",
+                    "backend": self.backend.backend_name,
+                    "latched": self._latched_owner is not None,
+                    "clients": self._active_clients,
+                    "git_credential_ready": self.git_credential_server is not None,
+                    "route_tier": self.route_tier,
+                }
+                if self.gateway_forwarder is not None:
+                    health["gateway_loopback_port"] = self.gateway_forwarder.bound_port
+                    health["codex_mode"] = self.codex_mode
+                payload = json.dumps(health).encode("utf-8")
                 await self._send_http(writer, 200, "OK", payload)
+                return
+
+            if method == "POST" and target in ("/session-context", "/git-push-grant", "/git-push-grant/revoke"):
+                lower_h = {k.lower(): v.strip() for k, v in headers.items()}
+                if "transfer-encoding" in lower_h:
+                    await self._send_http(writer, 400, "Bad Request", b'{"error":"transfer-encoding refused"}')
+                    return
+                raw_cl = lower_h.get("content-length", "0")
+                if not (raw_cl.isascii() and raw_cl.isdigit()):
+                    await self._send_http(writer, 400, "Bad Request", b'{"error":"invalid content-length"}')
+                    return
+                cl = int(raw_cl)
+                if cl > 16384:
+                    await self._send_http(writer, 413, "Payload Too Large", b'{"error":"body too large"}')
+                    return
+                try:
+                    self._precheck_broker_headers(headers)
+                except PermissionError as exc:
+                    raw = str(exc)
+                    code_str, msg = raw.split(":", 1) if ":" in raw else ("403", raw)
+                    code = int(code_str)
+                    reason = {400: "Bad Request", 401: "Unauthorized", 403: "Forbidden"}.get(code, "Forbidden")
+                    await self._send_http(writer, code, reason, json.dumps({"error": msg}).encode("utf-8"))
+                    return
+                body = await asyncio.wait_for(reader.readexactly(cl), timeout=10.0) if cl > 0 else b""
+                try:
+                    session_id, owner_hash = self._verify_broker_headers(
+                        headers, channel="control", route=target, body=body
+                    )
+                except PermissionError as exc:
+                    raw = str(exc)
+                    code_str, msg = raw.split(":", 1) if ":" in raw else ("403", raw)
+                    code = int(code_str)
+                    reason = {400: "Bad Request", 401: "Unauthorized", 403: "Forbidden"}.get(code, "Forbidden")
+                    await self._send_http(writer, code, reason, json.dumps({"error": msg}).encode("utf-8"))
+                    return
+                try:
+                    ctx = json.loads(body.decode("utf-8")) if body else {}
+                    if not isinstance(ctx, dict):
+                        raise ValueError("JSON object required")
+                except Exception:  # noqa: BLE001
+                    await self._send_http(writer, 400, "Bad Request", b'{"error":"invalid JSON body"}')
+                    return
+
+                if target == "/session-context":
+                    async with self._lock:
+                        raw_git = ctx.get("git_identity")
+                        if isinstance(raw_git, dict):
+                            clean_git: dict[str, str] = {}
+                            for gk, gv in raw_git.items():
+                                if gk in ALLOWED_GIT_IDENTITY_ENV_KEYS and isinstance(gv, str) and gv.strip():
+                                    if not any(ord(c) < 0x20 or ord(c) == 0x7F for c in gv):
+                                        clean_git[gk] = gv.strip()
+                            self._git_identity_env = clean_git
+                        slot = await self._ensure_slot_locked(owner_hash, session_id)
+                        await self._provision_slot_runtime_configs(slot)
+                    await self._send_http(
+                        writer,
+                        200,
+                        "OK",
+                        json.dumps(
+                            {
+                                "ok": True,
+                                "git_identity_keys": sorted(self._git_identity_env.keys()),
+                                "git_credential_ready": self.git_credential_server is not None,
+                            }
+                        ).encode("utf-8"),
+                    )
+                    return
+
+                if target == "/git-push-grant":
+                    if not self.allowed_git_host:
+                        await self._send_http(writer, 404, "Not Found", b'{"error":"git push grants not enabled"}')
+                        return
+                    async with self._lock:
+                        slot = await self._ensure_slot_locked(owner_hash, session_id)
+                        await self._provision_slot_runtime_configs(slot)
+                        if self._local_git_grants is None:
+                            await self._send_http(
+                                writer, 404, "Not Found", b'{"error":"in-pod git push grants not enabled"}'
+                            )
+                            return
+                        try:
+                            grant = self._local_git_grants.issue_push_grant(
+                                owner_sub_hash=owner_hash,
+                                session_id=session_id,
+                                repository=str(ctx.get("repository") or ""),
+                                credential_secret=str(ctx.get("credential_secret") or ""),
+                                credential_username=str(ctx.get("credential_username") or "oauth2"),
+                                scope=str(ctx.get("scope") or "write:repository"),
+                                human_confirmed=ctx.get("human_confirmed", False),
+                                ttl_seconds=ctx.get("ttl_seconds", 300),
+                                grant_id=str(ctx["grant_id"]) if ctx.get("grant_id") else None,
+                            )
+                        except GitPushGrantError as exc:
+                            reason = {400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found"}.get(
+                                exc.status, "Bad Request"
+                            )
+                            await self._send_http(
+                                writer,
+                                exc.status,
+                                reason,
+                                json.dumps({"error": exc.code, "message": exc.message}).encode("utf-8"),
+                            )
+                            return
+                    await self._send_http(writer, 201, "Created", json.dumps(grant.to_public_dict()).encode("utf-8"))
+                    return
+
+                # POST /git-push-grant/revoke
+                if not self.allowed_git_host or self._local_git_grants is None:
+                    await self._send_http(writer, 404, "Not Found", b'{"error":"git push grants not enabled"}')
+                    return
+                async with self._lock:
+                    if ctx.get("revoke_all") is True:
+                        count = self._local_git_grants.revoke_session(session_id)
+                        await self._send_http(writer, 200, "OK", json.dumps({"revoked": count}).encode("utf-8"))
+                        return
+                    gid = str(ctx.get("grant_id") or "").strip()
+                    if not gid:
+                        await self._send_http(writer, 400, "Bad Request", b'{"error":"grant_id required"}')
+                        return
+                    revoked = self._local_git_grants.revoke_grant(gid, owner_hash, session_id=session_id)
+                if not revoked:
+                    await self._send_http(writer, 404, "Not Found", b'{"error":"push grant not found"}')
+                    return
+                await self._send_http(writer, 200, "OK", json.dumps({"revoked": True, "grant_id": gid}).encode("utf-8"))
                 return
 
             if method == "GET" and target in ("/pty", "/exec", "/9p"):
@@ -373,7 +723,6 @@ class SessionAgentServer:
                 pass
 
         def _on_exit() -> None:
-            # Never drop the None EOF sentinel even under output backpressure (M2).
             if out_queue.full():
                 try:
                     out_queue.get_nowait()
@@ -539,6 +888,7 @@ class SessionAgentServer:
                 _send_frame,
                 home_dir=slot.home_dir,
                 tmp_dir=slot.tmp_dir,
+                extra_env=self._session_extra_env or None,
             )
         )
         try:
@@ -613,12 +963,31 @@ class SessionAgentServer:
 
     async def start(self) -> None:
         await self.backend.start()
+        if self.gateway_url and self.spiffe_dir is not None and self._delegated_actor_fn is not None:
+            self.gateway_forwarder = SpiffeGatewayForwarder(
+                gateway_url=self.gateway_url,
+                svid_cert_path=self.spiffe_dir / "svid.pem",
+                svid_key_path=self.spiffe_dir / "svid_key.pem",
+                trust_bundle_path=resolve_spiffe_bundle_path(self.spiffe_dir),
+                delegated_actor_fn=self._delegated_actor_fn,
+                bind_host="127.0.0.1",
+                bind_port=self.gateway_loopback_port,
+                server_hostname=self.gateway_server_hostname,
+                route_tier=self.route_tier,
+            )
+            await self.gateway_forwarder.start()
         self._server = await asyncio.start_server(self._handle_connection, self.host, self.port)
         sockets = self._server.sockets or []
         if sockets:
             self.bound_port = int(sockets[0].getsockname()[1])
 
     async def shutdown(self) -> None:
+        if self.git_credential_server is not None:
+            await self.git_credential_server.shutdown()
+            self.git_credential_server = None
+        if self.gateway_forwarder is not None:
+            await self.gateway_forwarder.shutdown()
+            self.gateway_forwarder = None
         if self._server is not None:
             self._server.close()
             await self._server.wait_closed()
@@ -659,6 +1028,11 @@ async def _run_cli(args: argparse.Namespace) -> int:
         work_dir=Path(args.work_dir) if args.work_dir else None,
         workspace_template=Path(args.workspace_template) if args.workspace_template else None,
         backend_mode=args.backend,
+        codex_mode=args.codex_mode,
+        gateway_url=args.gateway_url or "",
+        gateway_loopback_port=args.gateway_loopback_port,
+        allowed_git_host=args.allowed_git_host or "",
+        route_tier=args.route_tier,
     )
     await agent.start()
     stop_event = asyncio.Event()
@@ -694,6 +1068,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--workspace-template", default=None)
     parser.add_argument("--secret-file", default=os.environ.get("NEXUS_AGENT_SECRET_FILE") or None)
     parser.add_argument("--backend", choices=("auto", "local-tmux", "local-pty"), default="auto")
+    parser.add_argument(
+        "--agent-mode",
+        dest="codex_mode",
+        choices=("pod", "tab"),
+        default=os.environ.get("NEXUS_CODEX_MODE", "pod"),
+    )
+    parser.add_argument("--gateway-url", default=os.environ.get("NEXUS_GATEWAY_URL", ""))
+    parser.add_argument(
+        "--gateway-loopback-port",
+        type=int,
+        default=int(os.environ.get("NEXUS_GATEWAY_LOOPBACK_PORT", str(DEFAULT_LOOPBACK_PORT))),
+    )
+    parser.add_argument("--allowed-git-host", default=os.environ.get("NEXUS_ALLOWED_GIT_HOST", ""))
+    parser.add_argument(
+        "--route-tier",
+        choices=("hosted", "self-hosted"),
+        default=os.environ.get("NEXUS_ROUTE_TIER", "hosted"),
+    )
     args = parser.parse_args(argv)
     return asyncio.run(_run_cli(args))
 

@@ -1,6 +1,8 @@
 # Feature: WS-UX-3 — Terminal Workbench Runtime (WS-UX-3b, #173)
 """Cluster-grade Kubernetes warm-pool backend: broker-owned per-pod Secret provisioning,
-optimistic resourceVersion claiming, strict restricted-PSS audit, and live WS PTY proxying.
+sidecar-isolated SPIFFE SVID delivery (`spiffe-helper` + `gateway-bridge` UID 65533),
+persistent per-user RWO `/work` PVC lifecycle with readiness/detach polling, optimistic
+resourceVersion claiming, strict restricted-PSS audit, and live WS PTY/exec/9p proxying.
 """
 
 from __future__ import annotations
@@ -9,6 +11,7 @@ import asyncio
 import base64
 from collections import deque
 from dataclasses import dataclass, field
+import hmac
 import ipaddress
 import json
 import os
@@ -16,18 +19,43 @@ from pathlib import Path
 import re
 import secrets
 import ssl
+import threading
 import time
-from typing import Any, Callable, Protocol
-from urllib.error import HTTPError
+from typing import Any, Awaitable, Callable, Mapping, Protocol
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
 
 try:
     from backends import ClientAttachment, DEFAULT_COLS, DEFAULT_ROWS, RuntimeBackend, SlotHandle
+    from desktop.gateway_bridge import (
+        DEFAULT_CONTROL_PORT,
+        DEFAULT_LOOPBACK_PORT,
+        compute_gateway_control_signature,
+    )
+    from desktop.git_credential import normalize_declared_git_host
+    from desktop.pvc_manager import (
+        UserWorkPvcManager,
+        WorkVolumeActionResult,
+        build_work_volume_pod_patch,
+        parse_work_volume_size_bytes,
+    )
     from session_agent import AGENT_DEFAULT_PORT, compute_agent_signature
     from ws_protocol import AsyncWebSocketClient, OP_BINARY, WebSocketClosed, WebSocketError
 except ImportError:
     from .backends import ClientAttachment, DEFAULT_COLS, DEFAULT_ROWS, RuntimeBackend, SlotHandle
+    from .desktop.gateway_bridge import (
+        DEFAULT_CONTROL_PORT,
+        DEFAULT_LOOPBACK_PORT,
+        compute_gateway_control_signature,
+    )
+    from .desktop.git_credential import normalize_declared_git_host
+    from .desktop.pvc_manager import (
+        UserWorkPvcManager,
+        WorkVolumeActionResult,
+        build_work_volume_pod_patch,
+        parse_work_volume_size_bytes,
+    )
     from .session_agent import AGENT_DEFAULT_PORT, compute_agent_signature
     from .ws_protocol import AsyncWebSocketClient, OP_BINARY, WebSocketClosed, WebSocketError
 
@@ -38,7 +66,30 @@ SA_TOKEN_PATH = Path("/var/run/secrets/kubernetes.io/serviceaccount/token")
 SA_CA_PATH = Path("/var/run/secrets/kubernetes.io/serviceaccount/ca.crt")
 AGENT_SECRET_MOUNT_DIR = "/var/run/nexus-agent"
 AGENT_SECRET_FILE = f"{AGENT_SECRET_MOUNT_DIR}/secret"
+GATEWAY_SECRET_MOUNT_DIR = "/var/run/nexus-gateway"
+GATEWAY_SECRET_FILE = f"{GATEWAY_SECRET_MOUNT_DIR}/secret"
+SPIFFE_WORKLOAD_SOCKET_DIR = "/spiffe-workload-api"
+SPIFFE_HELPER_CONFIG_DIR = "/etc/spiffe-helper"
+SPIFFE_HELPER_CONFIGMAP_NAME = "terminal-spiffe-helper"
+DEFAULT_SPIFFE_MOUNT_DIR = "/var/run/spiffe"
+GATEWAY_SIDECAR_UID = 65533
 DEFAULT_ACTIVE_DEADLINE_SECONDS = 28800
+ALLOWED_CODEX_MODES: frozenset[str] = frozenset({"pod", "tab"})
+ALLOWED_WORK_VOLUME_MODES: frozenset[str] = frozenset({"ephemeral", "persistent-per-user"})
+SPIFFE_HELPER_CONTAINERS: frozenset[str] = frozenset({"spiffe-svid-init", "spiffe-svid"})
+
+
+class _NoRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        return None
+
+
+def _is_valid_digest_pinned_image(image: str) -> bool:
+    return bool(
+        image
+        and DIGEST_PIN_RE.search(image)
+        and not image.endswith("@sha256:" + ("0" * 64))
+    )
 
 
 @dataclass(frozen=True)
@@ -55,6 +106,19 @@ class SessionPodConfig:
     active_deadline_seconds: int = DEFAULT_ACTIVE_DEADLINE_SECONDS
     scratch_size_limit: str = "512Mi"
     work_dir: str = ""
+    codex_mode: str = "pod"
+    gateway_url: str = ""
+    gateway_loopback_port: int = DEFAULT_LOOPBACK_PORT
+    gateway_control_port: int = DEFAULT_CONTROL_PORT
+    spiffe_mount_path: str = DEFAULT_SPIFFE_MOUNT_DIR
+    spiffe_trust_domain: str = ""
+    spiffe_helper_image: str = ""
+    expected_gateway_spiffe_id: str = ""
+    work_volume_mode: str = "ephemeral"
+    work_volume_size: str = ""
+    work_volume_storage_class: str = ""
+    allowed_git_host: str = ""
+    route_tier: str = "hosted"
     node_selector: dict[str, str] = field(default_factory=dict)
     tolerations: list[dict[str, Any]] = field(default_factory=list)
     resources: dict[str, dict[str, str]] = field(
@@ -67,6 +131,7 @@ class SessionPodConfig:
     @classmethod
     def from_config_dict(cls, cfg: dict[str, Any]) -> "SessionPodConfig":
         sp = cfg.get("sessionPod") if isinstance(cfg.get("sessionPod"), dict) else {}
+        desktop = cfg.get("desktop") if isinstance(cfg.get("desktop"), dict) else {}
         image = str(sp.get("image") or cfg.get("sessionImage") or "").strip()
         grace = int(sp.get("terminationGracePeriodSeconds", 15))
         if not (0 <= grace <= 30):
@@ -77,6 +142,76 @@ class SessionPodConfig:
         agent_port = int(sp.get("agentPort") or cfg.get("agentPort") or AGENT_DEFAULT_PORT)
         if not (1 <= agent_port <= 65535):
             raise ValueError(f"agentPort must be 1..65535, got {agent_port}")
+
+        codex_mode = str(sp.get("codexMode") or desktop.get("codexMode") or "pod").strip()
+        if codex_mode not in ALLOWED_CODEX_MODES:
+            raise ValueError(f"invalid codexMode {codex_mode!r}; expected 'pod' or 'tab'")
+
+        gw_cfg = desktop.get("gateway") if isinstance(desktop.get("gateway"), dict) else {}
+        gateway_url = str(sp.get("gatewayUrl") or (gw_cfg.get("url") if gw_cfg.get("enabled") else "") or "").strip()
+        gw_port = int(sp.get("gatewayLoopbackPort") or gw_cfg.get("loopbackPort") or DEFAULT_LOOPBACK_PORT)
+        gw_ctrl_port = int(sp.get("gatewayControlPort") or gw_cfg.get("controlPort") or DEFAULT_CONTROL_PORT)
+        spiffe_helper_image = str(sp.get("spiffeHelperImage") or gw_cfg.get("spiffeHelperImage") or "").strip()
+        expected_gw_spiffe = str(
+            sp.get("expectedGatewaySpiffeId") or gw_cfg.get("expectedSpiffeId") or ""
+        ).strip()
+        if gateway_url:
+            if not gateway_url.startswith("https://"):
+                raise ValueError(f"gatewayUrl must use https:// for SPIFFE TLS 1.3 mTLS, got {gateway_url!r}")
+            if not (1 <= gw_port <= 65535) or gw_port == agent_port:
+                raise ValueError(f"gatewayLoopbackPort must be 1..65535 and distinct from agentPort, got {gw_port}")
+            if not (1 <= gw_ctrl_port <= 65535) or gw_ctrl_port in (agent_port, gw_port):
+                raise ValueError(
+                    f"gatewayControlPort must be 1..65535 and distinct from agent/loopback ports, got {gw_ctrl_port}"
+                )
+            if not _is_valid_digest_pinned_image(spiffe_helper_image):
+                raise ValueError(
+                    f"spiffeHelperImage must carry a non-zero @sha256 digest pin when gatewayUrl is set, got {spiffe_helper_image!r}"
+                )
+        spiffe_mount = str(sp.get("spiffeMountPath") or gw_cfg.get("spiffeMountPath") or DEFAULT_SPIFFE_MOUNT_DIR).strip()
+        spiffe_td = str(sp.get("spiffeTrustDomain") or gw_cfg.get("trustDomain") or "").strip()
+
+        wv_cfg = desktop.get("workVolume") if isinstance(desktop.get("workVolume"), dict) else {}
+        work_vol_mode = str(sp.get("workVolumeMode") or wv_cfg.get("mode") or "ephemeral").strip()
+        if work_vol_mode not in ALLOWED_WORK_VOLUME_MODES:
+            raise ValueError(f"invalid workVolume.mode {work_vol_mode!r}")
+        work_vol_size = str(sp.get("workVolumeSize") or wv_cfg.get("size") or "").strip()
+        work_vol_sc = str(sp.get("workVolumeStorageClass") or wv_cfg.get("storageClassName") or "").strip()
+        if work_vol_mode == "persistent-per-user":
+            if not work_vol_size:
+                raise ValueError("workVolume.size (1Gi..100Gi) is required when workVolume.mode == persistent-per-user")
+            parse_work_volume_size_bytes(work_vol_size)
+
+        git_cfg = desktop.get("git") if isinstance(desktop.get("git"), dict) else {}
+        raw_git_host = str(sp.get("allowedGitHost") or git_cfg.get("allowedHost") or "").strip()
+        allowed_git_host = normalize_declared_git_host(raw_git_host) if raw_git_host else ""
+
+        raw_route_tier = str(sp.get("routeTier") or desktop.get("routeTier") or "").strip()
+        if raw_route_tier:
+            if raw_route_tier not in ("hosted", "self-hosted"):
+                raise ValueError(f"invalid routeTier {raw_route_tier!r}; expected 'hosted' or 'self-hosted'")
+            route_tier = raw_route_tier
+        else:
+            raw_dc = str(desktop.get("dataClass") or "").strip()
+            raw_classes = desktop.get("dataClasses")
+            dc_list = (
+                [str(c).strip() for c in raw_classes if str(c).strip()]
+                if isinstance(raw_classes, list) and raw_classes
+                else ["public", "normal", "confidential"]
+            )
+            if not raw_dc:
+                # Fail closed to self-hosted when desktop.gateway is enabled without explicit dataClass.
+                route_tier = "self-hosted" if gateway_url else "hosted"
+            else:
+                raw_cl = desktop.get("hostedModelClearance") if "hostedModelClearance" in desktop else None
+                cl_str = str(raw_cl).strip() if raw_cl is not None and str(raw_cl).strip() else ""
+                if raw_dc not in dc_list:
+                    route_tier = "self-hosted"
+                elif cl_str:
+                    route_tier = "self-hosted" if (cl_str not in dc_list or dc_list.index(raw_dc) > dc_list.index(cl_str)) else "hosted"
+                else:
+                    route_tier = "hosted" if raw_dc in ("public", "normal") else "self-hosted"
+
         raw_ns = sp.get("nodeSelector")
         node_sel = {str(k): str(v) for k, v in raw_ns.items()} if isinstance(raw_ns, dict) else {}
         raw_tols = sp.get("tolerations")
@@ -98,6 +233,19 @@ class SessionPodConfig:
             active_deadline_seconds=deadline,
             scratch_size_limit=str(sp.get("scratchSizeLimit") or "512Mi"),
             work_dir=str(sp.get("workDir") or "").strip(),
+            codex_mode=codex_mode,
+            gateway_url=gateway_url,
+            gateway_loopback_port=gw_port,
+            gateway_control_port=gw_ctrl_port,
+            spiffe_mount_path=spiffe_mount,
+            spiffe_trust_domain=spiffe_td,
+            spiffe_helper_image=spiffe_helper_image,
+            expected_gateway_spiffe_id=expected_gw_spiffe,
+            work_volume_mode=work_vol_mode,
+            work_volume_size=work_vol_size,
+            work_volume_storage_class=work_vol_sc,
+            allowed_git_host=allowed_git_host,
+            route_tier=route_tier,
             node_selector=node_sel,
             tolerations=tols,
             resources=resources,
@@ -199,7 +347,7 @@ def _audit_container_security(
     cname = str(container.get("name", "<unnamed>"))
     sc = container.get("securityContext") or {}
     if expected_image and str(container.get("image") or "") != expected_image:
-        errs.append(f"{kind_label} {cname} image does not match pinned session_image")
+        errs.append(f"{kind_label} {cname} image does not match pinned image")
     if sc.get("privileged") is True:
         errs.append(f"{kind_label} {cname} must not be privileged")
     if sc.get("runAsNonRoot") is not True:
@@ -223,14 +371,21 @@ def _audit_container_security(
     return errs
 
 
+FORBIDDEN_USER_CONTAINER_VOLUMES: frozenset[str] = frozenset(
+    {"spiffe-workload-socket", "spiffe-svid", "spiffe-helper-config", "gateway-control-secret"}
+)
+
+
 def audit_warm_pod_security(
     pod: dict[str, Any],
     label_prefix: str = "nexus.workspace",
     *,
     expected_image: str | None = None,
+    expected_spiffe_helper_image: str | None = None,
     expected_uid: str | None = None,
+    allow_claimed: bool = False,
 ) -> list[str]:
-    """Fail-closed security audit verifying provenance, lifecycle readiness, and restricted PSS (C1/H6)."""
+    """Fail-closed security audit verifying provenance, lifecycle readiness, SPIFFE isolation, and restricted PSS (C1/H6/L2)."""
     errors: list[str] = []
     meta = pod.get("metadata") or {}
     labels = meta.get("labels") or {}
@@ -243,10 +398,11 @@ def audit_warm_pod_security(
         errors.append("pod UID does not match broker-created provenance")
     if labels.get("component") != "terminal-session":
         errors.append("pod missing component=terminal-session label")
-    if labels.get(f"{label_prefix}/warm-pool") != "ready":
-        errors.append(f"pod is not labelled {label_prefix}/warm-pool=ready")
-    if labels.get(f"{label_prefix}/owner-sub-hash") or labels.get("owner-sub-hash"):
-        errors.append("pod already carries an owner-sub-hash label")
+    if not allow_claimed:
+        if labels.get(f"{label_prefix}/warm-pool") != "ready":
+            errors.append(f"pod is not labelled {label_prefix}/warm-pool=ready")
+        if labels.get(f"{label_prefix}/owner-sub-hash") or labels.get("owner-sub-hash"):
+            errors.append("pod already carries an owner-sub-hash label")
     if f"{label_prefix}/component" in labels:
         errors.append("pod must not carry <labelPrefix>/component (A8)")
     if spec.get("automountServiceAccountToken") is not False:
@@ -263,6 +419,11 @@ def audit_warm_pod_security(
     if not pod_seccomp_ok:
         errors.append("pod securityContext must set seccompProfile.type=RuntimeDefault")
 
+    csi_vol_names = {
+        str(v.get("name") or "")
+        for v in (spec.get("volumes") or [])
+        if isinstance(v, dict) and isinstance(v.get("csi"), dict)
+    }
     containers = spec.get("containers") or []
     if not containers:
         errors.append("pod has no containers")
@@ -272,10 +433,22 @@ def audit_warm_pod_security(
                 container, "container", expected_image=expected_image, pod_seccomp_ok=pod_seccomp_ok
             )
         )
+        # L2: User container MUST NEVER mount SPIFFE CSI/SVID volumes or gateway-control-secret!
+        if str(container.get("name") or "") == "session-agent":
+            for vm in container.get("volumeMounts") or []:
+                vname = str((vm or {}).get("name") or "")
+                if vname in FORBIDDEN_USER_CONTAINER_VOLUMES or vname in csi_vol_names:
+                    errors.append(f"session-agent must not mount isolated sidecar volume {vname!r}")
     for init_c in spec.get("initContainers") or []:
+        init_name = str(init_c.get("name") or "")
+        init_exp_img = (
+            expected_spiffe_helper_image
+            if (init_name in SPIFFE_HELPER_CONTAINERS and expected_spiffe_helper_image)
+            else expected_image
+        )
         errors.extend(
             _audit_container_security(
-                init_c, "initContainer", expected_image=expected_image, pod_seccomp_ok=pod_seccomp_ok
+                init_c, "initContainer", expected_image=init_exp_img, pod_seccomp_ok=pod_seccomp_ok
             )
         )
 
@@ -305,14 +478,21 @@ def build_warm_pod_manifest(
     secret_name: str,
     pod_config: SessionPodConfig,
     label_prefix: str = "nexus.workspace",
+    work_pvc_name: str | None = None,
+    owner_sub_hash: str | None = None,
+    session_id: str | None = None,
+    gateway_control_secret_name: str | None = None,
 ) -> dict[str, Any]:
-    """Builds a restricted-PSS warm session Pod manifest mounting its per-pod 0440 Secret (zero env secrets).
+    """Builds a restricted-PSS session Pod manifest mounting its per-pod 0440 Secret (zero env secrets).
 
-    Note: kubelet mounts Secret volumes owned by `root:fsGroup` (`root:65532`); explicit `defaultMode: 0o440`
-    (288) ensures UID 65532 reads the unique per-pod secret cleanly without relying on group-override quirks.
+    When `pod_config.gateway_url` is set, SPIFFE SVID delivery (`csi.spiffe.io` Workload API socket ->
+    `spiffe-helper` initContainer + native sidecar) and `SpiffeGatewayForwarder` (`gateway-bridge`
+    sidecar) are strictly isolated in dedicated UID `65533` sidecar containers; the user `session-agent`
+    container (UID `65532`) NEVER mounts `csi.spiffe.io`, `spiffe-svid`, or `gateway-control-secret`
+    and reaches the forwarder strictly via `127.0.0.1:<gateway_loopback_port>`.
     """
     image = pod_config.image
-    if not DIGEST_PIN_RE.search(image) or image.endswith("@sha256:" + ("0" * 64)):
+    if not _is_valid_digest_pinned_image(image):
         raise ValueError(f"session pod image must carry a non-zero @sha256 digest pin: {image!r}")
     if pod_config.task_label == "betrieb":
         raise ValueError("session pod task_label must not be 'betrieb' (reserved for layer-owned pods under A5)")
@@ -323,10 +503,24 @@ def build_warm_pod_manifest(
         "component": "terminal-session",
         "app.kubernetes.io/name": "terminal-session",
         "app.kubernetes.io/component": "terminal-session",
-        f"{label_prefix}/warm-pool": "ready",
+        f"{label_prefix}/warm-pool": "claimed" if owner_sub_hash else "ready",
     }
+    if owner_sub_hash:
+        labels[f"{label_prefix}/owner-sub-hash"] = owner_sub_hash
+    if session_id:
+        labels[f"{label_prefix}/session-id"] = session_id
     if pod_config.task_label:
         labels[f"{label_prefix}/task"] = pod_config.task_label
+
+    pod_sec_ctx: dict[str, Any] = {
+        "runAsNonRoot": True,
+        "runAsUser": 65532,
+        "runAsGroup": 65532,
+        "fsGroup": 65532,
+        "seccompProfile": {"type": "RuntimeDefault"},
+    }
+    if work_pvc_name:
+        pod_sec_ctx["fsGroupChangePolicy"] = "OnRootMismatch"
 
     spec: dict[str, Any] = {
         "serviceAccountName": pod_config.service_account_name,
@@ -339,13 +533,7 @@ def build_warm_pod_manifest(
         "hostPID": False,
         "hostIPC": False,
         "shareProcessNamespace": False,
-        "securityContext": {
-            "runAsNonRoot": True,
-            "runAsUser": 65532,
-            "runAsGroup": 65532,
-            "fsGroup": 65532,
-            "seccompProfile": {"type": "RuntimeDefault"},
-        },
+        "securityContext": pod_sec_ctx,
         "containers": [
             {
                 "name": "session-agent",
@@ -404,15 +592,200 @@ def build_warm_pod_manifest(
     }
     if pod_config.runtime_class_name:
         spec["runtimeClassName"] = pod_config.runtime_class_name
-    if pod_config.work_dir:
-        wdir = pod_config.work_dir.rstrip("/")
+
+    wdir_resolved = ""
+    if pod_config.work_dir or work_pvc_name:
+        wdir = (pod_config.work_dir or "/work").rstrip("/")
         if not WORK_DIR_RE.fullmatch(wdir) or ".." in wdir.split("/"):
-            raise ValueError(f"invalid sessionPod.workDir {pod_config.work_dir!r} (must match ^/work(/[a-z0-9][a-z0-9._-]*)*$)")
+            raise ValueError(
+                f"invalid sessionPod.workDir {pod_config.work_dir!r} (must match ^/work(/[a-z0-9][a-z0-9._-]*)*$)"
+            )
+        wdir_resolved = wdir
         spec["containers"][0]["args"].extend(["--work-dir", wdir])
-        spec["containers"][0]["volumeMounts"].append({"name": "work-scratch", "mountPath": wdir})
-        spec["volumes"].append(
-            {"name": "work-scratch", "emptyDir": {"medium": "Memory", "sizeLimit": pod_config.scratch_size_limit}}
+        if work_pvc_name:
+            vol_spec, mount_spec = build_work_volume_pod_patch(work_pvc_name, mount_path=wdir)
+            spec["containers"][0]["volumeMounts"].append(mount_spec)
+            spec["volumes"].append(vol_spec)
+        else:
+            spec["containers"][0]["volumeMounts"].append({"name": "work-scratch", "mountPath": wdir})
+            spec["volumes"].append(
+                {"name": "work-scratch", "emptyDir": {"medium": "Memory", "sizeLimit": pod_config.scratch_size_limit}}
+            )
+
+    if pod_config.gateway_url:
+        if not _is_valid_digest_pinned_image(pod_config.spiffe_helper_image):
+            raise ValueError(
+                f"sessionPod.spiffeHelperImage must carry a non-zero @sha256 digest pin: {pod_config.spiffe_helper_image!r}"
+            )
+        spiffe_dir = (pod_config.spiffe_mount_path or DEFAULT_SPIFFE_MOUNT_DIR).rstrip("/") or "/"
+        forbidden_spiffe = {
+            "/",
+            "/tmp",
+            "/home/nonroot",
+            AGENT_SECRET_MOUNT_DIR,
+            GATEWAY_SECRET_MOUNT_DIR,
+            SPIFFE_WORKLOAD_SOCKET_DIR,
+            SPIFFE_HELPER_CONFIG_DIR,
+        }
+        if wdir_resolved:
+            forbidden_spiffe.add(wdir_resolved)
+        if not spiffe_dir.startswith("/") or ".." in spiffe_dir.split("/") or spiffe_dir in forbidden_spiffe:
+            raise ValueError(f"invalid sessionPod.spiffeMountPath {pod_config.spiffe_mount_path!r}")
+
+        gw_ctrl_port = int(pod_config.gateway_control_port)
+        if not (1 <= gw_ctrl_port <= 65535) or gw_ctrl_port in (pod_config.agent_port, pod_config.gateway_loopback_port):
+            raise ValueError(f"invalid gateway_control_port {gw_ctrl_port}")
+
+        gw_secret_name = gateway_control_secret_name or f"{pod_name}-gw-secret"
+
+        if pod_config.route_tier not in ("hosted", "self-hosted"):
+            raise ValueError(f"invalid route_tier {pod_config.route_tier!r}")
+
+        # User container ONLY learns loopback port, mode, and W10 route tier — ZERO csi.spiffe.io, SVID PEM, or control secret mount!
+        spec["containers"][0]["args"].extend(
+            [
+                "--gateway-url",
+                pod_config.gateway_url,
+                "--gateway-loopback-port",
+                str(pod_config.gateway_loopback_port),
+                "--agent-mode",
+                pod_config.codex_mode,
+                "--route-tier",
+                pod_config.route_tier,
+            ]
         )
+
+        # L1: Isolated primary UID & GID 65533 (kubelet adds pod fsGroup 65532 as supplementary GID for 0440 Secret/emptyDir).
+        sidecar_sec_ctx: dict[str, Any] = {
+            "runAsNonRoot": True,
+            "runAsUser": GATEWAY_SIDECAR_UID,
+            "runAsGroup": GATEWAY_SIDECAR_UID,
+            "allowPrivilegeEscalation": False,
+            "readOnlyRootFilesystem": True,
+            "capabilities": {"drop": ["ALL"]},
+            "seccompProfile": {"type": "RuntimeDefault"},
+        }
+        spiffe_helper_resources: dict[str, dict[str, str]] = {
+            "requests": {"cpu": "10m", "memory": "32Mi", "ephemeral-storage": "16Mi"},
+            "limits": {"cpu": "100m", "memory": "64Mi", "ephemeral-storage": "32Mi"},
+        }
+        spiffe_helper_mounts = [
+            {"name": "spiffe-workload-socket", "mountPath": SPIFFE_WORKLOAD_SOCKET_DIR, "readOnly": True},
+            {"name": "spiffe-svid", "mountPath": spiffe_dir, "readOnly": False},
+            {"name": "spiffe-helper-config", "mountPath": SPIFFE_HELPER_CONFIG_DIR, "readOnly": True},
+        ]
+
+        # Canonical SPIRE SVID delivery matching SPEC.md:761 (`spiffe-helper` initContainer + native sidecar).
+        spec["initContainers"] = [
+            {
+                "name": "spiffe-svid-init",
+                "image": pod_config.spiffe_helper_image,
+                "imagePullPolicy": pod_config.image_pull_policy,
+                "args": ["-config", f"{SPIFFE_HELPER_CONFIG_DIR}/helper.conf", "-daemon-mode=false"],
+                "securityContext": dict(sidecar_sec_ctx),
+                "resources": spiffe_helper_resources,
+                "volumeMounts": list(spiffe_helper_mounts),
+            },
+            {
+                "name": "spiffe-svid",
+                "image": pod_config.spiffe_helper_image,
+                "imagePullPolicy": pod_config.image_pull_policy,
+                "restartPolicy": "Always",
+                "args": ["-config", f"{SPIFFE_HELPER_CONFIG_DIR}/helper.conf", "-daemon-mode=true"],
+                "securityContext": dict(sidecar_sec_ctx),
+                "resources": spiffe_helper_resources,
+                "volumeMounts": list(spiffe_helper_mounts),
+            },
+        ]
+
+        gw_args = [
+            "--gateway-url",
+            pod_config.gateway_url,
+            "--spiffe-dir",
+            spiffe_dir,
+            "--loopback-port",
+            str(pod_config.gateway_loopback_port),
+            "--control-port",
+            str(gw_ctrl_port),
+            "--control-secret-file",
+            GATEWAY_SECRET_FILE,
+            "--agent-mode",
+            pod_config.codex_mode,
+            "--route-tier",
+            pod_config.route_tier,
+        ]
+        if pod_config.expected_gateway_spiffe_id:
+            gw_args.extend(["--expected-gateway-spiffe-id", pod_config.expected_gateway_spiffe_id])
+
+        # Isolated UID 65533 gateway-bridge sidecar: sole holder of SVID PEMs & gateway-control-secret.
+        spec["containers"].append(
+            {
+                "name": "gateway-bridge",
+                "image": image,
+                "imagePullPolicy": pod_config.image_pull_policy,
+                "command": ["python3", "/opt/terminal-workbench/desktop/gateway_bridge.py"],
+                "args": gw_args,
+                "ports": [{"name": "gw-ctrl", "containerPort": gw_ctrl_port, "protocol": "TCP"}],
+                "env": [
+                    {"name": "TMPDIR", "value": "/tmp"},
+                    {"name": "PYTHONDONTWRITEBYTECODE", "value": "1"},
+                ],
+                "securityContext": dict(sidecar_sec_ctx),
+                "resources": {
+                    "requests": {"cpu": "25m", "memory": "64Mi", "ephemeral-storage": "16Mi"},
+                    "limits": {"cpu": "250m", "memory": "128Mi", "ephemeral-storage": "32Mi"},
+                },
+                "readinessProbe": {
+                    "httpGet": {"path": "/healthz", "port": "gw-ctrl"},
+                    "initialDelaySeconds": 1,
+                    "periodSeconds": 3,
+                },
+                "volumeMounts": [
+                    {"name": "spiffe-svid", "mountPath": spiffe_dir, "readOnly": True},
+                    {"name": "gateway-control-secret", "mountPath": GATEWAY_SECRET_MOUNT_DIR, "readOnly": True},
+                    {"name": "gw-tmp", "mountPath": "/tmp"},
+                ],
+            }
+        )
+
+        # A8: csi.spiffe.io with readOnly=true is the sole permitted CSI volume driver, mounted ONLY on spiffe-helper.
+        spec["volumes"].extend(
+            [
+                {
+                    "name": "spiffe-workload-socket",
+                    "csi": {
+                        "driver": "csi.spiffe.io",
+                        "readOnly": True,
+                    },
+                },
+                {
+                    "name": "spiffe-svid",
+                    "emptyDir": {"medium": "Memory", "sizeLimit": "1Mi"},
+                },
+                {
+                    "name": "spiffe-helper-config",
+                    "configMap": {
+                        "name": SPIFFE_HELPER_CONFIGMAP_NAME,
+                        "defaultMode": 0o444,
+                    },
+                },
+                {
+                    "name": "gateway-control-secret",
+                    "secret": {
+                        "secretName": gw_secret_name,
+                        "defaultMode": 0o440,
+                        "items": [{"key": "secret", "path": "secret"}],
+                    },
+                },
+                {
+                    "name": "gw-tmp",
+                    "emptyDir": {"medium": "Memory", "sizeLimit": "16Mi"},
+                },
+            ]
+        )
+
+    if pod_config.allowed_git_host:
+        spec["containers"][0]["args"].extend(["--allowed-git-host", pod_config.allowed_git_host])
     if pod_config.node_selector:
         spec["nodeSelector"] = dict(pod_config.node_selector)
     if pod_config.tolerations:
@@ -517,9 +890,7 @@ class _K8sWebSocketProxyAttachment(ClientAttachment):
 
 
 class KubernetesWarmPoolBackend(RuntimeBackend):
-    """Sole manager of per-Stream warm session pods: creates per-pod Secret-backed pods, verifies
-    broker provenance (pod name + UID + pinned image), claims atomically via resourceVersion PATCH,
-    cleans orphans on startup/shutdown, and proxies PTY WebSockets to `ws://<podIP>:7682/pty`."""
+    """Sole manager of per-Stream session pods (ephemeral warm pool OR persistent-per-user RWO PVC)."""
 
     backend_name = "k8s"
 
@@ -533,16 +904,30 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
         warm_pod_max_age_seconds: float | None = None,
         claimed_orphan_grace_seconds: float = 15.0,
         pool_refresh_ttl_seconds: float = 1.0,
+        persistent_pod_ready_timeout_seconds: float = 60.0,
+        persistent_pod_poll_interval_seconds: float = 0.25,
         transport: K8sTransport | None = None,
     ) -> None:
         if not DNS_LABEL_RE.fullmatch(namespace) or namespace == "kube-system":
             raise ValueError(f"invalid terminal.namespace {namespace!r}")
-        if not pod_config.image or not DIGEST_PIN_RE.search(pod_config.image):
+        if not _is_valid_digest_pinned_image(pod_config.image):
             raise ValueError("k8s backend requires a digest-pinned session pod image")
         self.namespace = namespace
         self.pod_config = pod_config
         self.label_prefix = label_prefix
-        self.warm_pool_size = max(0, int(warm_pool_size))
+        self.pvc_manager: UserWorkPvcManager | None = (
+            UserWorkPvcManager(
+                namespace=self.namespace,
+                transport=transport if transport is not None else InClusterK8sTransport(),
+                label_prefix=self.label_prefix,
+                default_size=self.pod_config.work_volume_size,
+                storage_class_name=self.pod_config.work_volume_storage_class or None,
+            )
+            if self.pod_config.work_volume_mode == "persistent-per-user"
+            else None
+        )
+        # R1-M3: persistent-per-user RWO pods are created on demand; never maintain unused warm pods.
+        self.warm_pool_size = 0 if self.pvc_manager is not None else max(0, int(warm_pool_size))
         self.warm_pod_max_age_seconds = (
             float(warm_pod_max_age_seconds)
             if warm_pod_max_age_seconds is not None
@@ -550,18 +935,31 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
         )
         self.claimed_orphan_grace_seconds = max(0.0, float(claimed_orphan_grace_seconds))
         self._pool_refresh_ttl_seconds = max(0.0, float(pool_refresh_ttl_seconds))
+        self._persistent_ready_timeout = max(0.5, float(persistent_pod_ready_timeout_seconds))
+        self._persistent_poll_interval = max(0.01, float(persistent_pod_poll_interval_seconds))
         self._pool_refreshed_at = float("-inf")
         self._pool_refresh_lock = asyncio.Lock()
-        self._transport: K8sTransport = transport if transport is not None else InClusterK8sTransport()
+        self._transport: K8sTransport = (
+            self.pvc_manager._transport  # type: ignore[assignment]
+            if self.pvc_manager is not None
+            else (transport if transport is not None else InClusterK8sTransport())
+        )
         self._claim_latencies_ms: deque[float] = deque(maxlen=64)
         self._last_ready_count = 0
-        # Provenance map of ONLY pods created by THIS broker instance: pod_name -> (pod_uid, secret_name, pod_secret)
+        # Provenance maps: pod_name -> (pod_uid, secret_name, pod_secret)
         self._owned_pods: dict[str, tuple[str, str, str]] = {}
+        self._owned_gw_secrets: dict[str, tuple[str, str]] = {}
         self._pod_created_at: dict[str, float] = {}
         self._pod_claimed_at: dict[str, float] = {}
         self._in_flight_claims: set[str] = set()
-        # Active claimed pod endpoints: pod_name -> (pod_ip, port, pod_secret)
+        # Active claimed endpoints
         self._pod_endpoints: dict[str, tuple[str, int, str]] = {}
+        self._pod_gw_endpoints: dict[str, tuple[str, int, str]] = {}
+        self._pod_identities: dict[str, tuple[str, str]] = {}  # pod_name -> (owner_sub_hash, session_id)
+        self._persistent_lock = threading.Lock()
+        self._active_persistent_owner_pods: dict[str, str] = {}  # owner_sub_hash -> pod_name
+        self._callback_seen_nonces: dict[str, float] = {}
+        self._callback_lock = threading.Lock()
         self._replenish_lock = asyncio.Lock()
         self._replenish_needed = False
         self._replenish_task: asyncio.Task[None] | None = None
@@ -586,6 +984,15 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
             port = self.pod_config.agent_port
         return pod_ip, port
 
+    def _extract_gateway_control_port(self, pod: dict[str, Any]) -> int:
+        annotations = (pod.get("metadata") or {}).get("annotations") or {}
+        raw_port = annotations.get(f"{self.label_prefix}/gateway-control-port")
+        if raw_port is not None:
+            port = int(str(raw_port))
+            if 1 <= port <= 65535:
+                return port
+        return self.pod_config.gateway_control_port
+
     def _list_session_pods_sync(self, extra_selector: str = "") -> list[dict[str, Any]]:
         selector = "component=terminal-session"
         if extra_selector:
@@ -607,54 +1014,34 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
             self._transport.request("DELETE", f"/api/v1/namespaces/{quote(self.namespace)}/secrets/{quote(sec)}")
         except Exception:  # noqa: BLE001
             pass
+        gw_info = self._owned_gw_secrets.pop(pod_name, None)
+        if gw_info is not None or self.pod_config.gateway_url:
+            gw_sec = gw_info[0] if gw_info is not None else f"{pod_name}-gw-secret"
+            try:
+                self._transport.request("DELETE", f"/api/v1/namespaces/{quote(self.namespace)}/secrets/{quote(gw_sec)}")
+            except Exception:  # noqa: BLE001
+                pass
         self._owned_pods.pop(pod_name, None)
         self._pod_created_at.pop(pod_name, None)
         self._pod_claimed_at.pop(pod_name, None)
         self._pod_endpoints.pop(pod_name, None)
+        self._pod_gw_endpoints.pop(pod_name, None)
+        self._pod_identities.pop(pod_name, None)
+        with self._persistent_lock:
+            for owner, active_name in list(self._active_persistent_owner_pods.items()):
+                if active_name == pod_name:
+                    self._active_persistent_owner_pods.pop(owner, None)
 
-    def _cleanup_orphans_sync(self) -> int:
-        """Deletes any stale `component=terminal-session` pods left behind by a prior broker instance (H4)."""
-        existing = self._list_session_pods_sync()
-        cleaned = 0
-        for pod in existing:
-            meta = pod.get("metadata") or {}
-            pod_name = str(meta.get("name") or "")
-            if not pod_name or pod_name in self._owned_pods:
-                continue
-            try:
-                self._delete_pod_and_secret_sync(pod_name)
-                cleaned += 1
-            except Exception:  # noqa: BLE001
-                pass
-        return cleaned
-
-    def _create_warm_pod_sync(self) -> tuple[str, str]:
-        pod_name = f"term-warm-{secrets.token_hex(4)}"
-        secret_name = f"{pod_name}-secret"
-        pod_secret = secrets.token_hex(32)
-        pod_manifest = build_warm_pod_manifest(
-            pod_name=pod_name,
-            namespace=self.namespace,
-            secret_name=secret_name,
-            pod_config=self.pod_config,
-            label_prefix=self.label_prefix,
-        )
-        status, created_pod = self._transport.request(
-            "POST",
-            f"/api/v1/namespaces/{quote(self.namespace)}/pods",
-            body=pod_manifest,
-        )
-        if status not in (200, 201):
-            raise K8sApiError(status, str(created_pod.get("message", f"failed to create warm pod {pod_name}")))
-        pod_uid = str((created_pod.get("metadata") or {}).get("uid") or "").strip()
-        if not pod_uid:
-            # Fail closed: never trust a pod without a server-assigned UID for provenance & ownerRef.
-            try:
-                self._delete_pod_and_secret_sync(pod_name, secret_name)
-            except Exception:  # noqa: BLE001
-                pass
-            raise RuntimeError(f"created warm pod {pod_name!r} returned empty metadata.uid")
-
+    def _create_pod_secrets_sync(
+        self,
+        *,
+        pod_name: str,
+        pod_uid: str,
+        secret_name: str,
+        pod_secret: str,
+        gw_secret_name: str | None,
+        gw_secret: str | None,
+    ) -> None:
         sec_manifest = build_pod_secret_manifest(
             secret_name=secret_name,
             namespace=self.namespace,
@@ -668,20 +1055,92 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
             body=sec_manifest,
         )
         if sec_status not in (200, 201):
+            raise K8sApiError(sec_status, str(sec_resp.get("message", f"failed to create secret {secret_name}")))
+        if gw_secret_name and gw_secret:
+            gw_manifest = build_pod_secret_manifest(
+                secret_name=gw_secret_name,
+                namespace=self.namespace,
+                pod_name=pod_name,
+                pod_uid=pod_uid,
+                agent_secret=gw_secret,
+            )
+            gw_status, gw_resp = self._transport.request(
+                "POST",
+                f"/api/v1/namespaces/{quote(self.namespace)}/secrets",
+                body=gw_manifest,
+            )
+            if gw_status not in (200, 201):
+                raise K8sApiError(gw_status, str(gw_resp.get("message", f"failed to create secret {gw_secret_name}")))
+
+    def _cleanup_orphans_sync(self) -> int:
+        existing = self._list_session_pods_sync()
+        cleaned = 0
+        for pod in existing:
+            meta = pod.get("metadata") or {}
+            pod_name = str(meta.get("name") or "")
+            if not pod_name or pod_name in self._owned_pods:
+                continue
+            try:
+                self._delete_pod_and_secret_sync(pod_name)
+                if self.pvc_manager is not None:
+                    self._wait_pod_deleted_sync(pod_name)
+                cleaned += 1
+            except Exception:  # noqa: BLE001
+                pass
+        return cleaned
+
+    def _create_warm_pod_sync(self) -> tuple[str, str]:
+        pod_name = f"term-warm-{secrets.token_hex(4)}"
+        secret_name = f"{pod_name}-secret"
+        pod_secret = secrets.token_hex(32)
+        gw_secret_name = f"{pod_name}-gw-secret" if self.pod_config.gateway_url else None
+        gw_secret = secrets.token_hex(32) if self.pod_config.gateway_url else None
+        pod_manifest = build_warm_pod_manifest(
+            pod_name=pod_name,
+            namespace=self.namespace,
+            secret_name=secret_name,
+            pod_config=self.pod_config,
+            label_prefix=self.label_prefix,
+            gateway_control_secret_name=gw_secret_name,
+        )
+        status, created_pod = self._transport.request(
+            "POST",
+            f"/api/v1/namespaces/{quote(self.namespace)}/pods",
+            body=pod_manifest,
+        )
+        if status not in (200, 201):
+            raise K8sApiError(status, str(created_pod.get("message", f"failed to create warm pod {pod_name}")))
+        pod_uid = str((created_pod.get("metadata") or {}).get("uid") or "").strip()
+        if not pod_uid:
             try:
                 self._delete_pod_and_secret_sync(pod_name, secret_name)
             except Exception:  # noqa: BLE001
                 pass
-            raise K8sApiError(sec_status, str(sec_resp.get("message", f"failed to create secret {secret_name}")))
+            raise RuntimeError(f"created warm pod {pod_name!r} returned empty metadata.uid")
+
+        try:
+            self._create_pod_secrets_sync(
+                pod_name=pod_name,
+                pod_uid=pod_uid,
+                secret_name=secret_name,
+                pod_secret=pod_secret,
+                gw_secret_name=gw_secret_name,
+                gw_secret=gw_secret,
+            )
+        except Exception:
+            try:
+                self._delete_pod_and_secret_sync(pod_name, secret_name)
+            except Exception:  # noqa: BLE001
+                pass
+            raise
 
         self._owned_pods[pod_name] = (pod_uid, secret_name, pod_secret)
+        if gw_secret_name and gw_secret:
+            self._owned_gw_secrets[pod_name] = (gw_secret_name, gw_secret)
         self._pod_created_at[pod_name] = time.time()
         return pod_name, pod_uid
 
     def _ensure_warm_pods_sync(self) -> int:
-        """Reconciles warm-pool pods: reaps Failed/Succeeded pods, recycles aged idle warm pods
-        before activeDeadlineSeconds cliff, counts Pending+Running owned warm pods, and refreshes
-        readiness telemetry (H6 / R2-H1)."""
         if self._shutting_down or self.warm_pool_size <= 0:
             self._last_ready_count = 0
             return 0
@@ -697,21 +1156,17 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
             phase = str(status.get("phase") or "")
             if not pod_name:
                 continue
-            # Clean up Failed/Succeeded warm pods so they never leak or wedge the warm pool.
             if phase in ("Failed", "Succeeded"):
                 try:
                     self._delete_pod_and_secret_sync(pod_name)
                 except Exception:  # noqa: BLE001
                     pass
                 continue
-            # Ignore foreign pods not created by this broker (never count or claim them — C1).
             owned = self._owned_pods.get(pod_name)
             if owned is None or str(meta.get("uid") or "") != owned[0]:
                 continue
             if meta.get("deletionTimestamp"):
                 continue
-            # R2-H1: Proactively recycle idle warm pods older than warm_pod_max_age_seconds
-            # so a user never claims a pod minutes away from its activeDeadlineSeconds kill.
             created_at = self._pod_created_at.get(pod_name, now)
             if (now - created_at) >= self.warm_pod_max_age_seconds:
                 try:
@@ -725,6 +1180,7 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
                     pod,
                     self.label_prefix,
                     expected_image=self.pod_config.image,
+                    expected_spiffe_helper_image=self.pod_config.spiffe_helper_image or None,
                     expected_uid=owned[0],
                 ):
                     ready_owned_warm += 1
@@ -740,7 +1196,6 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
         return created
 
     def _reconcile_sync(self, active_slot_ids: set[str], snapshot_at: float) -> int:
-        """Reaps leaked claimed pods absent from active broker sessions + reconciles warm pool (R2-H1/R3-M1)."""
         if self._shutting_down:
             return 0
         all_pods = self._list_session_pods_sync()
@@ -756,9 +1211,6 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
                 continue
             if labels.get(f"{self.label_prefix}/warm-pool") == "claimed":
                 claimed_at = self._pod_claimed_at.get(pod_name, 0.0)
-                # R3-M1: Compare against snapshot_at (captured before waiting on _replenish_lock)
-                # so any pod claimed after active_slot_ids was snapshotted has negative elapsed time
-                # and can never be deleted by a stale snapshot.
                 if (snapshot_at - claimed_at) < self.claimed_orphan_grace_seconds:
                     continue
                 try:
@@ -768,7 +1220,6 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
         return self._ensure_warm_pods_sync()
 
     def _schedule_replenish(self) -> None:
-        """Serialized single-inflight replenishment with re-loop flag preventing dropped triggers (H6/R2-H1)."""
         if self._shutting_down or self.warm_pool_size <= 0:
             return
         self._replenish_needed = True
@@ -797,7 +1248,6 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
             if not pod_name or not rv:
                 continue
 
-            # C1: Strictly refuse any foreign pod not created by THIS broker instance + exact UID!
             owned = self._owned_pods.get(pod_name)
             if owned is None:
                 audit_failures.append(f"{pod_name}: foreign pod not owned by this broker")
@@ -807,6 +1257,7 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
                 pod,
                 self.label_prefix,
                 expected_image=self.pod_config.image,
+                expected_spiffe_helper_image=self.pod_config.spiffe_helper_image or None,
                 expected_uid=expected_uid,
             )
             if errs:
@@ -824,8 +1275,6 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
                 }
             }
             path = f"/api/v1/namespaces/{quote(self.namespace)}/pods/{quote(pod_name)}"
-            # R3-M1: Mark in-flight & timestamp BEFORE sending PATCH so a concurrent reconcile
-            # seeing the PATCHed label before HTTP response returns cannot treat the pod as an orphan.
             self._in_flight_claims.add(pod_name)
             self._pod_claimed_at[pod_name] = time.time()
             try:
@@ -852,6 +1301,11 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
                 self._in_flight_claims.discard(pod_name)
                 raise
             self._pod_endpoints[pod_name] = (pod_ip, port, pod_secret)
+            self._pod_identities[pod_name] = (owner_sub_hash, session_id)
+            gw_info = self._owned_gw_secrets.get(pod_name)
+            if gw_info is not None:
+                gw_port = self._extract_gateway_control_port(claimed_pod)
+                self._pod_gw_endpoints[pod_name] = (pod_ip, gw_port, gw_info[1])
 
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             self._claim_latencies_ms.append(latency_ms)
@@ -861,7 +1315,7 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
                 backend=self.backend_name,
                 root_dir=Path("/home/nonroot"),
                 home_dir=Path("/home/nonroot"),
-                workspace_dir=Path("/home/nonroot/workspace"),
+                workspace_dir=Path(self.pod_config.work_dir or "/home/nonroot/workspace"),
                 tmp_dir=Path("/tmp"),
                 socket_path=None,
                 created_at=time.time(),
@@ -884,7 +1338,13 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
         status, pod = self._transport.request("GET", path)
         if status == 404:
             self._owned_pods.pop(pod_name, None)
+            self._owned_gw_secrets.pop(pod_name, None)
             self._pod_endpoints.pop(pod_name, None)
+            self._pod_gw_endpoints.pop(pod_name, None)
+            self._pod_identities.pop(pod_name, None)
+            with self._persistent_lock:
+                if self._active_persistent_owner_pods.get(expected_owner_sub_hash) == pod_name:
+                    self._active_persistent_owner_pods.pop(expected_owner_sub_hash, None)
             return
         if status != 200:
             raise K8sApiError(status, str(pod.get("message", "failed to inspect pod before delete")))
@@ -896,8 +1356,54 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
         sec_name = owned[1] if owned else f"{pod_name}-secret"
         self._delete_pod_and_secret_sync(pod_name, sec_name)
 
+    def _wait_pod_deleted_sync(self, pod_name: str, timeout: float | None = None) -> None:
+        """Polls `GET /pods/<pod_name>` until `404` so RWO PVC detaches cleanly before reattach (R1-M3)."""
+        deadline = time.monotonic() + (timeout if timeout is not None else min(30.0, self._persistent_ready_timeout))
+        path = f"/api/v1/namespaces/{quote(self.namespace)}/pods/{quote(pod_name)}"
+        while True:
+            status, _data = self._transport.request("GET", path)
+            if status == 404:
+                return
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"timed out waiting for pod {pod_name!r} deletion (RWO detach)")
+            time.sleep(self._persistent_poll_interval)
+
+    def _wait_persistent_pod_ready_sync(self, pod_name: str, expected_uid: str) -> dict[str, Any]:
+        """Polls `GET /pods/<pod_name>` until `Running` + `Ready=True` + valid `podIP` (R1-H2)."""
+        deadline = time.monotonic() + self._persistent_ready_timeout
+        path = f"/api/v1/namespaces/{quote(self.namespace)}/pods/{quote(pod_name)}"
+        while True:
+            status, pod = self._transport.request("GET", path)
+            if status == 404:
+                raise RuntimeError(f"persistent pod {pod_name!r} vanished while awaiting readiness")
+            if status != 200:
+                raise K8sApiError(status, str(pod.get("message", f"failed to poll pod {pod_name}")))
+            meta = pod.get("metadata") or {}
+            if str(meta.get("uid") or "") != expected_uid:
+                raise RuntimeError(f"persistent pod {pod_name!r} UID mismatch during readiness poll")
+            if meta.get("deletionTimestamp"):
+                raise RuntimeError(f"persistent pod {pod_name!r} entered Terminating state before Ready")
+            pstatus = pod.get("status") or {}
+            phase = str(pstatus.get("phase") or "")
+            if phase in ("Failed", "Succeeded"):
+                raise RuntimeError(f"persistent pod {pod_name!r} exited early with phase={phase!r}")
+            pod_ip = str(pstatus.get("podIP") or "").strip()
+            conds = pstatus.get("conditions") or []
+            ready_conds = [c for c in conds if isinstance(c, dict) and c.get("type") == "Ready"]
+            is_ready = bool(ready_conds and ready_conds[-1].get("status") == "True")
+            if phase == "Running" and is_ready and pod_ip:
+                try:
+                    ipaddress.ip_address(pod_ip)
+                    return pod
+                except ValueError:
+                    pass
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"timed out after {self._persistent_ready_timeout:.1f}s waiting for persistent pod {pod_name!r} Ready"
+                )
+            time.sleep(self._persistent_poll_interval)
+
     async def check_ready(self) -> bool:
-        """Actively checks Kubernetes API reachability for `/readyz` (M6)."""
         try:
             status, _data = await asyncio.to_thread(
                 self._transport.request,
@@ -909,7 +1415,6 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
             return False
 
     async def start(self) -> None:
-        # H4: Reap orphaned session pods from prior broker instances before seeding fresh warm pool.
         await asyncio.to_thread(self._cleanup_orphans_sync)
         async with self._replenish_lock:
             await asyncio.to_thread(self._ensure_warm_pods_sync)
@@ -922,7 +1427,6 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
                 await self._replenish_task
             except BaseException:
                 pass
-        # H4: Delete all owned warm/claimed pods + secrets in parallel with bounded timeout.
         remaining = list(self._owned_pods.items())
         if remaining:
             tasks = [
@@ -935,14 +1439,179 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
                 pass
 
     async def reconcile(self, active_slot_ids: set[str], snapshot_at: float | None = None) -> None:
-        """Periodic reconciliation reaping failed/aged warm pods and leaked claimed pods (R2-H1/R3-M1)."""
         snap_ts = time.time() if snapshot_at is None else float(snapshot_at)
         async with self._replenish_lock:
             if self._shutting_down:
                 return
             await asyncio.to_thread(self._reconcile_sync, active_slot_ids, snap_ts)
 
+    def _teardown_owner_persistent_pods_sync(self, owner_sub_hash: str) -> None:
+        """Deletes every owned session pod belonging to `owner_sub_hash` and waits for `404` detach (R2-M5)."""
+        candidates: list[str] = []
+        with self._persistent_lock:
+            tracked = self._active_persistent_owner_pods.get(owner_sub_hash)
+            if tracked:
+                candidates.append(tracked)
+        pods = self._list_session_pods_sync(f"{self.label_prefix}/owner-sub-hash={owner_sub_hash}")
+        for pod in pods:
+            pname = str((pod.get("metadata") or {}).get("name") or "")
+            if pname and pname not in candidates:
+                candidates.append(pname)
+        for pname in candidates:
+            self._delete_owned_pod_sync(pname, owner_sub_hash)
+            self._wait_pod_deleted_sync(pname)
+            with self._persistent_lock:
+                if self._active_persistent_owner_pods.get(owner_sub_hash) == pname:
+                    self._active_persistent_owner_pods.pop(owner_sub_hash, None)
+
+    async def teardown_owner_persistent_pods(self, owner_sub_hash: str) -> None:
+        """Ensures no lingering persistent pod still mounts `work-<owner-sub-hash>` before PVC DELETE (R2-M5)."""
+        await asyncio.to_thread(self._teardown_owner_persistent_pods_sync, owner_sub_hash)
+
+    async def wipe_user_work_pvc(
+        self,
+        owner_sub_hash: str,
+        *,
+        confirm_phrase: str,
+        requested_pvc_name: str | None = None,
+        teardown_pod_fn: Callable[[], Any] | None = None,
+    ) -> WorkVolumeActionResult:
+        if self.pvc_manager is None:
+            raise RuntimeError("workVolume.mode is not set to persistent-per-user")
+        return await asyncio.to_thread(
+            self.pvc_manager.wipe_user_work_pvc,
+            owner_sub_hash,
+            confirm_phrase=confirm_phrase,
+            requested_pvc_name=requested_pvc_name,
+            teardown_pod_fn=teardown_pod_fn,
+        )
+
+    def _create_persistent_user_pod_sync(self, owner_sub_hash: str, session_id: str) -> tuple[SlotHandle, bool, float]:
+        """Ensures/verifies `work-<owner-sub-hash>` PVC ownership, creates a single per-user RWO pod,
+        and polls until `Running` + `Ready=True` + valid `podIP` before returning an attachable SlotHandle.
+        """
+        if self.pvc_manager is None:
+            raise RuntimeError("persistent-per-user PVC manager is not configured")
+        t0 = time.perf_counter()
+        pod_name = f"term-work-{owner_sub_hash[:8]}-{secrets.token_hex(3)}"
+        secret_name = f"{pod_name}-secret"
+        pod_secret = secrets.token_hex(32)
+        gw_secret_name = f"{pod_name}-gw-secret" if self.pod_config.gateway_url else None
+        gw_secret = secrets.token_hex(32) if self.pod_config.gateway_url else None
+
+        # R1-M3: Enforce strictly one active persistent pod per owner (prevents RWO Multi-Attach).
+        with self._persistent_lock:
+            existing_pod = self._active_persistent_owner_pods.get(owner_sub_hash)
+            if existing_pod is not None:
+                raise RuntimeError(
+                    f"owner already has active persistent RWO pod {existing_pod!r} (single-attach enforced)"
+                )
+            self._active_persistent_owner_pods[owner_sub_hash] = pod_name
+
+        # R1-H2: Protect against concurrent reconcile BEFORE POST /pods.
+        self._in_flight_claims.add(pod_name)
+        self._pod_claimed_at[pod_name] = time.time()
+        pod_created = False
+        try:
+            pvc_handle = self.pvc_manager.ensure_user_work_pvc(owner_sub_hash)
+            pod_manifest = build_warm_pod_manifest(
+                pod_name=pod_name,
+                namespace=self.namespace,
+                secret_name=secret_name,
+                pod_config=self.pod_config,
+                label_prefix=self.label_prefix,
+                work_pvc_name=pvc_handle.pvc_name,
+                owner_sub_hash=owner_sub_hash,
+                session_id=session_id,
+                gateway_control_secret_name=gw_secret_name,
+            )
+            status, created_pod = self._transport.request(
+                "POST",
+                f"/api/v1/namespaces/{quote(self.namespace)}/pods",
+                body=pod_manifest,
+            )
+            if status not in (200, 201):
+                raise K8sApiError(status, str(created_pod.get("message", f"failed to create persistent pod {pod_name}")))
+            pod_created = True
+            pod_uid = str((created_pod.get("metadata") or {}).get("uid") or "").strip()
+            if not pod_uid:
+                raise RuntimeError(f"created persistent pod {pod_name!r} returned empty metadata.uid")
+
+            self._create_pod_secrets_sync(
+                pod_name=pod_name,
+                pod_uid=pod_uid,
+                secret_name=secret_name,
+                pod_secret=pod_secret,
+                gw_secret_name=gw_secret_name,
+                gw_secret=gw_secret,
+            )
+            self._owned_pods[pod_name] = (pod_uid, secret_name, pod_secret)
+            if gw_secret_name and gw_secret:
+                self._owned_gw_secrets[pod_name] = (gw_secret_name, gw_secret)
+            self._pod_created_at[pod_name] = time.time()
+
+            # R1-H2 + L2: Poll until Running + Ready=True + valid status.podIP AND audit pod security!
+            ready_pod = self._wait_persistent_pod_ready_sync(pod_name, pod_uid)
+            audit_errs = audit_warm_pod_security(
+                ready_pod,
+                self.label_prefix,
+                expected_image=self.pod_config.image,
+                expected_spiffe_helper_image=self.pod_config.spiffe_helper_image or None,
+                expected_uid=pod_uid,
+                allow_claimed=True,
+            )
+            if audit_errs:
+                raise RuntimeError(f"persistent pod {pod_name!r} failed security audit: {', '.join(audit_errs)}")
+            ip, port = self._extract_pod_endpoint(ready_pod, pod_name)
+            self._pod_endpoints[pod_name] = (ip, port, pod_secret)
+            self._pod_identities[pod_name] = (owner_sub_hash, session_id)
+            if gw_secret_name and gw_secret:
+                gw_port = self._extract_gateway_control_port(ready_pod)
+                self._pod_gw_endpoints[pod_name] = (ip, gw_port, gw_secret)
+
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            work_path = Path(self.pod_config.work_dir or "/work")
+            return (
+                SlotHandle(
+                    slot_id=pod_name,
+                    backend=self.backend_name,
+                    root_dir=Path("/home/nonroot"),
+                    home_dir=Path("/home/nonroot"),
+                    workspace_dir=work_path,
+                    tmp_dir=Path("/tmp"),
+                    socket_path=None,
+                    created_at=time.time(),
+                    owner_sub_hash=owner_sub_hash,
+                    session_id=session_id,
+                    claimed_at=time.time(),
+                    pod_name=pod_name,
+                    namespace=self.namespace,
+                ),
+                False,
+                latency_ms,
+            )
+        except Exception:
+            detached = True
+            if pod_created:
+                detached = False
+                try:
+                    self._delete_pod_and_secret_sync(pod_name, secret_name)
+                    self._wait_pod_deleted_sync(pod_name)
+                    detached = True
+                except Exception:  # noqa: BLE001
+                    detached = False
+            if detached:
+                with self._persistent_lock:
+                    if self._active_persistent_owner_pods.get(owner_sub_hash) == pod_name:
+                        self._active_persistent_owner_pods.pop(owner_sub_hash, None)
+            self._pod_claimed_at.pop(pod_name, None)
+            raise
+        finally:
+            self._in_flight_claims.discard(pod_name)
+
     async def claim_slot(self, owner_sub_hash: str, session_id: str) -> tuple[SlotHandle, bool, float]:
+        if self.pvc_manager is not None:
+            return await asyncio.to_thread(self._create_persistent_user_pod_sync, owner_sub_hash, session_id)
         slot: SlotHandle | None = None
         try:
             slot, warm_hit, latency_ms = await asyncio.to_thread(self._claim_pod_sync, owner_sub_hash, session_id)
@@ -950,7 +1619,6 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
         finally:
             if slot is not None and slot.pod_name:
                 self._in_flight_claims.discard(slot.pod_name)
-            # R2-H1: Always schedule replenish (even on empty/Failed pool errors) so pool never wedges.
             self._schedule_replenish()
 
     async def reset_slot(
@@ -959,6 +1627,16 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
         owner_sub_hash: str,
         session_id: str,
     ) -> tuple[SlotHandle, bool, float]:
+        if self.pvc_manager is not None:
+            # R1-M3: Delete old pod and wait for 404 (clean RWO detach) while preserving work-<owner-sub-hash> PVC!
+            t0 = time.perf_counter()
+            if old_slot.pod_name:
+                await asyncio.to_thread(self._delete_owned_pod_sync, old_slot.pod_name, owner_sub_hash)
+                await asyncio.to_thread(self._wait_pod_deleted_sync, old_slot.pod_name)
+            new_slot, warm_hit, _ms = await asyncio.to_thread(
+                self._create_persistent_user_pod_sync, owner_sub_hash, session_id
+            )
+            return new_slot, warm_hit, round((time.perf_counter() - t0) * 1000.0, 2)
         t0 = time.perf_counter()
         new_slot: SlotHandle | None = None
         try:
@@ -969,7 +1647,6 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
                 try:
                     await asyncio.to_thread(self._delete_owned_pod_sync, old_slot.pod_name, owner_sub_hash)
                 except Exception:
-                    # M3: Clean up newly claimed pod so reset failure never leaks an orphan pod.
                     if new_slot.pod_name:
                         try:
                             await asyncio.to_thread(self._delete_owned_pod_sync, new_slot.pod_name, owner_sub_hash)
@@ -981,12 +1658,223 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
         finally:
             if new_slot is not None and new_slot.pod_name:
                 self._in_flight_claims.discard(new_slot.pod_name)
-            # R2-H1: Always schedule replenish on both success and failure.
             self._schedule_replenish()
 
     async def destroy_slot(self, slot: SlotHandle) -> None:
         if slot.pod_name and slot.owner_sub_hash:
             await asyncio.to_thread(self._delete_owned_pod_sync, slot.pod_name, slot.owner_sub_hash)
+            if self.pvc_manager is not None:
+                await asyncio.to_thread(self._wait_pod_deleted_sync, slot.pod_name)
+
+    def has_gateway_control_endpoint(self, slot: SlotHandle) -> bool:
+        pod_name = slot.pod_name or slot.slot_id
+        return pod_name in self._pod_gw_endpoints
+
+    def _push_delegated_actor_sync(self, slot: SlotHandle, assertion: str, exp_ts: int) -> None:
+        pod_name = slot.pod_name or slot.slot_id
+        ep = self._pod_gw_endpoints.get(pod_name)
+        if ep is None or not slot.owner_sub_hash or not slot.session_id:
+            return
+        pod_ip, gw_port, gw_secret = ep
+        route = "/_control/delegated-actor"
+        body = json.dumps({"assertion": assertion, "exp": int(exp_ts)}, separators=(",", ":")).encode("utf-8")
+        ts_str = str(int(time.time()))
+        nonce = secrets.token_hex(16)
+        sig = compute_gateway_control_signature(
+            gw_secret, ts_str, nonce, slot.session_id, slot.owner_sub_hash, route, body
+        )
+        host_fmt = f"[{pod_ip}]" if ":" in pod_ip else pod_ip
+        req = Request(
+            f"http://{host_fmt}:{gw_port}{route}",
+            data=body,
+            headers={
+                "Content-Type": "application/json",
+                "X-Nexus-Gw-Timestamp": ts_str,
+                "X-Nexus-Gw-Nonce": nonce,
+                "X-Nexus-Gw-Signature": sig,
+                "X-Nexus-Session-Id": slot.session_id,
+                "X-Nexus-Owner-Hash": slot.owner_sub_hash,
+            },
+            method="POST",
+        )
+        opener = build_opener(ProxyHandler({}), _NoRedirectHandler())
+        with opener.open(req, timeout=5.0) as resp:
+            if int(resp.status) != 200:
+                raise RuntimeError(f"gateway-bridge rejected delegated actor update (HTTP {resp.status})")
+
+    async def push_delegated_actor(self, slot: SlotHandle, assertion: str, exp_ts: int) -> None:
+        """Pushes a broker-signed `X-Nexus-Delegated-Actor` (`human: false`) to the pod's `gateway-bridge`."""
+        await asyncio.to_thread(self._push_delegated_actor_sync, slot, assertion, exp_ts)
+
+    async def proxy_tab_gateway_request(
+        self,
+        slot: SlotHandle,
+        *,
+        path: str,
+        headers: Mapping[str, str],
+        body: bytes,
+        emit_chunk: Callable[[bytes], Awaitable[bool]],
+    ) -> None:
+        """Relays a validated, `Authorization`-stripped `codexMode: tab` request to the pod's `gateway-bridge`."""
+        pod_name = slot.pod_name or slot.slot_id
+        ep = self._pod_gw_endpoints.get(pod_name)
+        if ep is None or not slot.owner_sub_hash or not slot.session_id:
+            raise RuntimeError(f"no gateway-bridge control endpoint registered for pod {pod_name!r}")
+        pod_ip, gw_port, gw_secret = ep
+        route = "/_control/proxy"
+        payload_bytes = json.dumps(
+            {
+                "path": path,
+                "headers": dict(headers),
+                "body_b64": base64.b64encode(body).decode("ascii"),
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+        ts_str = str(int(time.time()))
+        nonce = secrets.token_hex(16)
+        sig = compute_gateway_control_signature(
+            gw_secret, ts_str, nonce, slot.session_id, slot.owner_sub_hash, route, payload_bytes
+        )
+        reader, writer = await asyncio.wait_for(asyncio.open_connection(pod_ip, gw_port), timeout=10.0)
+        try:
+            host_fmt = f"[{pod_ip}]" if ":" in pod_ip else pod_ip
+            req_head = (
+                f"POST {route} HTTP/1.1\r\n"
+                f"Host: {host_fmt}:{gw_port}\r\n"
+                "Content-Type: application/json\r\n"
+                f"Content-Length: {len(payload_bytes)}\r\n"
+                f"X-Nexus-Gw-Timestamp: {ts_str}\r\n"
+                f"X-Nexus-Gw-Nonce: {nonce}\r\n"
+                f"X-Nexus-Gw-Signature: {sig}\r\n"
+                f"X-Nexus-Session-Id: {slot.session_id}\r\n"
+                f"X-Nexus-Owner-Hash: {slot.owner_sub_hash}\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("ascii")
+            writer.write(req_head + payload_bytes)
+            await writer.drain()
+            while True:
+                chunk = await asyncio.wait_for(reader.read(65536), timeout=300.0)
+                if not chunk:
+                    break
+                ok = await emit_chunk(chunk)
+                if not ok:
+                    break
+        finally:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _post_agent_control_sync(
+        self,
+        slot: SlotHandle,
+        route: str,
+        payload: Mapping[str, Any],
+        *,
+        expected_statuses: tuple[int, ...] = (200,),
+    ) -> int:
+        pod_name = slot.pod_name or slot.slot_id
+        ep = self._pod_endpoints.get(pod_name)
+        if ep is None or not slot.owner_sub_hash or not slot.session_id:
+            raise RuntimeError(f"no session-agent endpoint registered for pod {pod_name!r}")
+        pod_ip, port, pod_secret = ep
+        body = json.dumps(dict(payload), separators=(",", ":")).encode("utf-8")
+        ts_str = str(int(time.time()))
+        nonce = secrets.token_hex(16)
+        sig = compute_agent_signature(
+            pod_secret,
+            ts_str,
+            nonce,
+            slot.session_id,
+            slot.owner_sub_hash,
+            channel="control",
+            route=route,
+            body=body,
+        )
+        host_fmt = f"[{pod_ip}]" if ":" in pod_ip else pod_ip
+        req = Request(
+            f"http://{host_fmt}:{port}{route}",
+            data=body,
+            headers={
+                "Content-Type": "application/json",
+                "X-Nexus-Agent-Timestamp": ts_str,
+                "X-Nexus-Agent-Nonce": nonce,
+                "X-Nexus-Agent-Signature": sig,
+                "X-Nexus-Session-Id": slot.session_id,
+                "X-Nexus-Owner-Hash": slot.owner_sub_hash,
+            },
+            method="POST",
+        )
+        opener = build_opener(ProxyHandler({}), _NoRedirectHandler())
+        with opener.open(req, timeout=5.0) as resp:
+            code = int(resp.status)
+            if code not in expected_statuses:
+                raise RuntimeError(f"session-agent rejected {route} (HTTP {code})")
+            return code
+
+    async def push_session_context(
+        self,
+        slot: SlotHandle,
+        *,
+        git_identity: Mapping[str, str] | None,
+    ) -> None:
+        """Pushes verified `GIT_AUTHOR_*` identity unidirectionally to the claimed `session-agent` on TCP 7682."""
+        payload: dict[str, Any] = {}
+        if git_identity:
+            payload["git_identity"] = dict(git_identity)
+        await asyncio.to_thread(self._post_agent_control_sync, slot, "/session-context", payload)
+
+    async def push_git_push_grant(
+        self,
+        slot: SlotHandle,
+        *,
+        grant_id: str,
+        repository: str,
+        credential_secret: str,
+        credential_username: str,
+        scope: str,
+        ttl_seconds: int,
+    ) -> None:
+        """Pushes a human-confirmed short-lived Git push grant unidirectionally to `session-agent` on TCP 7682 (R2-C1)."""
+        payload = {
+            "grant_id": grant_id,
+            "repository": repository,
+            "credential_secret": credential_secret,
+            "credential_username": credential_username,
+            "scope": scope,
+            "human_confirmed": True,
+            "ttl_seconds": int(ttl_seconds),
+        }
+        await asyncio.to_thread(
+            self._post_agent_control_sync,
+            slot,
+            "/git-push-grant",
+            payload,
+            expected_statuses=(200, 201),
+        )
+
+    async def revoke_git_push_grant(
+        self,
+        slot: SlotHandle,
+        *,
+        grant_id: str | None = None,
+        revoke_all: bool = False,
+    ) -> None:
+        """Revokes one or all Git push grants unidirectionally on `session-agent` on TCP 7682 (R2-C1)."""
+        payload: dict[str, Any] = {"revoke_all": True} if revoke_all else {"grant_id": str(grant_id or "")}
+        try:
+            await asyncio.to_thread(
+                self._post_agent_control_sync,
+                slot,
+                "/git-push-grant/revoke",
+                payload,
+                expected_statuses=(200, 404),
+            )
+        except HTTPError as err:
+            if int(err.code) == 404:
+                return
+            raise
 
     async def attach_client(
         self,
@@ -1026,7 +1914,6 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
         return att
 
     async def open_desktop_channel(self, slot: SlotHandle, channel: str) -> AsyncWebSocketClient:
-        """Opens an authenticated per-pod HMAC WebSocket channel (`exec` or `9p`) strictly to the caller's own pod."""
         if channel not in ("exec", "9p"):
             raise ValueError(f"unsupported desktop agent channel {channel!r}")
         pod_name = slot.pod_name or slot.slot_id
@@ -1058,7 +1945,6 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
         )
 
     def _count_ready_warm_pods_sync(self) -> int:
-        """Read-only live count of broker-owned compliant Running/Ready warm pods for `/api/pool`."""
         if self._shutting_down or self.warm_pool_size <= 0:
             self._last_ready_count = 0
             return 0
@@ -1076,6 +1962,7 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
                 pod,
                 self.label_prefix,
                 expected_image=self.pod_config.image,
+                expected_spiffe_helper_image=self.pod_config.spiffe_helper_image or None,
                 expected_uid=owned[0],
             ):
                 ready += 1
@@ -1083,8 +1970,6 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
         return ready
 
     async def refresh_pool_telemetry(self) -> dict[str, object]:
-        # Coalesce concurrent `/api/pool` polls under a single-flight lock + 1s TTL so open UI tabs
-        # or authenticated bursts cannot starve the default thread pool or K8s API rate limits.
         if (time.monotonic() - self._pool_refreshed_at) < self._pool_refresh_ttl_seconds:
             return self.pool_telemetry()
         async with self._pool_refresh_lock:

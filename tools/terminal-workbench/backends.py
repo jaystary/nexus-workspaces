@@ -20,7 +20,7 @@ import subprocess
 import tempfile
 import termios
 import time
-from typing import Callable
+from typing import Callable, Mapping
 
 DEFAULT_COLS = 120
 DEFAULT_ROWS = 36
@@ -176,10 +176,16 @@ def _copy_clean_template(template_dir: Path | None, dest_workspace: Path) -> Non
             os.chmod(dst, 0o600)
 
 
-def _sanitized_sandbox_env(slot_id: str, home_dir: Path, tmp_dir: Path, workspace_dir: Path) -> dict[str, str]:
+def _sanitized_sandbox_env(
+    slot_id: str,
+    home_dir: Path,
+    tmp_dir: Path,
+    workspace_dir: Path,
+    extra_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
     """Builds a minimal credential-free environment for warm/claimed sandbox shells."""
     safe_path = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-    return {
+    env = {
         "PATH": safe_path,
         "TERM": "xterm-256color",
         "COLORTERM": "truecolor",
@@ -193,6 +199,12 @@ def _sanitized_sandbox_env(slot_id: str, home_dir: Path, tmp_dir: Path, workspac
         "NEXUS_SLOT_ID": slot_id,
         "NEXUS_SANDBOX": "isolated",
     }
+    if extra_env:
+        for k, v in extra_env.items():
+            ks, vs = str(k), str(v)
+            if ks and "\x00" not in ks and "=" not in ks and "\x00" not in vs:
+                env[ks] = vs
+    return env
 
 
 def _select_shell_argv() -> list[str]:
@@ -359,7 +371,7 @@ class LocalTmuxBackend(RuntimeBackend):
         self._shutting_down = False
         self._bg_tasks: set[asyncio.Task[None]] = set()
 
-    def _spawn_warm_slot_sync(self) -> SlotHandle:
+    def _spawn_warm_slot_sync(self, extra_env: Mapping[str, str] | None = None) -> SlotHandle:
         assert self._tmux_bin is not None
         slot_id = secrets.token_hex(6)
         root_dir = self.state_dir / f"slot-{slot_id}"
@@ -371,7 +383,7 @@ class LocalTmuxBackend(RuntimeBackend):
             os.chmod(d, 0o700)
 
         sock_path = self._sock_dir / f"s-{slot_id}.sock"
-        env = _sanitized_sandbox_env(slot_id, home_dir, tmp_dir, workspace_dir)
+        env = _sanitized_sandbox_env(slot_id, home_dir, tmp_dir, workspace_dir, extra_env=extra_env)
         shell_argv = _select_shell_argv()
 
         cmd = [
@@ -444,7 +456,13 @@ class LocalTmuxBackend(RuntimeBackend):
             created_at=time.time(),
         )
 
-    def _bind_slot_sync(self, slot: SlotHandle, owner_sub_hash: str, session_id: str) -> None:
+    def _bind_slot_sync(
+        self,
+        slot: SlotHandle,
+        owner_sub_hash: str,
+        session_id: str,
+        extra_env: Mapping[str, str] | None = None,
+    ) -> None:
         slot.owner_sub_hash = owner_sub_hash
         slot.session_id = session_id
         slot.claimed_at = time.time()
@@ -452,26 +470,40 @@ class LocalTmuxBackend(RuntimeBackend):
         # Stamp non-sensitive session identity env inside tmux server (fast ~3-5 ms).
         assert self._tmux_bin is not None
         if slot.socket_path is not None:
-            env = _sanitized_sandbox_env(slot.slot_id, slot.home_dir, slot.tmp_dir, slot.workspace_dir)
-            subprocess.run(
-                [
-                    self._tmux_bin,
-                    "-S",
-                    str(slot.socket_path),
-                    "set-environment",
-                    "-g",
-                    "NEXUS_OWNER_HASH",
-                    owner_sub_hash,
-                    ";",
-                    "set-environment",
-                    "-g",
-                    "NEXUS_SESSION_ID",
-                    session_id,
-                ],
-                env=env,
-                capture_output=True,
-                timeout=5,
-            )
+            env = _sanitized_sandbox_env(slot.slot_id, slot.home_dir, slot.tmp_dir, slot.workspace_dir, extra_env=extra_env)
+            tmux_args = [
+                self._tmux_bin,
+                "-S",
+                str(slot.socket_path),
+                "set-environment",
+                "-g",
+                "NEXUS_OWNER_HASH",
+                owner_sub_hash,
+                ";",
+                "set-environment",
+                "-g",
+                "NEXUS_SESSION_ID",
+                session_id,
+            ]
+            if extra_env:
+                for ek, ev in extra_env.items():
+                    tmux_args.extend([";", "set-environment", "-g", ek, ev])
+            subprocess.run(tmux_args, env=env, capture_output=True, timeout=5)
+
+    def update_slot_env_sync(self, slot: SlotHandle, extra_env: Mapping[str, str]) -> None:
+        """Updates tmux server environment variables on an active slot without leaking across sessions."""
+        assert self._tmux_bin is not None
+        if slot.socket_path is None or not extra_env:
+            return
+        env = _sanitized_sandbox_env(slot.slot_id, slot.home_dir, slot.tmp_dir, slot.workspace_dir, extra_env=extra_env)
+        tmux_args = [self._tmux_bin, "-S", str(slot.socket_path)]
+        first = True
+        for ek, ev in extra_env.items():
+            if not first:
+                tmux_args.append(";")
+            first = False
+            tmux_args.extend(["set-environment", "-g", ek, ev])
+        subprocess.run(tmux_args, env=env, capture_output=True, timeout=5)
 
     def _destroy_slot_sync(self, slot: SlotHandle) -> None:
         assert self._tmux_bin is not None
@@ -530,17 +562,20 @@ class LocalTmuxBackend(RuntimeBackend):
         self,
         owner_sub_hash: str,
         session_id: str,
+        *,
+        extra_env: Mapping[str, str] | None = None,
     ) -> tuple[SlotHandle, bool, float]:
         t0 = time.perf_counter()
         warm_hit = False
         slot: SlotHandle | None = None
-        async with self._lock:
-            if self._warm_queue:
-                slot = self._warm_queue.popleft()
-                warm_hit = True
+        if not extra_env:
+            async with self._lock:
+                if self._warm_queue:
+                    slot = self._warm_queue.popleft()
+                    warm_hit = True
         if slot is None:
-            slot = await asyncio.to_thread(self._spawn_warm_slot_sync)
-        await asyncio.to_thread(self._bind_slot_sync, slot, owner_sub_hash, session_id)
+            slot = await asyncio.to_thread(self._spawn_warm_slot_sync, extra_env)
+        await asyncio.to_thread(self._bind_slot_sync, slot, owner_sub_hash, session_id, extra_env)
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         self._claim_latencies_ms.append(latency_ms)
         self._schedule_replenish()
@@ -551,19 +586,22 @@ class LocalTmuxBackend(RuntimeBackend):
         old_slot: SlotHandle,
         owner_sub_hash: str,
         session_id: str,
+        *,
+        extra_env: Mapping[str, str] | None = None,
     ) -> tuple[SlotHandle, bool, float]:
         t0 = time.perf_counter()
         warm_hit = False
         new_slot: SlotHandle | None = None
-        async with self._lock:
-            if self._warm_queue:
-                new_slot = self._warm_queue.popleft()
-                warm_hit = True
+        if not extra_env:
+            async with self._lock:
+                if self._warm_queue:
+                    new_slot = self._warm_queue.popleft()
+                    warm_hit = True
         if new_slot is None:
-            new_slot = await asyncio.to_thread(self._spawn_warm_slot_sync)
+            new_slot = await asyncio.to_thread(self._spawn_warm_slot_sync, extra_env)
         # Bind fresh slot AND destroy tainted old slot + scratch dir immediately before returning.
         await asyncio.gather(
-            asyncio.to_thread(self._bind_slot_sync, new_slot, owner_sub_hash, session_id),
+            asyncio.to_thread(self._bind_slot_sync, new_slot, owner_sub_hash, session_id, extra_env),
             asyncio.to_thread(self._destroy_slot_sync, old_slot),
         )
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -771,7 +809,7 @@ class LocalPtyBackend(RuntimeBackend):
         loop.add_reader(fd, _on_read)
         slot._loop_registered = True
 
-    def _spawn_warm_slot_sync(self) -> SlotHandle:
+    def _spawn_warm_slot_sync(self, extra_env: Mapping[str, str] | None = None) -> SlotHandle:
         slot_id = secrets.token_hex(6)
         root_dir = self.state_dir / f"slot-{slot_id}"
         home_dir = root_dir / "home"
@@ -783,7 +821,7 @@ class LocalPtyBackend(RuntimeBackend):
         master_fd, slave_fd = pty.openpty()
         try:
             _set_pty_winsize(slave_fd, DEFAULT_COLS, DEFAULT_ROWS)
-            env = _sanitized_sandbox_env(slot_id, home_dir, tmp_dir, workspace_dir)
+            env = _sanitized_sandbox_env(slot_id, home_dir, tmp_dir, workspace_dir, extra_env=extra_env)
             proc = subprocess.Popen(
                 _select_shell_argv(),
                 stdin=slave_fd,
@@ -871,16 +909,23 @@ class LocalPtyBackend(RuntimeBackend):
                 self._register_slot_reader(slot)
                 self._warm_queue.append(slot)
 
-    async def claim_slot(self, owner_sub_hash: str, session_id: str) -> tuple[SlotHandle, bool, float]:
+    async def claim_slot(
+        self,
+        owner_sub_hash: str,
+        session_id: str,
+        *,
+        extra_env: Mapping[str, str] | None = None,
+    ) -> tuple[SlotHandle, bool, float]:
         t0 = time.perf_counter()
         warm_hit = False
         slot: SlotHandle | None = None
-        async with self._lock:
-            if self._warm_queue:
-                slot = self._warm_queue.popleft()
-                warm_hit = True
+        if not extra_env:
+            async with self._lock:
+                if self._warm_queue:
+                    slot = self._warm_queue.popleft()
+                    warm_hit = True
         if slot is None:
-            slot = await asyncio.to_thread(self._spawn_warm_slot_sync)
+            slot = await asyncio.to_thread(self._spawn_warm_slot_sync, extra_env)
             self._register_slot_reader(slot)
         slot.owner_sub_hash = owner_sub_hash
         slot.session_id = session_id
@@ -896,16 +941,19 @@ class LocalPtyBackend(RuntimeBackend):
         old_slot: SlotHandle,
         owner_sub_hash: str,
         session_id: str,
+        *,
+        extra_env: Mapping[str, str] | None = None,
     ) -> tuple[SlotHandle, bool, float]:
         t0 = time.perf_counter()
         warm_hit = False
         new_slot: SlotHandle | None = None
-        async with self._lock:
-            if self._warm_queue:
-                new_slot = self._warm_queue.popleft()
-                warm_hit = True
+        if not extra_env:
+            async with self._lock:
+                if self._warm_queue:
+                    new_slot = self._warm_queue.popleft()
+                    warm_hit = True
         if new_slot is None:
-            new_slot = await asyncio.to_thread(self._spawn_warm_slot_sync)
+            new_slot = await asyncio.to_thread(self._spawn_warm_slot_sync, extra_env)
             self._register_slot_reader(new_slot)
         new_slot.owner_sub_hash = owner_sub_hash
         new_slot.session_id = session_id
