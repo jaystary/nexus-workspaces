@@ -383,6 +383,10 @@ class TestTerminalWorkbenchChart(unittest.TestCase):
             ("desktop-bad-storage", lambda v: v["desktop"].__setitem__("storageMode", "disk-local")),
             ("desktop-bad-judge", lambda v: v["desktop"].__setitem__("routingJudge", "external-http")),
             ("desktop-workdir-tmp", lambda v: v["desktop"].__setitem__("workDir", "/tmp")),
+            ("desktop-workdir-etc", lambda v: v["desktop"].__setitem__("workDir", "/etc")),
+            ("desktop-workdir-var-run", lambda v: v["desktop"].__setitem__("workDir", "/var/run")),
+            ("desktop-workdir-opt", lambda v: v["desktop"].__setitem__("workDir", "/opt/terminal-workbench")),
+            ("desktop-workdir-double-slash", lambda v: v["desktop"].__setitem__("workDir", "/work//sub")),
             ("desktop-workdir-traversal", lambda v: v["desktop"].__setitem__("workDir", "/work/../etc")),
         ):
             cand = copy.deepcopy(desktop_base)

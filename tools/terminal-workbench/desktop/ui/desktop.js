@@ -1,7 +1,8 @@
 /* Feature: WS-UX-3 — Hybrid Desktop Runtime (WS-UX-4c, #184) */
 /* Same-origin Unkernel hybrid desktop controller:
  *  - Verifies WebAssembly.Suspending + self.crossOriginIsolated (1-click /terminal/ fallback).
- *  - Drives 13-minute pre-expiry /desktop/api/auth/ping + dual-socket Wisp HANDOVER.
+ *  - Drives 13-minute pre-expiry /desktop/api/auth/ping + bidirectional-fenced dual-socket
+ *    Wisp HANDOVER (zero dropped or reordered bytes in either direction, retry on transient error).
  *  - Performs Layer-2 hard-disconnect reconnect for pod-side tmux/9p recovery.
  *  - Boots strictly from same-origin <desktop.path>static/ (zero external CDN fetches).
  */
@@ -11,7 +12,6 @@
   const body = document.body;
   const desktopPath = (body.dataset.desktopPath || "/desktop").replace(/\/+$/, "");
   const terminalPath = (body.dataset.terminalPath || "/terminal").replace(/\/+$/, "");
-  const maxWsLifetime = Math.max(2, parseInt(body.dataset.maxWsLifetime || "900", 10) || 900);
   const handoverAt = Math.max(1, parseInt(body.dataset.handoverAt || "780", 10) || 780);
 
   const els = {
@@ -41,12 +41,8 @@
   }
 
   function setStatus(state, text) {
-    if (els.wispDot) {
-      els.wispDot.className = "dot " + state;
-    }
-    if (els.wispText) {
-      els.wispText.textContent = text;
-    }
+    if (els.wispDot) els.wispDot.className = "dot " + state;
+    if (els.wispText) els.wispText.textContent = text;
   }
 
   function checkBrowserCapabilities() {
@@ -69,12 +65,101 @@
       this.epoch = 0;
       this.connId = null;
       this.ws = null;
+      this.pendingHandoverWs = null;
       this.handoverTimer = null;
+      this.handoverRetryTimer = null;
       this.reconnectTimer = null;
       this.handoverCount = 0;
       this.handingOver = false;
+      this.outboundFrozen = false;
+      this.frozenOutboundQueue = [];
+      this.waitingServerFence = false;
+      this.pendingNewWsBinary = [];
+      this.pendingHandoverAck = null;
       this.retired = false;
       this.onWispBinary = null;
+    }
+
+    sendBinary(bytes) {
+      if (this.outboundFrozen) {
+        this.frozenOutboundQueue.push(bytes);
+        return;
+      }
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        this.ws.send(bytes);
+      }
+    }
+
+    _deliverBinary(bytes) {
+      if (typeof this.onWispBinary === "function") {
+        this.onWispBinary(bytes);
+      }
+    }
+
+    _completeSwapIfReady() {
+      if (this.waitingServerFence || !this.pendingHandoverAck || !this.pendingHandoverWs) {
+        return;
+      }
+      const msg = this.pendingHandoverAck;
+      const newWs = this.pendingHandoverWs;
+      const oldWs = this.ws;
+
+      this.ws = newWs;
+      this.pendingHandoverWs = null;
+      this.pendingHandoverAck = null;
+      this.connId = msg.conn_id;
+      this.epoch = msg.epoch;
+      this.handoverCount = Number(msg.handover_count) || this.handoverCount + 1;
+      this.handingOver = false;
+      this.outboundFrozen = false;
+
+      // Flush buffered binary packets that arrived on newWs after oldWs server fence completed.
+      const bufferedIn = this.pendingNewWsBinary.splice(0);
+      for (const frame of bufferedIn) {
+        this._deliverBinary(frame);
+      }
+      // Flush any client frames queued while oldWs was fenced.
+      const bufferedOut = this.frozenOutboundQueue.splice(0);
+      for (const frame of bufferedOut) {
+        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+          this.ws.send(frame);
+        }
+      }
+
+      if (els.epochPill) els.epochPill.textContent = `epoch: ${this.epoch}`;
+      if (els.connCode) els.connCode.textContent = `wisp: ${this.connId}`;
+      if (els.handoverCount) els.handoverCount.textContent = String(this.handoverCount);
+      setStatus("ok", `Connected (handover #${this.handoverCount})`);
+      logLine(
+        `seamless fenced HANDOVER complete -> conn=${this.connId} epoch=${this.epoch} migrated=${JSON.stringify(msg.migrated_streams || [])}`
+      );
+      if (oldWs && oldWs !== newWs && oldWs.readyState === WebSocket.OPEN) {
+        oldWs.close(4000, "handover complete");
+      }
+      this.scheduleHandover(handoverAt);
+    }
+
+    _abortHandoverAndRetry(reason) {
+      this.handingOver = false;
+      this.waitingServerFence = false;
+      this.pendingHandoverWs = null;
+      this.pendingHandoverAck = null;
+      this.pendingNewWsBinary.length = 0;
+      this.outboundFrozen = false;
+      const queued = this.frozenOutboundQueue.splice(0);
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        for (const frame of queued) {
+          this.ws.send(frame);
+        }
+        setStatus("warn", "Handover failed; retrying…");
+        logLine(`handover attempt failed (${reason}); scheduling retry`);
+        if (!this.handoverRetryTimer && !this.retired) {
+          this.handoverRetryTimer = setTimeout(() => {
+            this.handoverRetryTimer = null;
+            this.performPreExpiryHandover();
+          }, 3000);
+        }
+      }
     }
 
     connectInitial() {
@@ -99,18 +184,38 @@
         }
       });
 
+      sock.addEventListener("error", () => {
+        if (isHandover && sock === this.pendingHandoverWs) {
+          this._abortHandoverAndRetry("handover socket error");
+        }
+      });
+
       sock.addEventListener("message", (ev) => {
         if (typeof ev.data === "string") {
           this.handleControlMessage(sock, ev.data, isHandover);
-        } else if (ev.data instanceof ArrayBuffer && sock === this.ws) {
-          if (typeof this.onWispBinary === "function") {
-            this.onWispBinary(new Uint8Array(ev.data));
+        } else if (ev.data instanceof ArrayBuffer) {
+          const bytes = new Uint8Array(ev.data);
+          if (sock === this.ws) {
+            // Deliver all remaining tail binary frames from oldWs in strict order.
+            this._deliverBinary(bytes);
+          } else if (sock === this.pendingHandoverWs) {
+            // Buffer newWs binaries until oldWs emits handover_server_fence.
+            this.pendingNewWsBinary.push(bytes);
           }
         }
       });
 
       sock.addEventListener("close", (ev) => {
-        // Ignore close of a cleanly retired previous socket after handover.
+        if (isHandover && sock === this.pendingHandoverWs) {
+          this._abortHandoverAndRetry(`handover socket closed (${ev.code})`);
+          return;
+        }
+        if (sock === this.ws && this.waitingServerFence) {
+          // oldWs closed after server fence (code 4000): release fence and complete swap.
+          this.waitingServerFence = false;
+          this._completeSwapIfReady();
+          return;
+        }
         if (sock !== this.ws) return;
         if (ev.code === 4000) return;
         if (ev.code === 4401) {
@@ -132,13 +237,27 @@
       }
       if (!msg || typeof msg !== "object") return;
 
+      if (msg.type === "handover_server_fence" && sock === this.ws) {
+        // Every server->client frame on oldWs has now arrived in order.
+        this.waitingServerFence = false;
+        this._completeSwapIfReady();
+        return;
+      }
+
       if (msg.type === "wisp_ready") {
         if (isHandover && msg.awaiting_handover) {
+          // Freeze client->server sends on oldWs, emit client fence on oldWs, then send HANDOVER on newWs.
+          this.outboundFrozen = true;
+          this.waitingServerFence = true;
+          if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+            this.ws.send(JSON.stringify({ type: "handover_client_fence", epoch: msg.epoch }));
+          }
           sock.send(
             JSON.stringify({
               type: "HANDOVER",
               prev_conn_id: this.connId,
               epoch: msg.epoch,
+              client_fence: true,
             })
           );
           return;
@@ -156,24 +275,9 @@
         return;
       }
 
-      if (msg.type === "handover_ack") {
-        const oldWs = this.ws;
-        this.ws = sock;
-        this.connId = msg.conn_id;
-        this.epoch = msg.epoch;
-        this.handoverCount = Number(msg.handover_count) || this.handoverCount + 1;
-        this.handingOver = false;
-        if (els.epochPill) els.epochPill.textContent = `epoch: ${this.epoch}`;
-        if (els.connCode) els.connCode.textContent = `wisp: ${this.connId}`;
-        if (els.handoverCount) els.handoverCount.textContent = String(this.handoverCount);
-        setStatus("ok", `Connected (handover #${this.handoverCount})`);
-        logLine(
-          `seamless HANDOVER complete -> conn=${this.connId} epoch=${this.epoch} migrated=${JSON.stringify(msg.migrated_streams || [])}`
-        );
-        if (oldWs && oldWs !== sock && oldWs.readyState === WebSocket.OPEN) {
-          oldWs.close(4000, "handover complete");
-        }
-        this.scheduleHandover(handoverAt);
+      if (msg.type === "handover_ack" && sock === this.pendingHandoverWs) {
+        this.pendingHandoverAck = msg;
+        this._completeSwapIfReady();
         return;
       }
 
@@ -214,10 +318,10 @@
         logLine(`auth ping 200 OK; opening handover socket epoch=${nextEpoch}`);
         const ws2 = new WebSocket(url);
         ws2.binaryType = "arraybuffer";
+        this.pendingHandoverWs = ws2;
         this.attachSocket(ws2, true);
       } catch (err) {
-        this.handingOver = false;
-        logLine(`pre-expiry handover failed: ${err}`);
+        this._abortHandoverAndRetry(String(err));
       }
     }
 
@@ -245,6 +349,10 @@
       if (this.handoverTimer) {
         clearTimeout(this.handoverTimer);
         this.handoverTimer = null;
+      }
+      if (this.handoverRetryTimer) {
+        clearTimeout(this.handoverRetryTimer);
+        this.handoverRetryTimer = null;
       }
       if (this.reconnectTimer) {
         clearTimeout(this.reconnectTimer);

@@ -32,6 +32,7 @@ except ImportError:
     from .ws_protocol import AsyncWebSocketClient, OP_BINARY, WebSocketClosed, WebSocketError
 
 DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+WORK_DIR_RE = re.compile(r"^/work(?:/[a-z0-9][a-z0-9._-]*)*$")
 DIGEST_PIN_RE = re.compile(r"@sha256:[0-9a-f]{64}$")
 SA_TOKEN_PATH = Path("/var/run/secrets/kubernetes.io/serviceaccount/token")
 SA_CA_PATH = Path("/var/run/secrets/kubernetes.io/serviceaccount/ca.crt")
@@ -404,13 +405,9 @@ def build_warm_pod_manifest(
     if pod_config.runtime_class_name:
         spec["runtimeClassName"] = pod_config.runtime_class_name
     if pod_config.work_dir:
-        wdir = pod_config.work_dir.rstrip("/") or "/"
-        if (
-            not wdir.startswith("/")
-            or ".." in wdir.split("/")
-            or wdir in {"/", "/tmp", "/home/nonroot", AGENT_SECRET_MOUNT_DIR}
-        ):
-            raise ValueError(f"invalid sessionPod.workDir {pod_config.work_dir!r}")
+        wdir = pod_config.work_dir.rstrip("/")
+        if not WORK_DIR_RE.fullmatch(wdir) or ".." in wdir.split("/"):
+            raise ValueError(f"invalid sessionPod.workDir {pod_config.work_dir!r} (must match ^/work(/[a-z0-9][a-z0-9._-]*)*$)")
         spec["containers"][0]["args"].extend(["--work-dir", wdir])
         spec["containers"][0]["volumeMounts"].append({"name": "work-scratch", "mountPath": wdir})
         spec["volumes"].append(

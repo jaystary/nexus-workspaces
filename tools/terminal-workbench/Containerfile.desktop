@@ -23,16 +23,19 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /opt/terminal-workbench
 
 COPY --chmod=0555 __init__.py ws_protocol.py auth.py backends.py k8s_backend.py session_agent.py broker.py nexus-attach ./
-COPY --chmod=0444 ui/ ./ui/
+COPY ui/ ./ui/
 COPY --chmod=0555 desktop/__init__.py desktop/exec_9p.py desktop/wisp_mux.py desktop/nexus-exec ./desktop/
 COPY --chmod=0444 desktop/routing-zshrc ./desktop/routing-zshrc
-COPY --chmod=0444 desktop/ui/ ./desktop/ui/
-COPY --chmod=0444 ${DESKTOP_STATIC_DIR}/ ./desktop/static/
+COPY desktop/ui/ ./desktop/ui/
+COPY ${DESKTOP_STATIC_DIR}/ ./desktop/static/
 
-# Fail-closed build-time SHA-256 verification of every baked same-origin desktop static asset.
-RUN python3 -c 'import hashlib, json, pathlib, sys; root = pathlib.Path("/opt/terminal-workbench/desktop/static"); sums = json.loads((root / "sha256sums.json").read_text(encoding="utf-8")); files = sums.get("files") or {}; assert isinstance(files, dict) and files, "empty sha256sums.json"; [sys.exit(f"sha256 mismatch for {rel}") for rel, exp in sorted(files.items()) if not (root / rel).is_file() or hashlib.sha256((root / rel).read_bytes()).hexdigest() != exp.lower()]' \
+# Fail-closed build-time SHA-256 verification (rejects mismatches, missing files, symlinks, `..`, and unlisted files)
+# and normalizes directory (0755) + file (0444) permissions so nested static subdirs stay traversable by UID 65532.
+RUN python3 -c 'import hashlib, json, os, pathlib, sys; root = pathlib.Path("/opt/terminal-workbench/desktop/static").resolve(); sums = json.loads((root / "sha256sums.json").read_text(encoding="utf-8")); files = sums.get("files") or {}; assert isinstance(files, dict) and files, "empty sha256sums.json"; expected_set = set(); [sys.exit(f"unsafe path {rel!r}") for rel in files if not isinstance(rel, str) or not rel or rel.startswith("/") or ".." in rel.split("/")]; [expected_set.add(rel) for rel in files]; actual_set = set(); [(sys.exit(f"symlink forbidden: {p}") if p.is_symlink() else actual_set.add(p.relative_to(root).as_posix())) for dp, dns, fns in os.walk(root, followlinks=False) for p in ([pathlib.Path(dp) / d for d in dns if (pathlib.Path(dp) / d).is_symlink()] + [pathlib.Path(dp) / f for f in fns if not (pathlib.Path(dp) == root and f == "sha256sums.json")])]; assert actual_set == expected_set, f"bundle file set mismatch: extra={sorted(actual_set - expected_set)} missing={sorted(expected_set - actual_set)}"; [sys.exit(f"sha256 mismatch for {rel}") for rel, exp in sorted(files.items()) if not (root / rel).is_file() or hashlib.sha256((root / rel).read_bytes()).hexdigest() != str(exp).lower()]' \
+    && find /opt/terminal-workbench/ui /opt/terminal-workbench/desktop/ui /opt/terminal-workbench/desktop/static -type d -exec chmod 0755 {} + \
+    && find /opt/terminal-workbench/ui /opt/terminal-workbench/desktop/ui /opt/terminal-workbench/desktop/static -type f -exec chmod 0444 {} + \
     && mkdir -p /home/nonroot /work \
-    && chmod 0755 /opt/terminal-workbench /opt/terminal-workbench/ui /opt/terminal-workbench/desktop /opt/terminal-workbench/desktop/ui /opt/terminal-workbench/desktop/static /home/nonroot /work
+    && chmod 0755 /opt/terminal-workbench /opt/terminal-workbench/desktop /home/nonroot /work
 
 USER 65532:65532
 

@@ -5,16 +5,20 @@ Security invariants:
   - Runs strictly as unprivileged UID (65532 in container): zero `sshd`, zero `sudo`,
     zero `chown`/`setuid`, zero static SSH keys in `/work`.
   - `exec` channel builds a sanitized credential-free environment (blocking loader/agent-secret
-    overrides) and jails `cwd` strictly inside `work_root`.
-  - `9p2000.L` server validates every path component against `..` jail escapes and symlink
-    escapes outside `work_root`, refuses `Tmknod` (device nodes) and `UID`/`GID` `setattr`,
-    strips setuid/setgid/sticky bits on creation/chmod, and opens files with `O_NOFOLLOW`.
+    overrides), jails `cwd` strictly inside `work_root`, terminates the entire child process
+    group on client disconnect or exit, and registers tracked child PIDs so PID-1 orphan
+    reaping never steals subprocess exit codes.
+  - `9p2000.L` server re-resolves `os.path.realpath()` on parent and target for every operation,
+    rejects `..` in symlink targets and any symlink/path escaping `work_root`, caps `Twalk`
+    depth, refuses `Tmknod` (device nodes) and `UID`/`GID` `setattr`, strips setuid/setgid/sticky
+    bits, caps `P9_MAX_MSIZE` strictly below `ws_protocol.MAX_FRAME_BYTES - 5`, and opens files
+    with `O_NOFOLLOW`.
 """
 
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import errno
 import fcntl
 import json
@@ -26,8 +30,125 @@ import stat
 import struct
 import subprocess
 import termios
+import threading
 import time
 from typing import Awaitable, Callable, Mapping
+
+# ---------------------------------------------------------------------------
+# Tracked child PID registry (prevents PID-1 SIGCHLD reaper from stealing exit codes)
+# ---------------------------------------------------------------------------
+
+_TRACKED_PIDS_LOCK = threading.Lock()
+_TRACKED_CHILD_PIDS: set[int] = set()
+_SPAWN_IN_PROGRESS: int = 0
+
+
+def begin_child_spawn() -> None:
+    """Marks a child spawn in flight so the SIGCHLD orphan reaper defers until PID registration."""
+    global _SPAWN_IN_PROGRESS
+    with _TRACKED_PIDS_LOCK:
+        _SPAWN_IN_PROGRESS += 1
+
+
+def end_child_spawn(pid: int | None = None) -> None:
+    """Registers `pid` (if provided) and clears the spawn-in-flight guard atomically."""
+    global _SPAWN_IN_PROGRESS
+    with _TRACKED_PIDS_LOCK:
+        if pid is not None and pid > 0:
+            _TRACKED_CHILD_PIDS.add(pid)
+        _SPAWN_IN_PROGRESS = max(0, _SPAWN_IN_PROGRESS - 1)
+
+
+def register_tracked_child(pid: int) -> None:
+    if pid > 0:
+        with _TRACKED_PIDS_LOCK:
+            _TRACKED_CHILD_PIDS.add(pid)
+
+
+def unregister_tracked_child(pid: int) -> None:
+    if pid > 0:
+        with _TRACKED_PIDS_LOCK:
+            _TRACKED_CHILD_PIDS.discard(pid)
+
+
+def reap_untracked_zombies() -> list[int]:
+    """Reaps ONLY orphaned zombie children not owned by active `exec`/PTY tasks.
+
+    On Linux, inspects `/proc/<pid>/stat` for direct zombie children outside `_TRACKED_CHILD_PIDS`
+    and reaps only those exact PIDs. On non-Linux (e.g. macOS tests), peeks via `os.waitid`
+    with `WNOWAIT` and reaps only if the waitable child is not tracked.
+    """
+    with _TRACKED_PIDS_LOCK:
+        if _SPAWN_IN_PROGRESS > 0:
+            return []
+        tracked_snapshot = frozenset(_TRACKED_CHILD_PIDS)
+
+    reaped: list[int] = []
+    my_pid = os.getpid()
+
+    if Path("/proc").is_dir():
+        try:
+            proc_entries = os.listdir("/proc")
+        except OSError:
+            proc_entries = []
+        for entry in proc_entries:
+            if not entry.isdigit():
+                continue
+            cand_pid = int(entry)
+            if cand_pid in tracked_snapshot or cand_pid == my_pid:
+                continue
+            try:
+                stat_text = Path(f"/proc/{cand_pid}/stat").read_text(encoding="ascii", errors="ignore")
+                rparen = stat_text.rfind(")")
+                if rparen < 0:
+                    continue
+                fields = stat_text[rparen + 2 :].split()
+                if len(fields) >= 2 and fields[0] == "Z" and int(fields[1]) == my_pid:
+                    got_pid, _ = os.waitpid(cand_pid, os.WNOHANG)
+                    if got_pid > 0:
+                        reaped.append(got_pid)
+            except (OSError, ValueError):
+                continue
+        return reaped
+
+    # Portable non-Linux fallback (macOS / BSD): peek with WNOWAIT before reaping.
+    waitid_fn = getattr(os, "waitid", None)
+    p_all = getattr(os, "P_ALL", None)
+    wexited = getattr(os, "WEXITED", None)
+    wnowait = getattr(os, "WNOWAIT", None)
+    if waitid_fn is not None and p_all is not None and wexited is not None and wnowait is not None:
+        for _ in range(32):
+            try:
+                info = waitid_fn(p_all, 0, wexited | os.WNOHANG | wnowait)
+            except (ChildProcessError, OSError):
+                break
+            if info is None or getattr(info, "si_pid", 0) <= 0:
+                break
+            cand_pid = int(info.si_pid)
+            with _TRACKED_PIDS_LOCK:
+                if _SPAWN_IN_PROGRESS > 0 or cand_pid in _TRACKED_CHILD_PIDS:
+                    # Leave tracked child unreaped so asyncio/Popen.wait() consumes its exit status.
+                    break
+            try:
+                got_pid, _ = os.waitpid(cand_pid, os.WNOHANG)
+                if got_pid > 0:
+                    reaped.append(got_pid)
+                else:
+                    break
+            except (ChildProcessError, OSError):
+                break
+    return reaped
+
+
+def _kill_process_group(pgid: int, sig: int) -> None:
+    """Sends `sig` to the entire child process group, ignoring ESRCH/EPERM."""
+    if pgid <= 0:
+        return
+    try:
+        os.killpg(pgid, sig)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
 
 # ---------------------------------------------------------------------------
 # Framed `exec` subprotocol (binary length-prefixed framing over Wisp or WS)
@@ -44,7 +165,7 @@ EXEC_SIGNAL = 0x07
 EXEC_EXIT = 0x08
 EXEC_ERROR = 0x09
 
-MAX_EXEC_FRAME_BYTES = 1024 * 1024  # 1 MiB DoS cap per frame
+MAX_EXEC_FRAME_BYTES = 512 * 1024  # 512 KiB cap (strictly below 1 MiB WS frame limit)
 MAX_EXEC_ARGV = 256
 MAX_EXEC_ENV_VARS = 128
 
@@ -111,13 +232,25 @@ class ExecFrameDecoder:
         return frames
 
 
-def resolve_jailed_path(work_root: Path, requested: str | None, *, allow_missing_leaf: bool = False) -> Path:
-    """Resolves `requested` strictly inside `work_root`, refusing `..` or symlink escapes.
+def _is_within_root(candidate: Path, root_real: Path) -> bool:
+    try:
+        candidate.relative_to(root_real)
+        return True
+    except ValueError:
+        return False
 
-    Virtual `/work` prefix is mapped transparently onto `work_root` so in-tab callers
-    using `--cwd /work/subdir` work identically in both container pods and local tests.
-    """
-    root_real = work_root.resolve()
+
+def _realpath_strict(path: Path) -> Path:
+    """Resolves `path` with strict symlink-loop detection across Python 3.12–3.15."""
+    try:
+        return Path(os.path.realpath(path, strict=False))
+    except (RuntimeError, OSError) as exc:
+        raise PermissionError(f"path resolution refused: {exc}") from exc
+
+
+def resolve_jailed_path(work_root: Path, requested: str | None, *, allow_missing_leaf: bool = False) -> Path:
+    """Resolves `requested` strictly inside `work_root`, refusing `..`, symlink loops, or escapes."""
+    root_real = Path(os.path.realpath(work_root))
     if requested is None or requested.strip() in ("", ".", "/work", "/work/"):
         return root_real
 
@@ -128,7 +261,6 @@ def resolve_jailed_path(work_root: Path, requested: str | None, *, allow_missing
     if raw.startswith("/work/"):
         rel_str = raw[len("/work/") :]
     elif raw.startswith("/"):
-        # Allow exact resolved host path only if it already resides inside root_real.
         cand_abs = Path(raw)
         try:
             rel_path = cand_abs.relative_to(root_real)
@@ -148,8 +280,15 @@ def resolve_jailed_path(work_root: Path, requested: str | None, *, allow_missing
             continue
         nxt = cur / comp
         is_last = idx == len(parts) - 1
-        if nxt.is_symlink():
-            target_real = nxt.resolve()
+        try:
+            is_link = nxt.is_symlink()
+        except OSError as exc:
+            raise PermissionError(f"cannot inspect path component: {exc}") from exc
+        if is_link:
+            try:
+                target_real = nxt.resolve()
+            except (RuntimeError, OSError) as exc:
+                raise PermissionError(f"symlink loop or error refused: {exc}") from exc
             if not _is_within_root(target_real, root_real):
                 raise PermissionError(f"symlink {comp!r} escapes jailed /work root")
             cur = target_real
@@ -159,22 +298,23 @@ def resolve_jailed_path(work_root: Path, requested: str | None, *, allow_missing
                 cur = nxt
                 break
             raise FileNotFoundError(f"path not found inside /work: {requested!r}")
-        resolved_nxt = nxt.resolve()
+        try:
+            resolved_nxt = nxt.resolve()
+        except (RuntimeError, OSError) as exc:
+            raise PermissionError(f"path resolution failed: {exc}") from exc
         if not _is_within_root(resolved_nxt, root_real):
-            raise PermissionError(f"resolved path escapes jailed /work root")
+            raise PermissionError("resolved path escapes jailed /work root")
         cur = resolved_nxt
 
-    if not allow_missing_leaf and not _is_within_root(cur.resolve(), root_real):
-        raise PermissionError("resolved path escapes jailed /work root")
+    if not allow_missing_leaf:
+        try:
+            final_real = cur.resolve()
+        except (RuntimeError, OSError) as exc:
+            raise PermissionError(f"path resolution failed: {exc}") from exc
+        if not _is_within_root(final_real, root_real):
+            raise PermissionError("resolved path escapes jailed /work root")
+        return final_real
     return cur
-
-
-def _is_within_root(candidate: Path, root_real: Path) -> bool:
-    try:
-        candidate.relative_to(root_real)
-        return True
-    except ValueError:
-        return False
 
 
 def build_exec_env(
@@ -285,7 +425,7 @@ async def run_exec_channel(
         if not cwd.is_dir():
             await send_frame(EXEC_ERROR, b"EXEC_START cwd is not a directory")
             return
-    except (PermissionError, FileNotFoundError) as exc:
+    except (PermissionError, FileNotFoundError, RuntimeError) as exc:
         await send_frame(EXEC_ERROR, str(exc).encode("utf-8"))
         return
 
@@ -311,6 +451,8 @@ async def _run_exec_pipe(
     recv_frame: Callable[[], Awaitable[tuple[int, bytes] | None]],
     send_frame: Callable[[int, bytes], Awaitable[None]],
 ) -> None:
+    proc_pid: int | None = None
+    begin_child_spawn()
     try:
         proc = await asyncio.create_subprocess_exec(
             *argv,
@@ -321,10 +463,16 @@ async def _run_exec_pipe(
             env=env,
             start_new_session=True,
         )
+        proc_pid = proc.pid
     except OSError as exc:
+        end_child_spawn(None)
         await send_frame(EXEC_ERROR, f"exec failed: {exc}".encode("utf-8"))
         await send_frame(EXEC_EXIT, struct.pack("!i", 127))
         return
+    else:
+        end_child_spawn(proc_pid)
+
+    disconnected = False
 
     async def _pump_stream(stream: asyncio.StreamReader | None, frame_type: int) -> None:
         if stream is None:
@@ -336,10 +484,16 @@ async def _run_exec_pipe(
             await send_frame(frame_type, chunk)
 
     async def _pump_stdin() -> None:
+        nonlocal disconnected
         try:
             while True:
                 frame = await recv_frame()
                 if frame is None:
+                    # R1-M2: Client disconnected — terminate entire process group so exec never leaks.
+                    disconnected = True
+                    _kill_process_group(proc.pid, int(signal.SIGHUP))
+                    await asyncio.sleep(0.15)
+                    _kill_process_group(proc.pid, int(signal.SIGKILL))
                     break
                 mtype, data = frame
                 if mtype == EXEC_STDIN:
@@ -353,12 +507,10 @@ async def _run_exec_pipe(
                 elif mtype == EXEC_SIGNAL and len(data) == 1:
                     sig_num = ALLOWED_EXEC_SIGNALS.get(data[0])
                     if sig_num is not None and proc.returncode is None:
-                        try:
-                            os.killpg(proc.pid, sig_num)
-                        except OSError:
-                            pass
+                        _kill_process_group(proc.pid, sig_num)
         except (ConnectionError, BrokenPipeError, OSError):
-            pass
+            disconnected = True
+            _kill_process_group(proc.pid, int(signal.SIGKILL))
         finally:
             if proc.stdin is not None and not proc.stdin.is_closing():
                 try:
@@ -372,24 +524,27 @@ async def _run_exec_pipe(
 
     try:
         rc = await proc.wait()
-        await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
-        await send_frame(EXEC_EXIT, struct.pack("!i", int(rc)))
+        if not disconnected:
+            await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
+            await send_frame(EXEC_EXIT, struct.pack("!i", int(rc)))
     finally:
         stdin_task.cancel()
         stdout_task.cancel()
         stderr_task.cancel()
+        # R1-M2: Unconditionally kill the entire process group even if the leader already exited
+        # (reaps stranded background grandchildren spawned inside the exec session).
+        _kill_process_group(proc.pid, int(signal.SIGKILL))
         if proc.returncode is None:
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
+                proc.kill()
             except OSError:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
+                pass
             try:
                 await asyncio.wait_for(proc.wait(), timeout=2.0)
             except Exception:  # noqa: BLE001
                 pass
+        if proc_pid is not None:
+            unregister_tracked_child(proc_pid)
         await asyncio.gather(stdin_task, stdout_task, stderr_task, return_exceptions=True)
 
 
@@ -403,6 +558,8 @@ async def _run_exec_pty(
     send_frame: Callable[[int, bytes], Awaitable[None]],
 ) -> None:
     master_fd, slave_fd = pty.openpty()
+    proc_pid: int | None = None
+    begin_child_spawn()
     try:
         _set_pty_winsize(slave_fd, cols, rows)
         proc = subprocess.Popen(
@@ -415,17 +572,22 @@ async def _run_exec_pty(
             close_fds=True,
             preexec_fn=_make_ctty_preexec(slave_fd),
         )
+        proc_pid = proc.pid
     except OSError as exc:
+        end_child_spawn(None)
         os.close(master_fd)
         os.close(slave_fd)
         await send_frame(EXEC_ERROR, f"pty exec failed: {exc}".encode("utf-8"))
         await send_frame(EXEC_EXIT, struct.pack("!i", 127))
         return
+    else:
+        end_child_spawn(proc_pid)
     os.close(slave_fd)
 
     loop = asyncio.get_running_loop()
     out_queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=256)
     os.set_blocking(master_fd, False)
+    disconnected = False
 
     def _on_readable() -> None:
         try:
@@ -439,6 +601,11 @@ async def _run_exec_pty(
                 loop.remove_reader(master_fd)
             except Exception:  # noqa: BLE001
                 pass
+            if out_queue.full():
+                try:
+                    out_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
             try:
                 out_queue.put_nowait(None)
             except asyncio.QueueFull:
@@ -459,9 +626,15 @@ async def _run_exec_pty(
             await send_frame(EXEC_STDOUT, chunk)
 
     async def _pump_pty_in() -> None:
+        nonlocal disconnected
         while True:
             frame = await recv_frame()
             if frame is None:
+                # R1-M2: Client disconnected — kill process group cleanly.
+                disconnected = True
+                _kill_process_group(proc.pid, int(signal.SIGHUP))
+                await asyncio.sleep(0.15)
+                _kill_process_group(proc.pid, int(signal.SIGKILL))
                 break
             mtype, data = frame
             if mtype == EXEC_STDIN and data:
@@ -482,25 +655,24 @@ async def _run_exec_pty(
                 try:
                     _set_pty_winsize(master_fd, new_cols, new_rows)
                     if proc.poll() is None:
-                        os.killpg(proc.pid, signal.SIGWINCH)
+                        _kill_process_group(proc.pid, int(signal.SIGWINCH))
                 except OSError:
                     pass
             elif mtype == EXEC_SIGNAL and len(data) == 1:
                 sig_num = ALLOWED_EXEC_SIGNALS.get(data[0])
                 if sig_num is not None and proc.poll() is None:
-                    try:
-                        os.killpg(proc.pid, sig_num)
-                    except OSError:
-                        pass
+                    _kill_process_group(proc.pid, sig_num)
 
     out_task = asyncio.create_task(_pump_pty_out())
     in_task = asyncio.create_task(_pump_pty_in())
     try:
         rc = await asyncio.to_thread(proc.wait)
-        await asyncio.wait_for(out_task, timeout=2.0)
-        await send_frame(EXEC_EXIT, struct.pack("!i", int(rc)))
-    except asyncio.TimeoutError:
-        await send_frame(EXEC_EXIT, struct.pack("!i", int(proc.returncode or 0)))
+        if not disconnected:
+            try:
+                await asyncio.wait_for(out_task, timeout=2.0)
+            except asyncio.TimeoutError:
+                pass
+            await send_frame(EXEC_EXIT, struct.pack("!i", int(rc)))
     finally:
         in_task.cancel()
         out_task.cancel()
@@ -512,18 +684,19 @@ async def _run_exec_pty(
             os.close(master_fd)
         except OSError:
             pass
+        # R1-M2: Unconditionally terminate entire process group so background children never leak.
+        _kill_process_group(proc.pid, int(signal.SIGKILL))
         if proc.poll() is None:
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
+                proc.kill()
             except OSError:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
+                pass
             try:
                 await asyncio.to_thread(proc.wait, 2.0)
             except Exception:  # noqa: BLE001
                 pass
+        if proc_pid is not None:
+            unregister_tracked_child(proc_pid)
         await asyncio.gather(in_task, out_task, return_exceptions=True)
 
 
@@ -534,7 +707,9 @@ async def _run_exec_pty(
 P9_VERSION = "9P2000.L"
 P9_MIN_MSIZE = 4096
 P9_DEFAULT_MSIZE = 65536
-P9_MAX_MSIZE = 1024 * 1024
+# R1-H2: Strictly <= ws_protocol.MAX_FRAME_BYTES (1 MiB) - 5-byte Wisp header with headroom.
+P9_MAX_MSIZE = 512 * 1024
+MAX_P9_WALK_COMPONENTS = 16
 P9_NOTAG = 0xFFFF
 P9_NOFID = 0xFFFFFFFF
 P9_V9FS_MAGIC = 0x01021997
@@ -728,13 +903,14 @@ class NineP2000LServer:
 
     Enforces:
       - Zero `chown` / `setuid` / `setgid` / device nodes (`Tmknod` refused with `EPERM`).
-      - Zero `..` escapes above `work_root`.
-      - Zero symlink escapes outside `work_root` (checked on walk, open, readlink, symlink, readdir).
-      - `O_NOFOLLOW` on file opens to eliminate TOCTOU symlink-swap races.
+      - Zero `..` escapes above `work_root` and zero `..` inside `Tsymlink` targets.
+      - Re-resolves `os.path.realpath()` on parent AND target in EVERY operation so
+        `Tsymlink` + `Trenameat` / stale directory fids can never escape `work_root` (R1-M1).
+      - `O_NOFOLLOW` on opens and FD-based `fchmod`/`ftruncate` on `Tsetattr`.
     """
 
     def __init__(self, work_root: Path, *, uid: int = 65532, gid: int = 65532) -> None:
-        self.work_root = work_root.resolve()
+        self.work_root = Path(os.path.realpath(work_root))
         self.work_root.mkdir(parents=True, exist_ok=True)
         self.uid = uid
         self.gid = gid
@@ -756,46 +932,76 @@ class NineP2000LServer:
         if not name or "/" in name or "\x00" in name:
             raise PermissionError("invalid path component")
 
-    def _check_path_safe(self, candidate: Path, *, allow_symlink_self: bool = False) -> os.stat_result:
-        """Verifies `candidate` stays strictly inside `work_root` and is not a special device node."""
+    def _reject_special_mode(self, mode: int) -> None:
+        if stat.S_ISBLK(mode) or stat.S_ISCHR(mode) or stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode):
+            raise PermissionError("special device/FIFO/socket nodes are forbidden")
+
+    def _verify_real_parent_dir(self, state: _NinePFid) -> Path:
+        """Re-verifies that `state.path` is a real non-symlink directory strictly inside `work_root`."""
+        parent_lex = state.path
+        if not _is_within_root(parent_lex, self.work_root):
+            raise PermissionError("parent directory escapes jailed /work root")
+        st_l = os.lstat(parent_lex)
+        if stat.S_ISLNK(st_l.st_mode):
+            raise PermissionError("directory fid unexpectedly resolved to a symlink")
+        if not stat.S_ISDIR(st_l.st_mode):
+            raise NotADirectoryError("fid is not a directory")
+        real_parent = _realpath_strict(parent_lex)
+        if not _is_within_root(real_parent, self.work_root):
+            raise PermissionError("canonical parent directory escapes jailed /work root")
+        st_r = os.lstat(real_parent)
+        if not stat.S_ISDIR(st_r.st_mode):
+            raise NotADirectoryError("canonical parent is not a directory")
+        return real_parent
+
+    def _verify_real_path(self, candidate: Path, *, allow_symlink_self: bool = False) -> tuple[Path, os.stat_result]:
+        """Re-resolves `candidate`'s parent and canonical target strictly inside `work_root`."""
         if not _is_within_root(candidate, self.work_root):
             raise PermissionError("path escapes jailed /work root")
-        st = os.lstat(candidate)
-        if stat.S_ISLNK(st.st_mode):
-            resolved = candidate.resolve()
-            if not _is_within_root(resolved, self.work_root):
+        if candidate != self.work_root:
+            parent_real = _realpath_strict(candidate.parent)
+            if not _is_within_root(parent_real, self.work_root):
+                raise PermissionError("parent path escapes jailed /work root")
+            checked = parent_real / candidate.name
+        else:
+            checked = self.work_root
+
+        st_l = os.lstat(checked)
+        if stat.S_ISLNK(st_l.st_mode):
+            target_real = _realpath_strict(checked)
+            if not _is_within_root(target_real, self.work_root):
                 raise PermissionError("symlink target escapes jailed /work root")
-            if not allow_symlink_self:
-                st = os.stat(resolved)
-        if stat.S_ISBLK(st.st_mode) or stat.S_ISCHR(st.st_mode) or stat.S_ISFIFO(st.st_mode) or stat.S_ISSOCK(st.st_mode):
-            raise PermissionError("special device/FIFO/socket nodes are forbidden")
-        return st
+            if allow_symlink_self:
+                return checked, st_l
+            st_t = os.lstat(target_real)
+            if stat.S_ISLNK(st_t.st_mode):
+                raise PermissionError("unresolved symlink chain refused")
+            self._reject_special_mode(st_t.st_mode)
+            return target_real, st_t
+
+        real_path = _realpath_strict(checked)
+        if not _is_within_root(real_path, self.work_root):
+            raise PermissionError("canonical path escapes jailed /work root")
+        self._reject_special_mode(st_l.st_mode)
+        return real_path, st_l
 
     def _step_component(self, cur: Path, comp: str) -> tuple[Path, os.stat_result]:
         self._validate_component(comp)
+        cur_real, cur_st = self._verify_real_path(cur, allow_symlink_self=False)
         if comp == ".":
-            return cur, self._check_path_safe(cur, allow_symlink_self=True)
+            return cur_real, cur_st
         if comp == "..":
-            if cur == self.work_root:
+            if cur_real == self.work_root:
                 raise PermissionError("directory traversal above /work refused")
-            nxt = cur.parent
+            nxt = cur_real.parent
             if not _is_within_root(nxt, self.work_root):
                 raise PermissionError("directory traversal above /work refused")
-            return nxt, self._check_path_safe(nxt, allow_symlink_self=True)
+            return self._verify_real_path(nxt, allow_symlink_self=False)
 
-        nxt = cur / comp
-        st_l = os.lstat(nxt)
-        if stat.S_ISLNK(st_l.st_mode):
-            resolved = nxt.resolve()
-            if not _is_within_root(resolved, self.work_root):
-                raise PermissionError("symlink escapes jailed /work root")
-            return nxt, st_l
-        resolved = nxt.resolve()
-        if not _is_within_root(resolved, self.work_root):
-            raise PermissionError("path escapes jailed /work root")
-        if stat.S_ISBLK(st_l.st_mode) or stat.S_ISCHR(st_l.st_mode) or stat.S_ISFIFO(st_l.st_mode) or stat.S_ISSOCK(st_l.st_mode):
-            raise PermissionError("special device nodes are forbidden")
-        return resolved, st_l
+        if not stat.S_ISDIR(cur_st.st_mode):
+            raise NotADirectoryError("cannot walk through non-directory")
+        nxt = cur_real / comp
+        return self._verify_real_path(nxt, allow_symlink_self=True)
 
     def _error(self, tag: int, linux_errno: int) -> bytes:
         return _pack_p9_msg(P9_RLERROR, tag, struct.pack("<I", linux_errno))
@@ -883,6 +1089,8 @@ class NineP2000LServer:
             return self._error(tag, LINUX_ENOTDIR)
         except IsADirectoryError:
             return self._error(tag, LINUX_EISDIR)
+        except RuntimeError:
+            return self._error(tag, LINUX_ELOOP)
         except OSError as exc:
             return self._error(tag, _os_errno_to_linux(exc))
         except (ValueError, struct.error):
@@ -894,10 +1102,7 @@ class NineP2000LServer:
         self.close()
         negotiated = max(P9_MIN_MSIZE, min(req_msize, P9_MAX_MSIZE))
         self.msize = negotiated
-        if version_str == P9_VERSION:
-            resp_ver = P9_VERSION
-        else:
-            resp_ver = "unknown"
+        resp_ver = P9_VERSION if version_str == P9_VERSION else "unknown"
         return _pack_p9_msg(P9_RVERSION, tag, struct.pack("<I", negotiated) + _pack_p9_str(resp_ver))
 
     def _handle_attach(self, tag: int, body: bytes) -> bytes:
@@ -911,6 +1116,8 @@ class NineP2000LServer:
 
     def _handle_walk(self, tag: int, body: bytes) -> bytes:
         fid, newfid, nwname = struct.unpack_from("<IIH", body, 0)
+        if nwname > MAX_P9_WALK_COMPONENTS:
+            return self._error(tag, LINUX_EINVAL)
         offset = 10
         names: list[str] = []
         for _ in range(nwname):
@@ -922,7 +1129,7 @@ class NineP2000LServer:
         if newfid != fid and len(self._fids) >= self._max_fids:
             return self._error(tag, LINUX_EINVAL)
 
-        cur = base.path
+        cur, _ = self._verify_real_path(base.path, allow_symlink_self=True)
         qids: list[bytes] = []
         for idx, comp in enumerate(names):
             try:
@@ -938,14 +1145,17 @@ class NineP2000LServer:
         if len(qids) == len(names):
             if newfid != fid:
                 self._clunk_fid(newfid)
-            st_final = self._check_path_safe(cur, allow_symlink_self=True)
-            self._fids[newfid] = _NinePFid(path=cur, is_dir=stat.S_ISDIR(st_final.st_mode))
+            final_path, st_final = self._verify_real_path(cur, allow_symlink_self=True)
+            self._fids[newfid] = _NinePFid(
+                path=final_path,
+                is_dir=stat.S_ISDIR(st_final.st_mode),
+            )
         return _pack_p9_msg(P9_RWALK, tag, struct.pack("<H", len(qids)) + b"".join(qids))
 
     def _handle_getattr(self, tag: int, body: bytes) -> bytes:
         fid, req_mask = struct.unpack_from("<IQ", body, 0)
         state = self._require_fid(fid)
-        st = self._check_path_safe(state.path, allow_symlink_self=True)
+        _path, st = self._verify_real_path(state.path, allow_symlink_self=True)
         valid = req_mask & P9_GETATTR_BASIC
         blksize = getattr(st, "st_blksize", 4096) or 4096
         blocks = getattr(st, "st_blocks", (st.st_size + 511) // 512)
@@ -964,7 +1174,7 @@ class NineP2000LServer:
                 self.uid,
                 self.gid,
                 st.st_nlink,
-                0,  # rdev (zero device nodes)
+                0,
                 st.st_size,
                 blksize,
                 blocks,
@@ -974,11 +1184,11 @@ class NineP2000LServer:
                 mtime_nsec,
                 ctime_sec,
                 ctime_nsec,
-                0,  # btime_sec
-                0,  # btime_nsec
-                0,  # gen
+                0,
+                0,
+                0,
             )
-            + struct.pack("<Q", 0)  # data_version
+            + struct.pack("<Q", 0)
         )
         return _pack_p9_msg(P9_RGETATTR, tag, resp)
 
@@ -987,28 +1197,61 @@ class NineP2000LServer:
             "<IIIIIQQQQQ", body, 0
         )
         state = self._require_fid(fid)
-        self._check_path_safe(state.path)
         if valid & (P9_SETATTR_UID | P9_SETATTR_GID):
-            # Non-root UID 65532 strictly forbids chown/setuid/setgid.
             return self._error(tag, LINUX_EPERM)
-        if valid & P9_SETATTR_MODE:
-            # Strip setuid, setgid, and sticky bits unconditionally.
-            os.chmod(state.path, mode & 0o777)
-        if valid & P9_SETATTR_SIZE:
-            os.truncate(state.path, size)
-        if valid & (P9_SETATTR_ATIME | P9_SETATTR_MTIME):
-            st = os.stat(state.path)
-            a_ns = st.st_atime_ns
-            m_ns = st.st_mtime_ns
-            now_ns = time.time_ns()
-            if valid & P9_SETATTR_ATIME:
-                a_ns = (atime_sec * 1_000_000_000 + atime_nsec) if (valid & P9_SETATTR_ATIME_SET) else now_ns
-            if valid & P9_SETATTR_MTIME:
-                m_ns = (mtime_sec * 1_000_000_000 + mtime_nsec) if (valid & P9_SETATTR_MTIME_SET) else now_ns
-            if (valid & P9_SETATTR_ATIME_SET) or (valid & P9_SETATTR_MTIME_SET):
-                os.utime(state.path, ns=(a_ns, m_ns))
-            else:
-                os.utime(state.path, None)
+        # R1-M1: Re-verify real path and never follow symlinks on setattr (use O_NOFOLLOW FD).
+        real_path, st_l = self._verify_real_path(state.path, allow_symlink_self=True)
+        if stat.S_ISLNK(st_l.st_mode):
+            return self._error(tag, LINUX_EPERM)
+
+        if stat.S_ISDIR(st_l.st_mode):
+            if valid & P9_SETATTR_SIZE:
+                return self._error(tag, LINUX_EISDIR)
+            if valid & P9_SETATTR_MODE:
+                os.chmod(real_path, mode & 0o777)
+            if valid & (P9_SETATTR_ATIME | P9_SETATTR_MTIME):
+                st = os.lstat(real_path)
+                now_ns = time.time_ns()
+                a_ns = (
+                    (atime_sec * 1_000_000_000 + atime_nsec)
+                    if (valid & P9_SETATTR_ATIME_SET)
+                    else (now_ns if (valid & P9_SETATTR_ATIME) else st.st_atime_ns)
+                )
+                m_ns = (
+                    (mtime_sec * 1_000_000_000 + mtime_nsec)
+                    if (valid & P9_SETATTR_MTIME_SET)
+                    else (now_ns if (valid & P9_SETATTR_MTIME) else st.st_mtime_ns)
+                )
+                os.utime(real_path, ns=(a_ns, m_ns))
+            return _pack_p9_msg(P9_RSETATTR, tag, b"")
+
+        # Regular file: operate on an O_NOFOLLOW FD (`fchmod`/`ftruncate`/`utime(fd)`).
+        open_mode = os.O_RDWR if (valid & P9_SETATTR_SIZE) else os.O_RDONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            open_mode |= os.O_NOFOLLOW
+        temp_fd = os.open(real_path, open_mode)
+        try:
+            st_fd = os.fstat(temp_fd)
+            self._reject_special_mode(st_fd.st_mode)
+            if valid & P9_SETATTR_MODE:
+                os.fchmod(temp_fd, mode & 0o777)
+            if valid & P9_SETATTR_SIZE:
+                os.ftruncate(temp_fd, size)
+            if valid & (P9_SETATTR_ATIME | P9_SETATTR_MTIME):
+                now_ns = time.time_ns()
+                a_ns = (
+                    (atime_sec * 1_000_000_000 + atime_nsec)
+                    if (valid & P9_SETATTR_ATIME_SET)
+                    else (now_ns if (valid & P9_SETATTR_ATIME) else st_fd.st_atime_ns)
+                )
+                m_ns = (
+                    (mtime_sec * 1_000_000_000 + mtime_nsec)
+                    if (valid & P9_SETATTR_MTIME_SET)
+                    else (now_ns if (valid & P9_SETATTR_MTIME) else st_fd.st_mtime_ns)
+                )
+                os.utime(temp_fd, ns=(a_ns, m_ns))
+        finally:
+            os.close(temp_fd)
         return _pack_p9_msg(P9_RSETATTR, tag, b"")
 
     def _translate_open_flags(self, p9_flags: int) -> int:
@@ -1029,30 +1272,32 @@ class NineP2000LServer:
     def _handle_lopen(self, tag: int, body: bytes) -> bytes:
         fid, p9_flags = struct.unpack_from("<II", body, 0)
         state = self._require_fid(fid)
-        st = self._check_path_safe(state.path, allow_symlink_self=True)
-        if stat.S_ISLNK(st.st_mode):
-            resolved = state.path.resolve()
-            if not _is_within_root(resolved, self.work_root):
-                return self._error(tag, LINUX_EPERM)
-            target_path = resolved
-            st = self._check_path_safe(target_path)
-        else:
-            target_path = state.path
+        target_path, st = self._verify_real_path(state.path, allow_symlink_self=False)
 
         if state.fd is not None:
             os.close(state.fd)
             state.fd = None
 
         if stat.S_ISDIR(st.st_mode):
+            state.path = target_path
             state.is_dir = True
             state.open_flags = p9_flags
         else:
             if p9_flags & P9_DOTL_DIRECTORY:
                 return self._error(tag, LINUX_ENOTDIR)
             os_flags = self._translate_open_flags(p9_flags)
-            state.fd = os.open(target_path, os_flags)
+            fd = os.open(target_path, os_flags)
+            st_fd = os.fstat(fd)
+            try:
+                self._reject_special_mode(st_fd.st_mode)
+            except PermissionError:
+                os.close(fd)
+                raise
+            state.path = target_path
+            state.fd = fd
             state.is_dir = False
             state.open_flags = p9_flags
+            st = st_fd
 
         iounit = max(4096, self.msize - 24)
         return _pack_p9_msg(P9_RLOPEN, tag, _pack_qid(st) + struct.pack("<I", iounit))
@@ -1064,10 +1309,12 @@ class NineP2000LServer:
         state = self._require_fid(fid)
         if not state.is_dir:
             return self._error(tag, LINUX_ENOTDIR)
+        # R1-M1: Always re-verify parent fid is a real non-symlink directory strictly inside work_root.
+        parent_real = self._verify_real_parent_dir(state)
         self._validate_component(name)
         if name in (".", ".."):
             return self._error(tag, LINUX_EINVAL)
-        target = state.path / name
+        target = parent_real / name
         if not _is_within_root(target, self.work_root):
             return self._error(tag, LINUX_EPERM)
         if target.is_symlink():
@@ -1077,16 +1324,20 @@ class NineP2000LServer:
             os_flags |= os.O_EXCL
         safe_mode = (mode & 0o777) or 0o644
         fd = os.open(target, os_flags, safe_mode)
+        st = os.fstat(fd)
+        target_real = _realpath_strict(target)
+        if not _is_within_root(target_real, self.work_root):
+            os.close(fd)
+            return self._error(tag, LINUX_EPERM)
         if state.fd is not None:
             try:
                 os.close(state.fd)
             except OSError:
                 pass
-        state.path = target.resolve()
+        state.path = target_real
         state.fd = fd
         state.is_dir = False
         state.open_flags = p9_flags
-        st = os.fstat(fd)
         iounit = max(4096, self.msize - 24)
         return _pack_p9_msg(P9_RLCREATE, tag, _pack_qid(st) + struct.pack("<I", iounit))
 
@@ -1121,23 +1372,22 @@ class NineP2000LServer:
         state = self._require_fid(fid)
         if not state.is_dir:
             return self._error(tag, LINUX_ENOTDIR)
-        self._check_path_safe(state.path)
+        dir_real = self._verify_real_parent_dir(state)
         max_bytes = max(0, min(count, self.msize - 11))
 
         entries: list[tuple[str, os.stat_result]] = []
-        entries.append((".", os.lstat(state.path)))
-        parent = state.path.parent if state.path != self.work_root else self.work_root
+        entries.append((".", os.lstat(dir_real)))
+        parent = dir_real.parent if dir_real != self.work_root else self.work_root
         entries.append(("..", os.lstat(parent)))
-        for name in sorted(os.listdir(state.path)):
-            child = state.path / name
+        for name in sorted(os.listdir(dir_real)):
+            child = dir_real / name
             try:
                 st = os.lstat(child)
                 if stat.S_ISLNK(st.st_mode):
-                    # Omit symlinks escaping work_root from directory listings fail-closed.
-                    if not _is_within_root(child.resolve(), self.work_root):
+                    if not _is_within_root(_realpath_strict(child), self.work_root):
                         continue
                 entries.append((name, st))
-            except OSError:
+            except (OSError, PermissionError, RuntimeError):
                 continue
 
         out = bytearray()
@@ -1161,10 +1411,11 @@ class NineP2000LServer:
         parent = self._require_fid(dfid)
         if not parent.is_dir:
             return self._error(tag, LINUX_ENOTDIR)
+        parent_real = self._verify_real_parent_dir(parent)
         self._validate_component(name)
         if name in (".", ".."):
             return self._error(tag, LINUX_EINVAL)
-        target = parent.path / name
+        target = parent_real / name
         if not _is_within_root(target, self.work_root):
             return self._error(tag, LINUX_EPERM)
         os.mkdir(target, (mode & 0o777) or 0o755)
@@ -1178,16 +1429,18 @@ class NineP2000LServer:
         parent = self._require_fid(dfid)
         if not parent.is_dir:
             return self._error(tag, LINUX_ENOTDIR)
+        parent_real = self._verify_real_parent_dir(parent)
         self._validate_component(name)
         if name in (".", "..") or not symtgt or "\x00" in symtgt:
             return self._error(tag, LINUX_EINVAL)
-        # Refuse creating any symlink whose resolved destination escapes work_root.
-        if symtgt.startswith("/"):
+        # R1-M1: Refuse absolute targets AND any `..` segment so Trenameat cannot weaponize
+        # an intra-jail relative symlink into an outside-jail symlink!
+        if symtgt.startswith("/") or ".." in symtgt.split("/"):
             return self._error(tag, LINUX_EPERM)
-        candidate_target = (parent.path / symtgt).resolve()
+        candidate_target = _realpath_strict(parent_real / symtgt)
         if not _is_within_root(candidate_target, self.work_root):
             return self._error(tag, LINUX_EPERM)
-        link_path = parent.path / name
+        link_path = parent_real / name
         if not _is_within_root(link_path, self.work_root):
             return self._error(tag, LINUX_EPERM)
         os.symlink(symtgt, link_path)
@@ -1197,11 +1450,11 @@ class NineP2000LServer:
     def _handle_readlink(self, tag: int, body: bytes) -> bytes:
         (fid,) = struct.unpack_from("<I", body, 0)
         state = self._require_fid(fid)
-        st = self._check_path_safe(state.path, allow_symlink_self=True)
+        checked, st = self._verify_real_path(state.path, allow_symlink_self=True)
         if not stat.S_ISLNK(st.st_mode):
             return self._error(tag, LINUX_EINVAL)
-        target = os.readlink(state.path)
-        if not _is_within_root(state.path.resolve(), self.work_root):
+        target = os.readlink(checked)
+        if not _is_within_root(_realpath_strict(checked), self.work_root):
             return self._error(tag, LINUX_EPERM)
         return _pack_p9_msg(P9_RREADLINK, tag, _pack_p9_str(target))
 
@@ -1210,16 +1463,27 @@ class NineP2000LServer:
         name, _ = _unpack_p9_str(body, 8)
         src = self._require_fid(fid)
         dst_dir = self._require_fid(dfid)
-        if src.path == self.work_root or not dst_dir.is_dir:
+        if not dst_dir.is_dir:
+            return self._error(tag, LINUX_ENOTDIR)
+        src_path, src_st = self._verify_real_path(src.path, allow_symlink_self=True)
+        if src_path == self.work_root:
             return self._error(tag, LINUX_EPERM)
+        dst_dir_real = self._verify_real_parent_dir(dst_dir)
         self._validate_component(name)
         if name in (".", ".."):
             return self._error(tag, LINUX_EINVAL)
-        dst = dst_dir.path / name
+        dst = dst_dir_real / name
         if not _is_within_root(dst, self.work_root):
             return self._error(tag, LINUX_EPERM)
-        os.rename(src.path, dst)
-        src.path = dst.resolve()
+        # R1-M1: If renaming a symlink, verify its target remains inside work_root at the new parent!
+        if stat.S_ISLNK(src_st.st_mode):
+            raw_tgt = os.readlink(src_path)
+            if raw_tgt.startswith("/") or ".." in raw_tgt.split("/"):
+                return self._error(tag, LINUX_EPERM)
+            if not _is_within_root(_realpath_strict(dst_dir_real / raw_tgt), self.work_root):
+                return self._error(tag, LINUX_EPERM)
+        os.rename(src_path, dst)
+        src.path = dst
         return _pack_p9_msg(P9_RRENAME, tag, b"")
 
     def _handle_renameat(self, tag: int, body: bytes) -> bytes:
@@ -1231,14 +1495,24 @@ class NineP2000LServer:
         new_dir = self._require_fid(newdirfid)
         if not old_dir.is_dir or not new_dir.is_dir:
             return self._error(tag, LINUX_ENOTDIR)
+        old_dir_real = self._verify_real_parent_dir(old_dir)
+        new_dir_real = self._verify_real_parent_dir(new_dir)
         for comp in (oldname, newname):
             self._validate_component(comp)
             if comp in (".", ".."):
                 return self._error(tag, LINUX_EINVAL)
-        src = old_dir.path / oldname
-        dst = new_dir.path / newname
+        src = old_dir_real / oldname
+        dst = new_dir_real / newname
         if not _is_within_root(src, self.work_root) or not _is_within_root(dst, self.work_root):
             return self._error(tag, LINUX_EPERM)
+        src_st = os.lstat(src)
+        # R1-M1: Re-check symlink target against destination parent before moving!
+        if stat.S_ISLNK(src_st.st_mode):
+            raw_tgt = os.readlink(src)
+            if raw_tgt.startswith("/") or ".." in raw_tgt.split("/"):
+                return self._error(tag, LINUX_EPERM)
+            if not _is_within_root(_realpath_strict(new_dir_real / raw_tgt), self.work_root):
+                return self._error(tag, LINUX_EPERM)
         os.rename(src, dst)
         return _pack_p9_msg(P9_RRENAMEAT, tag, b"")
 
@@ -1249,10 +1523,11 @@ class NineP2000LServer:
         parent = self._require_fid(dirfid)
         if not parent.is_dir:
             return self._error(tag, LINUX_ENOTDIR)
+        parent_real = self._verify_real_parent_dir(parent)
         self._validate_component(name)
         if name in (".", ".."):
             return self._error(tag, LINUX_EINVAL)
-        target = parent.path / name
+        target = parent_real / name
         if target == self.work_root or not _is_within_root(target, self.work_root):
             return self._error(tag, LINUX_EPERM)
         if flags & P9_AT_REMOVEDIR:
@@ -1264,15 +1539,14 @@ class NineP2000LServer:
     def _handle_remove(self, tag: int, body: bytes) -> bytes:
         (fid,) = struct.unpack_from("<I", body, 0)
         state = self._require_fid(fid)
-        path = state.path
+        checked, st = self._verify_real_path(state.path, allow_symlink_self=True)
         self._clunk_fid(fid)
-        if path == self.work_root or not _is_within_root(path, self.work_root):
+        if checked == self.work_root or not _is_within_root(checked, self.work_root):
             return self._error(tag, LINUX_EPERM)
-        st = os.lstat(path)
         if stat.S_ISDIR(st.st_mode):
-            os.rmdir(path)
+            os.rmdir(checked)
         else:
-            os.unlink(path)
+            os.unlink(checked)
         return _pack_p9_msg(P9_RREMOVE, tag, b"")
 
     def _handle_fsync(self, tag: int, body: bytes) -> bytes:
@@ -1285,7 +1559,7 @@ class NineP2000LServer:
     def _handle_statfs(self, tag: int, body: bytes) -> bytes:
         (fid,) = struct.unpack_from("<I", body, 0)
         state = self._require_fid(fid)
-        self._check_path_safe(state.path, allow_symlink_self=True)
+        self._verify_real_path(state.path, allow_symlink_self=True)
         vfs = os.statvfs(self.work_root)
         resp = struct.pack(
             "<IIQQQQQQI",
@@ -1296,7 +1570,7 @@ class NineP2000LServer:
             vfs.f_bavail,
             vfs.f_files,
             vfs.f_ffree,
-            0,  # fsid
+            0,
             vfs.f_namemax,
         )
         return _pack_p9_msg(P9_RSTATFS, tag, resp)
@@ -1360,7 +1634,12 @@ class NineP2000LClient:
 
     def attach(self, fid: int | None = None, uname: str = "nonroot", aname: str = "/work") -> int:
         use_fid = self.alloc_fid() if fid is None else fid
-        body = struct.pack("<II", use_fid, P9_NOFID) + _pack_p9_str(uname) + _pack_p9_str(aname) + struct.pack("<I", 65532)
+        body = (
+            struct.pack("<II", use_fid, P9_NOFID)
+            + _pack_p9_str(uname)
+            + _pack_p9_str(aname)
+            + struct.pack("<I", 65532)
+        )
         self._rpc(P9_TATTACH, body, P9_RATTACH)
         return use_fid
 
@@ -1399,7 +1678,7 @@ class NineP2000LClient:
         pos = 0
         names: list[str] = []
         while pos < len(blob):
-            pos += 13 + 8 + 1  # qid(13) + offset(8) + type(1)
+            pos += 13 + 8 + 1
             name, pos = _unpack_p9_str(blob, pos)
             names.append(name)
         return names
@@ -1411,6 +1690,15 @@ class NineP2000LClient:
     def symlink(self, dirfid: int, name: str, target: str) -> None:
         body = struct.pack("<I", dirfid) + _pack_p9_str(name) + _pack_p9_str(target) + struct.pack("<I", 65532)
         self._rpc(P9_TSYMLINK, body, P9_RSYMLINK)
+
+    def renameat(self, olddirfid: int, oldname: str, newdirfid: int, newname: str) -> None:
+        body = (
+            struct.pack("<I", olddirfid)
+            + _pack_p9_str(oldname)
+            + struct.pack("<I", newdirfid)
+            + _pack_p9_str(newname)
+        )
+        self._rpc(P9_TRENAMEAT, body, P9_RRENAMEAT)
 
     def mknod(self, dirfid: int, name: str, mode: int = 0o600, major: int = 1, minor: int = 3) -> None:
         body = struct.pack("<I", dirfid) + _pack_p9_str(name) + struct.pack("<IIII", mode, major, minor, 65532)

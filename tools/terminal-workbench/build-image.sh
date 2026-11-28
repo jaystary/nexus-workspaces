@@ -47,22 +47,47 @@ verify_desktop_bundle() {
     python3 - "$bundle_path" <<'PY'
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 
 root = Path(sys.argv[1]).resolve()
 sums_path = root / "sha256sums.json"
-if not sums_path.is_file():
+if not sums_path.is_file() or sums_path.is_symlink():
     sys.exit(f"error: desktop asset bundle missing sha256sums.json in {root}")
 data = json.loads(sums_path.read_text(encoding="utf-8"))
 files = data.get("files") if isinstance(data, dict) else None
 if not isinstance(files, dict) or not files:
     sys.exit(f"error: desktop asset bundle sha256sums.json has empty files map in {root}")
+expected_set = set()
 for rel, expected in sorted(files.items()):
     if not isinstance(rel, str) or not rel or rel.startswith("/") or ".." in rel.split("/"):
         sys.exit(f"error: unsafe relative path in sha256sums.json: {rel!r}")
     if not isinstance(expected, str) or len(expected) != 64:
         sys.exit(f"error: invalid sha256 hex digest for {rel!r}")
+    expected_set.add(rel)
+
+actual_set = set()
+for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+    cur = Path(dirpath)
+    for dname in dirnames:
+        dpath = cur / dname
+        if dpath.is_symlink():
+            sys.exit(f"error: symlink directory forbidden in desktop bundle: {dpath.relative_to(root)}")
+    for fname in filenames:
+        fpath = cur / fname
+        if fpath.is_symlink():
+            sys.exit(f"error: symlink file forbidden in desktop bundle: {fpath.relative_to(root)}")
+        if cur == root and fname == "sha256sums.json":
+            continue
+        actual_set.add(fpath.relative_to(root).as_posix())
+
+extra = sorted(actual_set - expected_set)
+missing = sorted(expected_set - actual_set)
+if extra or missing:
+    sys.exit(f"error: desktop bundle file set mismatch (extra={extra}, missing={missing})")
+
+for rel, expected in sorted(files.items()):
     target = (root / rel).resolve()
     try:
         target.relative_to(root)

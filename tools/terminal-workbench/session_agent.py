@@ -51,7 +51,10 @@ from desktop.exec_9p import (  # noqa: E402
     NineP2000LServer,
     NinePFrameDecoder,
     encode_exec_frame,
+    reap_untracked_zombies,
+    register_tracked_child,
     run_exec_channel,
+    unregister_tracked_child,
 )
 from ws_protocol import (  # noqa: E402
     AsyncWebSocketServerConn,
@@ -86,17 +89,9 @@ def harden_process_dumpable() -> bool:
 
 
 def _install_sigchld_reaper() -> None:
-    """Reaps orphaned child processes when session_agent runs as container PID 1."""
+    """Reaps ONLY untracked orphaned grandchildren when session_agent runs as container PID 1 (R1-M3)."""
     def _reap(_signum: int, _frame: object) -> None:
-        while True:
-            try:
-                pid, _status = os.waitpid(-1, os.WNOHANG)
-                if pid <= 0:
-                    break
-            except ChildProcessError:
-                break
-            except OSError:
-                break
+        reap_untracked_zombies()
 
     try:
         signal.signal(signal.SIGCHLD, _reap)
@@ -243,6 +238,8 @@ class SessionAgentServer:
                     raise PermissionError("403:session pod is permanently latched to another owner/session")
             if self._slot is None:
                 slot, _warm, _ms = await self.backend.claim_slot(owner_hash, session_id)
+                if slot._pty_proc is not None and slot._pty_proc.pid:
+                    register_tracked_child(slot._pty_proc.pid)
                 self._slot = slot
                 self._latched_owner = owner_hash
                 self._latched_session_id = session_id
@@ -445,30 +442,43 @@ class SessionAgentServer:
     async def _serve_exec_ws(self, ws: AsyncWebSocketServerConn, slot: SlotHandle) -> None:
         self._active_clients += 1
         decoder = ExecFrameDecoder()
-        pending: list[tuple[int, bytes]] = []
+        in_queue: asyncio.Queue[tuple[int, bytes] | None] = asyncio.Queue(maxsize=256)
+
+        async def _ws_reader() -> None:
+            try:
+                while not ws.closed:
+                    msg = await ws.recv()
+                    if msg.opcode != OP_BINARY:
+                        continue
+                    try:
+                        frames = decoder.feed(msg.payload)
+                    except ValueError:
+                        break
+                    for frame in frames:
+                        await in_queue.put(frame)
+            except (WebSocketClosed, WebSocketError):
+                pass
+            finally:
+                # Signal immediate EOF/disconnect to run_exec_channel so child process group is killed (R1-M2).
+                try:
+                    in_queue.put_nowait(None)
+                except asyncio.QueueFull:
+                    try:
+                        in_queue.get_nowait()
+                        in_queue.put_nowait(None)
+                    except Exception:  # noqa: BLE001
+                        pass
 
         async def _recv_frame() -> tuple[int, bytes] | None:
-            while not pending:
-                if ws.closed:
-                    return None
-                try:
-                    msg = await ws.recv()
-                except (WebSocketClosed, WebSocketError):
-                    return None
-                if msg.opcode != OP_BINARY:
-                    continue
-                try:
-                    pending.extend(decoder.feed(msg.payload))
-                except ValueError:
-                    return None
-            return pending.pop(0)
+            return await in_queue.get()
 
         async def _send_frame(msg_type: int, payload: bytes) -> None:
             if not ws.closed:
                 await ws.send_binary(encode_exec_frame(msg_type, payload))
 
-        try:
-            await run_exec_channel(
+        reader_task = asyncio.create_task(_ws_reader())
+        exec_task = asyncio.create_task(
+            run_exec_channel(
                 self._resolve_work_root(slot),
                 slot.slot_id,
                 _recv_frame,
@@ -476,7 +486,37 @@ class SessionAgentServer:
                 home_dir=slot.home_dir,
                 tmp_dir=slot.tmp_dir,
             )
+        )
+        try:
+            done, pending = await asyncio.wait(
+                {reader_task, exec_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if reader_task in done and exec_task in pending:
+                # Give exec_task brief grace to receive None EOF and kill child PGID, then cancel.
+                try:
+                    await asyncio.wait_for(exec_task, timeout=1.5)
+                except asyncio.TimeoutError:
+                    exec_task.cancel()
+                    try:
+                        await exec_task
+                    except BaseException:
+                        pass
+            else:
+                reader_task.cancel()
+                try:
+                    await reader_task
+                except BaseException:
+                    pass
+                if not exec_task.done():
+                    await exec_task
         finally:
+            for t in (reader_task, exec_task):
+                if not t.done():
+                    t.cancel()
+                    try:
+                        await t
+                    except BaseException:
+                        pass
             self._active_clients = max(0, self._active_clients - 1)
             await ws.close(1000, "")
 
@@ -516,7 +556,10 @@ class SessionAgentServer:
             self._server.close()
             await self._server.wait_closed()
         if self._slot is not None:
+            pty_pid = self._slot._pty_proc.pid if self._slot._pty_proc is not None else None
             await self.backend.destroy_slot(self._slot)
+            if pty_pid:
+                unregister_tracked_child(pty_pid)
             self._slot = None
         await self.backend.shutdown()
         if self._owns_scratch:

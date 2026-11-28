@@ -110,11 +110,11 @@ STRICT_CSP = (
     "frame-ancestors 'none'"
 )
 
-# Hybrid Desktop CSP scoped strictly to <desktop.path>* (allows Wasm compilation + Blob workers, zero external origins).
+# Hybrid Desktop CSP scoped strictly to <desktop.path>* (allows Wasm compilation + Blob workers, zero external origins, zero unsafe-inline).
 DESKTOP_CSP = (
     "default-src 'none'; "
     "script-src 'self' 'wasm-unsafe-eval'; "
-    "style-src 'self' 'unsafe-inline'; "
+    "style-src 'self'; "
     "connect-src 'self'; "
     "img-src 'self' data: blob:; "
     "font-src 'self'; "
@@ -185,6 +185,7 @@ class ManagedSession:
     reset_count: int = 0
     last_reset_ms: float | None = None
     clients: dict[str, ConnectedClient] = field(default_factory=dict)
+    pending_wisp_connects: int = 0
     op_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     def to_public_dict(self, label_prefix: str = "nexus.workspace") -> dict[str, object]:
@@ -380,7 +381,8 @@ class TerminalBroker:
                 stale: list[ManagedSession] = []
                 async with self._lock:
                     for sid, sess in list(self._sessions.items()):
-                        if not sess.clients and (now - sess.last_activity_at) > timeout_sec:
+                        has_wisp = self._wisp_manager.has_active_for_session(sid) or sess.pending_wisp_connects > 0
+                        if not sess.clients and not has_wisp and (now - sess.last_activity_at) > timeout_sec:
                             stale.append(self._sessions.pop(sid))
                 for sess in stale:
                     try:
@@ -1223,7 +1225,10 @@ class TerminalBroker:
             if self._sessions.get(session_id) is not sess:
                 await self._send_json(writer, 404, {"error": "session not found"})
                 return False
-            if len(sess.clients) >= MAX_CLIENTS_PER_SESSION:
+            if (
+                len(sess.clients) + self._wisp_manager.count_for_session(session_id) + sess.pending_wisp_connects
+                >= MAX_CLIENTS_PER_SESSION
+            ):
                 await self._send_json(writer, 429, {"error": "max concurrent clients per session reached"})
                 return False
 
@@ -1598,10 +1603,28 @@ class TerminalBroker:
                 )
                 return False
 
+        reserved_wisp_slot = False
         async with sess.op_lock:
             if self._sessions.get(session_id) is not sess:
                 await self._send_json(writer, 404, {"error": "session not found"}, desktop_headers=True)
                 return False
+            # R1-M4: Enforce per-session client cap across PTY + Wisp muxes (exempting in-place HANDOVER).
+            if handover_prev is None:
+                active_total = (
+                    len(sess.clients)
+                    + self._wisp_manager.count_for_session(session_id)
+                    + sess.pending_wisp_connects
+                )
+                if active_total >= MAX_CLIENTS_PER_SESSION:
+                    await self._send_json(
+                        writer,
+                        429,
+                        {"error": "max concurrent clients per session reached"},
+                        desktop_headers=True,
+                    )
+                    return False
+                sess.pending_wisp_connects += 1
+                reserved_wisp_slot = True
             slot = sess.slot
             if isinstance(self.backend, KubernetesWarmPoolBackend):
                 k8s_backend = self.backend
@@ -1624,8 +1647,13 @@ class TerminalBroker:
                 f"Sec-WebSocket-Accept: {accept}\r\n"
                 "Cache-Control: no-store\r\n\r\n"
             )
-            writer.write(resp.encode("ascii"))
-            await writer.drain()
+            try:
+                writer.write(resp.encode("ascii"))
+                await writer.drain()
+            except Exception:
+                if reserved_wisp_slot:
+                    sess.pending_wisp_connects = max(0, sess.pending_wisp_connects - 1)
+                raise
 
         ws = AsyncWebSocketServerConn(
             reader,
@@ -1637,18 +1665,30 @@ class TerminalBroker:
         def _touch_activity() -> None:
             sess.last_activity_at = time.time()
 
-        await serve_wisp_connection(
-            manager=self._wisp_manager,
-            ws=ws,
-            session_id=sess.session_id,
-            owner_sub_hash=identity.owner_sub_hash,
-            epoch=epoch,
-            handover_prev_conn_id=handover_prev,
-            stream_factory=stream_factory,
-            max_ws_lifetime_seconds=self.max_ws_lifetime_seconds,
-            ws_close_timeout=self.ws_close_timeout,
-            on_activity=_touch_activity,
-        )
+        released_pending = False
+
+        def _release_pending() -> None:
+            nonlocal released_pending
+            if reserved_wisp_slot and not released_pending:
+                released_pending = True
+                sess.pending_wisp_connects = max(0, sess.pending_wisp_connects - 1)
+
+        try:
+            await serve_wisp_connection(
+                manager=self._wisp_manager,
+                ws=ws,
+                session_id=sess.session_id,
+                owner_sub_hash=identity.owner_sub_hash,
+                epoch=epoch,
+                handover_prev_conn_id=handover_prev,
+                stream_factory=stream_factory,
+                max_ws_lifetime_seconds=self.max_ws_lifetime_seconds,
+                ws_close_timeout=self.ws_close_timeout,
+                on_activity=_touch_activity,
+                on_registered=_release_pending,
+            )
+        finally:
+            _release_pending()
         return True
 
 

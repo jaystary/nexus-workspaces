@@ -133,8 +133,8 @@
 {{- fail (printf "desktop.routingJudge must be \"table-only\" or \"gateway-systemone\", got %q" $routingJudge) -}}
 {{- end -}}
 {{- $workDir := trimSuffix "/" (toString ($desktop.workDir | default "/work")) -}}
-{{- if or (eq $workDir "") (not (hasPrefix "/" $workDir)) (contains ".." $workDir) (eq $workDir "/tmp") (eq $workDir "/home/nonroot") (eq $workDir "/var/run/nexus-agent") -}}
-{{- fail (printf "desktop.workDir %q must be a non-root absolute path distinct from /tmp, /home/nonroot, and /var/run/nexus-agent" ($desktop.workDir | default "")) -}}
+{{- if or (not (regexMatch "^/work(/[a-z0-9][a-z0-9._-]*)*$" $workDir)) (contains ".." $workDir) -}}
+{{- fail (printf "desktop.workDir %q must match ^/work(/[a-z0-9][a-z0-9._-]*)*$ without '..' segments" ($desktop.workDir | default "")) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
