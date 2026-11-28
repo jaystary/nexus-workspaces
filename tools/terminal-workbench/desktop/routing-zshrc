@@ -1,0 +1,243 @@
+# Feature: WS-UX-3 — Hybrid Desktop Runtime (WS-UX-4c, #184)
+# Air-gapped deterministic command routing shell (`table-only` default).
+#
+# Behavior:
+#   - Zero external routing-judge dependency by default (`NEXUS_ROUTING_JUDGE=table-only`).
+#   - Known lightweight interactive commands run locally in the browser tab.
+#   - Known heavy compute/build/VCS commands AND all unknown commands fail safe to the
+#     isolated Kata pod via `nexus-exec` (zero sshd, zero static SSH keys).
+#   - Cached verdicts in `/work/.tabsplit/verdicts` (`NEXUS_VERDICTS_FILE`) take precedence
+#     over the static table so CPU auto-demotions persist across shells.
+#   - Any tab command exceeding `NEXUS_CPU_DEMOTE_MS` (default: 2000 ms = 2 s) is
+#     automatically demoted to `pod` by `ts_precmd` / `nexus_route_record_timing`.
+
+NEXUS_ROUTING_JUDGE="${NEXUS_ROUTING_JUDGE:-table-only}"
+NEXUS_VERDICTS_FILE="${NEXUS_VERDICTS_FILE:-/work/.tabsplit/verdicts}"
+NEXUS_CPU_DEMOTE_MS="${NEXUS_CPU_DEMOTE_MS:-2000}"
+NEXUS_EXEC_BIN="${NEXUS_EXEC_BIN:-nexus-exec}"
+
+# Deterministic command classification tables (space-delimited for POSIX/zsh portability).
+NEXUS_ROUTE_TAB_CMDS=" ls cat head tail pwd echo printf clear cd export unset alias which type true false wc cut tr sort uniq basename dirname date stat readlink realpath env id uname mkdir rmdir touch cp mv rm ln chmod less more jq rg fd vim vi nano "
+NEXUS_ROUTE_POD_CMDS=" git cargo rustc go python python3 pytest node npm pnpm yarn make cmake ninja gcc g++ clang cc ld docker podman kubectl helm tofu terraform curl wget ssh rsync tar gzip zstd xz find grep awk sed diff patch strace perf valgrind gdb lldb "
+
+_nexus_now_ms() {
+  if [ -n "${EPOCHREALTIME:-}" ]; then
+    # zsh zsh/datetime EPOCHREALTIME -> milliseconds without external fork
+    local _sec="${EPOCHREALTIME%%.*}"
+    local _frac="${EPOCHREALTIME#*.}000"
+    printf '%s%s\n' "$_sec" "$(printf '%.3s' "$_frac")"
+    return 0
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import time; print(int(time.time() * 1000))'
+    return 0
+  fi
+  printf '%s000\n' "$(date +%s)"
+}
+
+_nexus_valid_cmd_token() {
+  case "$1" in
+    ""|*[!A-Za-z0-9._+-]*)
+      return 1
+      ;;
+    *)
+      return 0
+      ;;
+  esac
+}
+
+nexus_route_cache_lookup() {
+  local _cmd="$1"
+  local _file="$NEXUS_VERDICTS_FILE"
+  _nexus_valid_cmd_token "$_cmd" || return 1
+  [ -f "$_file" ] && [ ! -L "$_file" ] || return 1
+
+  local _found=""
+  local _k _v
+  while IFS=' ' read -r _k _v _rest; do
+    case "$_k" in
+      ""|\#*) continue ;;
+    esac
+    if [ "$_k" = "$_cmd" ] && { [ "$_v" = "tab" ] || [ "$_v" = "pod" ]; }; then
+      _found="$_v"
+    fi
+  done < "$_file"
+
+  if [ -n "$_found" ]; then
+    printf '%s\n' "$_found"
+    return 0
+  fi
+  return 1
+}
+
+nexus_route_cache_write() {
+  local _cmd="$1"
+  local _verdict="$2"
+  local _file="$NEXUS_VERDICTS_FILE"
+  _nexus_valid_cmd_token "$_cmd" || return 1
+  case "$_verdict" in
+    tab|pod) ;;
+    *) return 1 ;;
+  esac
+
+  local _dir
+  _dir="$(dirname "$_file")"
+  mkdir -p "$_dir" 2>/dev/null || return 1
+  if [ -L "$_file" ]; then
+    return 1
+  fi
+
+  local _tmp="${_file}.tmp.$$"
+  : > "$_tmp" || return 1
+  if [ -f "$_file" ]; then
+    local _k _v _rest
+    while IFS=' ' read -r _k _v _rest; do
+      case "$_k" in
+        ""|\#*) continue ;;
+      esac
+      if [ "$_k" != "$_cmd" ] && { [ "$_v" = "tab" ] || [ "$_v" = "pod" ]; }; then
+        printf '%s %s\n' "$_k" "$_v" >> "$_tmp"
+      fi
+    done < "$_file"
+  fi
+  printf '%s %s\n' "$_cmd" "$_verdict" >> "$_tmp"
+  mv -f "$_tmp" "$_file"
+}
+
+nexus_route_decide() {
+  local _raw_cmd="$1"
+  local _cmd
+  _cmd="$(basename -- "$_raw_cmd" 2>/dev/null || printf '%s' "$_raw_cmd")"
+
+  if ! _nexus_valid_cmd_token "$_cmd"; then
+    printf 'pod\n'
+    return 0
+  fi
+
+  # 1. Persistent cache (`/work/.tabsplit/verdicts`) overrides static table (e.g. CPU auto-demotion).
+  local _cached=""
+  if _cached="$(nexus_route_cache_lookup "$_cmd")"; then
+    printf '%s\n' "$_cached"
+    return 0
+  fi
+
+  # 2. Deterministic static pod/tab command table.
+  case "$NEXUS_ROUTE_POD_CMDS" in
+    *" $_cmd "*)
+      printf 'pod\n'
+      return 0
+      ;;
+  esac
+  case "$NEXUS_ROUTE_TAB_CMDS" in
+    *" $_cmd "*)
+      printf 'tab\n'
+      return 0
+      ;;
+  esac
+
+  # 3. Optional external judge hook (off in default `table-only` mode; ALWAYS fails safe to `pod`).
+  if [ "$NEXUS_ROUTING_JUDGE" != "table-only" ] && command -v ts-judge >/dev/null 2>&1; then
+    local _judged=""
+    _judged="$(ts-judge "$_cmd" 2>/dev/null || printf 'pod')"
+    if [ "$_judged" = "tab" ]; then
+      nexus_route_cache_write "$_cmd" "tab" >/dev/null 2>&1 || true
+      printf 'tab\n'
+      return 0
+    fi
+    printf 'pod\n'
+    return 0
+  fi
+
+  # 4. Fail-safe default: every unknown command runs on the isolated Kata pod.
+  printf 'pod\n'
+  return 0
+}
+
+nexus_route_record_timing() {
+  local _cmd="$1"
+  local _elapsed_ms="$2"
+  _nexus_valid_cmd_token "$_cmd" || return 0
+  case "$_elapsed_ms" in
+    ""|*[!0-9]*) return 0 ;;
+  esac
+  if [ "$_elapsed_ms" -gt "$NEXUS_CPU_DEMOTE_MS" ]; then
+    nexus_route_cache_write "$_cmd" "pod" >/dev/null 2>&1 || true
+    return 0
+  fi
+  return 0
+}
+
+# Explicit pod execution wrapper via non-root `nexus-exec` (zero sshd / zero SSH keys).
+pod() {
+  if [ "$#" -eq 0 ]; then
+    printf 'usage: pod <command> [args...]\n' >&2
+    return 2
+  fi
+  "$NEXUS_EXEC_BIN" --cwd "${PWD:-/work}" -- "$@"
+}
+
+# Explicit local tab execution wrapper.
+tab() {
+  if [ "$#" -eq 0 ]; then
+    printf 'usage: tab <command> [args...]\n' >&2
+    return 2
+  fi
+  "$@"
+}
+
+# Smart hybrid router: table -> /work/.tabsplit/verdicts -> fail-safe pod, with >2s CPU auto-demotion.
+r() {
+  if [ "$#" -eq 0 ]; then
+    printf 'usage: r <command> [args...]\n' >&2
+    return 2
+  fi
+  local _cmd="$1"
+  local _base
+  _base="$(basename -- "$_cmd" 2>/dev/null || printf '%s' "$_cmd")"
+  local _target
+  _target="$(nexus_route_decide "$_base")"
+  if [ "$_target" = "pod" ]; then
+    pod "$@"
+    return $?
+  fi
+
+  local _t0 _t1 _elapsed _rc
+  _t0="$(_nexus_now_ms)"
+  "$@"
+  _rc=$?
+  _t1="$(_nexus_now_ms)"
+  _elapsed=$((_t1 - _t0))
+  nexus_route_record_timing "$_base" "$_elapsed"
+  return "$_rc"
+}
+
+# zsh preexec/precmd CPU auto-demotion hooks (`ts-precmd`).
+_NEXUS_TS_LAST_CMD=""
+_NEXUS_TS_START_MS=0
+
+ts_preexec() {
+  local _line="$1"
+  local _first="${_line%% *}"
+  _NEXUS_TS_LAST_CMD="$(basename -- "$_first" 2>/dev/null || printf '%s' "$_first")"
+  _NEXUS_TS_START_MS="$(_nexus_now_ms)"
+}
+
+ts_precmd() {
+  if [ -n "$_NEXUS_TS_LAST_CMD" ] && [ "$_NEXUS_TS_START_MS" -gt 0 ]; then
+    local _now _elapsed
+    _now="$(_nexus_now_ms)"
+    _elapsed=$((_now - _NEXUS_TS_START_MS))
+    nexus_route_record_timing "$_NEXUS_TS_LAST_CMD" "$_elapsed"
+  fi
+  _NEXUS_TS_LAST_CMD=""
+  _NEXUS_TS_START_MS=0
+}
+
+if [ -n "${ZSH_VERSION:-}" ]; then
+  zmodload zsh/datetime 2>/dev/null || true
+  autoload -Uz add-zsh-hook 2>/dev/null || true
+  if typeset -f add-zsh-hook >/dev/null 2>&1; then
+    add-zsh-hook preexec ts_preexec
+    add-zsh-hook precmd ts_precmd
+  fi
+fi

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "runtime": "unkernel-hybrid-desktop",
+  "version": "pinned-offline-shell",
+  "origin_policy": "same-origin-only",
+  "assets": [
+    {
+      "path": "loader.js",
+      "media_type": "application/javascript"
+    }
+  ]
+}

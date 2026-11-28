@@ -46,6 +46,13 @@ from backends import (  # noqa: E402
     RuntimeBackend,
     SlotHandle,
 )
+from desktop.exec_9p import (  # noqa: E402
+    ExecFrameDecoder,
+    NineP2000LServer,
+    NinePFrameDecoder,
+    encode_exec_frame,
+    run_exec_channel,
+)
 from ws_protocol import (  # noqa: E402
     AsyncWebSocketServerConn,
     OP_BINARY,
@@ -58,7 +65,7 @@ from ws_protocol import (  # noqa: E402
 
 AGENT_DEFAULT_PORT = 7682
 MAX_CLOCK_SKEW_SECONDS = 30.0
-MAX_AGENT_CLIENTS = 8
+MAX_AGENT_CLIENTS = 32
 PR_SET_DUMPABLE = 4
 OWNER_HASH_RE = re.compile(r"^[0-9a-f]{12}$")
 SESSION_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$")
@@ -103,14 +110,16 @@ def compute_agent_signature(
     nonce: str,
     session_id: str,
     owner_sub_hash: str,
+    *,
+    channel: str = "pty",
 ) -> str:
     """Computes the canonical HMAC-SHA256 proof binding broker -> session_agent request headers."""
-    payload = f"pty:{timestamp}:{nonce}:{session_id}:{owner_sub_hash}".encode("utf-8")
+    payload = f"{channel}:{timestamp}:{nonce}:{session_id}:{owner_sub_hash}".encode("utf-8")
     return hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
 
 
 class SessionAgentServer:
-    """Single-pod PTY/tmux WebSocket agent verified by per-pod HMAC-SHA256 + single-owner latch."""
+    """Single-pod PTY/tmux + exec + non-root 9p2000.L WebSocket agent verified by per-pod HMAC-SHA256 + single-owner latch."""
 
     def __init__(
         self,
@@ -120,6 +129,7 @@ class SessionAgentServer:
         secret: str = "",
         secret_file: Path | None = None,
         scratch_dir: Path | None = None,
+        work_dir: Path | None = None,
         workspace_template: Path | None = None,
         backend_mode: str = "auto",
     ) -> None:
@@ -137,6 +147,10 @@ class SessionAgentServer:
             self.scratch_dir = scratch_dir.resolve()
             self.scratch_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(self.scratch_dir, 0o700)
+        self.work_dir: Path | None = None
+        if work_dir is not None:
+            self.work_dir = work_dir.resolve()
+            self.work_dir.mkdir(parents=True, exist_ok=True)
 
         use_tmux = backend_mode == "local-tmux" or (backend_mode == "auto" and shutil.which("tmux") is not None)
         if use_tmux:
@@ -167,7 +181,12 @@ class SessionAgentServer:
         for k in expired:
             self._seen_nonces.pop(k, None)
 
-    def _verify_broker_headers(self, headers: Mapping[str, str]) -> tuple[str, str]:
+    def _verify_broker_headers(
+        self,
+        headers: Mapping[str, str],
+        *,
+        channel: str = "pty",
+    ) -> tuple[str, str]:
         lower = {k.lower(): v.strip() for k, v in headers.items()}
         ts_str = lower.get("x-nexus-agent-timestamp", "")
         nonce = lower.get("x-nexus-agent-nonce", "")
@@ -192,7 +211,9 @@ class SessionAgentServer:
         if abs(now - ts_val) > MAX_CLOCK_SKEW_SECONDS:
             raise PermissionError("401:agent request timestamp outside allowed skew window")
 
-        expected_sig = compute_agent_signature(self._secret, ts_str, nonce, session_id, owner_hash)
+        expected_sig = compute_agent_signature(
+            self._secret, ts_str, nonce, session_id, owner_hash, channel=channel
+        )
         if not hmac.compare_digest(sig.lower().encode("utf-8"), expected_sig.lower().encode("utf-8")):
             raise PermissionError("401:invalid broker HMAC-SHA256 signature")
 
@@ -283,7 +304,8 @@ class SessionAgentServer:
                 await self._send_http(writer, 200, "OK", payload)
                 return
 
-            if method == "GET" and target == "/pty":
+            if method == "GET" and target in ("/pty", "/exec", "/9p"):
+                channel = target[1:]
                 if self._active_clients >= MAX_AGENT_CLIENTS:
                     await self._send_http(
                         writer, 429, "Too Many Requests", b'{"error":"max concurrent clients reached"}'
@@ -295,7 +317,7 @@ class SessionAgentServer:
                     await self._send_http(writer, 400, "Bad Request", json.dumps({"error": str(exc)}).encode("utf-8"))
                     return
                 try:
-                    session_id, owner_hash = self._verify_broker_headers(headers)
+                    session_id, owner_hash = self._verify_broker_headers(headers, channel=channel)
                     slot = await self._ensure_slot(owner_hash, session_id)
                 except PermissionError as exc:
                     raw = str(exc)
@@ -317,7 +339,12 @@ class SessionAgentServer:
                 await writer.drain()
 
                 ws = AsyncWebSocketServerConn(reader, writer)
-                await self._serve_pty_ws(ws, slot)
+                if channel == "pty":
+                    await self._serve_pty_ws(ws, slot)
+                elif channel == "exec":
+                    await self._serve_exec_ws(ws, slot)
+                elif channel == "9p":
+                    await self._serve_9p_ws(ws, slot)
                 return
 
             await self._send_http(writer, 404, "Not Found", b'{"error":"not found"}')
@@ -412,6 +439,71 @@ class SessionAgentServer:
                 await attachment.detach()
             await ws.close(1000, "")
 
+    def _resolve_work_root(self, slot: SlotHandle) -> Path:
+        return self.work_dir if self.work_dir is not None else slot.workspace_dir
+
+    async def _serve_exec_ws(self, ws: AsyncWebSocketServerConn, slot: SlotHandle) -> None:
+        self._active_clients += 1
+        decoder = ExecFrameDecoder()
+        pending: list[tuple[int, bytes]] = []
+
+        async def _recv_frame() -> tuple[int, bytes] | None:
+            while not pending:
+                if ws.closed:
+                    return None
+                try:
+                    msg = await ws.recv()
+                except (WebSocketClosed, WebSocketError):
+                    return None
+                if msg.opcode != OP_BINARY:
+                    continue
+                try:
+                    pending.extend(decoder.feed(msg.payload))
+                except ValueError:
+                    return None
+            return pending.pop(0)
+
+        async def _send_frame(msg_type: int, payload: bytes) -> None:
+            if not ws.closed:
+                await ws.send_binary(encode_exec_frame(msg_type, payload))
+
+        try:
+            await run_exec_channel(
+                self._resolve_work_root(slot),
+                slot.slot_id,
+                _recv_frame,
+                _send_frame,
+                home_dir=slot.home_dir,
+                tmp_dir=slot.tmp_dir,
+            )
+        finally:
+            self._active_clients = max(0, self._active_clients - 1)
+            await ws.close(1000, "")
+
+    async def _serve_9p_ws(self, ws: AsyncWebSocketServerConn, slot: SlotHandle) -> None:
+        self._active_clients += 1
+        server = NineP2000LServer(self._resolve_work_root(slot))
+        decoder = NinePFrameDecoder()
+        try:
+            while not ws.closed:
+                msg = await ws.recv()
+                if msg.opcode != OP_BINARY:
+                    continue
+                try:
+                    packets = decoder.feed(msg.payload)
+                except ValueError:
+                    await ws.close(1002, "malformed 9p2000.L frame")
+                    return
+                for pkt in packets:
+                    resp = await asyncio.to_thread(server.handle_packet, pkt)
+                    await ws.send_binary(resp)
+        except (WebSocketClosed, WebSocketError):
+            pass
+        finally:
+            server.close()
+            self._active_clients = max(0, self._active_clients - 1)
+            await ws.close(1000, "")
+
     async def start(self) -> None:
         await self.backend.start()
         self._server = await asyncio.start_server(self._handle_connection, self.host, self.port)
@@ -449,6 +541,7 @@ async def _run_cli(args: argparse.Namespace) -> int:
         port=args.port,
         secret=secret,
         scratch_dir=Path(args.scratch_dir) if args.scratch_dir else None,
+        work_dir=Path(args.work_dir) if args.work_dir else None,
         workspace_template=Path(args.workspace_template) if args.workspace_template else None,
         backend_mode=args.backend,
     )
@@ -483,6 +576,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=AGENT_DEFAULT_PORT)
     parser.add_argument("--scratch-dir", default=os.environ.get("NEXUS_SCRATCH_DIR") or None)
+    parser.add_argument("--work-dir", default=os.environ.get("NEXUS_WORK_DIR") or None)
     parser.add_argument("--workspace-template", default=None)
     parser.add_argument("--secret-file", default=os.environ.get("NEXUS_AGENT_SECRET_FILE") or None)
     parser.add_argument("--backend", choices=("auto", "local-tmux", "local-pty"), default="auto")

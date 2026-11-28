@@ -1,0 +1,1278 @@
+#!/usr/bin/env python3
+# Feature: WS-UX-3 — Hybrid Desktop Runtime (WS-UX-4c, #184)
+"""Comprehensive offline E2E verification suite for the Non-Root Hybrid Desktop Runtime:
+  - Same-origin static serving, COOP/COEP/CORP, strict Desktop CSP, and JSPI/COI fallback UI
+  - Broker-locked Wisp v1 multiplexer (strict pod:7682 & pod:5640 allowlist; fail-closed refusal
+    of raw IPs, loopback, RFC1918, IMDS, external hosts, cluster DNS, UDP, and foreign pods)
+  - Non-root `nexus-exec` remote execution (zero sshd/sudo/SSH keys, stdio EOF, exit codes,
+    sanitized env propagation, jailed cwd traversal refusal)
+  - Pure-Python non-root `9p2000.L` `/work` server (read/write/mkdir/readdir/unlink roundtrip,
+    UID 65532 metadata, `..` traversal refusal, symlink escape refusal, `Tmknod` & `chown` refusal)
+  - Live dual-socket `13m` pre-expiry `HANDOVER` migrating BOTH an active `exec` process AND
+    an open `9p2000.L` file descriptor across a forced old-WS close past the old deadline with
+    zero dropped bytes, plus strict revocation termination at `max_ws_lifetime_seconds`
+  - Full `KubernetesWarmPoolBackend` -> per-pod HMAC `SessionAgentServer` (`/exec` + `/9p`)
+    end-to-end integration including cross-channel replay refusal and live HANDOVER
+  - Air-gapped `table-only` `routing-zshrc` (table lookup, `/work/.tabsplit/verdicts` cache,
+    `> 2 s` CPU auto-demotion via `ts_precmd`, fail-safe to `pod` for all unknown commands)
+  - Offline SHA-256 desktop asset bundle verification in `build-image.sh`
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Any
+import unittest
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlparse
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+WORKBENCH_DIR = REPO_ROOT / "tools" / "terminal-workbench"
+DESKTOP_DIR = WORKBENCH_DIR / "desktop"
+sys.path.insert(0, str(WORKBENCH_DIR))
+
+from auth import Authenticator, compute_owner_sub_hash  # noqa: E402
+from broker import DESKTOP_CSP, TerminalBroker  # noqa: E402
+from desktop.exec_9p import (  # noqa: E402
+    EXEC_EXIT,
+    EXEC_START,
+    EXEC_STDERR,
+    EXEC_STDIN,
+    EXEC_STDIN_EOF,
+    EXEC_STDOUT,
+    ExecFrameDecoder,
+    LINUX_EPERM,
+    NineP2000LClient,
+    NinePError,
+    NinePFrameDecoder,
+    P9_DOTL_RDONLY,
+    P9_DOTL_RDWR,
+    P9_DOTL_TRUNC,
+    P9_VERSION,
+    encode_exec_frame,
+)
+from desktop.wisp_mux import (  # noqa: E402
+    WISP_CLOSE_BLOCKED,
+    WISP_PKT_CLOSE,
+    WISP_PKT_CONTINUE,
+    WISP_PKT_DATA,
+    WISP_STREAM_TCP,
+    WISP_STREAM_UDP,
+    WS_CLOSE_AUTH_EXPIRED,
+    WS_CLOSE_HANDOVER_COMPLETE,
+    WispDestinationBlockedError,
+    compute_handover_seconds,
+    decode_wisp_packet,
+    encode_wisp_close,
+    encode_wisp_connect,
+    encode_wisp_data,
+    encode_wisp_handover,
+    validate_wisp_destination,
+)
+from k8s_backend import KubernetesWarmPoolBackend, SessionPodConfig  # noqa: E402
+from session_agent import SessionAgentServer, compute_agent_signature  # noqa: E402
+from ws_protocol import (  # noqa: E402
+    OP_BINARY,
+    OP_TEXT,
+    SyncWebSocketClient,
+    WebSocketClosed,
+    WebSocketError,
+)
+
+BUILT_DESKTOP_IMAGE = (
+    "registry.example.invalid/spiegel/nexus-workspaces/desktop-workbench:"
+    "3.14.10-alpine3.24@sha256:3333333333333333333333333333333333333333333333333333333333333333"
+)
+XHR_HDR = {"X-Requested-With": "nexus-terminal-workbench"}
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        return None
+
+
+def _http_req(
+    url: str,
+    *,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    body: bytes | dict[str, Any] | None = None,
+) -> tuple[int, dict[str, str], bytes]:
+    hdrs = dict(headers or {})
+    raw_body: bytes | None = None
+    if isinstance(body, dict):
+        raw_body = json.dumps(body).encode("utf-8")
+        hdrs.setdefault("Content-Type", "application/json")
+    elif isinstance(body, bytes):
+        raw_body = body
+    req = Request(url, data=raw_body, headers=hdrs, method=method)
+    opener = build_opener(_NoRedirect())
+    try:
+        with opener.open(req, timeout=10.0) as resp:
+            return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
+    except HTTPError as err:
+        try:
+            return err.code, {k.lower(): v for k, v in err.headers.items()}, err.read()
+        finally:
+            err.close()
+
+
+def _origin_for(port: int) -> str:
+    return f"http://127.0.0.1:{port}"
+
+
+def _alice_headers(port: int) -> dict[str, str]:
+    return {
+        "Origin": _origin_for(port),
+        "X-Forwarded-User": "alice-sub-001",
+        "X-Forwarded-Preferred-Username": "alice",
+        "X-Forwarded-Groups": "developer,admin",
+        **XHR_HDR,
+    }
+
+
+def _bob_headers(port: int) -> dict[str, str]:
+    return {
+        "Origin": _origin_for(port),
+        "X-Forwarded-User": "bob-sub-002",
+        "X-Forwarded-Preferred-Username": "bob",
+        "X-Forwarded-Groups": "developer",
+        **XHR_HDR,
+    }
+
+
+def _spawn_broker_subprocess(extra_args: list[str]) -> tuple[subprocess.Popen[str], dict[str, Any]]:
+    env = dict(os.environ)
+    env["NEXUS_LEAKED_TEST_SECRET"] = "must-never-enter-desktop-exec"
+    cmd = [
+        sys.executable,
+        str(WORKBENCH_DIR / "broker.py"),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        *extra_args,
+    ]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+    assert proc.stdout is not None
+    deadline = time.monotonic() + 15.0
+    while time.monotonic() < deadline:
+        line = proc.stdout.readline()
+        if line:
+            return proc, json.loads(line.strip())
+        if proc.poll() is not None:
+            err = proc.stderr.read() if proc.stderr else ""
+            raise RuntimeError(f"broker exited early ({proc.returncode}): {err}")
+        time.sleep(0.05)
+    proc.kill()
+    raise RuntimeError("broker did not emit ready JSON line")
+
+
+def _stop_proc(proc: subprocess.Popen[Any]) -> None:
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=3.0)
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+class _SyncWispClientHelper:
+    """Minimal synchronous Wisp v1 multiplexer test client supporting dual-socket HANDOVER."""
+
+    def __init__(self, ws: SyncWebSocketClient) -> None:
+        self.ws = ws
+        self.conn_id: str = ""
+        self.epoch: int = 0
+        self.stream_data: dict[int, bytearray] = {}
+        self.stream_closed: dict[int, int] = {}
+        self.stream_continued: set[int] = set()
+        self.controls: list[dict[str, Any]] = []
+        self._wait_initial_ready()
+
+    def _pump_once(self, timeout: float = 3.0) -> None:
+        msg = self.ws.recv(timeout=timeout)
+        if msg.opcode == OP_TEXT:
+            ctrl = json.loads(msg.text)
+            self.controls.append(ctrl)
+            if ctrl.get("type") == "wisp_ready" and ctrl.get("conn_id"):
+                self.conn_id = str(ctrl["conn_id"])
+                self.epoch = int(ctrl.get("epoch", 1))
+        elif msg.opcode == OP_BINARY:
+            ptype, sid, payload = decode_wisp_packet(msg.payload)
+            if ptype == WISP_PKT_DATA:
+                self.stream_data.setdefault(sid, bytearray()).extend(payload)
+            elif ptype == WISP_PKT_CONTINUE:
+                self.stream_continued.add(sid)
+            elif ptype == WISP_PKT_CLOSE:
+                self.stream_closed[sid] = payload[0] if payload else 0
+
+    def _wait_initial_ready(self) -> None:
+        deadline = time.monotonic() + 5.0
+        while (not self.conn_id or 0 not in self.stream_continued) and time.monotonic() < deadline:
+            self._pump_once(timeout=max(0.1, deadline - time.monotonic()))
+        if not self.conn_id:
+            raise AssertionError("did not receive wisp_ready with conn_id")
+
+    def connect_stream(self, stream_id: int, host: str, port: int, *, stream_type: int = WISP_STREAM_TCP) -> str:
+        self.ws.send_binary(encode_wisp_connect(stream_id, host, port, stream_type=stream_type))
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if stream_id in self.stream_continued:
+                return "open"
+            if stream_id in self.stream_closed:
+                return f"closed:{self.stream_closed[stream_id]}"
+            self._pump_once(timeout=max(0.1, deadline - time.monotonic()))
+        raise AssertionError(f"timed out waiting for CONNECT response for stream {stream_id}")
+
+    def send_stream_data(self, stream_id: int, data: bytes) -> None:
+        self.ws.send_binary(encode_wisp_data(stream_id, data))
+
+    def recv_9p_packet(self, stream_id: int, timeout: float = 5.0) -> bytes:
+        decoder = NinePFrameDecoder()
+        buf = self.stream_data.setdefault(stream_id, bytearray())
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if buf:
+                pkts = decoder.feed(bytes(buf))
+                buf.clear()
+                if pkts:
+                    if len(pkts) > 1:
+                        buf.extend(b"".join(pkts[1:]))
+                    return pkts[0]
+            self._pump_once(timeout=max(0.1, deadline - time.monotonic()))
+        raise AssertionError(f"timed out waiting for 9p response on stream {stream_id}")
+
+    def make_9p_client(self, stream_id: int) -> NineP2000LClient:
+        def _exchange(req_pkt: bytes) -> bytes:
+            self.send_stream_data(stream_id, req_pkt)
+            return self.recv_9p_packet(stream_id)
+
+        return NineP2000LClient(_exchange)
+
+    def recv_exec_frames(self, stream_id: int, decoder: ExecFrameDecoder, timeout: float = 5.0) -> list[tuple[int, bytes]]:
+        buf = self.stream_data.setdefault(stream_id, bytearray())
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if buf:
+                frames = decoder.feed(bytes(buf))
+                buf.clear()
+                if frames:
+                    return frames
+            self._pump_once(timeout=max(0.1, deadline - time.monotonic()))
+        raise AssertionError(f"timed out waiting for exec frames on stream {stream_id}")
+
+    def handover_to(self, new_ws: SyncWebSocketClient, *, new_epoch: int, use_binary: bool = False) -> dict[str, Any]:
+        prev_conn = self.conn_id
+        # Consume awaiting_handover wisp_ready + CONTINUE(0) on new_ws.
+        got_ready = False
+        got_cont = False
+        deadline = time.monotonic() + 5.0
+        while not (got_ready and got_cont) and time.monotonic() < deadline:
+            msg = new_ws.recv(timeout=max(0.1, deadline - time.monotonic()))
+            if msg.opcode == OP_TEXT:
+                ctrl = json.loads(msg.text)
+                if ctrl.get("type") == "wisp_ready" and ctrl.get("awaiting_handover") is True:
+                    got_ready = True
+            elif msg.opcode == OP_BINARY:
+                ptype, sid, _ = decode_wisp_packet(msg.payload)
+                if ptype == WISP_PKT_CONTINUE and sid == 0:
+                    got_cont = True
+        if not got_ready:
+            raise AssertionError("new_ws did not advertise awaiting_handover=True")
+
+        if use_binary:
+            new_ws.send_binary(encode_wisp_handover(prev_conn, new_epoch, seq=1))
+        else:
+            new_ws.send_text(json.dumps({"type": "HANDOVER", "prev_conn_id": prev_conn, "epoch": new_epoch}))
+
+        ack: dict[str, Any] | None = None
+        deadline = time.monotonic() + 5.0
+        while ack is None and time.monotonic() < deadline:
+            msg = new_ws.recv(timeout=max(0.1, deadline - time.monotonic()))
+            if msg.opcode == OP_TEXT:
+                ctrl = json.loads(msg.text)
+                if ctrl.get("type") == "handover_ack":
+                    ack = ctrl
+            elif msg.opcode == OP_BINARY:
+                ptype, sid, payload = decode_wisp_packet(msg.payload)
+                if ptype == WISP_PKT_DATA:
+                    self.stream_data.setdefault(sid, bytearray()).extend(payload)
+                elif ptype == WISP_PKT_CONTINUE:
+                    self.stream_continued.add(sid)
+        if ack is None:
+            raise AssertionError("did not receive handover_ack on new_ws")
+        self.ws = new_ws
+        self.conn_id = str(ack["conn_id"])
+        self.epoch = int(ack["epoch"])
+        return ack
+
+
+class _MockK8sDesktopTransport:
+    """In-memory Kubernetes API mock backing real local SessionAgentServer pods."""
+
+    def __init__(self, work_root_base: Path) -> None:
+        self._lock = threading.Lock()
+        self.pods: dict[str, dict[str, Any]] = {}
+        self.secrets: dict[str, dict[str, Any]] = {}
+        self.agents: dict[str, SessionAgentServer] = {}
+        self._work_root_base = work_root_base
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._rv = 1
+
+    def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._loop = loop
+
+    def _start_agent_for_pod(self, pod_name: str, secret_val: str) -> int:
+        assert self._loop is not None
+        work_dir = self._work_root_base / f"work-{pod_name}"
+        work_dir.mkdir(parents=True, exist_ok=True)
+
+        async def _make_and_start() -> int:
+            agent = SessionAgentServer(
+                host="127.0.0.1",
+                port=0,
+                secret=secret_val,
+                work_dir=work_dir,
+                backend_mode="local-pty",
+            )
+            await agent.start()
+            self.agents[pod_name] = agent
+            return agent.bound_port
+
+        fut = asyncio.run_coroutine_threadsafe(_make_and_start(), self._loop)
+        return fut.result(timeout=10.0)
+
+    async def shutdown_agents(self) -> None:
+        for agent in list(self.agents.values()):
+            await agent.shutdown()
+        self.agents.clear()
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: dict[str, Any] | None = None,
+        content_type: str = "application/json",
+    ) -> tuple[int, dict[str, Any]]:
+        del content_type
+        parsed = urlparse(path)
+        parts = [p for p in parsed.path.split("/") if p]
+        qs = parse_qs(parsed.query)
+        with self._lock:
+            if len(parts) == 5 and parts[4] == "pods" and method == "GET":
+                sel = (qs.get("labelSelector") or [""])[0]
+                req_labels: dict[str, str] = {}
+                for item in sel.split(","):
+                    if "=" in item:
+                        k, v = item.split("=", 1)
+                        req_labels[k] = v
+                matched = []
+                for pod in self.pods.values():
+                    labels = (pod.get("metadata") or {}).get("labels") or {}
+                    if all(labels.get(k) == v for k, v in req_labels.items()):
+                        matched.append(json.loads(json.dumps(pod)))
+                return 200, {"items": matched}
+
+            if len(parts) == 5 and parts[4] == "pods" and method == "POST":
+                assert body is not None
+                pod = json.loads(json.dumps(body))
+                pname = str(pod["metadata"]["name"])
+                self._rv += 1
+                pod["metadata"]["uid"] = f"uid-{secrets.token_hex(6)}"
+                pod["metadata"]["resourceVersion"] = str(self._rv)
+                pod["status"] = {
+                    "phase": "Running",
+                    "podIP": "127.0.0.1",
+                    "conditions": [{"type": "Ready", "status": "True"}],
+                }
+                self.pods[pname] = pod
+                return 201, json.loads(json.dumps(pod))
+
+            if len(parts) == 5 and parts[4] == "secrets" and method == "POST":
+                assert body is not None
+                sec = json.loads(json.dumps(body))
+                sname = str(sec["metadata"]["name"])
+                self.secrets[sname] = sec
+                # Launch real SessionAgentServer for the owning pod using its exact 0440 secret.
+                import base64
+
+                owners = sec["metadata"].get("ownerReferences") or []
+                if owners:
+                    pname = str(owners[0]["name"])
+                    secret_val = base64.b64decode(sec["data"]["secret"]).decode("utf-8")
+                    bound_port = self._start_agent_for_pod(pname, secret_val)
+                    pod = self.pods[pname]
+                    anns = pod["metadata"].setdefault("annotations", {})
+                    anns["nexus.workspace/agent-port"] = str(bound_port)
+                return 201, sec
+
+            if len(parts) == 6 and parts[4] == "pods":
+                pname = parts[5]
+                pod = self.pods.get(pname)
+                if method == "GET":
+                    if pod is None:
+                        return 404, {"message": "not found"}
+                    return 200, json.loads(json.dumps(pod))
+                if method == "PATCH":
+                    if pod is None:
+                        return 404, {"message": "not found"}
+                    assert body is not None
+                    req_rv = str((body.get("metadata") or {}).get("resourceVersion") or "")
+                    if req_rv and req_rv != pod["metadata"]["resourceVersion"]:
+                        return 409, {"message": "resourceVersion conflict"}
+                    self._rv += 1
+                    pod["metadata"]["resourceVersion"] = str(self._rv)
+                    pod["metadata"]["labels"].update((body.get("metadata") or {}).get("labels") or {})
+                    return 200, json.loads(json.dumps(pod))
+                if method == "DELETE":
+                    self.pods.pop(pname, None)
+                    return 200, {}
+
+            if len(parts) == 6 and parts[4] == "secrets" and method == "DELETE":
+                self.secrets.pop(parts[5], None)
+                return 200, {}
+
+            return 404, {"message": f"unhandled mock path {method} {path}"}
+
+
+class TestDesktopWorkbenchRuntime(unittest.TestCase):
+    """Offline E2E tests for WS-UX-4c (#184) Hybrid Desktop Runtime."""
+
+    def setUp(self) -> None:
+        self.tmp_dir = Path(tempfile.mkdtemp(prefix="test-desktop-wb-"))
+        self.procs: list[subprocess.Popen[Any]] = []
+
+    def tearDown(self) -> None:
+        for proc in reversed(self.procs):
+            _stop_proc(proc)
+        shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+    def _start_desktop_broker(
+        self,
+        *,
+        extra_args: list[str] | None = None,
+        desktop_enabled: bool = True,
+    ) -> tuple[str, int, dict[str, Any]]:
+        args = [
+            "--backend",
+            "local-pty",
+            "--allow-unverified-local-headers",
+            "--warm-pool-size",
+            "2",
+            "--max-sessions-per-user",
+            "3",
+            "--max-total-sessions",
+            "8",
+            "--allowed-roles",
+            "admin,developer",
+            "--base-path",
+            "/terminal",
+        ]
+        if desktop_enabled:
+            args.extend(["--desktop-enabled", "--desktop-path", "/desktop/"])
+        if extra_args:
+            args.extend(extra_args)
+        proc, info = _spawn_broker_subprocess(args)
+        self.procs.append(proc)
+        port = int(info["port"])
+        return f"http://127.0.0.1:{port}", port, info
+
+    def _create_session(self, base: str, port: int, headers: dict[str, str], title: str = "Desktop") -> str:
+        st, _hdrs, body = _http_req(
+            f"{base}/desktop/api/sessions",
+            method="POST",
+            headers=headers,
+            body={"title": title},
+        )
+        self.assertEqual(st, 201, f"create session failed ({st}): {body!r}")
+        return str(json.loads(body.decode("utf-8"))["session_id"])
+
+    def test_desktop_disabled_by_default_preserves_existing_terminal_behavior(self) -> None:
+        base, port, info = self._start_desktop_broker(desktop_enabled=False)
+        self.assertNotIn("desktop_enabled", info)
+        hdrs = _alice_headers(port)
+        st_d, _h_d, _b_d = _http_req(f"{base}/desktop/", headers=hdrs)
+        self.assertEqual(st_d, 404)
+        st_p, _h_p, _b_p = _http_req(f"{base}/desktop/api/auth/ping", headers=hdrs)
+        self.assertEqual(st_p, 404)
+        # Terminal UI remains 100% functional without COOP/COEP headers.
+        st_t, h_t, _b_t = _http_req(f"{base}/terminal/", headers=hdrs)
+        self.assertEqual(st_t, 200)
+        self.assertNotIn("cross-origin-opener-policy", h_t)
+        self.assertNotIn("cross-origin-embedder-policy", h_t)
+
+    def test_coop_coep_strict_csp_same_origin_static_and_browser_fallback(self) -> None:
+        # Prepare a custom static dir with an outside secret + escaping symlink to verify confinement.
+        outside_secret = self.tmp_dir / "outside-secret.txt"
+        outside_secret.write_text("TOP_SECRET_OUTSIDE_STATIC\n", encoding="utf-8")
+        static_dir = self.tmp_dir / "static"
+        shutil.copytree(DESKTOP_DIR / "static", static_dir)
+        os.symlink(outside_secret, static_dir / "escape-link.txt")
+
+        base, port, info = self._start_desktop_broker(
+            extra_args=["--desktop-static-dir", str(static_dir)]
+        )
+        self.assertIs(info.get("desktop_enabled"), True)
+        hdrs = _alice_headers(port)
+
+        # 1. `/desktop` redirects cleanly to `/desktop/` with COOP/COEP/CORP + Desktop CSP.
+        st_redir, h_redir, _ = _http_req(f"{base}/desktop", headers=hdrs)
+        self.assertEqual(st_redir, 302)
+        self.assertEqual(h_redir.get("location"), "/desktop/")
+        self.assertEqual(h_redir.get("cross-origin-opener-policy"), "same-origin")
+        self.assertEqual(h_redir.get("cross-origin-embedder-policy"), "require-corp")
+        self.assertEqual(h_redir.get("cross-origin-resource-policy"), "same-origin")
+        self.assertEqual(h_redir.get("content-security-policy"), DESKTOP_CSP)
+
+        # 2. `GET /desktop/` returns dark-v3 shell with JSPI/COI fallback link to `/terminal/`.
+        st_root, h_root, b_root = _http_req(f"{base}/desktop/", headers=hdrs)
+        self.assertEqual(st_root, 200)
+        self.assertEqual(h_root.get("cross-origin-opener-policy"), "same-origin")
+        self.assertEqual(h_root.get("cross-origin-embedder-policy"), "require-corp")
+        self.assertEqual(h_root.get("cross-origin-resource-policy"), "same-origin")
+        self.assertEqual(h_root.get("content-security-policy"), DESKTOP_CSP)
+        html_text = b_root.decode("utf-8")
+        self.assertIn('href="/terminal/"', html_text)
+        self.assertIn("Open Terminal (/terminal/)", html_text)
+        self.assertIn("WebAssembly.Suspending", html_text)
+        self.assertNotIn("https://unkernel.dev", html_text)
+
+        # 3. `desktop.js` checks `WebAssembly.Suspending` + `crossOriginIsolated` and drives HANDOVER.
+        st_js, h_js, b_js = _http_req(f"{base}/desktop/assets/desktop.js", headers=hdrs)
+        self.assertEqual(st_js, 200)
+        self.assertEqual(h_js.get("cross-origin-embedder-policy"), "require-corp")
+        js_text = b_js.decode("utf-8")
+        self.assertIn("WebAssembly.Suspending", js_text)
+        self.assertIn("crossOriginIsolated", js_text)
+        self.assertIn("/api/auth/ping", js_text)
+        self.assertIn("HANDOVER", js_text)
+
+        # 4. Same-origin static assets serve cleanly; traversal & symlink escape fail closed (404).
+        st_man, h_man, b_man = _http_req(f"{base}/desktop/static/manifest.json", headers=hdrs)
+        self.assertEqual(st_man, 200)
+        self.assertEqual(h_man.get("cross-origin-resource-policy"), "same-origin")
+        self.assertEqual(json.loads(b_man.decode("utf-8"))["origin_policy"], "same-origin-only")
+
+        for bad_rel in ("../broker.py", "..%2Fbroker.py", "escape-link.txt", "nonexistent.wasm"):
+            st_bad, _h_bad, _b_bad = _http_req(f"{base}/desktop/static/{bad_rel}", headers=hdrs)
+            self.assertEqual(st_bad, 404, f"static path {bad_rel!r} must fail closed with 404")
+
+        # 5. `/desktop/api/auth/ping` enforces auth, roles, and same-origin.
+        st_unauth, _, _ = _http_req(f"{base}/desktop/api/auth/ping")
+        self.assertEqual(st_unauth, 401)
+        st_bad_role, _, _ = _http_req(
+            f"{base}/desktop/api/auth/ping",
+            headers={"X-Forwarded-User": "viewer-01", "X-Forwarded-Groups": "viewer"},
+        )
+        self.assertEqual(st_bad_role, 403)
+        st_xorigin, _, _ = _http_req(
+            f"{base}/desktop/api/auth/ping",
+            headers={**hdrs, "Origin": "https://other-stream.apps.example"},
+        )
+        self.assertEqual(st_xorigin, 403)
+        st_ok, h_ok, b_ok = _http_req(f"{base}/desktop/api/auth/ping", headers=hdrs)
+        self.assertEqual(st_ok, 200)
+        self.assertEqual(h_ok.get("cross-origin-opener-policy"), "same-origin")
+        ping_data = json.loads(b_ok.decode("utf-8"))
+        self.assertIs(ping_data["ok"], True)
+        self.assertEqual(ping_data["sub_hash"], compute_owner_sub_hash("alice-sub-001"))
+        self.assertEqual(ping_data["expires_in_s"], 900)
+        self.assertEqual(ping_data["handover_at_s"], 780)
+        self.assertEqual(compute_handover_seconds(900), 780)
+
+    def test_wisp_allowlist_refuses_raw_ips_external_hosts_and_other_users_pods(self) -> None:
+        # Pure allowlist unit proof
+        self.assertEqual(validate_wisp_destination(WISP_STREAM_TCP, "pod", 7682), "exec")
+        self.assertEqual(validate_wisp_destination(WISP_STREAM_TCP, "pod", 5640), "9p")
+        forbidden_targets = [
+            (WISP_STREAM_TCP, "127.0.0.1", 7682),
+            (WISP_STREAM_TCP, "10.0.0.42", 7682),
+            (WISP_STREAM_TCP, "169.254.169.254", 80),
+            (WISP_STREAM_TCP, "::1", 7682),
+            (WISP_STREAM_TCP, "[::1]", 7682),
+            (WISP_STREAM_TCP, "localhost", 7682),
+            (WISP_STREAM_TCP, "unkernel.dev", 443),
+            (WISP_STREAM_TCP, "example.com", 80),
+            (WISP_STREAM_TCP, "kubernetes.default.svc", 443),
+            (WISP_STREAM_TCP, "terminal-broker.workbench.svc.cluster.local", 7681),
+            (WISP_STREAM_TCP, "pod", 22),
+            (WISP_STREAM_TCP, "pod", 80),
+            (WISP_STREAM_TCP, "pod", 7681),
+            (WISP_STREAM_TCP, "pod", 8443),
+            (WISP_STREAM_TCP, "pod.", 7682),
+            (WISP_STREAM_UDP, "pod", 7682),
+        ]
+        for stype, host, dport in forbidden_targets:
+            with self.assertRaises(WispDestinationBlockedError, msg=f"must block {stype}/{host}:{dport}"):
+                validate_wisp_destination(stype, host, dport)
+
+        # Live broker Wisp WebSocket proof
+        base, port, _ = self._start_desktop_broker()
+        alice_hdrs = _alice_headers(port)
+        bob_hdrs = _bob_headers(port)
+        alice_sid = self._create_session(base, port, alice_hdrs, "Alice Desktop")
+
+        # CSWSH: missing Origin and cross-origin MUST fail 403.
+        with self.assertRaises(WebSocketError) as ctx_no_orig:
+            SyncWebSocketClient.connect(
+                "127.0.0.1",
+                port,
+                f"/desktop/ws/wisp/{alice_sid}",
+                headers={"X-Forwarded-User": "alice-sub-001", "X-Forwarded-Groups": "developer"},
+            )
+        self.assertIn("403", str(ctx_no_orig.exception))
+
+        with self.assertRaises(WebSocketError) as ctx_xorig:
+            SyncWebSocketClient.connect(
+                "127.0.0.1",
+                port,
+                f"/desktop/ws/wisp/{alice_sid}",
+                headers={**alice_hdrs, "Origin": "https://evil-stream.apps.example"},
+            )
+        self.assertIn("403", str(ctx_xorig.exception))
+
+        # Cross-user isolation: Bob MUST get uniform 404 on Alice's Wisp session.
+        with self.assertRaises(WebSocketError) as ctx_bob:
+            SyncWebSocketClient.connect(
+                "127.0.0.1",
+                port,
+                f"/desktop/ws/wisp/{alice_sid}",
+                headers=bob_hdrs,
+            )
+        self.assertIn("404", str(ctx_bob.exception))
+
+        # Alice connects legitimately: pod:7682 & pod:5640 admitted, every forbidden destination gets Wisp CLOSE 0x47.
+        ws = SyncWebSocketClient.connect(
+            "127.0.0.1",
+            port,
+            f"/desktop/ws/wisp/{alice_sid}?epoch=1",
+            headers=alice_hdrs,
+        )
+        try:
+            mux = _SyncWispClientHelper(ws)
+            self.assertEqual(mux.connect_stream(1, "pod", 7682), "open")
+            self.assertEqual(mux.connect_stream(2, "pod", 5640), "open")
+            for idx, (stype, host, dport) in enumerate(forbidden_targets, start=10):
+                res = mux.connect_stream(idx, host, dport, stream_type=stype)
+                self.assertEqual(
+                    res,
+                    f"closed:{WISP_CLOSE_BLOCKED}",
+                    f"Wisp broker must immediately reject {host}:{dport} with CLOSE 0x47, got {res}",
+                )
+        finally:
+            ws.close()
+
+    def test_nexus_exec_cli_stdio_exit_codes_env_and_cwd_jail(self) -> None:
+        base, port, _ = self._start_desktop_broker()
+        alice_hdrs = _alice_headers(port)
+        sid = self._create_session(base, port, alice_hdrs, "Exec Test")
+        wisp_url = f"ws://127.0.0.1:{port}/desktop/ws/wisp/{sid}?epoch=1"
+
+        def _run_cli(extra_args: list[str], stdin_data: bytes = b"") -> subprocess.CompletedProcess[bytes]:
+            return subprocess.run(
+                [
+                    sys.executable,
+                    str(DESKTOP_DIR / "nexus-exec"),
+                    "--wisp-ws",
+                    wisp_url,
+                    "--origin",
+                    _origin_for(port),
+                    "--header",
+                    "X-Forwarded-User:alice-sub-001",
+                    "--header",
+                    "X-Forwarded-Groups:developer",
+                    *extra_args,
+                ],
+                input=stdin_data,
+                capture_output=True,
+                timeout=15.0,
+            )
+
+        # 1. Stdio pipe mode + EOF half-close + stdout/stderr separation + env propagation + secret stripping.
+        py_script = (
+            "import os, sys; "
+            "data = sys.stdin.read(); "
+            "sys.stdout.write(f'OUT:{data.strip()}|ENV:{os.environ.get(\"MY_SAFE_VAR\")}|"
+            "LD:{os.environ.get(\"LD_PRELOAD\")}|LEAK:{os.environ.get(\"NEXUS_LEAKED_TEST_SECRET\")}\\n'); "
+            "sys.stderr.write('ERR_CHANNEL_OK\\n'); "
+            "sys.exit(42)"
+        )
+        res = _run_cli(
+            [
+                "--stdio",
+                "--env",
+                "MY_SAFE_VAR=hello-4c",
+                "--env",
+                "LD_PRELOAD=/tmp/evil.so",
+                "--",
+                sys.executable,
+                "-c",
+                py_script,
+            ],
+            stdin_data=b"ping-from-tab\n",
+        )
+        self.assertEqual(res.returncode, 42, f"unexpected rc={res.returncode}, stderr={res.stderr!r}")
+        self.assertEqual(
+            res.stdout.decode("utf-8").strip(),
+            "OUT:ping-from-tab|ENV:hello-4c|LD:None|LEAK:None",
+        )
+        self.assertIn("ERR_CHANNEL_OK", res.stderr.decode("utf-8"))
+
+        # 2. CWD jail escape refusal (`/work/..` and `/etc` must fail closed).
+        for bad_cwd in ("/work/../..", "/etc"):
+            res_esc = _run_cli(["--stdio", "--cwd", bad_cwd, "--", sys.executable, "-c", "print('ESCAPED')"])
+            self.assertNotIn(b"ESCAPED", res_esc.stdout)
+            self.assertTrue(
+                b"escapes" in res_esc.stderr or b"traversal" in res_esc.stderr,
+                f"expected jail refusal for cwd={bad_cwd}, got stderr={res_esc.stderr!r}",
+            )
+
+    def test_non_root_9p2000l_roundtrip_and_jail_escapes(self) -> None:
+        base, port, _ = self._start_desktop_broker()
+        alice_hdrs = _alice_headers(port)
+        sid = self._create_session(base, port, alice_hdrs, "9p Test")
+        ws = SyncWebSocketClient.connect(
+            "127.0.0.1",
+            port,
+            f"/desktop/ws/wisp/{sid}?epoch=1",
+            headers=alice_hdrs,
+        )
+        try:
+            mux = _SyncWispClientHelper(ws)
+            self.assertEqual(mux.connect_stream(1, "pod", 5640), "open")
+            p9 = mux.make_9p_client(1)
+            msize, ver = p9.version(65536)
+            self.assertEqual(ver, P9_VERSION)
+            self.assertGreaterEqual(msize, 4096)
+            root_fid = p9.attach()
+
+            # Create subdirectory + file, write bytes, read back, and list directory.
+            p9.mkdir(root_fid, "project")
+            dir_fid, nwqid = p9.walk(root_fid, ["project"])
+            self.assertEqual(nwqid, 1)
+            file_fid, _ = p9.walk(dir_fid, [])
+            p9.lcreate(file_fid, "notes.txt", P9_DOTL_RDWR | P9_DOTL_TRUNC, 0o644)
+            payload = b"hello-from-9p2000L-nonroot\n"
+            self.assertEqual(p9.write(file_fid, payload, 0), len(payload))
+            self.assertEqual(p9.read(file_fid, 0, 1024), payload)
+            p9.clunk(file_fid)
+
+            # Readdir verifies notes.txt is present.
+            p9.lopen(dir_fid, P9_DOTL_RDONLY)
+            entries = p9.readdir(dir_fid)
+            self.assertIn("notes.txt", entries)
+
+            # Security 1: `..` escape above `/work` root MUST fail with EPERM.
+            with self.assertRaises(NinePError) as ctx_dotdot:
+                p9.walk(root_fid, [".."])
+            self.assertEqual(ctx_dotdot.exception.linux_errno, LINUX_EPERM)
+
+            with self.assertRaises(NinePError) as ctx_deep:
+                p9.walk(root_fid, ["project", "..", ".."])
+            self.assertEqual(ctx_deep.exception.linux_errno, LINUX_EPERM)
+
+            # Security 2: Symlink targeting outside `/work` MUST be refused with EPERM.
+            with self.assertRaises(NinePError) as ctx_sym_abs:
+                p9.symlink(root_fid, "bad-abs", "/etc/passwd")
+            self.assertEqual(ctx_sym_abs.exception.linux_errno, LINUX_EPERM)
+
+            with self.assertRaises(NinePError) as ctx_sym_rel:
+                p9.symlink(dir_fid, "bad-rel", "../../../etc/passwd")
+            self.assertEqual(ctx_sym_rel.exception.linux_errno, LINUX_EPERM)
+
+            # Security 3: Device node creation (`Tmknod`) MUST be refused with EPERM.
+            with self.assertRaises(NinePError) as ctx_mknod:
+                p9.mknod(root_fid, "null-dev")
+            self.assertEqual(ctx_mknod.exception.linux_errno, LINUX_EPERM)
+
+            # Security 4: Non-root `chown` (`Tsetattr` UID) MUST be refused with EPERM.
+            with self.assertRaises(NinePError) as ctx_chown:
+                p9.setattr_uid(root_fid, 0)
+            self.assertEqual(ctx_chown.exception.linux_errno, LINUX_EPERM)
+
+            # Verify cross-channel visibility: `nexus-exec` on `pod:7682` reads the exact file written via 9p!
+            self.assertEqual(mux.connect_stream(2, "pod", 7682), "open")
+            dec = ExecFrameDecoder()
+            mux.send_stream_data(
+                2,
+                encode_exec_frame(
+                    EXEC_START,
+                    json.dumps({"argv": ["cat", "project/notes.txt"], "tty": False}).encode("utf-8"),
+                ),
+            )
+            out_buf = bytearray()
+            got_exit: int | None = None
+            while got_exit is None:
+                for mtype, fpayload in mux.recv_exec_frames(2, dec):
+                    if mtype == EXEC_STDOUT:
+                        out_buf.extend(fpayload)
+                    elif mtype == EXEC_EXIT:
+                        (got_exit,) = struct.unpack("!i", fpayload)
+            self.assertEqual(got_exit, 0)
+            self.assertEqual(bytes(out_buf), payload)
+
+            # Verify pre-planted escaping symlink inside `/work` cannot be walked or listed via 9p.
+            outside = self.tmp_dir / "host-only-secret.txt"
+            outside.write_text("SHOULD_NEVER_BE_READ\n", encoding="utf-8")
+            self.assertEqual(mux.connect_stream(3, "pod", 7682), "open")
+            dec3 = ExecFrameDecoder()
+            mux.send_stream_data(
+                3,
+                encode_exec_frame(
+                    EXEC_START,
+                    json.dumps(
+                        {
+                            "argv": [
+                                sys.executable,
+                                "-c",
+                                f"import os; os.symlink({str(outside)!r}, 'planted_escape')",
+                            ]
+                        }
+                    ).encode("utf-8"),
+                ),
+            )
+            got_exit3: int | None = None
+            while got_exit3 is None:
+                for mtype, fpayload in mux.recv_exec_frames(3, dec3):
+                    if mtype == EXEC_EXIT:
+                        (got_exit3,) = struct.unpack("!i", fpayload)
+            self.assertEqual(got_exit3, 0)
+
+            with self.assertRaises(NinePError) as ctx_walk_esc:
+                p9.walk(root_fid, ["planted_escape"])
+            self.assertEqual(ctx_walk_esc.exception.linux_errno, LINUX_EPERM)
+
+            root_list_fid, _ = p9.walk(root_fid, [])
+            p9.lopen(root_list_fid, P9_DOTL_RDONLY)
+            root_entries = p9.readdir(root_list_fid)
+            self.assertNotIn("planted_escape", root_entries)
+
+            # Cleanup file & directory via unlinkat.
+            p9.unlinkat(dir_fid, "notes.txt", 0)
+            p9.clunk(dir_fid)
+            p9.clunk(root_list_fid)
+            p9.clunk(root_fid)
+        finally:
+            ws.close()
+
+    def test_live_dual_socket_handover_migrates_exec_and_9p_with_zero_dropped_bytes_and_enforces_revocation(
+        self,
+    ) -> None:
+        # Short lifetime (3s) proves BOTH:
+        #  (a) active exec + 9p streams survive past WS #1's 3s cap after authenticated HANDOVER;
+        #  (b) an un-handed-over (revoked) socket still terminates strictly at 3s (zero bypass!).
+        base, port, _ = self._start_desktop_broker(extra_args=["--max-ws-lifetime-seconds", "3"])
+        alice_hdrs = _alice_headers(port)
+        bob_hdrs = _bob_headers(port)
+        sid = self._create_session(base, port, alice_hdrs, "Handover Test")
+
+        ws1 = SyncWebSocketClient.connect(
+            "127.0.0.1",
+            port,
+            f"/desktop/ws/wisp/{sid}?epoch=1",
+            headers=alice_hdrs,
+        )
+        ws2: SyncWebSocketClient | None = None
+        try:
+            mux = _SyncWispClientHelper(ws1)
+            conn1 = mux.conn_id
+
+            # Open Stream 1 (live interactive echo process on pod:7682) + Stream 2 (open 9p file on pod:5640).
+            self.assertEqual(mux.connect_stream(1, "pod", 7682), "open")
+            self.assertEqual(mux.connect_stream(2, "pod", 5640), "open")
+
+            # Start a stateful child process that echoes `PID:<pid>:SEQ:<line>` for each stdin line.
+            echo_code = (
+                "import os, sys\n"
+                "pid = os.getpid()\n"
+                "for line in sys.stdin:\n"
+                "    sys.stdout.write(f'PID:{pid}:{line}')\n"
+                "    sys.stdout.flush()\n"
+            )
+            exec_dec = ExecFrameDecoder()
+            mux.send_stream_data(
+                1,
+                encode_exec_frame(
+                    EXEC_START,
+                    json.dumps({"argv": [sys.executable, "-u", "-c", echo_code], "tty": False}).encode("utf-8"),
+                ),
+            )
+            mux.send_stream_data(1, encode_exec_frame(EXEC_STDIN, b"before-handover-1\n"))
+            before_out = bytearray()
+            while b"before-handover-1\n" not in before_out:
+                for mtype, fpayload in mux.recv_exec_frames(1, exec_dec):
+                    if mtype == EXEC_STDOUT:
+                        before_out.extend(fpayload)
+            before_line = before_out.decode("utf-8").strip()
+            self.assertTrue(before_line.startswith("PID:"))
+            pid_before = before_line.split(":")[1]
+
+            # Open 9p2000.L file handle and write chunk 1 BEFORE handover (keeping fid open!).
+            p9 = mux.make_9p_client(2)
+            p9.version(65536)
+            root_fid = p9.attach()
+            log_fid, _ = p9.walk(root_fid, [])
+            p9.lcreate(log_fid, "handover.log", P9_DOTL_RDWR | P9_DOTL_TRUNC, 0o644)
+            chunk1 = b"CHUNK1_BEFORE_HANDOVER\n"
+            self.assertEqual(p9.write(log_fid, chunk1, 0), len(chunk1))
+
+            # Negative handover checks before legitimate handover:
+            # (1) Bob cannot steal Alice's conn_id (404).
+            with self.assertRaises(WebSocketError) as ctx_steal:
+                SyncWebSocketClient.connect(
+                    "127.0.0.1",
+                    port,
+                    f"/desktop/ws/wisp/{sid}?epoch=2&handover={conn1}",
+                    headers=bob_hdrs,
+                )
+            self.assertIn("404", str(ctx_steal.exception))
+
+            # (2) Stale epoch (epoch=1 <= 1) refused (404).
+            with self.assertRaises(WebSocketError) as ctx_stale:
+                SyncWebSocketClient.connect(
+                    "127.0.0.1",
+                    port,
+                    f"/desktop/ws/wisp/{sid}?epoch=1&handover={conn1}",
+                    headers=alice_hdrs,
+                )
+            self.assertIn("404", str(ctx_stale.exception))
+
+            # Legitimate pre-expiry OIDC ping + dual-socket HANDOVER onto WS #2 (epoch=2).
+            st_ping, _, ping_body = _http_req(f"{base}/desktop/api/auth/ping", headers=alice_hdrs)
+            self.assertEqual(st_ping, 200)
+            self.assertIs(json.loads(ping_body.decode("utf-8"))["ok"], True)
+
+            ws2 = SyncWebSocketClient.connect(
+                "127.0.0.1",
+                port,
+                f"/desktop/ws/wisp/{sid}?epoch=2&handover={conn1}",
+                headers=alice_hdrs,
+            )
+            ack = mux.handover_to(ws2, new_epoch=2, use_binary=True)
+            self.assertEqual(ack["prev_conn_id"], conn1)
+            self.assertEqual(ack["epoch"], 2)
+            self.assertEqual(ack["migrated_streams"], [1, 2])
+
+            # Confirm WS #1 was retired with code 4000 ("handover complete") and force-close WS #1.
+            try:
+                ws1.recv(timeout=2.0)
+                self.fail("expected WS #1 to close cleanly after handover")
+            except WebSocketClosed as exc:
+                self.assertEqual(exc.code, WS_CLOSE_HANDOVER_COMPLETE)
+            ws1.close()
+
+            # Send continuous sequence of numbered lines on Stream 1 across WS #2: zero dropped bytes, SAME PID!
+            expected_lines = [f"after-handover-{i}\n" for i in range(10)]
+            for line in expected_lines:
+                mux.send_stream_data(1, encode_exec_frame(EXEC_STDIN, line.encode("utf-8")))
+            mux.send_stream_data(1, encode_exec_frame(EXEC_STDIN_EOF, b""))
+
+            after_out = bytearray()
+            got_exit: int | None = None
+            while got_exit is None:
+                for mtype, fpayload in mux.recv_exec_frames(1, exec_dec):
+                    if mtype == EXEC_STDOUT:
+                        after_out.extend(fpayload)
+                    elif mtype == EXEC_EXIT:
+                        (got_exit,) = struct.unpack("!i", fpayload)
+            self.assertEqual(got_exit, 0)
+            got_lines = after_out.decode("utf-8").splitlines()
+            self.assertEqual(len(got_lines), len(expected_lines))
+            for i, line in enumerate(got_lines):
+                self.assertEqual(line, f"PID:{pid_before}:after-handover-{i}")
+
+            # Continue writing & reading on the ALREADY-OPEN 9p `log_fid` over WS #2!
+            chunk2 = b"CHUNK2_AFTER_HANDOVER\n"
+            self.assertEqual(p9.write(log_fid, chunk2, len(chunk1)), len(chunk2))
+            self.assertEqual(p9.read(log_fid, 0, 1024), chunk1 + chunk2)
+            p9.clunk(log_fid)
+            p9.clunk(root_fid)
+        finally:
+            ws1.close()
+            if ws2 is not None:
+                ws2.close()
+
+        # Revocation proof: without authenticated handover, broker MUST enforce hard close 4401 at cap!
+        ws_rev = SyncWebSocketClient.connect(
+            "127.0.0.1",
+            port,
+            f"/desktop/ws/wisp/{sid}?epoch=1",
+            headers=alice_hdrs,
+        )
+        try:
+            _SyncWispClientHelper(ws_rev)
+            # Revoked user cannot upgrade WS #2 (missing/revoked apps-login headers -> 401).
+            with self.assertRaises(WebSocketError) as ctx_rev:
+                SyncWebSocketClient.connect(
+                    "127.0.0.1",
+                    port,
+                    f"/desktop/ws/wisp/{sid}?epoch=2&handover=wconn-0000000000000000",
+                    headers={"Origin": _origin_for(port)},
+                )
+            self.assertIn("401", str(ctx_rev.exception))
+
+            got_auth_expired = False
+            closed_code: int | None = None
+            deadline = time.monotonic() + 6.0
+            while time.monotonic() < deadline:
+                try:
+                    msg = ws_rev.recv(timeout=1.0)
+                    if msg.opcode == OP_TEXT:
+                        ctrl = json.loads(msg.text)
+                        if ctrl.get("type") == "auth_expired":
+                            got_auth_expired = True
+                except socket.timeout:
+                    continue
+                except WebSocketClosed as exc:
+                    closed_code = exc.code
+                    break
+            self.assertTrue(got_auth_expired, "revoked Wisp socket must receive auth_expired control event")
+            self.assertEqual(closed_code, WS_CLOSE_AUTH_EXPIRED)
+        finally:
+            ws_rev.close()
+
+    def test_k8s_backend_to_real_session_agent_exec_9p_replay_refusal_and_handover(self) -> None:
+        async def _scenario() -> None:
+            loop = asyncio.get_running_loop()
+            transport = _MockK8sDesktopTransport(self.tmp_dir)
+            transport.bind_loop(loop)
+            pod_cfg = SessionPodConfig(image=BUILT_DESKTOP_IMAGE, work_dir="/work")
+            backend = KubernetesWarmPoolBackend(
+                namespace="workbench",
+                pod_config=pod_cfg,
+                warm_pool_size=2,
+                transport=transport,
+            )
+            auth = Authenticator(dev_login=False, allowed_roles=("developer",))
+            broker = TerminalBroker(
+                host="127.0.0.1",
+                port=0,
+                backend=backend,
+                authenticator=auth,
+                desktop_enabled=True,
+                desktop_path="/desktop/",
+                max_ws_lifetime_seconds=10,
+            )
+            await broker.start()
+            try:
+                port = broker.bound_port
+                base = f"http://127.0.0.1:{port}"
+                alice_hdrs = _alice_headers(port)
+                bob_hdrs = _bob_headers(port)
+
+                # Create two isolated per-person sessions backed by two separate real SessionAgentServer pods.
+                st_a, _, body_a = await asyncio.to_thread(
+                    _http_req, f"{base}/desktop/api/sessions", method="POST", headers=alice_hdrs, body={"title": "A"}
+                )
+                st_b, _, body_b = await asyncio.to_thread(
+                    _http_req, f"{base}/desktop/api/sessions", method="POST", headers=bob_hdrs, body={"title": "B"}
+                )
+                self.assertEqual(st_a, 201)
+                self.assertEqual(st_b, 201)
+                sess_a = json.loads(body_a.decode("utf-8"))
+                sess_b = json.loads(body_b.decode("utf-8"))
+                self.assertNotEqual(sess_a["slot_id"], sess_b["slot_id"])
+
+                # Verify cross-channel HMAC signature replay is refused by real SessionAgentServer!
+                pod_a_name = sess_a["slot_id"]
+                pod_a_ip, pod_a_port, pod_a_secret = backend._pod_endpoints[pod_a_name]
+                ts_str = str(int(time.time()))
+                nonce = secrets.token_hex(16)
+                pty_sig = compute_agent_signature(
+                    pod_a_secret, ts_str, nonce, sess_a["session_id"], sess_a["owner_sub_hash"], channel="pty"
+                )
+                bad_replay_hdrs = {
+                    "X-Nexus-Agent-Timestamp": ts_str,
+                    "X-Nexus-Agent-Nonce": nonce,
+                    "X-Nexus-Agent-Signature": pty_sig,
+                    "X-Nexus-Session-Id": sess_a["session_id"],
+                    "X-Nexus-Owner-Hash": sess_a["owner_sub_hash"],
+                }
+                with self.assertRaises(WebSocketError) as ctx_replay:
+                    await asyncio.to_thread(
+                        SyncWebSocketClient.connect, pod_a_ip, pod_a_port, "/exec", headers=bad_replay_hdrs
+                    )
+                self.assertIn("401", str(ctx_replay.exception))
+
+                # Drive real Wisp 9p + exec + dual-socket HANDOVER through KubernetesWarmPoolBackend -> SessionAgentServer!
+                def _run_sync_k8s_handover() -> None:
+                    ws1 = SyncWebSocketClient.connect(
+                        "127.0.0.1",
+                        port,
+                        f"/desktop/ws/wisp/{sess_a['session_id']}?epoch=1",
+                        headers=alice_hdrs,
+                    )
+                    ws2: SyncWebSocketClient | None = None
+                    try:
+                        mux = _SyncWispClientHelper(ws1)
+                        self.assertEqual(mux.connect_stream(1, "pod", 5640), "open")
+                        self.assertEqual(mux.connect_stream(2, "pod", 7682), "open")
+
+                        p9 = mux.make_9p_client(1)
+                        p9.version(65536)
+                        rfid = p9.attach()
+                        ffid, _ = p9.walk(rfid, [])
+                        p9.lcreate(ffid, "k8s-pod-work.txt", P9_DOTL_RDWR | P9_DOTL_TRUNC, 0o644)
+                        p9.write(ffid, b"K8S_AGENT_BEFORE\n", 0)
+
+                        ws2 = SyncWebSocketClient.connect(
+                            "127.0.0.1",
+                            port,
+                            f"/desktop/ws/wisp/{sess_a['session_id']}?epoch=2&handover={mux.conn_id}",
+                            headers=alice_hdrs,
+                        )
+                        ack = mux.handover_to(ws2, new_epoch=2)
+                        self.assertEqual(ack["migrated_streams"], [1, 2])
+                        ws1.close()
+
+                        # Write second chunk on migrated 9p stream via SessionAgentServer /9p!
+                        p9.write(ffid, b"K8S_AGENT_AFTER\n", len(b"K8S_AGENT_BEFORE\n"))
+                        self.assertEqual(p9.read(ffid, 0, 512), b"K8S_AGENT_BEFORE\nK8S_AGENT_AFTER\n")
+                        p9.clunk(ffid)
+                        p9.clunk(rfid)
+
+                        # Run command on migrated exec stream via SessionAgentServer /exec confirming file in /work!
+                        dec = ExecFrameDecoder()
+                        mux.send_stream_data(
+                            2,
+                            encode_exec_frame(
+                                EXEC_START,
+                                json.dumps({"argv": ["cat", "k8s-pod-work.txt"], "tty": False}).encode("utf-8"),
+                            ),
+                        )
+                        out = bytearray()
+                        rc: int | None = None
+                        while rc is None:
+                            for mtype, fp in mux.recv_exec_frames(2, dec):
+                                if mtype == EXEC_STDOUT:
+                                    out.extend(fp)
+                                elif mtype == EXEC_EXIT:
+                                    (rc,) = struct.unpack("!i", fp)
+                        self.assertEqual(rc, 0)
+                        self.assertEqual(bytes(out), b"K8S_AGENT_BEFORE\nK8S_AGENT_AFTER\n")
+                    finally:
+                        ws1.close()
+                        if ws2 is not None:
+                            ws2.close()
+
+                await asyncio.to_thread(_run_sync_k8s_handover)
+
+                # Confirm Bob's isolated pod `/work` does NOT contain Alice's file!
+                bob_work = self.tmp_dir / f"work-{sess_b['slot_id']}"
+                self.assertFalse((bob_work / "k8s-pod-work.txt").exists())
+            finally:
+                await broker.shutdown()
+                await transport.shutdown_agents()
+
+        asyncio.run(_scenario())
+
+    def test_routing_zshrc_table_cache_cpu_demotion_and_fail_safe_to_pod(self) -> None:
+        zshrc = DESKTOP_DIR / "routing-zshrc"
+        verdicts_file = self.tmp_dir / "work" / ".tabsplit" / "verdicts"
+        mock_exec = self.tmp_dir / "mock-nexus-exec"
+        mock_exec.write_text("#!/bin/sh\nprintf 'POD_EXEC:%s\\n' \"$*\"\n", encoding="utf-8")
+        os.chmod(mock_exec, 0o755)
+
+        shells = [s for s in (shutil.which("zsh"), shutil.which("bash")) if s]
+        self.assertTrue(shells, "expected at least zsh or bash for routing-zshrc verification")
+
+        for shell_bin in shells:
+            if verdicts_file.exists():
+                verdicts_file.unlink()
+            script = f"""
+set -eu
+export NEXUS_ROUTING_JUDGE=table-only
+export NEXUS_VERDICTS_FILE={str(verdicts_file)!r}
+export NEXUS_CPU_DEMOTE_MS=2000
+export NEXUS_EXEC_BIN={str(mock_exec)!r}
+. {str(zshrc)!r}
+
+printf 'DEC_LS=%s\\n' "$(nexus_route_decide ls)"
+printf 'DEC_GIT=%s\\n' "$(nexus_route_decide git)"
+printf 'DEC_CARGO=%s\\n' "$(nexus_route_decide cargo)"
+printf 'DEC_UNKNOWN=%s\\n' "$(nexus_route_decide totally-unknown-binary-4c)"
+
+# Fast timing (<= 2000ms) must NOT demote ls.
+nexus_route_record_timing ls 150
+printf 'DEC_LS_FAST=%s\\n' "$(nexus_route_decide ls)"
+
+# Slow timing (> 2000ms) MUST auto-demote ls to pod in /work/.tabsplit/verdicts.
+nexus_route_record_timing ls 2500
+printf 'DEC_LS_DEMOTED=%s\\n' "$(nexus_route_decide ls)"
+
+# r() routes known pod + unknown commands via nexus-exec (zero ssh).
+printf 'RUN_POD=%s\\n' "$(r unknown-build-tool --flag)"
+printf 'RUN_TAB=%s\\n' "$(r echo hello-tab)"
+
+# Live r() CPU auto-demotion with 40ms threshold: first call runs in tab, second routes to pod.
+NEXUS_CPU_DEMOTE_MS=40
+NEXUS_ROUTE_TAB_CMDS="$NEXUS_ROUTE_TAB_CMDS sleep "
+r sleep 0.1
+printf 'DEC_SLEEP_AFTER=%s\\n' "$(nexus_route_decide sleep)"
+"""
+            res = subprocess.run([shell_bin, "-c", script], capture_output=True, text=True, timeout=15.0)
+            self.assertEqual(res.returncode, 0, f"routing-zshrc failed under {shell_bin}: {res.stderr}")
+            kv = dict(line.split("=", 1) for line in res.stdout.strip().splitlines() if "=" in line)
+            self.assertEqual(kv["DEC_LS"], "tab", shell_bin)
+            self.assertEqual(kv["DEC_GIT"], "pod", shell_bin)
+            self.assertEqual(kv["DEC_CARGO"], "pod", shell_bin)
+            self.assertEqual(kv["DEC_UNKNOWN"], "pod", shell_bin)
+            self.assertEqual(kv["DEC_LS_FAST"], "tab", shell_bin)
+            self.assertEqual(kv["DEC_LS_DEMOTED"], "pod", shell_bin)
+            self.assertIn("POD_EXEC:--cwd", kv["RUN_POD"], shell_bin)
+            self.assertIn("unknown-build-tool --flag", kv["RUN_POD"], shell_bin)
+            self.assertEqual(kv["RUN_TAB"], "hello-tab", shell_bin)
+            self.assertEqual(kv["DEC_SLEEP_AFTER"], "pod", shell_bin)
+            cache_text = verdicts_file.read_text(encoding="utf-8")
+            self.assertIn("ls pod", cache_text)
+            self.assertIn("sleep pod", cache_text)
+
+    def test_build_image_sh_offline_sha256_bundle_verification(self) -> None:
+        build_sh = WORKBENCH_DIR / "build-image.sh"
+        ok = subprocess.run(
+            ["sh", str(build_sh), "--desktop", "--verify-bundle-only"],
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+        )
+        self.assertEqual(ok.returncode, 0, f"default desktop bundle SHA-256 verify failed: {ok.stderr}")
+        self.assertIn("verified", ok.stdout)
+
+        # Tampering with a baked static asset MUST fail closed.
+        tampered = self.tmp_dir / "tampered-bundle"
+        shutil.copytree(DESKTOP_DIR / "static", tampered)
+        (tampered / "loader.js").write_text("// tampered payload\n", encoding="utf-8")
+        bad = subprocess.run(
+            ["sh", str(build_sh), "--desktop", "--bundle-dir", str(tampered), "--verify-bundle-only"],
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+        )
+        self.assertNotEqual(bad.returncode, 0, "tampered desktop bundle must fail SHA-256 verification")
+        self.assertIn("sha256 mismatch", bad.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

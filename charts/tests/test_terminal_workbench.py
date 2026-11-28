@@ -120,7 +120,11 @@ class TestTerminalWorkbenchChart(unittest.TestCase):
         self.assertNotEqual(rc_bare, 0, "bare values.yaml without image.digest/factoryName must fail closed")
         self.assertTrue("factoryName" in err_bare or "image.digest" in err_bare)
 
-        for vf in (CHART_DIR / "ci" / "default-values.yaml", CHART_DIR / "ci" / "kata-values.yaml"):
+        for vf in (
+            CHART_DIR / "ci" / "default-values.yaml",
+            CHART_DIR / "ci" / "kata-values.yaml",
+            CHART_DIR / "ci" / "desktop-values.yaml",
+        ):
             rc, out, err = _helm_lint(vf)
             self.assertEqual(rc, 0, f"helm lint failed for {vf}: {out}\n{err}")
 
@@ -326,6 +330,82 @@ class TestTerminalWorkbenchChart(unittest.TestCase):
         self.assertIn("USER 65532:65532", text)
         self.assertIn("PYTHONDONTWRITEBYTECODE=1", text)
         self.assertNotIn("apk add", text)
+
+    def test_desktop_disabled_parity_and_desktop_enabled_restricted_pss(self) -> None:
+        # 1. Default render (desktop omitted) MUST be bit-identical to explicit `desktop.enabled: false`.
+        rc_a, docs_a, err_a = _helm_template(CHART_DIR / "ci" / "default-values.yaml")
+        self.assertEqual(rc_a, 0, f"default render failed: {err_a}")
+        base_vals = yaml.safe_load((CHART_DIR / "ci" / "default-values.yaml").read_text(encoding="utf-8"))
+        disabled_vals = copy.deepcopy(base_vals)
+        disabled_vals["desktop"] = {"enabled": False, "path": "/desktop/"}
+        rc_b, docs_b, err_b = _helm_template(disabled_vals)
+        self.assertEqual(rc_b, 0, f"desktop-disabled render failed: {err_b}")
+        self.assertEqual(docs_a, docs_b, "desktop.enabled: false must render bit-identically to omitted desktop")
+        cfg_a = json.loads(_by_kind_name(docs_a)[("ConfigMap", "terminal-broker-config")]["data"]["config.json"])
+        self.assertNotIn("desktop", cfg_a)
+        self.assertNotIn("workDir", cfg_a["sessionPod"])
+
+        # 2. Desktop-enabled overlay renders desktop config + /work emptyDir mount under restricted PSS (A1-A8).
+        rc_d, docs_d, err_d = _helm_template(CHART_DIR / "ci" / "desktop-values.yaml")
+        self.assertEqual(rc_d, 0, f"desktop overlay render failed: {err_d}")
+        objs_d = _by_kind_name(docs_d)
+        _assert_restricted_pod_spec(self, objs_d[("Deployment", "terminal-broker")]["spec"]["template"]["spec"], "desktop-broker")
+        cfg_d = json.loads(objs_d[("ConfigMap", "terminal-broker-config")]["data"]["config.json"])
+        self.assertIs(cfg_d["desktop"]["enabled"], True)
+        self.assertEqual(cfg_d["desktop"]["path"], "/desktop/")
+        self.assertEqual(cfg_d["desktop"]["storageMode"], "ephemeral")
+        self.assertEqual(cfg_d["desktop"]["routingJudge"], "table-only")
+        self.assertEqual(cfg_d["sessionPod"]["workDir"], "/work")
+
+        pod_cfg = SessionPodConfig.from_config_dict(cfg_d)
+        manifest = build_warm_pod_manifest(
+            pod_name="term-warm-desk01",
+            namespace=cfg_d["namespace"],
+            secret_name="term-warm-desk01-secret",
+            pod_config=pod_cfg,
+            label_prefix=cfg_d["labelPrefix"],
+        )
+        _assert_restricted_pod_spec(self, manifest["spec"], "desktop-session-pod")
+        args = manifest["spec"]["containers"][0]["args"]
+        self.assertIn("--work-dir", args)
+        self.assertIn("/work", args)
+        mounts = {m["name"]: m["mountPath"] for m in manifest["spec"]["containers"][0]["volumeMounts"]}
+        self.assertEqual(mounts["work-scratch"], "/work")
+
+        # 3. Fail-closed validation of invalid desktop settings.
+        desktop_base = yaml.safe_load((CHART_DIR / "ci" / "desktop-values.yaml").read_text(encoding="utf-8"))
+        bad_desktop_cases: list[tuple[str, dict[str, Any]]] = []
+        for label, mut in (
+            ("desktop-root-path", lambda v: v["desktop"].__setitem__("path", "/")),
+            ("desktop-collides-terminal", lambda v: v["desktop"].__setitem__("path", "/terminal/")),
+            ("desktop-nested-terminal", lambda v: v["desktop"].__setitem__("path", "/terminal/desktop/")),
+            ("desktop-oauth2-path", lambda v: v["desktop"].__setitem__("path", "/oauth2/desktop/")),
+            ("desktop-bad-storage", lambda v: v["desktop"].__setitem__("storageMode", "disk-local")),
+            ("desktop-bad-judge", lambda v: v["desktop"].__setitem__("routingJudge", "external-http")),
+            ("desktop-workdir-tmp", lambda v: v["desktop"].__setitem__("workDir", "/tmp")),
+            ("desktop-workdir-traversal", lambda v: v["desktop"].__setitem__("workDir", "/work/../etc")),
+        ):
+            cand = copy.deepcopy(desktop_base)
+            mut(cand)
+            bad_desktop_cases.append((label, cand))
+        for label, vals in bad_desktop_cases:
+            rc_bad, _docs_bad, _err_bad = _helm_template(vals)
+            self.assertNotEqual(rc_bad, 0, f"charts/terminal-workbench unexpectedly admitted {label}")
+
+    def test_containerfile_desktop_matches_deps_txt_pin_and_nonroot(self) -> None:
+        desktop_cf = WORKBENCH_DIR / "Containerfile.desktop"
+        text = desktop_cf.read_text(encoding="utf-8")
+        deps_text = DEPS_PATH.read_text(encoding="utf-8")
+        from_matches = re.findall(r"^FROM\s+(\S+)", text, flags=re.MULTILINE)
+        self.assertEqual(len(from_matches), 1)
+        base_img = from_matches[0]
+        self.assertRegex(base_img, r"@sha256:[0-9a-f]{64}$")
+        repo, pin = base_img.split(":", 1)
+        self.assertIn(f"image | {repo} | {pin}", deps_text)
+        self.assertIn("USER 65532:65532", text)
+        self.assertIn("sha256sums.json", text)
+        for forbidden in ("apk add", "apt-get", "npm ", "pnpm ", "curl ", "wget ", "sshd"):
+            self.assertNotIn(forbidden, text)
 
     def test_w7_universality_and_check_rules_clean(self) -> None:
         findings = [

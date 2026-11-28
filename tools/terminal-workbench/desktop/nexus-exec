@@ -1,0 +1,493 @@
+#!/usr/bin/env python3
+# Feature: WS-UX-3 — Hybrid Desktop Runtime (WS-UX-4c, #184)
+"""Portable non-root remote execution client (`nexus-exec`) replacing `ssh` in both the
+routing shell `r()` and stdio exec-server configurations (`environments.toml`).
+
+Supports three zero-SSH transports (zero `sshd`, zero `sudo`, zero `id_ed25519` keys):
+  1. `--addr pod:7682` (default inside Unkernel tab: TCP stream intercepted by the browser
+     Wisp adapter and multiplexed over `/desktop/ws/wisp/<session_id>` to `pod:7682`).
+  2. `--wisp-ws <ws://.../desktop/ws/wisp/<session_id>>` (direct Wisp v1 WebSocket client
+     opening virtual stream `pod:7682` — ideal for CLI/offline E2E verification).
+  3. `--agent-ws <ws://<host>:7682/exec>` (direct authenticated `session_agent` `/exec` WS).
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import select
+import signal
+import socket
+import struct
+import sys
+import termios
+from urllib.parse import urlparse
+
+_THIS_DIR = Path(__file__).resolve().parent
+_WORKBENCH_DIR = _THIS_DIR.parent
+for _p in (str(_WORKBENCH_DIR), str(_THIS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from desktop.exec_9p import (  # noqa: E402
+    EXEC_ERROR,
+    EXEC_EXIT,
+    EXEC_RESIZE,
+    EXEC_SIGNAL,
+    EXEC_START,
+    EXEC_STDERR,
+    EXEC_STDIN,
+    EXEC_STDIN_EOF,
+    EXEC_STDOUT,
+    ExecFrameDecoder,
+    encode_exec_frame,
+)
+from desktop.wisp_mux import (  # noqa: E402
+    WISP_PKT_CLOSE,
+    WISP_PKT_CONTINUE,
+    WISP_PKT_DATA,
+    decode_wisp_packet,
+    encode_wisp_close,
+    encode_wisp_connect,
+    encode_wisp_data,
+)
+from ws_protocol import (  # noqa: E402
+    OP_BINARY,
+    SyncWebSocketClient,
+    WebSocketClosed,
+    WebSocketError,
+)
+
+
+def _query_tty_size(fd: int, default_cols: int = 120, default_rows: int = 36) -> tuple[int, int]:
+    try:
+        packed = fcntl.ioctl(fd, termios.TIOCGWINSZ, b"\x00" * 8)
+        rows, cols, _xpx, _ypx = struct.unpack("HHHH", packed)
+        if cols > 0 and rows > 0:
+            return cols, rows
+    except OSError:
+        pass
+    return default_cols, default_rows
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        written += os.write(fd, view[written:])
+
+
+def _parse_headers(raw_headers: list[str]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for item in raw_headers:
+        if ":" not in item:
+            raise ValueError(f"invalid --header value (expected Key:Value): {item!r}")
+        k, v = item.split(":", 1)
+        out[k.strip()] = v.strip()
+    return out
+
+
+def _parse_env_overrides(raw_envs: list[str]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for item in raw_envs:
+        if "=" in item:
+            k, v = item.split("=", 1)
+            out[k] = v
+        elif item in os.environ:
+            out[item] = os.environ[item]
+    return out
+
+
+def _connect_ws_url(
+    ws_url: str,
+    *,
+    origin: str = "",
+    headers: dict[str, str] | None = None,
+    ca_file: str | None = None,
+) -> SyncWebSocketClient:
+    parsed = urlparse(ws_url)
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https", "ws", "wss"}:
+        raise ValueError(f"unsupported URL scheme {scheme!r}")
+    use_tls = scheme in {"https", "wss"}
+    host = parsed.hostname
+    if not host:
+        raise ValueError(f"missing host in URL {ws_url!r}")
+    port = parsed.port or (443 if use_tls else 80)
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+    req_headers = dict(headers or {})
+    if origin:
+        req_headers["Origin"] = origin
+    return SyncWebSocketClient.connect(
+        host,
+        port,
+        path,
+        use_tls=use_tls,
+        headers=req_headers,
+        ca_file=ca_file,
+    )
+
+
+class _ExecTransport:
+    def fileno(self) -> int:
+        raise NotImplementedError
+
+    def has_buffered(self) -> bool:
+        return False
+
+    def send_exec(self, msg_type: int, payload: bytes = b"") -> None:
+        raise NotImplementedError
+
+    def recv_exec_frames(self) -> list[tuple[int, bytes]] | None:
+        raise NotImplementedError
+
+    def close(self) -> None:
+        raise NotImplementedError
+
+
+class _TcpExecTransport(_ExecTransport):
+    """Raw TCP transport speaking framed `exec` bytes (used inside Unkernel tab to `pod:7682`)."""
+
+    def __init__(self, host: str, port: int, timeout: float = 10.0) -> None:
+        self._sock = socket.create_connection((host, port), timeout=timeout)
+        self._sock.settimeout(None)
+        self._decoder = ExecFrameDecoder()
+
+    def fileno(self) -> int:
+        return self._sock.fileno()
+
+    def send_exec(self, msg_type: int, payload: bytes = b"") -> None:
+        self._sock.sendall(encode_exec_frame(msg_type, payload))
+
+    def recv_exec_frames(self) -> list[tuple[int, bytes]] | None:
+        chunk = self._sock.recv(16384)
+        if not chunk:
+            return None
+        return self._decoder.feed(chunk)
+
+    def close(self) -> None:
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
+
+class _AgentWsExecTransport(_ExecTransport):
+    """Direct WebSocket transport to `session_agent` `/exec`."""
+
+    def __init__(self, ws: SyncWebSocketClient) -> None:
+        self._ws = ws
+        self._decoder = ExecFrameDecoder()
+
+    def fileno(self) -> int:
+        return self._ws.fileno()
+
+    def has_buffered(self) -> bool:
+        return self._ws.has_buffered_data()
+
+    def send_exec(self, msg_type: int, payload: bytes = b"") -> None:
+        self._ws.send_binary(encode_exec_frame(msg_type, payload))
+
+    def recv_exec_frames(self) -> list[tuple[int, bytes]] | None:
+        try:
+            msg = self._ws.recv()
+        except WebSocketClosed:
+            return None
+        if msg.opcode != OP_BINARY:
+            return []
+        return self._decoder.feed(msg.payload)
+
+    def close(self) -> None:
+        self._ws.close(1000, "exec done")
+
+
+class _WispWsExecTransport(_ExecTransport):
+    """Wisp v1 WebSocket transport opening virtual `pod:7682` through `terminal-broker`."""
+
+    def __init__(self, ws: SyncWebSocketClient, stream_id: int = 1) -> None:
+        self._ws = ws
+        self._stream_id = stream_id
+        self._decoder = ExecFrameDecoder()
+        # Consume initial server CONTINUE(0) and open stream `pod:7682`.
+        self._ws.send_binary(encode_wisp_connect(self._stream_id, "pod", 7682))
+        deadline_packets = 16
+        for _ in range(deadline_packets):
+            msg = self._ws.recv(timeout=5.0)
+            if msg.opcode != OP_BINARY:
+                continue
+            ptype, sid, payload = decode_wisp_packet(msg.payload)
+            if ptype == WISP_PKT_CONTINUE and sid == self._stream_id:
+                return
+            if ptype == WISP_PKT_CLOSE and sid == self._stream_id:
+                reason = payload[0] if payload else 0
+                raise RuntimeError(f"Wisp refused pod:7682 stream (close reason=0x{reason:02x})")
+        raise RuntimeError("timed out waiting for Wisp pod:7682 CONTINUE")
+
+    def fileno(self) -> int:
+        return self._ws.fileno()
+
+    def has_buffered(self) -> bool:
+        return self._ws.has_buffered_data()
+
+    def send_exec(self, msg_type: int, payload: bytes = b"") -> None:
+        self._ws.send_binary(encode_wisp_data(self._stream_id, encode_exec_frame(msg_type, payload)))
+
+    def recv_exec_frames(self) -> list[tuple[int, bytes]] | None:
+        try:
+            msg = self._ws.recv()
+        except WebSocketClosed:
+            return None
+        if msg.opcode != OP_BINARY:
+            return []
+        ptype, sid, payload = decode_wisp_packet(msg.payload)
+        if sid != self._stream_id:
+            return []
+        if ptype == WISP_PKT_DATA:
+            return self._decoder.feed(payload)
+        if ptype == WISP_PKT_CLOSE:
+            return None
+        return []
+
+    def close(self) -> None:
+        try:
+            self._ws.send_binary(encode_wisp_close(self._stream_id))
+        except Exception:  # noqa: BLE001
+            pass
+        self._ws.close(1000, "exec done")
+
+
+def run_nexus_exec(
+    transport: _ExecTransport,
+    argv: list[str],
+    *,
+    cwd: str | None = None,
+    env: dict[str, str] | None = None,
+    use_tty: bool = False,
+) -> int:
+    stdin_fd = sys.stdin.fileno()
+    stdout_fd = sys.stdout.fileno()
+    stderr_fd = sys.stderr.fileno()
+    is_tty = use_tty and os.isatty(stdin_fd)
+    cols, rows = _query_tty_size(stdin_fd) if is_tty else (120, 36)
+
+    start_spec: dict[str, object] = {
+        "argv": argv,
+        "tty": bool(use_tty),
+        "cols": cols,
+        "rows": rows,
+    }
+    if cwd:
+        start_spec["cwd"] = cwd
+    if env:
+        start_spec["env"] = env
+
+    old_termios: list[object] | None = None
+    winch_r, winch_w = os.pipe()
+    os.set_blocking(winch_r, False)
+    os.set_blocking(winch_w, False)
+    prev_winch = None
+    prev_sigint = None
+
+    def _on_sigwinch(_signum: int, _frame: object) -> None:
+        try:
+            os.write(winch_w, b"w")
+        except OSError:
+            pass
+
+    def _on_sigint(_signum: int, _frame: object) -> None:
+        try:
+            transport.send_exec(EXEC_SIGNAL, bytes([int(signal.SIGINT)]))
+        except Exception:  # noqa: BLE001
+            pass
+
+    exit_code = 1
+    try:
+        if is_tty:
+            old_termios = termios.tcgetattr(stdin_fd)
+            raw = termios.tcgetattr(stdin_fd)
+            raw[0] &= ~(
+                termios.IGNBRK
+                | termios.BRKINT
+                | termios.PARMRK
+                | termios.ISTRIP
+                | termios.INLCR
+                | termios.IGNCR
+                | termios.ICRNL
+                | termios.IXON
+            )
+            raw[1] &= ~termios.OPOST
+            raw[2] &= ~(termios.CSIZE | termios.PARENB)
+            raw[2] |= termios.CS8
+            raw[3] &= ~(termios.ECHO | termios.ECHONL | termios.ICANON | termios.ISIG | termios.IEXTEN)
+            raw[6][termios.VMIN] = 1
+            raw[6][termios.VTIME] = 0
+            termios.tcsetattr(stdin_fd, termios.TCSANOW, raw)
+
+        prev_winch = signal.signal(signal.SIGWINCH, _on_sigwinch)
+        if not is_tty:
+            prev_sigint = signal.signal(signal.SIGINT, _on_sigint)
+
+        transport.send_exec(EXEC_START, json.dumps(start_spec, separators=(",", ":")).encode("utf-8"))
+
+        stdin_eof = False
+        done = False
+        while not done:
+            if transport.has_buffered():
+                frames = transport.recv_exec_frames()
+                if frames is None:
+                    break
+                for mtype, payload in frames:
+                    if mtype == EXEC_STDOUT:
+                        _write_all(stdout_fd, payload)
+                    elif mtype == EXEC_STDERR:
+                        _write_all(stderr_fd, payload)
+                    elif mtype == EXEC_ERROR:
+                        _write_all(stderr_fd, b"nexus-exec: " + payload + b"\n")
+                    elif mtype == EXEC_EXIT and len(payload) == 4:
+                        (exit_code,) = struct.unpack("!i", payload)
+                        done = True
+                        break
+                continue
+
+            watch = [transport.fileno(), winch_r]
+            if not stdin_eof:
+                watch.append(stdin_fd)
+            try:
+                readable, _, _ = select.select(watch, [], [], 0.25)
+            except InterruptedError:
+                continue
+
+            if winch_r in readable:
+                try:
+                    os.read(winch_r, 64)
+                except OSError:
+                    pass
+                if is_tty:
+                    new_cols, new_rows = _query_tty_size(stdin_fd, cols, rows)
+                    if (new_cols, new_rows) != (cols, rows):
+                        cols, rows = new_cols, new_rows
+                        transport.send_exec(EXEC_RESIZE, struct.pack("!HH", cols, rows))
+
+            if transport.fileno() in readable:
+                frames = transport.recv_exec_frames()
+                if frames is None:
+                    break
+                for mtype, payload in frames:
+                    if mtype == EXEC_STDOUT:
+                        _write_all(stdout_fd, payload)
+                    elif mtype == EXEC_STDERR:
+                        _write_all(stderr_fd, payload)
+                    elif mtype == EXEC_ERROR:
+                        _write_all(stderr_fd, b"nexus-exec: " + payload + b"\n")
+                    elif mtype == EXEC_EXIT and len(payload) == 4:
+                        (exit_code,) = struct.unpack("!i", payload)
+                        done = True
+                        break
+
+            if not done and not stdin_eof and stdin_fd in readable:
+                chunk = os.read(stdin_fd, 16384)
+                if not chunk:
+                    stdin_eof = True
+                    transport.send_exec(EXEC_STDIN_EOF, b"")
+                else:
+                    transport.send_exec(EXEC_STDIN, chunk)
+    except (WebSocketError, OSError) as exc:
+        _write_all(stderr_fd, f"nexus-exec: transport error: {exc}\n".encode("utf-8"))
+        return 255
+    finally:
+        if prev_winch is not None:
+            try:
+                signal.signal(signal.SIGWINCH, prev_winch)
+            except Exception:  # noqa: BLE001
+                pass
+        if prev_sigint is not None:
+            try:
+                signal.signal(signal.SIGINT, prev_sigint)
+            except Exception:  # noqa: BLE001
+                pass
+        if is_tty and old_termios is not None:
+            try:
+                termios.tcsetattr(stdin_fd, termios.TCSADRAIN, old_termios)
+            except OSError:
+                pass
+        for fd in (winch_r, winch_w):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        transport.close()
+    return exit_code
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="nexus-exec",
+        description="Non-root remote command executor replacing ssh over broker-locked pod:7682.",
+    )
+    parser.add_argument(
+        "--addr",
+        default=os.environ.get("NEXUS_EXEC_ADDR", "pod:7682"),
+        help="Virtual TCP host:port target inside Unkernel (default: pod:7682)",
+    )
+    parser.add_argument(
+        "--wisp-ws",
+        default=os.environ.get("NEXUS_EXEC_WISP_WS", ""),
+        help="Optional Wisp WebSocket URL (e.g. ws://127.0.0.1:7681/desktop/ws/wisp/<session_id>)",
+    )
+    parser.add_argument(
+        "--agent-ws",
+        default=os.environ.get("NEXUS_EXEC_AGENT_WS", ""),
+        help="Optional direct session_agent /exec WebSocket URL",
+    )
+    parser.add_argument("--origin", default=os.environ.get("NEXUS_EXEC_ORIGIN", ""), help="Origin header for WS mode")
+    parser.add_argument("--header", action="append", default=[], help="Extra HTTP header Key:Value (repeatable)")
+    parser.add_argument("--ca-file", default=None, help="Optional CA file for wss:// connections")
+    parser.add_argument("--cwd", default="", help="Remote working directory inside /work")
+    parser.add_argument("--env", action="append", default=[], help="Propagate environment KEY=VAL or KEY (repeatable)")
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument("--tty", action="store_true", help="Allocate remote PTY for interactive command")
+    mode_group.add_argument("--stdio", action="store_true", help="Strict non-TTY stdio pipe mode (for RPC servers)")
+    parser.add_argument("command", nargs=argparse.REMAINDER, help="Command and arguments to execute on the pod")
+    args = parser.parse_args(argv)
+
+    cmd = list(args.command)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        print("nexus-exec: missing remote command", file=sys.stderr)
+        return 2
+
+    try:
+        headers = _parse_headers(args.header)
+        env_map = _parse_env_overrides(args.env)
+        if args.wisp_ws:
+            ws = _connect_ws_url(args.wisp_ws, origin=args.origin, headers=headers, ca_file=args.ca_file)
+            transport: _ExecTransport = _WispWsExecTransport(ws)
+        elif args.agent_ws:
+            ws = _connect_ws_url(args.agent_ws, origin=args.origin, headers=headers, ca_file=args.ca_file)
+            transport = _AgentWsExecTransport(ws)
+        else:
+            if ":" not in args.addr:
+                raise ValueError(f"invalid --addr (expected host:port): {args.addr!r}")
+            host, raw_port = args.addr.rsplit(":", 1)
+            transport = _TcpExecTransport(host, int(raw_port))
+    except Exception as exc:  # noqa: BLE001
+        print(f"nexus-exec: connection failed: {exc}", file=sys.stderr)
+        return 255
+
+    return run_nexus_exec(
+        transport,
+        cmd,
+        cwd=args.cwd or None,
+        env=env_map or None,
+        use_tty=bool(args.tty and not args.stdio),
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

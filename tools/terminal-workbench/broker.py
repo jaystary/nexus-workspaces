@@ -19,7 +19,7 @@ import signal
 import sys
 import time
 from typing import Any
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, unquote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -44,6 +44,13 @@ from backends import (  # noqa: E402
 )
 from k8s_backend import KubernetesWarmPoolBackend, SessionPodConfig  # noqa: E402
 from session_agent import AGENT_DEFAULT_PORT  # noqa: E402
+from desktop.wisp_mux import (  # noqa: E402
+    WispMuxManager,
+    build_agent_ws_stream_factory,
+    build_local_stream_factory,
+    compute_handover_seconds,
+    serve_wisp_connection,
+)
 from ws_protocol import (  # noqa: E402
     AsyncWebSocketServerConn,
     OP_BINARY,
@@ -57,6 +64,8 @@ from ws_protocol import (  # noqa: E402
 )
 
 UI_DIR = Path(__file__).resolve().parent / "ui"
+DESKTOP_UI_DIR = Path(__file__).resolve().parent / "desktop" / "ui"
+DEFAULT_DESKTOP_STATIC_DIR = Path(__file__).resolve().parent / "desktop" / "static"
 SESSION_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$")
 SAFE_HOST_HEADER_RE = re.compile(
     r"^(?:[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?|\[[0-9A-Fa-f:]+\])(?::[0-9]{1,5})?$"
@@ -100,6 +109,46 @@ STRICT_CSP = (
     "form-action 'self'; "
     "frame-ancestors 'none'"
 )
+
+# Hybrid Desktop CSP scoped strictly to <desktop.path>* (allows Wasm compilation + Blob workers, zero external origins).
+DESKTOP_CSP = (
+    "default-src 'none'; "
+    "script-src 'self' 'wasm-unsafe-eval'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "connect-src 'self'; "
+    "img-src 'self' data: blob:; "
+    "font-src 'self'; "
+    "worker-src 'self' blob:; "
+    "child-src 'self' blob:; "
+    "base-uri 'none'; "
+    "form-action 'self'; "
+    "frame-ancestors 'none'"
+)
+
+DESKTOP_UI_ASSETS: dict[str, tuple[str, str]] = {
+    "/assets/desktop.js": ("desktop.js", "application/javascript; charset=utf-8"),
+    "/assets/desktop.css": ("desktop.css", "text/css; charset=utf-8"),
+}
+
+DESKTOP_STATIC_MIME: dict[str, str] = {
+    ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
+    ".wasm": "application/wasm",
+    ".json": "application/json; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".html": "text/html; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".woff2": "font/woff2",
+    ".bin": "application/octet-stream",
+    ".img": "application/octet-stream",
+    ".tar": "application/x-tar",
+    ".gz": "application/gzip",
+    ".zst": "application/zstd",
+}
+
+ALLOWED_DESKTOP_STORAGE_MODES: frozenset[str] = frozenset({"ephemeral", "browser-cache"})
+ALLOWED_DESKTOP_ROUTING_JUDGES: frozenset[str] = frozenset({"table-only", "gateway-systemone"})
 
 
 class _BadRequestError(Exception):
@@ -227,6 +276,11 @@ class TerminalBroker:
         base_path: str = "",
         label_prefix: str = "nexus.workspace",
         stream_name: str = "workbench",
+        desktop_enabled: bool = False,
+        desktop_path: str = "/desktop/",
+        desktop_static_dir: Path | None = None,
+        desktop_storage_mode: str = "ephemeral",
+        desktop_routing_judge: str = "table-only",
     ) -> None:
         validate_dev_login_bind(host, authenticator.dev_login)
         if not (1 <= max_sessions_per_user <= 8):
@@ -237,6 +291,10 @@ class TerminalBroker:
             raise ValueError("idle_timeout_minutes must be in 5..1440")
         if not (1 <= max_ws_lifetime_seconds <= MAX_WS_LIFETIME_SECONDS_LIMIT):
             raise ValueError(f"max_ws_lifetime_seconds must be in 1..{MAX_WS_LIFETIME_SECONDS_LIMIT}")
+        if desktop_storage_mode not in ALLOWED_DESKTOP_STORAGE_MODES:
+            raise ValueError(f"invalid desktop_storage_mode {desktop_storage_mode!r}")
+        if desktop_routing_judge not in ALLOWED_DESKTOP_ROUTING_JUDGES:
+            raise ValueError(f"invalid desktop_routing_judge {desktop_routing_judge!r}")
 
         self.host = host
         self.port = port
@@ -253,8 +311,23 @@ class TerminalBroker:
         self.base_path = base_path.rstrip("/") if base_path and base_path != "/" else ""
         self.label_prefix = label_prefix
         self.stream_name = stream_name
+        self.desktop_enabled = bool(desktop_enabled)
+        norm_desktop = (desktop_path or "/desktop").strip().rstrip("/")
+        if not norm_desktop or not norm_desktop.startswith("/") or norm_desktop == "/":
+            raise ValueError(f"desktop_path must be a non-root path starting with '/', got {desktop_path!r}")
+        if norm_desktop == "/oauth2" or norm_desktop.startswith("/oauth2/"):
+            raise ValueError(f"desktop_path must not be under /oauth2/, got {desktop_path!r}")
+        if self.desktop_enabled and self.base_path and norm_desktop == self.base_path:
+            raise ValueError(f"desktop_path {norm_desktop!r} must be distinct from terminal base_path {self.base_path!r}")
+        self.desktop_path = norm_desktop
+        self.desktop_static_dir = (
+            Path(desktop_static_dir).resolve() if desktop_static_dir is not None else DEFAULT_DESKTOP_STATIC_DIR.resolve()
+        )
+        self.desktop_storage_mode = desktop_storage_mode
+        self.desktop_routing_judge = desktop_routing_judge
 
         self._sessions: dict[str, ManagedSession] = {}
+        self._wisp_manager = WispMuxManager()
         self._pending_claims_by_owner: dict[str, int] = {}
         self._pending_claims_total: int = 0
         self._lock = asyncio.Lock()
@@ -284,6 +357,10 @@ class TerminalBroker:
             all_sessions = list(self._sessions.values())
             self._sessions.clear()
         # H4: Parallelize session teardown with bounded timeout inside terminationGracePeriodSeconds.
+        try:
+            await asyncio.wait_for(self._wisp_manager.shutdown(), timeout=5.0)
+        except Exception:  # noqa: BLE001
+            pass
         if all_sessions:
             try:
                 await asyncio.wait_for(
@@ -329,6 +406,10 @@ class TerminalBroker:
     async def _teardown_session(self, sess: ManagedSession) -> None:
         clients = list(sess.clients.values())
         sess.clients.clear()
+        try:
+            await asyncio.wait_for(self._wisp_manager.close_for_session(sess.session_id), timeout=3.0)
+        except Exception:  # noqa: BLE001
+            pass
 
         async def _close_one(client: ConnectedClient) -> None:
             client.resetting = True
@@ -396,6 +477,19 @@ class TerminalBroker:
             "Permissions-Policy: camera=(), microphone=(), geolocation=()",
         ]
 
+    def _desktop_security_headers(self) -> list[str]:
+        return [
+            "Cross-Origin-Opener-Policy: same-origin",
+            "Cross-Origin-Embedder-Policy: require-corp",
+            "Cross-Origin-Resource-Policy: same-origin",
+            f"Content-Security-Policy: {DESKTOP_CSP}",
+            "X-Frame-Options: DENY",
+            "X-Content-Type-Options: nosniff",
+            "Referrer-Policy: no-referrer",
+            "Cache-Control: no-store",
+            "Permissions-Policy: camera=(), microphone=(), geolocation=()",
+        ]
+
     async def _send_response(
         self,
         writer: asyncio.StreamWriter,
@@ -405,12 +499,14 @@ class TerminalBroker:
         *,
         content_type: str = "application/json; charset=utf-8",
         extra_headers: list[str] | None = None,
+        desktop_headers: bool = False,
     ) -> None:
+        sec_hdrs = self._desktop_security_headers() if desktop_headers else self._security_headers()
         hdrs = [
             f"HTTP/1.1 {status} {reason}",
             f"Content-Type: {content_type}",
             f"Content-Length: {len(body)}",
-            *self._security_headers(),
+            *sec_hdrs,
             "Connection: close",
         ]
         if extra_headers:
@@ -425,6 +521,7 @@ class TerminalBroker:
         payload: dict[str, object],
         *,
         extra_headers: list[str] | None = None,
+        desktop_headers: bool = False,
     ) -> None:
         reason = {
             200: "OK",
@@ -440,7 +537,14 @@ class TerminalBroker:
             503: "Service Unavailable",
         }.get(status, "OK")
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        await self._send_response(writer, status, reason, body, extra_headers=extra_headers)
+        await self._send_response(
+            writer,
+            status,
+            reason,
+            body,
+            extra_headers=extra_headers,
+            desktop_headers=desktop_headers,
+        )
 
     async def _send_redirect(
         self,
@@ -448,6 +552,7 @@ class TerminalBroker:
         location: str,
         *,
         extra_headers: list[str] | None = None,
+        desktop_headers: bool = False,
     ) -> None:
         hdrs = [f"Location: {location}"]
         if extra_headers:
@@ -459,6 +564,7 @@ class TerminalBroker:
             b"",
             content_type="text/plain; charset=utf-8",
             extra_headers=hdrs,
+            desktop_headers=desktop_headers,
         )
 
     async def _read_http_request(
@@ -585,6 +691,16 @@ class TerminalBroker:
                 self._validate_dev_loopback_host(headers)
             except AuthError as exc:
                 await self._send_json(writer, exc.status, {"error": exc.message})
+                return
+
+            # 1b. Opt-in Hybrid Desktop routes under `<desktop.path>*` (strict COOP/COEP + Desktop CSP + locked Wisp mux).
+            raw_path, _, raw_query = raw_target.partition("?")
+            if self.desktop_enabled and (
+                raw_path == self.desktop_path or raw_path.startswith(self.desktop_path + "/")
+            ):
+                keep_open = await self._handle_desktop_request(
+                    reader, writer, method, raw_path, raw_query, headers, body
+                )
                 return
 
             # 2. Static UI assets (strict hardcoded allowlist, zero CDN, zero path traversal).
@@ -746,10 +862,21 @@ class TerminalBroker:
         headers: dict[str, str],
         body: bytes,
         identity: VerifiedIdentity,
+        *,
+        desktop_headers: bool = False,
     ) -> None:
+        async def _reply(status: int, payload: dict[str, object]) -> None:
+            await self._send_json(writer, status, payload, desktop_headers=desktop_headers)
+
         if method == "GET" and path == "/api/me":
-            await self._send_json(
-                writer,
+            caps: dict[str, object] = {
+                "allow_native_attach": self.allow_native_attach,
+                "cockpit_split_pane": self.cockpit_split_pane,
+            }
+            if self.desktop_enabled:
+                caps["desktop_enabled"] = True
+                caps["desktop_path"] = f"{self.desktop_path}/"
+            await _reply(
                 200,
                 {
                     **identity.to_public_dict(),
@@ -757,10 +884,7 @@ class TerminalBroker:
                     "stream_name": self.stream_name,
                     "backend": self.backend.backend_name,
                     "base_path": self.base_path,
-                    "capabilities": {
-                        "allow_native_attach": self.allow_native_attach,
-                        "cockpit_split_pane": self.cockpit_split_pane,
-                    },
+                    "capabilities": caps,
                     "limits": {
                         "max_sessions_per_user": self.max_sessions_per_user,
                         "max_total_sessions": self.max_total_sessions,
@@ -774,8 +898,7 @@ class TerminalBroker:
         if method == "GET" and path == "/api/pool":
             telem = await self.backend.refresh_pool_telemetry()
             caller_count = sum(1 for s in self._sessions.values() if s.owner_sub_hash == identity.owner_sub_hash)
-            await self._send_json(
-                writer,
+            await _reply(
                 200,
                 {
                     **telem,
@@ -794,7 +917,7 @@ class TerminalBroker:
                 if s.owner_sub_hash == identity.owner_sub_hash
             ]
             owned.sort(key=lambda item: float(item["created_at"]))  # type: ignore[arg-type]
-            await self._send_json(writer, 200, {"sessions": owned})
+            await _reply(200, {"sessions": owned})
             return
 
         if method == "POST" and path == "/api/sessions":
@@ -803,15 +926,15 @@ class TerminalBroker:
                 try:
                     parsed = json.loads(body.decode("utf-8"))
                 except Exception:  # noqa: BLE001
-                    await self._send_json(writer, 400, {"error": "invalid JSON body"})
+                    await _reply(400, {"error": "invalid JSON body"})
                     return
                 if not isinstance(parsed, dict):
-                    await self._send_json(writer, 400, {"error": "JSON body must be an object"})
+                    await _reply(400, {"error": "JSON body must be an object"})
                     return
                 try:
                     reject_client_owner_override(parsed)
                 except AuthError as exc:
-                    await self._send_json(writer, exc.status, {"error": exc.message})
+                    await _reply(exc.status, {"error": exc.message})
                     return
                 req_data = parsed
 
@@ -822,18 +945,10 @@ class TerminalBroker:
                 user_sessions = [s for s in self._sessions.values() if s.owner_sub_hash == identity.owner_sub_hash]
                 pending_user = self._pending_claims_by_owner.get(identity.owner_sub_hash, 0)
                 if len(user_sessions) + pending_user >= self.max_sessions_per_user:
-                    await self._send_json(
-                        writer,
-                        429,
-                        {"error": f"max sessions per user ({self.max_sessions_per_user}) reached"},
-                    )
+                    await _reply(429, {"error": f"max sessions per user ({self.max_sessions_per_user}) reached"})
                     return
                 if len(self._sessions) + self._pending_claims_total >= self.max_total_sessions:
-                    await self._send_json(
-                        writer,
-                        429,
-                        {"error": f"max total sessions ({self.max_total_sessions}) reached"},
-                    )
+                    await _reply(429, {"error": f"max total sessions ({self.max_total_sessions}) reached"})
                     return
                 self._pending_claims_by_owner[identity.owner_sub_hash] = pending_user + 1
                 self._pending_claims_total += 1
@@ -851,7 +966,7 @@ class TerminalBroker:
                     else:
                         self._pending_claims_by_owner[identity.owner_sub_hash] = cur_p
                     self._pending_claims_total = max(0, self._pending_claims_total - 1)
-                await self._send_json(writer, 503, {"error": f"failed to claim sandbox slot: {exc}"})
+                await _reply(503, {"error": f"failed to claim sandbox slot: {exc}"})
                 return
 
             now = time.time()
@@ -874,7 +989,7 @@ class TerminalBroker:
                     self._pending_claims_by_owner[identity.owner_sub_hash] = cur_p
                 self._pending_claims_total = max(0, self._pending_claims_total - 1)
                 self._sessions[session_id] = sess
-            await self._send_json(writer, 201, sess.to_public_dict(self.label_prefix))
+            await _reply(201, sess.to_public_dict(self.label_prefix))
             return
 
         if path.startswith("/api/sessions/"):
@@ -883,16 +998,16 @@ class TerminalBroker:
             session_id = parts[0]
             action = parts[1] if len(parts) == 2 else None
             if len(parts) > 2 or not SESSION_ID_RE.fullmatch(session_id):
-                await self._send_json(writer, 404, {"error": "session not found"})
+                await _reply(404, {"error": "session not found"})
                 return
 
             sess = self._get_owned_session_or_none(session_id, identity.owner_sub_hash)
             if sess is None:
-                await self._send_json(writer, 404, {"error": "session not found"})
+                await _reply(404, {"error": "session not found"})
                 return
 
             if action is None and method == "GET":
-                await self._send_json(writer, 200, sess.to_public_dict(self.label_prefix))
+                await _reply(200, sess.to_public_dict(self.label_prefix))
                 return
 
             if action is None and method == "DELETE":
@@ -901,16 +1016,20 @@ class TerminalBroker:
                         removed = self._sessions.pop(session_id, None)
                     if removed is not None:
                         await self._teardown_session(removed)
-                await self._send_json(writer, 200, {"deleted": True, "session_id": session_id})
+                await _reply(200, {"deleted": True, "session_id": session_id})
                 return
 
             if action == "reset" and method == "POST":
                 async with sess.op_lock:
                     if self._sessions.get(session_id) is not sess:
-                        await self._send_json(writer, 404, {"error": "session not found"})
+                        await _reply(404, {"error": "session not found"})
                         return
                     prev_slot = sess.slot
                     prev_slot_id = prev_slot.slot_id
+                    try:
+                        await asyncio.wait_for(self._wisp_manager.close_for_session(sess.session_id), timeout=3.0)
+                    except Exception:  # noqa: BLE001
+                        pass
                     old_clients = list(sess.clients.values())
                     for c in old_clients:
                         c.resetting = True
@@ -933,7 +1052,7 @@ class TerminalBroker:
                                     await self._attach_client_to_slot(c, prev_slot)
                                 except Exception:  # noqa: BLE001
                                     pass
-                        await self._send_json(writer, 503, {"error": f"throwaway reset failed: {exc}"})
+                        await _reply(503, {"error": f"throwaway reset failed: {exc}"})
                         return
 
                     sess.slot = new_slot
@@ -962,8 +1081,7 @@ class TerminalBroker:
                             except Exception:  # noqa: BLE001
                                 pass
 
-                    await self._send_json(
-                        writer,
+                    await _reply(
                         200,
                         {
                             **sess.to_public_dict(self.label_prefix),
@@ -975,7 +1093,7 @@ class TerminalBroker:
 
             if action == "attach-token" and method == "POST":
                 if not self.allow_native_attach:
-                    await self._send_json(writer, 403, {"error": "native terminal attach is disabled"})
+                    await _reply(403, {"error": "native terminal attach is disabled"})
                     return
                 token, ttl = self.auth.mint_attach_token(identity, sess.session_id)
                 fallback_host = f"{self.host}:{self.bound_port}"
@@ -999,8 +1117,7 @@ class TerminalBroker:
                     f"--url {shlex.quote(base_url)} --session {shlex.quote(sess.session_id)} "
                     f"--token-env NEXUS_ATTACH_TOKEN"
                 )
-                await self._send_json(
-                    writer,
+                await _reply(
                     200,
                     {
                         "session_id": sess.session_id,
@@ -1013,7 +1130,7 @@ class TerminalBroker:
                 )
                 return
 
-        await self._send_json(writer, 404, {"error": "not found"})
+        await _reply(404, {"error": "not found"})
 
     async def _attach_client_to_slot(self, client: ConnectedClient, slot: SlotHandle) -> None:
         def _on_output(chunk: bytes) -> None:
@@ -1257,6 +1374,283 @@ class TerminalBroker:
             await self._broadcast_clients(sess)
         return True
 
+    def _resolve_desktop_static_file(self, rel_path: str) -> Path | None:
+        """Resolves a relative asset path strictly inside `self.desktop_static_dir` (zero traversal/symlink escape)."""
+        decoded = unquote(rel_path)
+        if not decoded or "\x00" in decoded or "\\" in decoded or decoded.startswith("/"):
+            return None
+        parts = [p for p in decoded.split("/") if p]
+        if not parts or any(p in (".", "..") for p in parts):
+            return None
+        root = self.desktop_static_dir.resolve()
+        cur = root
+        for comp in parts:
+            nxt = cur / comp
+            if nxt.is_symlink():
+                target = nxt.resolve()
+                try:
+                    target.relative_to(root)
+                except ValueError:
+                    return None
+                cur = target
+            else:
+                cur = nxt
+        resolved = cur.resolve()
+        try:
+            resolved.relative_to(root)
+        except ValueError:
+            return None
+        if not resolved.is_file():
+            return None
+        return resolved
+
+    def _render_desktop_index_html(self) -> bytes:
+        index_html = (DESKTOP_UI_DIR / "index.html").read_text(encoding="utf-8")
+        handover_at = compute_handover_seconds(self.max_ws_lifetime_seconds)
+        terminal_href = f"{self.base_path}/" if self.base_path else "/"
+        terminal_label = f"{self.base_path}/" if self.base_path else "/terminal/"
+        replacements = {
+            "__DESKTOP_PATH__": html.escape(self.desktop_path, quote=True),
+            "__TERMINAL_PATH__": html.escape(self.base_path or "/terminal", quote=True),
+            "__TERMINAL_HREF__": html.escape(terminal_href, quote=True),
+            "__TERMINAL_LABEL__": html.escape(terminal_label, quote=True),
+            "__STREAM_NAME__": html.escape(self.stream_name, quote=True),
+            "__STORAGE_MODE__": html.escape(self.desktop_storage_mode, quote=True),
+            "__ROUTING_JUDGE__": html.escape(self.desktop_routing_judge, quote=True),
+            "__MAX_WS_LIFETIME__": str(self.max_ws_lifetime_seconds),
+            "__HANDOVER_AT__": str(handover_at),
+        }
+        rendered = index_html
+        for token, value in replacements.items():
+            rendered = rendered.replace(token, value)
+        return rendered.encode("utf-8")
+
+    async def _handle_desktop_request(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        method: str,
+        raw_path: str,
+        raw_query: str,
+        headers: dict[str, str],
+        body: bytes,
+    ) -> bool:
+        if raw_path == self.desktop_path:
+            await self._send_redirect(writer, f"{self.desktop_path}/", desktop_headers=True)
+            return False
+
+        subpath = raw_path[len(self.desktop_path) :] or "/"
+
+        # 1. Desktop shell UI assets (strict hardcoded allowlist, COOP/COEP + Desktop CSP).
+        if method == "GET" and subpath in DESKTOP_UI_ASSETS:
+            filename, ctype = DESKTOP_UI_ASSETS[subpath]
+            asset_path = DESKTOP_UI_DIR / filename
+            await self._send_response(
+                writer,
+                200,
+                "OK",
+                asset_path.read_bytes(),
+                content_type=ctype,
+                desktop_headers=True,
+            )
+            return False
+
+        # 2. Same-origin pre-baked Unkernel static bundle (`<desktop.path>static/...`).
+        if method == "GET" and subpath.startswith("/static/"):
+            rel = subpath[len("/static/") :]
+            target = self._resolve_desktop_static_file(rel)
+            if target is None:
+                await self._send_json(writer, 404, {"error": "static asset not found"}, desktop_headers=True)
+                return False
+            ctype = DESKTOP_STATIC_MIME.get(target.suffix.lower(), "application/octet-stream")
+            await self._send_response(
+                writer,
+                200,
+                "OK",
+                target.read_bytes(),
+                content_type=ctype,
+                desktop_headers=True,
+            )
+            return False
+
+        # 3. Same-origin pre-expiry OIDC ping (`GET <desktop.path>api/auth/ping`).
+        if method == "GET" and subpath == "/api/auth/ping":
+            try:
+                validate_same_origin(headers, require_origin=False, require_origin_or_xhr=False)
+                identity = self.auth.authenticate_http(headers)
+            except AuthError as exc:
+                await self._send_json(writer, exc.status, {"error": exc.message}, desktop_headers=True)
+                return False
+            await self._send_json(
+                writer,
+                200,
+                {
+                    "ok": True,
+                    "sub_hash": identity.owner_sub_hash,
+                    "expires_in_s": self.max_ws_lifetime_seconds,
+                    "handover_at_s": compute_handover_seconds(self.max_ws_lifetime_seconds),
+                    "storage_mode": self.desktop_storage_mode,
+                    "routing_judge": self.desktop_routing_judge,
+                },
+                desktop_headers=True,
+            )
+            return False
+
+        # 4. Broker-locked Wisp v1 WebSocket multiplexer (`WS <desktop.path>ws/wisp/<session_id>`).
+        if method == "GET" and subpath.startswith("/ws/wisp/"):
+            session_id = subpath[len("/ws/wisp/") :]
+            return await self._handle_wisp_ws_upgrade(reader, writer, headers, session_id, raw_query)
+
+        # 5. Authenticated Hybrid Desktop root `<desktop.path>/`.
+        if method == "GET" and subpath == "/":
+            try:
+                self.auth.authenticate_http(headers)
+            except AuthError as exc:
+                if self.auth.dev_login and exc.status == 401:
+                    await self._send_redirect(writer, f"{self.base_path}/login", desktop_headers=True)
+                    return False
+                await self._send_json(writer, exc.status, {"error": exc.message}, desktop_headers=True)
+                return False
+            await self._send_response(
+                writer,
+                200,
+                "OK",
+                self._render_desktop_index_html(),
+                content_type="text/html; charset=utf-8",
+                desktop_headers=True,
+            )
+            return False
+
+        # 6. Shared per-person session REST API under `<desktop.path>api/...`.
+        if subpath.startswith("/api/"):
+            try:
+                identity = self.auth.authenticate_http(headers)
+            except AuthError as exc:
+                await self._send_json(writer, exc.status, {"error": exc.message}, desktop_headers=True)
+                return False
+            if method in ("POST", "DELETE", "PUT", "PATCH"):
+                try:
+                    validate_same_origin(headers, require_origin_or_xhr=True)
+                except AuthError as exc:
+                    await self._send_json(writer, exc.status, {"error": exc.message}, desktop_headers=True)
+                    return False
+            await self._handle_api(writer, method, subpath, headers, body, identity, desktop_headers=True)
+            return False
+
+        await self._send_json(writer, 404, {"error": "not found"}, desktop_headers=True)
+        return False
+
+    async def _handle_wisp_ws_upgrade(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        headers: dict[str, str],
+        session_id: str,
+        raw_query: str,
+    ) -> bool:
+        try:
+            ws_key = validate_ws_upgrade_headers(headers)
+        except WebSocketError as exc:
+            await self._send_json(writer, 400, {"error": str(exc)}, desktop_headers=True)
+            return False
+
+        if not SESSION_ID_RE.fullmatch(session_id):
+            await self._send_json(writer, 404, {"error": "session not found"}, desktop_headers=True)
+            return False
+
+        try:
+            # Strict CSWSH Origin enforcement + verified apps-login/dev-cookie auth.
+            validate_same_origin(headers, require_origin=True)
+            identity = self.auth.authenticate_http(headers)
+        except AuthError as exc:
+            await self._send_json(writer, exc.status, {"error": exc.message}, desktop_headers=True)
+            return False
+
+        sess = self._get_owned_session_or_none(session_id, identity.owner_sub_hash)
+        if sess is None:
+            await self._send_json(writer, 404, {"error": "session not found"}, desktop_headers=True)
+            return False
+
+        qs = parse_qs(raw_query, keep_blank_values=False)
+        raw_epoch = (qs.get("epoch") or ["1"])[0].strip()
+        if not raw_epoch.isdigit():
+            await self._send_json(writer, 400, {"error": "invalid epoch parameter"}, desktop_headers=True)
+            return False
+        epoch = int(raw_epoch)
+        if epoch < 1 or epoch > 1_000_000:
+            await self._send_json(writer, 400, {"error": "out-of-range epoch parameter"}, desktop_headers=True)
+            return False
+        handover_prev = (qs.get("handover") or [""])[0].strip() or None
+
+        if handover_prev is not None:
+            target = await self._wisp_manager.lookup_for_handover(
+                prev_conn_id=handover_prev,
+                session_id=sess.session_id,
+                owner_sub_hash=identity.owner_sub_hash,
+                new_epoch=epoch,
+            )
+            if target is None:
+                await self._send_json(
+                    writer,
+                    404,
+                    {"error": "handover connection not found or epoch not advancing"},
+                    desktop_headers=True,
+                )
+                return False
+
+        async with sess.op_lock:
+            if self._sessions.get(session_id) is not sess:
+                await self._send_json(writer, 404, {"error": "session not found"}, desktop_headers=True)
+                return False
+            slot = sess.slot
+            if isinstance(self.backend, KubernetesWarmPoolBackend):
+                k8s_backend = self.backend
+                stream_factory = build_agent_ws_stream_factory(
+                    lambda channel: k8s_backend.open_desktop_channel(slot, channel)
+                )
+            else:
+                stream_factory = build_local_stream_factory(
+                    slot.workspace_dir,
+                    slot.slot_id,
+                    home_dir=slot.home_dir,
+                    tmp_dir=slot.tmp_dir,
+                )
+
+            accept = compute_accept_key(ws_key)
+            resp = (
+                "HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Accept: {accept}\r\n"
+                "Cache-Control: no-store\r\n\r\n"
+            )
+            writer.write(resp.encode("ascii"))
+            await writer.drain()
+
+        ws = AsyncWebSocketServerConn(
+            reader,
+            writer,
+            drain_timeout=self.ws_drain_timeout,
+            close_timeout=self.ws_close_timeout,
+        )
+
+        def _touch_activity() -> None:
+            sess.last_activity_at = time.time()
+
+        await serve_wisp_connection(
+            manager=self._wisp_manager,
+            ws=ws,
+            session_id=sess.session_id,
+            owner_sub_hash=identity.owner_sub_hash,
+            epoch=epoch,
+            handover_prev_conn_id=handover_prev,
+            stream_factory=stream_factory,
+            max_ws_lifetime_seconds=self.max_ws_lifetime_seconds,
+            ws_close_timeout=self.ws_close_timeout,
+            on_activity=_touch_activity,
+        )
+        return True
+
 
 def _load_broker_config_file(config_file: str | None) -> dict[str, Any]:
     if not config_file:
@@ -1375,6 +1769,14 @@ async def _run_broker(args: argparse.Namespace) -> int:
     allow_native = bool(cfg.get("allowNativeAttach", not args.no_native_attach))
     cockpit_split = bool(cfg.get("cockpitSplitPane", not args.no_cockpit_split_pane))
 
+    desktop_cfg = cfg.get("desktop") if isinstance(cfg.get("desktop"), dict) else {}
+    desktop_enabled = bool(desktop_cfg.get("enabled", args.desktop_enabled))
+    desktop_path = str(desktop_cfg.get("path") or args.desktop_path or "/desktop/").strip()
+    raw_static_dir = desktop_cfg.get("staticAssetsDir") or args.desktop_static_dir
+    desktop_static_dir = Path(str(raw_static_dir)) if raw_static_dir else None
+    desktop_storage_mode = str(desktop_cfg.get("storageMode") or args.desktop_storage_mode or "ephemeral").strip()
+    desktop_routing_judge = str(desktop_cfg.get("routingJudge") or args.desktop_routing_judge or "table-only").strip()
+
     try:
         auth = Authenticator(
             dev_login=args.dev_login,
@@ -1398,6 +1800,11 @@ async def _run_broker(args: argparse.Namespace) -> int:
             base_path=base_path,
             label_prefix=label_prefix,
             stream_name=stream_name,
+            desktop_enabled=desktop_enabled,
+            desktop_path=desktop_path,
+            desktop_static_dir=desktop_static_dir,
+            desktop_storage_mode=desktop_storage_mode,
+            desktop_routing_judge=desktop_routing_judge,
         )
     except Exception as exc:  # noqa: BLE001
         print(f"error: invalid broker configuration: {exc}", file=sys.stderr)
@@ -1411,20 +1818,19 @@ async def _run_broker(args: argparse.Namespace) -> int:
             loop.add_signal_handler(sig, stop_event.set)
         except NotImplementedError:
             pass
-    print(
-        json.dumps(
-            {
-                "event": "broker_ready",
-                "host": broker.host,
-                "port": broker.bound_port,
-                "backend": broker.backend.backend_name,
-                "dev_login": broker.auth.dev_login,
-                "warm_pool_size": warm_size,
-                "base_path": broker.base_path or "/",
-            }
-        ),
-        flush=True,
-    )
+    ready_payload: dict[str, object] = {
+        "event": "broker_ready",
+        "host": broker.host,
+        "port": broker.bound_port,
+        "backend": broker.backend.backend_name,
+        "dev_login": broker.auth.dev_login,
+        "warm_pool_size": warm_size,
+        "base_path": broker.base_path or "/",
+    }
+    if broker.desktop_enabled:
+        ready_payload["desktop_enabled"] = True
+        ready_payload["desktop_path"] = f"{broker.desktop_path}/"
+    print(json.dumps(ready_payload), flush=True)
     try:
         await stop_event.wait()
     finally:
@@ -1488,6 +1894,25 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--k8s-runtime-class", default=os.environ.get("NEXUS_RUNTIME_CLASS", ""))
     parser.add_argument("--k8s-task-label", default=os.environ.get("NEXUS_TASK_LABEL", ""))
     parser.add_argument("--k8s-node-selector", default=os.environ.get("NEXUS_SESSION_NODE_SELECTOR", ""))
+    # Opt-in Hybrid Desktop runtime flags (WS-UX-4c, #184)
+    parser.add_argument(
+        "--desktop-enabled",
+        action="store_true",
+        default=os.environ.get("NEXUS_DESKTOP_ENABLED") == "1",
+        help="Enable opt-in Hybrid Desktop routes under --desktop-path (default: disabled).",
+    )
+    parser.add_argument("--desktop-path", default=os.environ.get("NEXUS_DESKTOP_PATH", "/desktop/"))
+    parser.add_argument("--desktop-static-dir", default=os.environ.get("NEXUS_DESKTOP_STATIC_DIR") or None)
+    parser.add_argument(
+        "--desktop-storage-mode",
+        choices=("ephemeral", "browser-cache"),
+        default=os.environ.get("NEXUS_DESKTOP_STORAGE_MODE", "ephemeral"),
+    )
+    parser.add_argument(
+        "--desktop-routing-judge",
+        choices=("table-only", "gateway-systemone"),
+        default=os.environ.get("NEXUS_DESKTOP_ROUTING_JUDGE", "table-only"),
+    )
     args = parser.parse_args(argv)
     return asyncio.run(_run_broker(args))
 

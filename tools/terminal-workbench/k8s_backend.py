@@ -53,6 +53,7 @@ class SessionPodConfig:
     termination_grace_period_seconds: int = 15
     active_deadline_seconds: int = DEFAULT_ACTIVE_DEADLINE_SECONDS
     scratch_size_limit: str = "512Mi"
+    work_dir: str = ""
     node_selector: dict[str, str] = field(default_factory=dict)
     tolerations: list[dict[str, Any]] = field(default_factory=list)
     resources: dict[str, dict[str, str]] = field(
@@ -95,6 +96,7 @@ class SessionPodConfig:
             termination_grace_period_seconds=grace,
             active_deadline_seconds=deadline,
             scratch_size_limit=str(sp.get("scratchSizeLimit") or "512Mi"),
+            work_dir=str(sp.get("workDir") or "").strip(),
             node_selector=node_sel,
             tolerations=tols,
             resources=resources,
@@ -401,6 +403,19 @@ def build_warm_pod_manifest(
     }
     if pod_config.runtime_class_name:
         spec["runtimeClassName"] = pod_config.runtime_class_name
+    if pod_config.work_dir:
+        wdir = pod_config.work_dir.rstrip("/") or "/"
+        if (
+            not wdir.startswith("/")
+            or ".." in wdir.split("/")
+            or wdir in {"/", "/tmp", "/home/nonroot", AGENT_SECRET_MOUNT_DIR}
+        ):
+            raise ValueError(f"invalid sessionPod.workDir {pod_config.work_dir!r}")
+        spec["containers"][0]["args"].extend(["--work-dir", wdir])
+        spec["containers"][0]["volumeMounts"].append({"name": "work-scratch", "mountPath": wdir})
+        spec["volumes"].append(
+            {"name": "work-scratch", "emptyDir": {"medium": "Memory", "sizeLimit": pod_config.scratch_size_limit}}
+        )
     if pod_config.node_selector:
         spec["nodeSelector"] = dict(pod_config.node_selector)
     if pod_config.tolerations:
@@ -1012,6 +1027,38 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
         att = _K8sWebSocketProxyAttachment(ws_client, on_output, on_exit)
         await att.resize(cols, rows)
         return att
+
+    async def open_desktop_channel(self, slot: SlotHandle, channel: str) -> AsyncWebSocketClient:
+        """Opens an authenticated per-pod HMAC WebSocket channel (`exec` or `9p`) strictly to the caller's own pod."""
+        if channel not in ("exec", "9p"):
+            raise ValueError(f"unsupported desktop agent channel {channel!r}")
+        pod_name = slot.pod_name or slot.slot_id
+        endpoint = self._pod_endpoints.get(pod_name)
+        if endpoint is None:
+            raise RuntimeError(f"no endpoint registered for claimed pod {pod_name!r}")
+        if not slot.owner_sub_hash or not slot.session_id:
+            raise RuntimeError("cannot open desktop channel on unclaimed pod slot")
+        pod_ip, port, pod_secret = endpoint
+        ts_str = str(int(time.time()))
+        nonce = secrets.token_hex(16)
+        sig = compute_agent_signature(
+            pod_secret, ts_str, nonce, slot.session_id, slot.owner_sub_hash, channel=channel
+        )
+        headers = {
+            "X-Nexus-Agent-Timestamp": ts_str,
+            "X-Nexus-Agent-Nonce": nonce,
+            "X-Nexus-Agent-Signature": sig,
+            "X-Nexus-Session-Id": slot.session_id,
+            "X-Nexus-Owner-Hash": slot.owner_sub_hash,
+        }
+        return await AsyncWebSocketClient.connect(
+            pod_ip,
+            port,
+            f"/{channel}",
+            use_tls=False,
+            headers=headers,
+            timeout=10.0,
+        )
 
     def _count_ready_warm_pods_sync(self) -> int:
         """Read-only live count of broker-owned compliant Running/Ready warm pods for `/api/pool`."""

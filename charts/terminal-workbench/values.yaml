@@ -87,3 +87,13 @@ networkPolicy:
   enabled: true
   k8sApiPort: 8443
   dnsPort: 53
+
+# Optional Hybrid Unkernel Desktop runtime (WS-UX-4c, #184).
+# Disabled by default so existing WS-UX-3 Terminal Workbench renders remain bit-identical.
+desktop:
+  enabled: false
+  path: /desktop/
+  storageMode: ephemeral
+  routingJudge: table-only
+  staticAssetsDir: /opt/terminal-workbench/desktop/static
+  workDir: /work

@@ -5,6 +5,8 @@
 {{- $t := .Values.terminal -}}
 {{- $img := include "terminal-workbench.imageRef" . -}}
 {{- $agentPort := int ($t.agentPort | default 7682) -}}
+{{- $desktop := .Values.desktop | default dict -}}
+{{- $desktopEnabled := eq ($desktop.enabled | default false) true -}}
 {{- $sessionPod := dict
   "image" $img
   "imagePullPolicy" (.Values.image.pullPolicy | default "IfNotPresent")
@@ -19,6 +21,42 @@
   "tolerations" (.Values.sessionPod.tolerations | default list)
   "resources" (.Values.sessionPod.resources | default dict)
 -}}
+{{- if $desktopEnabled -}}
+{{- $_ := set $sessionPod "workDir" ($desktop.workDir | default "/work") -}}
+{{- end -}}
+{{- $cfg := dict
+  "namespace" $ns
+  "service" $t.service
+  "port" (int $t.port)
+  "agentPort" $agentPort
+  "path" $t.path
+  "roles" $t.roles
+  "factoryName" .Values.factoryName
+  "groupScheme" .Values.groupScheme
+  "streamName" .Values.streamName
+  "labelPrefix" .Values.labelPrefix
+  "maxSessionsPerUser" (int $t.maxSessionsPerUser)
+  "maxTotalSessions" (int $t.maxTotalSessions)
+  "warmPoolSize" (int $t.warmPoolSize)
+  "idleTimeoutMinutes" (int $t.idleTimeoutMinutes)
+  "maxWsLifetimeSeconds" (int ($t.maxWsLifetimeSeconds | default 900))
+  "allowNativeAttach" (eq $t.allowNativeAttach true)
+  "cockpitSplitPane" (eq $t.cockpitSplitPane true)
+  "runtimeClassName" (.Values.sessionPod.runtimeClassName | default "")
+  "taskLabel" (.Values.taskLabel | default "")
+  "sessionPod" $sessionPod
+-}}
+{{- if $desktopEnabled -}}
+{{- $desktopCfg := dict
+  "enabled" true
+  "path" ($desktop.path | default "/desktop/")
+  "storageMode" ($desktop.storageMode | default "ephemeral")
+  "routingJudge" ($desktop.routingJudge | default "table-only")
+  "staticAssetsDir" ($desktop.staticAssetsDir | default "/opt/terminal-workbench/desktop/static")
+  "workDir" ($desktop.workDir | default "/work")
+-}}
+{{- $_ := set $cfg "desktop" $desktopCfg -}}
+{{- end -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -28,25 +66,4 @@ metadata:
     {{- include "terminal-workbench.commonLabels" . | nindent 4 }}
     component: terminal-broker
 data:
-  config.json: {{ dict
-    "namespace" $ns
-    "service" $t.service
-    "port" (int $t.port)
-    "agentPort" $agentPort
-    "path" $t.path
-    "roles" $t.roles
-    "factoryName" .Values.factoryName
-    "groupScheme" .Values.groupScheme
-    "streamName" .Values.streamName
-    "labelPrefix" .Values.labelPrefix
-    "maxSessionsPerUser" (int $t.maxSessionsPerUser)
-    "maxTotalSessions" (int $t.maxTotalSessions)
-    "warmPoolSize" (int $t.warmPoolSize)
-    "idleTimeoutMinutes" (int $t.idleTimeoutMinutes)
-    "maxWsLifetimeSeconds" (int ($t.maxWsLifetimeSeconds | default 900))
-    "allowNativeAttach" (eq $t.allowNativeAttach true)
-    "cockpitSplitPane" (eq $t.cockpitSplitPane true)
-    "runtimeClassName" (.Values.sessionPod.runtimeClassName | default "")
-    "taskLabel" (.Values.taskLabel | default "")
-    "sessionPod" $sessionPod
-    | toJson | quote }}
+  config.json: {{ $cfg | toJson | quote }}
