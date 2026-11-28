@@ -141,6 +141,10 @@ class RuntimeBackend(ABC):
     def pool_telemetry(self) -> dict[str, object]:
         """Returns current warm-pool readiness and claim latency metrics."""
 
+    async def refresh_pool_telemetry(self) -> dict[str, object]:
+        """Returns up-to-date warm-pool telemetry (live-refreshed by Kubernetes backend)."""
+        return self.pool_telemetry()
+
     async def check_ready(self) -> bool:
         """Returns True when the backend is ready to serve session requests."""
         return True

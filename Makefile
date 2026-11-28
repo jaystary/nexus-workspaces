@@ -1,5 +1,5 @@
 # Feature: WS0b, WS-INST-1, WS-INST-3, WS-INST-4, WS-ONT-1. Offline verification entry points for local work and CI.
-.PHONY: pre-ci check-rules check-tests check-ontology ontology-deps-install check-helm check-rust deny deny-install helm-install verify-kernel-live verify-identity-live verify-git-jwt-live probe-identity-host e2e-sandbox kani-install kani-proofs controller-image-install controller-image terminal-workbench-image throwaway-base-up throwaway-base-down throwaway-core-up throwaway-core-down throwaway-snapshots-up throwaway-snapshots-down throwaway-gateway-up throwaway-gateway-down throwaway-acceptance-up throwaway-acceptance-down
+.PHONY: pre-ci check-rules check-tests check-ontology ontology-deps-install check-helm check-rust deny deny-install helm-install verify-kernel-live verify-identity-live verify-git-jwt-live probe-identity-host probe-terminal e2e-sandbox kani-install kani-proofs controller-image-install controller-image terminal-workbench-image throwaway-base-up throwaway-base-down throwaway-core-up throwaway-core-down throwaway-snapshots-up throwaway-snapshots-down throwaway-gateway-up throwaway-gateway-down throwaway-acceptance-up throwaway-acceptance-down
 
 export DENY_VERSION = 0.20.2
 DENY_SHA256_X86_64 = 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
@@ -454,6 +454,14 @@ IDENTITY_HOST_EVIDENCE ?=
 IDENTITY_HOST_FAULT ?=
 probe-identity-host:
 	python3 -m harness.probes.identity_host.probe run --host-file "$(IDENTITY_HOST_FILE)" $(if $(IDENTITY_HOST_EVIDENCE),--evidence "$(IDENTITY_HOST_EVIDENCE)") $(if $(IDENTITY_HOST_FAULT),--plant-fault "$(IDENTITY_HOST_FAULT)")
+
+# Feature: WS-UX-3c (#174). Real-cluster 6-check multi-user acceptance probe for interactive per-Stream
+# terminal workbenches behind apps-login (Keycloak OIDC) + terminal-broker + per-user Kata pods
+# (strictly outside offline pre-ci; run only against an owner-approved cluster).
+TERMINAL_PROBE_CONFIG ?= harness/probes/terminal/probe.example.yaml
+TERMINAL_PROBE_EVIDENCE ?=
+probe-terminal:
+	python3 -m harness.probes.terminal run --config "$(TERMINAL_PROBE_CONFIG)" $(if $(TERMINAL_PROBE_EVIDENCE),--evidence "$(TERMINAL_PROBE_EVIDENCE)")
 
 # Feature: WS-INST-1. Installs the pinned docker-buildx CLI plugin verified by SHA-256 digest.
 controller-image-install:

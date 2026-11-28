@@ -15,6 +15,7 @@ cd "$REPO_ROOT"
 PLATFORMS="${TERMINAL_WORKBENCH_PLATFORMS:-linux/amd64,linux/arm64}"
 OUT_PATH="${TERMINAL_WORKBENCH_IMAGE_OUT:-target/terminal-workbench.oci.tar}"
 PUSH_TAG="${TERMINAL_WORKBENCH_IMAGE_TAG:-}"
+METADATA_FILE="${TERMINAL_WORKBENCH_METADATA_FILE:-}"
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct 2>/dev/null || printf '0')}"
 
 command -v docker >/dev/null 2>&1 || {
@@ -22,13 +23,20 @@ command -v docker >/dev/null 2>&1 || {
     exit 1
 }
 
+set -- \
+    --no-cache \
+    --platform "$PLATFORMS" \
+    --provenance=false \
+    --sbom=false \
+    --build-arg "SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}"
+
+if [ -n "$METADATA_FILE" ]; then
+    mkdir -p "$(dirname "$METADATA_FILE")"
+    set -- "$@" --metadata-file "$METADATA_FILE"
+fi
+
 if [ -n "$PUSH_TAG" ]; then
-    docker buildx build \
-        --no-cache \
-        --platform "$PLATFORMS" \
-        --provenance=false \
-        --sbom=false \
-        --build-arg "SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}" \
+    docker buildx build "$@" \
         --tag "$PUSH_TAG" \
         --push \
         -f "${SCRIPT_DIR}/Containerfile" \
@@ -36,12 +44,7 @@ if [ -n "$PUSH_TAG" ]; then
     printf 'pushed multi-arch terminal-workbench image %s (%s)\n' "$PUSH_TAG" "$PLATFORMS"
 else
     mkdir -p "$(dirname "$OUT_PATH")"
-    docker buildx build \
-        --no-cache \
-        --platform "$PLATFORMS" \
-        --provenance=false \
-        --sbom=false \
-        --build-arg "SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}" \
+    docker buildx build "$@" \
         --output "type=oci,dest=${OUT_PATH},rewrite-timestamp=true" \
         -f "${SCRIPT_DIR}/Containerfile" \
         "$SCRIPT_DIR"

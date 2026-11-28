@@ -1,0 +1,102 @@
+# Feature: WS-UX-3c
+# Ready-to-apply Helm values deploying `charts/terminal-workbench/` inside a Stream's `terminal.namespace`
+# (`workbench`) with Kata microVM session pods and exact parity to `stream-terminal-sample.yaml`.
+#
+# Usage (replace placeholders via `--set` or a Stream-specific GitOps overlay):
+#   helm upgrade --install terminal-workbench \
+#     oci://<registry>/spiegel/nexus-workspaces/charts/terminal-workbench \
+#     --namespace workbench --create-namespace \
+#     -f deploy/sample-terminal/terminal-workbench-values.yaml \
+#     --set registry=<registry-host> \
+#     --set labelPrefix=<installation.labelPrefix> \
+#     --set factoryName=<installation.factory> \
+#     --set streamName=<stream.name> \
+#     --set sessionPod.runtimeClassName=<installation.runtimes.sandboxed> \
+#     --set image.tag=<commit-unique-tag-printed-by-push-terminal-artifacts.sh> \
+#     --set image.digest=sha256:<digest-printed-by-push-terminal-artifacts.sh>
+#
+# Full mirrored image form: `<registry>/spiegel/nexus-workspaces/terminal-workbench:3.14.10-alpine3.24-<git-sha12>@sha256:...`
+
+registry: registry.example.invalid
+labelPrefix: workspace.example.invalid
+factoryName: sample-factory
+groupScheme: "/{factory}/{stream}/{role}"
+streamName: terminal-sample
+# Non-`betrieb` Task label satisfying host admission rule A5 for `usesKernel: true` Streams (also safe on standalone Streams).
+taskLabel: terminal
+# Permanently disabled for real cluster deployments (charts/terminal-workbench fails closed if set to true).
+devLogin: false
+
+image:
+  repository: spiegel/nexus-workspaces/terminal-workbench
+  tag: 3.14.10-alpine3.24
+  # Intentionally empty so Helm fails closed until the operator supplies the real immutable `@sha256:...`
+  # multi-arch digest printed by `deploy/sample-terminal/push-terminal-artifacts.sh`.
+  digest: ""
+  pullPolicy: IfNotPresent
+
+terminal:
+  namespace: workbench
+  service: terminal-broker
+  port: 7681
+  agentPort: 7682
+  path: /terminal/
+  roles:
+    - developer
+    - gitops
+  maxSessionsPerUser: 4
+  maxTotalSessions: 16
+  warmPoolSize: 3
+  idleTimeoutMinutes: 60
+  # Matches `apps-login` `--cookie-expire=15m` (SPEC.md §5.10).
+  maxWsLifetimeSeconds: 900
+  allowNativeAttach: true
+  cockpitSplitPane: true
+
+broker:
+  # Single active broker owns warm-pool pods, per-pod Secrets, and attach tokens (SPEC.md §5.10).
+  replicas: 1
+  terminationGracePeriodSeconds: 30
+  nodeSelector: {}
+  tolerations: []
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+      ephemeral-storage: 64Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+      ephemeral-storage: 256Mi
+
+warmPool:
+  mode: broker-managed
+
+sessionPod:
+  # Match `installation.runtimes.sandboxed` (e.g. `kata` or `kata-clh-runtime-rs`).
+  runtimeClassName: kata
+  terminationGracePeriodSeconds: 15
+  activeDeadlineSeconds: 28800
+  scratchSizeLimit: 512Mi
+  nodeSelector: {}
+  tolerations: []
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+      ephemeral-storage: 64Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+      ephemeral-storage: 256Mi
+
+appsLogin:
+  # Leave empty inside a Stream vCluster where host `charts/boundary` enforces host-CNI ingress from `apps-login`.
+  namespace: ""
+  podSelector:
+    app.kubernetes.io/name: apps-login
+
+networkPolicy:
+  enabled: true
+  k8sApiPort: 8443
+  dnsPort: 53

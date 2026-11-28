@@ -520,6 +520,7 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
         warm_pool_size: int = 3,
         warm_pod_max_age_seconds: float | None = None,
         claimed_orphan_grace_seconds: float = 15.0,
+        pool_refresh_ttl_seconds: float = 1.0,
         transport: K8sTransport | None = None,
     ) -> None:
         if not DNS_LABEL_RE.fullmatch(namespace) or namespace == "kube-system":
@@ -536,6 +537,9 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
             else max(60.0, float(pod_config.active_deadline_seconds) / 2.0)
         )
         self.claimed_orphan_grace_seconds = max(0.0, float(claimed_orphan_grace_seconds))
+        self._pool_refresh_ttl_seconds = max(0.0, float(pool_refresh_ttl_seconds))
+        self._pool_refreshed_at = float("-inf")
+        self._pool_refresh_lock = asyncio.Lock()
         self._transport: K8sTransport = transport if transport is not None else InClusterK8sTransport()
         self._claim_latencies_ms: deque[float] = deque(maxlen=64)
         self._last_ready_count = 0
@@ -1008,6 +1012,46 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
         att = _K8sWebSocketProxyAttachment(ws_client, on_output, on_exit)
         await att.resize(cols, rows)
         return att
+
+    def _count_ready_warm_pods_sync(self) -> int:
+        """Read-only live count of broker-owned compliant Running/Ready warm pods for `/api/pool`."""
+        if self._shutting_down or self.warm_pool_size <= 0:
+            self._last_ready_count = 0
+            return 0
+        warm_pods = self._list_session_pods_sync(f"{self.label_prefix}/warm-pool=ready")
+        ready = 0
+        for pod in warm_pods:
+            meta = pod.get("metadata") or {}
+            pod_name = str(meta.get("name") or "")
+            owned = self._owned_pods.get(pod_name)
+            if owned is None or str(meta.get("uid") or "") != owned[0]:
+                continue
+            if meta.get("deletionTimestamp"):
+                continue
+            if not audit_warm_pod_security(
+                pod,
+                self.label_prefix,
+                expected_image=self.pod_config.image,
+                expected_uid=owned[0],
+            ):
+                ready += 1
+        self._last_ready_count = ready
+        return ready
+
+    async def refresh_pool_telemetry(self) -> dict[str, object]:
+        # Coalesce concurrent `/api/pool` polls under a single-flight lock + 1s TTL so open UI tabs
+        # or authenticated bursts cannot starve the default thread pool or K8s API rate limits.
+        if (time.monotonic() - self._pool_refreshed_at) < self._pool_refresh_ttl_seconds:
+            return self.pool_telemetry()
+        async with self._pool_refresh_lock:
+            if (time.monotonic() - self._pool_refreshed_at) >= self._pool_refresh_ttl_seconds:
+                try:
+                    await asyncio.to_thread(self._count_ready_warm_pods_sync)
+                except Exception:  # noqa: BLE001
+                    pass
+                finally:
+                    self._pool_refreshed_at = time.monotonic()
+        return self.pool_telemetry()
 
     def pool_telemetry(self) -> dict[str, object]:
         avg_ms = (

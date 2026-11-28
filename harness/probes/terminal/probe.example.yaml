@@ -1,0 +1,33 @@
+# Feature: WS-UX-3c
+# Example configuration for `make probe-terminal` (`python3 -m harness.probes.terminal run --config ...`).
+# Never store passwords, cookies, or tokens in YAML; supply them via environment variables at runtime.
+# Run against a real cluster ONLY with the owner's explicit approval (AGENTS.md).
+schema: terminal-acceptance-probe/v1
+terminalUrl: https://terminal-sample.apps.example.invalid/terminal/
+# Optional sibling path on the same origin for X-Forwarded-Uri spoofing verification (e.g. `/` or `/app/`
+# when a sibling browser app shares `<stream>.<appDomain>`; leave empty on terminal-only Streams).
+siblingPath: ""
+# Optional PEM CA bundle for private-CA HTTPS/WSS verification (omit to use system trust store).
+caFile: ""
+# Read-only Kubernetes pod inspection inside the Stream's vCluster (`kubectl` via kubeconfig).
+# Required for pod-level owner-sub-hash, RuntimeClass, and Throwaway Reset deletion verification
+# unless `allowHttpOnly: true` is explicitly set.
+terminalNamespace: workbench
+allowHttpOnly: false
+kubeconfig: ""
+labelPrefix: workspace.example.invalid
+expectedRuntimeClass: kata
+# Expected warm-pool replenishment target after Throwaway Reset (`0` disables warm-hit assertion).
+expectedWarmPoolSize: 3
+timeoutSeconds: 15
+poolReplenishTimeoutSeconds: 20
+# Two distinct synthetic or test users authorized in `stream.terminal.roles` on the same Stream.
+userA:
+  username: sample-user-a
+  passwordEnv: TERMINAL_PROBE_USER_A_PASSWORD
+  # Optional alternative to OIDC form login when using an externally obtained cookie:
+  cookieEnv: ""
+userB:
+  username: sample-user-b
+  passwordEnv: TERMINAL_PROBE_USER_B_PASSWORD
+  cookieEnv: ""
