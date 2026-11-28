@@ -145,6 +145,11 @@ class RuntimeBackend(ABC):
         """Returns True when the backend is ready to serve session requests."""
         return True
 
+    async def reconcile(self, active_slot_ids: set[str]) -> None:
+        """Periodic maintenance hook (reaps failed/orphaned warm or claimed slots and replenishes pool)."""
+        del active_slot_ids
+        return None
+
 
 def _copy_clean_template(template_dir: Path | None, dest_workspace: Path) -> None:
     """Copies clean template workspace files without following symlinks outside template_dir."""

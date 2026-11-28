@@ -34,7 +34,7 @@ sys.path.insert(0, str(WORKBENCH_DIR))
 
 from auth import Authenticator, compute_owner_sub_hash, validate_dev_login_bind  # noqa: E402
 from backends import LocalPtyBackend  # noqa: E402
-from broker import MAX_CLIENTS_PER_SESSION, TerminalBroker  # noqa: E402
+from broker import ConnectedClient, MAX_CLIENTS_PER_SESSION, TerminalBroker  # noqa: E402
 from k8s_backend import (  # noqa: E402
     KubernetesWarmPoolBackend,
     SessionPodConfig,
@@ -46,6 +46,7 @@ from ws_protocol import (  # noqa: E402
     OP_BINARY,
     OP_TEXT,
     AsyncWebSocketClient,
+    AsyncWebSocketServerConn,
     SyncWebSocketClient,
     WebSocketClosed,
     WebSocketError,
@@ -278,6 +279,27 @@ class TestTerminalWorkbenchRuntime(unittest.TestCase):
         self.assertNotEqual(res_unguarded.returncode, 0)
         self.assertIn("refuses unverified", res_unguarded.stderr.lower())
 
+        # Polish: --allow-unverified-local-headers refuses non-loopback host bind!
+        res_nonloop = subprocess.run(
+            [
+                sys.executable,
+                str(WORKBENCH_DIR / "broker.py"),
+                "--backend",
+                "local-pty",
+                "--allow-unverified-local-headers",
+                "--host",
+                "0.0.0.0",
+                "--port",
+                "0",
+            ],
+            capture_output=True,
+            text=True,
+            env=clean_env,
+            timeout=10,
+        )
+        self.assertNotEqual(res_nonloop.returncode, 0)
+        self.assertIn("loopback", res_nonloop.stderr.lower())
+
     def test_dev_login_loopback_cookie_sso_dns_rebinding_and_user_switch(self) -> None:
         proc, info = _spawn_broker_subprocess(["--dev-login", "--warm-pool-size", "1", "--backend", "auto"])
         self.procs.append(proc)
@@ -417,6 +439,15 @@ class TestTerminalWorkbenchRuntime(unittest.TestCase):
             ).encode("ascii"),
         )
         self.assertEqual(st_te, 400)
+        # Non-ASCII Unicode digits in Content-Length (e.g. '²' = 0xb2 in latin-1) MUST return 400 cleanly!
+        st_ucl = _raw_http_status(
+            "127.0.0.1",
+            port,
+            f"POST /api/sessions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: ".encode("ascii")
+            + b"\xb2"
+            + b"\r\nX-Forwarded-User: a\r\n\r\n",
+        )
+        self.assertEqual(st_ucl, 400)
         for dup_hdr in (
             "X-Forwarded-User: a\r\nX-Forwarded-User: b",
             "Origin: http://127.0.0.1:1\r\nOrigin: http://127.0.0.1:2",
@@ -1015,7 +1046,8 @@ class TestTerminalWorkbenchRuntime(unittest.TestCase):
                 "t.writeText('\\x1b[999999@\\x1b[999999P\\x1b[999999X\\x1b[999999L\\x1b[999999M\\x1b[?2004h');"
                 "if(t.state.grid.length!==t.rows||t.state.grid[0].length!==t.cols){process.exit(2);}"
                 "pasteCb({preventDefault:()=>{},clipboardData:{getData:()=>'safe\\x1b[201~injected'}});"
-                "if(sent.length!==1||sent[0]!=='\\x1b[200~safe[201~injected\\x1b[201~'){process.exit(3);}"
+                "t.pasteText('btn\\x1b[201~hack');"
+                "if(sent.length!==2||sent[0]!=='\\x1b[200~safe[201~injected\\x1b[201~'||sent[1]!=='\\x1b[200~btn[201~hack\\x1b[201~'){process.exit(3);}"
             )
             res = subprocess.run(
                 ["node", "-e", js_probe, str(WORKBENCH_DIR / "ui" / "terminal.js")],
@@ -1267,9 +1299,15 @@ class TestTerminalWorkbenchRuntime(unittest.TestCase):
                     pods_store["term-warm-foreign"]["metadata"]["labels"][f"{label_prefix}/warm-pool"], "ready"
                 )
 
-                # Wait briefly for async replenishment: Failed pod reaped + new warm pod created;
+                # Poll until async replenishment finishes: Failed pod reaped + new warm pod registered in _owned_pods;
                 # H6: if an owned pod is Pending, running _ensure_warm_pods_sync again creates ZERO extra pods!
-                await asyncio.sleep(0.15)
+                poll_deadline = time.monotonic() + 5.0
+                while time.monotonic() < poll_deadline and (
+                    "term-warm-failed" not in deleted_pods
+                    or len(created_pods_order) < 3
+                    or (backend._replenish_task is not None and not backend._replenish_task.done())
+                ):
+                    await asyncio.sleep(0.02)
                 self.assertIn("term-warm-failed", deleted_pods)
                 self.assertEqual(len(created_pods_order), 3)
                 pod3_name = created_pods_order[2]
@@ -1381,6 +1419,81 @@ class TestTerminalWorkbenchRuntime(unittest.TestCase):
                 st_r_bad, _, _ = await asyncio.to_thread(_http_req, f"{base}/readyz")
                 self.assertEqual(st_r_bad, 503)
                 fail_readyz = False
+
+                # R2-H1a: All owned warm pods fail (e.g. activeDeadlineSeconds) -> claim fails 503 ->
+                # finally: _schedule_replenish() reaps Failed warm pods and restores healthy pool automatically!
+                poll_d2 = time.monotonic() + 5.0
+                while time.monotonic() < poll_d2:
+                    owned_warm_now = [
+                        pn
+                        for pn, p in pods_store.items()
+                        if pn in backend._owned_pods
+                        and p["metadata"]["labels"].get(f"{label_prefix}/warm-pool") == "ready"
+                    ]
+                    if len(owned_warm_now) >= 2:
+                        break
+                    await asyncio.sleep(0.02)
+                self.assertGreaterEqual(len(owned_warm_now), 2)
+                failed_batch = list(owned_warm_now)
+                for pn in failed_batch:
+                    pods_store[pn]["status"] = {"phase": "Failed"}
+
+                st_empty, _, _ = await asyncio.to_thread(
+                    _http_req, f"{base}/api/sessions", method="POST", headers=alice, body={}
+                )
+                self.assertEqual(st_empty, 503)
+
+                # Wait for automatic post-failure replenish to reap Failed warm pods & seed fresh healthy warm pods!
+                poll_d3 = time.monotonic() + 5.0
+                while time.monotonic() < poll_d3:
+                    fresh_ready = [
+                        pn
+                        for pn, p in pods_store.items()
+                        if pn in backend._owned_pods
+                        and pn not in failed_batch
+                        and p["metadata"]["labels"].get(f"{label_prefix}/warm-pool") == "ready"
+                        and p["status"].get("phase") == "Running"
+                    ]
+                    if len(fresh_ready) >= 2 and all(pn in deleted_pods for pn in failed_batch):
+                        break
+                    await asyncio.sleep(0.02)
+                self.assertGreaterEqual(len(fresh_ready), 2, "warm pool must recover automatically after all warm pods fail")
+                for pn in failed_batch:
+                    self.assertIn(pn, deleted_pods)
+
+                # Claiming now succeeds cleanly!
+                st_rec, _, rec_raw = await asyncio.to_thread(
+                    _http_req, f"{base}/api/sessions", method="POST", headers=alice, body={}
+                )
+                self.assertEqual(st_rec, 201)
+                rec_sid = json.loads(rec_raw)["session_id"]
+
+                # R2-H1b: Aged idle warm pod is recycled by reconcile() before activeDeadlineSeconds cliff,
+                # and leaked broker-owned claimed pod absent from active_slot_ids is reaped!
+                poll_d4 = time.monotonic() + 5.0
+                while time.monotonic() < poll_d4:
+                    idle_warm = [
+                        pn
+                        for pn, p in pods_store.items()
+                        if pn in backend._owned_pods
+                        and p["metadata"]["labels"].get(f"{label_prefix}/warm-pool") == "ready"
+                    ]
+                    if len(idle_warm) >= 2:
+                        break
+                    await asyncio.sleep(0.02)
+                aged_pod = idle_warm[0]
+                backend._pod_created_at[aged_pod] = time.time() - (backend.warm_pod_max_age_seconds + 60.0)
+
+                # Simulate a leaked claimed pod (present in K8s + _owned_pods, absent from active_slot_ids)
+                leaked_pod = idle_warm[1]
+                pods_store[leaked_pod]["metadata"]["labels"][f"{label_prefix}/warm-pool"] = "claimed"
+                backend._pod_claimed_at[leaked_pod] = time.time() - 120.0
+
+                active_slots = {s.slot.slot_id for s in broker._sessions.values()}
+                await backend.reconcile(active_slots)
+                self.assertIn(aged_pod, deleted_pods, "aged idle warm pod must be recycled by reconcile()")
+                self.assertIn(leaked_pod, deleted_pods, "leaked claimed pod must be reaped by reconcile()")
+                self.assertIn(rec_sid, broker._sessions)
             finally:
                 # H4: Broker shutdown deletes all remaining owned warm & claimed pods + Secrets!
                 await broker.shutdown()
@@ -1390,6 +1503,149 @@ class TestTerminalWorkbenchRuntime(unittest.TestCase):
             self.assertEqual(backend._owned_pods, {}, "shutdown must clean up all owned pods")
 
         asyncio.run(_run_k8s_e2e())
+
+    def test_stalled_ws_client_teardown_destroys_slot_and_lifetime_expiry_closes(self) -> None:
+        """R2-H2: Proves a stalled WS peer cannot hang drain()/close(), leak slots on DELETE, or bypass 15m expiry."""
+
+        class _FakeTransport:
+            def __init__(self, blocker: asyncio.Event) -> None:
+                self.aborted = False
+                self._blocker = blocker
+
+            def abort(self) -> None:
+                self.aborted = True
+                self._blocker.set()
+
+        class _StalledWriter:
+            def __init__(self) -> None:
+                self._blocker = asyncio.Event()
+                self.transport = _FakeTransport(self._blocker)
+                self.closed = False
+
+            def write(self, data: bytes) -> None:
+                del data
+
+            async def drain(self) -> None:
+                await self._blocker.wait()
+                if self.transport.aborted:
+                    raise ConnectionResetError("transport aborted")
+
+            def close(self) -> None:
+                self.closed = True
+                self._blocker.set()
+
+            async def wait_closed(self) -> None:
+                return None
+
+        async def _run_stalled_tests() -> None:
+            # 1. Server & Client WS drain timeout aborts stalled transport without hanging!
+            w_srv = _StalledWriter()
+            srv_ws = AsyncWebSocketServerConn(asyncio.StreamReader(), w_srv, drain_timeout=0.1, close_timeout=0.1)  # type: ignore[arg-type]
+            t0 = time.monotonic()
+            await srv_ws.send_binary(b"flood")
+            self.assertLess(time.monotonic() - t0, 1.0)
+            self.assertTrue(srv_ws.closed)
+            self.assertTrue(w_srv.transport.aborted)
+
+            w_cli = _StalledWriter()
+            cli_ws = AsyncWebSocketClient(asyncio.StreamReader(), w_cli, drain_timeout=0.1, close_timeout=0.1)  # type: ignore[arg-type]
+            t1 = time.monotonic()
+            await cli_ws.send_binary(b"flood")
+            self.assertLess(time.monotonic() - t1, 1.0)
+            self.assertTrue(cli_ws.closed)
+            self.assertTrue(w_cli.transport.aborted)
+
+            # 2. Stalled drain holding _write_lock is aborted promptly by close() (zero deadlock!).
+            w_lock = _StalledWriter()
+            lock_ws = AsyncWebSocketServerConn(asyncio.StreamReader(), w_lock, drain_timeout=5.0, close_timeout=0.1)  # type: ignore[arg-type]
+            stuck_task = asyncio.create_task(lock_ws.send_binary(b"stuck"))
+            await asyncio.sleep(0.03)
+            t2 = time.monotonic()
+            await lock_ws.close(1000, "teardown")
+            await asyncio.wait_for(stuck_task, timeout=1.0)
+            self.assertLess(time.monotonic() - t2, 1.0)
+            self.assertTrue(lock_ws.closed)
+            self.assertTrue(w_lock.transport.aborted)
+
+            # 3. Broker DELETE on session with actively stalled WS client completes promptly AND destroys slot!
+            destroyed_slots: list[str] = []
+
+            class _TrackingPtyBackend(LocalPtyBackend):
+                async def destroy_slot(self, slot: Any) -> None:
+                    destroyed_slots.append(slot.slot_id)
+                    await super().destroy_slot(slot)
+
+            backend = _TrackingPtyBackend(warm_pool_size=1)
+            broker = TerminalBroker(
+                host="127.0.0.1",
+                port=0,
+                backend=backend,
+                authenticator=Authenticator(dev_login=False),
+                max_ws_lifetime_seconds=1,
+                ws_drain_timeout=0.15,
+                ws_close_timeout=0.1,
+            )
+            await broker.start()
+            try:
+                base = f"http://127.0.0.1:{broker.bound_port}"
+                alice = {
+                    "X-Forwarded-User": "sub-stalled",
+                    "X-Forwarded-Preferred-Username": "alice",
+                    "Origin": _origin_for(broker.bound_port),
+                }
+                st, _, raw = await asyncio.to_thread(
+                    _http_req, f"{base}/api/sessions", method="POST", headers=alice, body={}
+                )
+                self.assertEqual(st, 201)
+                sess_json = json.loads(raw)
+                sid = sess_json["session_id"]
+                slot_id = sess_json["slot_id"]
+
+                # Attach an actively stalled WS client holding _write_lock inside drain()!
+                w_sess = _StalledWriter()
+                stalled_ws = AsyncWebSocketServerConn(asyncio.StreamReader(), w_sess, drain_timeout=5.0, close_timeout=0.1)  # type: ignore[arg-type]
+                sess_obj = broker._sessions[sid]
+                sess_obj.clients["c-stalled"] = ConnectedClient(client_id="c-stalled", kind="browser", ws=stalled_ws)
+                flood_task = asyncio.create_task(stalled_ws.send_binary(b"x" * 4096))
+                await asyncio.sleep(0.03)
+
+                t3 = time.monotonic()
+                st_del, _, _ = await asyncio.to_thread(
+                    _http_req, f"{base}/api/sessions/{sid}", method="DELETE", headers=alice
+                )
+                elapsed = time.monotonic() - t3
+                await asyncio.wait_for(flood_task, timeout=1.0)
+                self.assertEqual(st_del, 200)
+                self.assertLess(elapsed, 2.5, "DELETE must not hang on a stalled WS client")
+                self.assertTrue(w_sess.transport.aborted)
+                self.assertIn(slot_id, destroyed_slots, "destroy_slot MUST run on DELETE even with stalled WS")
+
+                # 4. Lifetime expiry (1s) on a real silent/unreading TCP peer closes & cleans up client cleanly!
+                st2, _, raw2 = await asyncio.to_thread(
+                    _http_req, f"{base}/api/sessions", method="POST", headers=alice, body={}
+                )
+                self.assertEqual(st2, 201)
+                sid2 = json.loads(raw2)["session_id"]
+                ws_silent = await asyncio.to_thread(
+                    SyncWebSocketClient.connect, "127.0.0.1", broker.bound_port, f"/ws/sessions/{sid2}", headers=alice
+                )
+                try:
+                    # Trigger heavy PTY output and STOP reading from client socket to induce backpressure!
+                    await asyncio.to_thread(ws_silent.send_binary, b"yes 0123456789abcdef0123456789abcdef | head -n 5000\r")
+                    deadline = time.monotonic() + 4.0
+                    while time.monotonic() < deadline and broker._sessions[sid2].clients:
+                        await asyncio.sleep(0.05)
+                    self.assertEqual(
+                        broker._sessions[sid2].clients,
+                        {},
+                        "1s lifetime expiry / drain timeout must close stalled client without hanging",
+                    )
+                finally:
+                    ws_silent.close()
+            finally:
+                await broker.shutdown()
+
+        asyncio.run(_run_stalled_tests())
 
     def test_local_pty_fallback_and_base_path_routing(self) -> None:
         """Verifies `--backend local-pty` (container fallback without tmux) and `--base-path /terminal`."""

@@ -28,6 +28,7 @@ from auth import (  # noqa: E402
     Authenticator,
     DEV_DEMO_PERSONAS,
     VerifiedIdentity,
+    is_strict_loopback_host,
     reject_client_owner_override,
     validate_dev_login_bind,
     validate_same_origin,
@@ -47,6 +48,8 @@ from ws_protocol import (  # noqa: E402
     AsyncWebSocketServerConn,
     OP_BINARY,
     OP_TEXT,
+    WS_CLOSE_TIMEOUT_SECONDS,
+    WS_DRAIN_TIMEOUT_SECONDS,
     WebSocketClosed,
     WebSocketError,
     compute_accept_key,
@@ -217,6 +220,8 @@ class TerminalBroker:
         max_total_sessions: int = 16,
         idle_timeout_minutes: int = 60,
         max_ws_lifetime_seconds: int = MAX_WS_LIFETIME_SECONDS_LIMIT,
+        ws_drain_timeout: float = WS_DRAIN_TIMEOUT_SECONDS,
+        ws_close_timeout: float = WS_CLOSE_TIMEOUT_SECONDS,
         allow_native_attach: bool = True,
         cockpit_split_pane: bool = True,
         base_path: str = "",
@@ -241,6 +246,8 @@ class TerminalBroker:
         self.max_total_sessions = max_total_sessions
         self.idle_timeout_minutes = idle_timeout_minutes
         self.max_ws_lifetime_seconds = max_ws_lifetime_seconds
+        self.ws_drain_timeout = ws_drain_timeout
+        self.ws_close_timeout = ws_close_timeout
         self.allow_native_attach = allow_native_attach
         self.cockpit_split_pane = cockpit_split_pane
         self.base_path = base_path.rstrip("/") if base_path and base_path != "/" else ""
@@ -305,6 +312,13 @@ class TerminalBroker:
                     except Exception:  # noqa: BLE001
                         # M3: Never let one transient backend error kill the idle reaper loop.
                         pass
+                # R2-H1: Periodically reconcile backend warm pool & reap failed/aged/leaked pods.
+                async with self._lock:
+                    active_slot_ids = {s.slot.slot_id for s in self._sessions.values()}
+                try:
+                    await self.backend.reconcile(active_slot_ids)
+                except Exception:  # noqa: BLE001
+                    pass
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001
@@ -313,15 +327,19 @@ class TerminalBroker:
     async def _teardown_session(self, sess: ManagedSession) -> None:
         clients = list(sess.clients.values())
         sess.clients.clear()
-        for client in clients:
+
+        async def _close_one(client: ConnectedClient) -> None:
             client.resetting = True
             try:
-                await client.ws.send_text(json.dumps({"type": "session_closed", "session_id": sess.session_id}))
+                await asyncio.wait_for(
+                    client.ws.send_text(json.dumps({"type": "session_closed", "session_id": sess.session_id})),
+                    timeout=2.0,
+                )
             except Exception:  # noqa: BLE001
                 pass
             if client.attachment is not None:
                 try:
-                    await client.attachment.detach()
+                    await asyncio.wait_for(client.attachment.detach(), timeout=3.0)
                 except Exception:  # noqa: BLE001
                     pass
                 client.attachment = None
@@ -329,10 +347,17 @@ class TerminalBroker:
                 await client.ws.close(1000, "session closed")
             except Exception:  # noqa: BLE001
                 pass
+
         try:
-            await self.backend.destroy_slot(sess.slot)
-        except Exception:  # noqa: BLE001
-            pass
+            # R2-H2: Bound client close in parallel so a stalled WS peer can never hang teardown.
+            if clients:
+                await asyncio.gather(*(_close_one(c) for c in clients), return_exceptions=True)
+        finally:
+            # R2-H2: Always destroy the backend slot/pod even if client teardown fails or is cancelled.
+            try:
+                await self.backend.destroy_slot(sess.slot)
+            except Exception:  # noqa: BLE001
+                pass
 
     def _strip_base_path(self, raw_path: str) -> str:
         path = raw_path.split("?", 1)[0]
@@ -467,7 +492,7 @@ class TerminalBroker:
         content_length = 0
         for k, v in headers.items():
             if k.lower() == "content-length":
-                if not v.isdigit():
+                if not (v.isascii() and v.isdigit()):
                     raise _BadRequestError(400, "invalid Content-Length")
                 content_length = int(v)
         if content_length < 0 or content_length > MAX_HTTP_BODY_BYTES:
@@ -1094,7 +1119,12 @@ class TerminalBroker:
             writer.write(resp.encode("ascii"))
             await writer.drain()
 
-            ws = AsyncWebSocketServerConn(reader, writer)
+            ws = AsyncWebSocketServerConn(
+                reader,
+                writer,
+                drain_timeout=self.ws_drain_timeout,
+                close_timeout=self.ws_close_timeout,
+            )
             client = ConnectedClient(client_id=f"c-{secrets.token_hex(4)}", kind=client_kind, ws=ws)
             sess.clients[client.client_id] = client
             sess.last_activity_at = time.time()
@@ -1150,11 +1180,10 @@ class TerminalBroker:
             pump_task = loop.create_task(_pump_output())
             ws_deadline = time.monotonic() + float(self.max_ws_lifetime_seconds)
 
-            while not ws.closed:
-                remaining = ws_deadline - time.monotonic()
-                if remaining <= 0:
-                    try:
-                        await ws.send_text(
+            async def _expire_ws() -> None:
+                try:
+                    await asyncio.wait_for(
+                        ws.send_text(
                             json.dumps(
                                 {
                                     "type": "auth_expired",
@@ -1162,27 +1191,22 @@ class TerminalBroker:
                                     "reason": "max websocket lifetime reached; re-authenticate",
                                 }
                             )
-                        )
-                    except Exception:  # noqa: BLE001
-                        pass
-                    await ws.close(4401, "auth expired")
+                        ),
+                        timeout=2.0,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+                await ws.close(4401, "auth expired")
+
+            while not ws.closed:
+                remaining = ws_deadline - time.monotonic()
+                if remaining <= 0:
+                    await _expire_ws()
                     break
                 try:
                     msg = await asyncio.wait_for(ws.recv(), timeout=remaining)
                 except asyncio.TimeoutError:
-                    try:
-                        await ws.send_text(
-                            json.dumps(
-                                {
-                                    "type": "auth_expired",
-                                    "session_id": sess.session_id,
-                                    "reason": "max websocket lifetime reached; re-authenticate",
-                                }
-                            )
-                        )
-                    except Exception:  # noqa: BLE001
-                        pass
-                    await ws.close(4401, "auth expired")
+                    await _expire_ws()
                     break
                 sess.last_activity_at = time.time()
                 if msg.opcode == OP_BINARY:
@@ -1309,7 +1333,13 @@ async def _run_broker(args: argparse.Namespace) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
-    # H5: Refuse unguarded header auth on local backends unless NEXUS_CLUSTER_MODE=1 or explicit test flag.
+    # H5: Refuse unguarded header auth on local backends unless NEXUS_CLUSTER_MODE=1 or explicit loopback test flag.
+    if args.allow_unverified_local_headers and not is_strict_loopback_host(args.host):
+        print(
+            f"error: --allow-unverified-local-headers is restricted to loopback hosts; refused bind host {args.host!r}",
+            file=sys.stderr,
+        )
+        return 2
     if args.backend != "k8s" and not args.dev_login and not cluster_mode and not args.allow_unverified_local_headers:
         print(
             "error: local backend without --dev-login refuses unverified X-Forwarded-* headers; "

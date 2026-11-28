@@ -302,6 +302,8 @@
           }
           refreshState();
         } else if (msg.type === "session_closed") {
+          state.manualDisconnect = true;
+          setWsVisual("disconnected", "Session closed");
           showToast("Session closed");
           refreshState();
         } else if (msg.type === "auth_expired") {
@@ -554,7 +556,7 @@
     $("btn-paste").addEventListener("click", () => {
       if (navigator.clipboard && navigator.clipboard.readText) {
         navigator.clipboard.readText().then((txt) => {
-          if (txt) sendInput(txt);
+          if (txt && state.term) state.term.pasteText(txt);
         }).catch(() => showToast("Clipboard paste blocked by browser permission"));
       }
     });

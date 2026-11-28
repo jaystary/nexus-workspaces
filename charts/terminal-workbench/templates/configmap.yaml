@@ -12,7 +12,7 @@
   "serviceAccountName" "terminal-session"
   "runtimeClassName" (.Values.sessionPod.runtimeClassName | default "")
   "taskLabel" (.Values.taskLabel | default "")
-  "terminationGracePeriodSeconds" (int (.Values.sessionPod.terminationGracePeriodSeconds | default 15))
+  "terminationGracePeriodSeconds" (int (ternary 15 .Values.sessionPod.terminationGracePeriodSeconds (kindIs "invalid" .Values.sessionPod.terminationGracePeriodSeconds)))
   "activeDeadlineSeconds" (int (.Values.sessionPod.activeDeadlineSeconds | default 28800))
   "scratchSizeLimit" (.Values.sessionPod.scratchSizeLimit | default "512Mi")
   "nodeSelector" (.Values.sessionPod.nodeSelector | default dict)

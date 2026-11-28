@@ -786,13 +786,7 @@
         const text = ev.clipboardData && ev.clipboardData.getData("text/plain");
         if (!text) return;
         ev.preventDefault();
-        if (this.bracketedPaste) {
-          // Strip ESC bytes so clipboard text cannot inject CSI 201~ bracketed-paste breakout (M4).
-          const safeText = text.replace(/\x1b/g, "");
-          this.onInput("\x1b[200~" + safeText + "\x1b[201~");
-        } else {
-          this.onInput(text);
-        }
+        this.pasteText(text);
       });
 
       if (typeof ResizeObserver !== "undefined") {
@@ -802,6 +796,17 @@
           timer = window.setTimeout(() => this.fit(), 60);
         });
         this._ro.observe(this.container);
+      }
+    }
+
+    pasteText(text) {
+      if (!text) return;
+      if (this.bracketedPaste) {
+        // Strip ESC bytes so clipboard text cannot inject CSI 201~ bracketed-paste breakout (M4).
+        const safeText = text.replace(/\x1b/g, "");
+        this.onInput("\x1b[200~" + safeText + "\x1b[201~");
+      } else {
+        this.onInput(text);
       }
     }
 

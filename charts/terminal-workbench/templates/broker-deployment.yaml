@@ -43,7 +43,7 @@ spec:
       serviceAccountName: terminal-broker
       automountServiceAccountToken: true
       enableServiceLinks: false
-      terminationGracePeriodSeconds: {{ int (.Values.broker.terminationGracePeriodSeconds | default 30) }}
+      terminationGracePeriodSeconds: {{ int (ternary 30 .Values.broker.terminationGracePeriodSeconds (kindIs "invalid" .Values.broker.terminationGracePeriodSeconds)) }}
       hostNetwork: false
       hostPID: false
       hostIPC: false

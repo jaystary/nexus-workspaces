@@ -129,9 +129,11 @@ class TestTerminalWorkbenchChart(unittest.TestCase):
         self.assertEqual(rc, 0, f"helm template failed: {err}")
         objs = _by_kind_name(docs)
 
-        # C2: Chart must NEVER render a ReplicaSet (broker is sole warm-pool manager).
+        # C2: Chart must NEVER render a ReplicaSet or dead placeholder PodTemplate (broker is sole warm-pool manager).
         replicasets = [d for d in docs if d["kind"] == "ReplicaSet"]
+        pod_templates = [d for d in docs if d["kind"] == "PodTemplate"]
         self.assertEqual(replicasets, [], "chart must never emit a warm-pool ReplicaSet (C2)")
+        self.assertEqual(pod_templates, [], "chart must not emit a dead placeholder PodTemplate")
 
         # 1. ServiceAccounts: broker mounts token for narrow pod+secret RBAC; session holds zero K8s credentials.
         sa_broker = objs[("ServiceAccount", "terminal-broker")]
@@ -174,29 +176,7 @@ class TestTerminalWorkbenchChart(unittest.TestCase):
         self.assertEqual(svc["spec"]["type"], "ClusterIP")
         self.assertEqual(svc["spec"]["ports"][0]["port"], 7681)
 
-        # 5. Reference Warm-pool PodTemplate: restricted PSS, canonical SPEC.md §5.10 labels, 0400 secret mount, activeDeadlineSeconds.
-        pt = objs[("PodTemplate", "terminal-session-warm-template")]
-        pt_labels = pt["template"]["metadata"]["labels"]
-        self.assertEqual(pt_labels["component"], "terminal-session")
-        self.assertEqual(pt_labels["workspace.example.invalid/warm-pool"], "ready")
-        self.assertEqual(pt_labels["workspace.example.invalid/task"], "terminal")
-        self.assertNotIn("workspace.example.invalid/component", pt_labels)
-        pt_spec = pt["template"]["spec"]
-        self.assertIs(pt_spec["automountServiceAccountToken"], False)
-        self.assertEqual(pt_spec["restartPolicy"], "Never")
-        self.assertEqual(pt_spec["activeDeadlineSeconds"], 28800)
-        _assert_restricted_pod_spec(self, pt_spec, "terminal-session-warm-template")
-        agent_c = pt_spec["containers"][0]
-        self.assertIn("--secret-file", agent_c["args"])
-        self.assertIn("/var/run/nexus-agent/secret", agent_c["args"])
-        agent_env_names = {e["name"] for e in agent_c["env"]}
-        self.assertNotIn("NEXUS_AGENT_SECRET", agent_env_names)
-        vol_map = {v["name"]: v for v in pt_spec["volumes"]}
-        self.assertIn("emptyDir", vol_map["home-scratch"])
-        self.assertIn("emptyDir", vol_map["tmp-scratch"])
-        self.assertEqual(vol_map["agent-secret"]["secret"]["defaultMode"], 256)
-
-        # 6. NetworkPolicies: default-deny-all + apps-login -> broker + broker -> session (zero lateral session ingress).
+        # 5. NetworkPolicies: default-deny-all + apps-login -> broker + broker -> session (zero lateral session ingress).
         np_deny = objs[("NetworkPolicy", "default-deny-all")]
         self.assertEqual(np_deny["spec"]["podSelector"], {})
         self.assertEqual(set(np_deny["spec"]["policyTypes"]), {"Ingress", "Egress"})
@@ -232,6 +212,12 @@ class TestTerminalWorkbenchChart(unittest.TestCase):
         )
         self.assertEqual(manifest["metadata"]["labels"]["workspace.example.invalid/warm-pool"], "ready")
         self.assertEqual(manifest["spec"]["activeDeadlineSeconds"], 28800)
+        self.assertEqual(manifest["spec"]["restartPolicy"], "Never")
+        self.assertIs(manifest["spec"]["automountServiceAccountToken"], False)
+        _assert_restricted_pod_spec(self, manifest["spec"], "broker-spawned-pod")
+        vol_map = {v["name"]: v for v in manifest["spec"]["volumes"]}
+        self.assertEqual(vol_map["agent-secret"]["secret"]["defaultMode"], 0o440)
+        self.assertNotIn("NEXUS_AGENT_SECRET", {e["name"] for e in manifest["spec"]["containers"][0]["env"]})
 
     def test_kata_multiarch_overlay_flows_tolerations_runtimeclass_and_no_replicaset(self) -> None:
         rc, docs, err = _helm_template(CHART_DIR / "ci" / "kata-values.yaml")
@@ -300,6 +286,7 @@ class TestTerminalWorkbenchChart(unittest.TestCase):
         _mut("warm-gt-total", lambda v: (v["terminal"].__setitem__("maxSessionsPerUser", 2), v["terminal"].__setitem__("maxTotalSessions", 2), v["terminal"].__setitem__("warmPoolSize", 3)))
         _mut("max-ws-lifetime-gt-900", lambda v: v["terminal"].__setitem__("maxWsLifetimeSeconds", 1800))
         _mut("max-ws-lifetime-lt-60", lambda v: v["terminal"].__setitem__("maxWsLifetimeSeconds", 30))
+        _mut("broker-replicas-0", lambda v: v["broker"].__setitem__("replicas", 0))
         _mut("broker-replicas-2", lambda v: v["broker"].__setitem__("replicas", 2))
         _mut("replicaset-warm-pool-mode", lambda v: v["warmPool"].__setitem__("mode", "replicaset"))
         _mut("betrieb-task-label", lambda v: v.__setitem__("taskLabel", "betrieb"))
@@ -315,6 +302,17 @@ class TestTerminalWorkbenchChart(unittest.TestCase):
         for name, values in bad_cases:
             rc, _docs, _err = _helm_template(values)
             self.assertNotEqual(rc, 0, f"charts/terminal-workbench unexpectedly admitted invalid case {name}")
+
+        # Verify explicit 0 terminationGracePeriodSeconds is preserved (not swallowed by Helm default).
+        zero_grace = copy.deepcopy(valid_base)
+        zero_grace["broker"]["terminationGracePeriodSeconds"] = 0
+        zero_grace["sessionPod"]["terminationGracePeriodSeconds"] = 0
+        rc_z, docs_z, err_z = _helm_template(zero_grace)
+        self.assertEqual(rc_z, 0, f"zero grace period should be admitted (A7 0..30): {err_z}")
+        objs_z = _by_kind_name(docs_z)
+        self.assertEqual(objs_z[("Deployment", "terminal-broker")]["spec"]["template"]["spec"]["terminationGracePeriodSeconds"], 0)
+        cfg_z = json.loads(objs_z[("ConfigMap", "terminal-broker-config")]["data"]["config.json"])
+        self.assertEqual(cfg_z["sessionPod"]["terminationGracePeriodSeconds"], 0)
 
     def test_containerfile_matches_deps_txt_pin_and_nonroot(self) -> None:
         text = CONTAINERFILE.read_text(encoding="utf-8")

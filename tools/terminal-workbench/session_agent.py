@@ -4,9 +4,10 @@
 
 Security invariants:
   - Runs with zero Kubernetes API privileges (`automountServiceAccountToken: false`).
-  - Loads its unique per-pod shared secret from a `0400` projected/Secret volume (`--secret-file`,
-    the sole delivery mechanism used by `KubernetesWarmPoolBackend` so zero secret sits in Pod spec
-    YAML; env fallback is kept strictly for standalone offline tests).
+  - Loads its unique per-pod shared secret from a read-only Secret volume (`--secret-file`,
+    mounted `0440` `root:65532` under kubelet `fsGroup: 65532` — safe because each pod gets a
+    unique secret, holds zero K8s privileges, and latches immutably to one owner; env fallback is
+    kept strictly for standalone offline tests).
   - On Linux, invokes `prctl(PR_SET_DUMPABLE, 0)` before spawning any user shell so same-UID child
     processes cannot read `/proc/1/{environ,mem}` or `ptrace` the agent process, and installs a
     `SIGCHLD` reaper so PID 1 never accumulates zombie children.

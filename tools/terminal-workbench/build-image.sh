@@ -13,7 +13,7 @@ REPO_ROOT="$(CDPATH= cd -- "${SCRIPT_DIR}/../.." && pwd)"
 cd "$REPO_ROOT"
 
 PLATFORMS="${TERMINAL_WORKBENCH_PLATFORMS:-linux/amd64,linux/arm64}"
-OUT_PATH="${TERMINAL_WORKBENCH_IMAGE_OUT:-build/terminal-workbench.oci.tar}"
+OUT_PATH="${TERMINAL_WORKBENCH_IMAGE_OUT:-target/terminal-workbench.oci.tar}"
 PUSH_TAG="${TERMINAL_WORKBENCH_IMAGE_TAG:-}"
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct 2>/dev/null || printf '0')}"
 

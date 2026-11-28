@@ -303,7 +303,11 @@ def build_warm_pod_manifest(
     pod_config: SessionPodConfig,
     label_prefix: str = "nexus.workspace",
 ) -> dict[str, Any]:
-    """Builds a restricted-PSS warm session Pod manifest mounting its per-pod 0400 Secret (zero env secrets)."""
+    """Builds a restricted-PSS warm session Pod manifest mounting its per-pod 0440 Secret (zero env secrets).
+
+    Note: kubelet mounts Secret volumes owned by `root:fsGroup` (`root:65532`); explicit `defaultMode: 0o440`
+    (288) ensures UID 65532 reads the unique per-pod secret cleanly without relying on group-override quirks.
+    """
     image = pod_config.image
     if not DIGEST_PIN_RE.search(image) or image.endswith("@sha256:" + ("0" * 64)):
         raise ValueError(f"session pod image must carry a non-zero @sha256 digest pin: {image!r}")
@@ -389,7 +393,7 @@ def build_warm_pod_manifest(
                 "name": "agent-secret",
                 "secret": {
                     "secretName": secret_name,
-                    "defaultMode": 0o400,
+                    "defaultMode": 0o440,
                     "items": [{"key": "secret", "path": "secret"}],
                 },
             },
@@ -514,6 +518,8 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
         pod_config: SessionPodConfig,
         label_prefix: str = "nexus.workspace",
         warm_pool_size: int = 3,
+        warm_pod_max_age_seconds: float | None = None,
+        claimed_orphan_grace_seconds: float = 15.0,
         transport: K8sTransport | None = None,
     ) -> None:
         if not DNS_LABEL_RE.fullmatch(namespace) or namespace == "kube-system":
@@ -524,14 +530,24 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
         self.pod_config = pod_config
         self.label_prefix = label_prefix
         self.warm_pool_size = max(0, int(warm_pool_size))
+        self.warm_pod_max_age_seconds = (
+            float(warm_pod_max_age_seconds)
+            if warm_pod_max_age_seconds is not None
+            else max(60.0, float(pod_config.active_deadline_seconds) / 2.0)
+        )
+        self.claimed_orphan_grace_seconds = max(0.0, float(claimed_orphan_grace_seconds))
         self._transport: K8sTransport = transport if transport is not None else InClusterK8sTransport()
         self._claim_latencies_ms: deque[float] = deque(maxlen=64)
         self._last_ready_count = 0
         # Provenance map of ONLY pods created by THIS broker instance: pod_name -> (pod_uid, secret_name, pod_secret)
         self._owned_pods: dict[str, tuple[str, str, str]] = {}
+        self._pod_created_at: dict[str, float] = {}
+        self._pod_claimed_at: dict[str, float] = {}
+        self._in_flight_claims: set[str] = set()
         # Active claimed pod endpoints: pod_name -> (pod_ip, port, pod_secret)
         self._pod_endpoints: dict[str, tuple[str, int, str]] = {}
         self._replenish_lock = asyncio.Lock()
+        self._replenish_needed = False
         self._replenish_task: asyncio.Task[None] | None = None
         self._shutting_down = False
 
@@ -576,6 +592,8 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
         except Exception:  # noqa: BLE001
             pass
         self._owned_pods.pop(pod_name, None)
+        self._pod_created_at.pop(pod_name, None)
+        self._pod_claimed_at.pop(pod_name, None)
         self._pod_endpoints.pop(pod_name, None)
 
     def _cleanup_orphans_sync(self) -> int:
@@ -641,12 +659,17 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
             raise K8sApiError(sec_status, str(sec_resp.get("message", f"failed to create secret {secret_name}")))
 
         self._owned_pods[pod_name] = (pod_uid, secret_name, pod_secret)
+        self._pod_created_at[pod_name] = time.time()
         return pod_name, pod_uid
 
     def _ensure_warm_pods_sync(self) -> int:
-        """Reconciles warm-pool pods: reaps Failed/Succeeded pods, counts Pending+Running owned warm pods (H6)."""
+        """Reconciles warm-pool pods: reaps Failed/Succeeded pods, recycles aged idle warm pods
+        before activeDeadlineSeconds cliff, counts Pending+Running owned warm pods, and refreshes
+        readiness telemetry (H6 / R2-H1)."""
         if self._shutting_down or self.warm_pool_size <= 0:
+            self._last_ready_count = 0
             return 0
+        now = time.time()
         warm_pods = self._list_session_pods_sync(f"{self.label_prefix}/warm-pool=ready")
         active_owned_warm = 0
         ready_owned_warm = 0
@@ -658,7 +681,7 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
             phase = str(status.get("phase") or "")
             if not pod_name:
                 continue
-            # Clean up Failed/Succeeded warm pods so they never leak or stall replenishment.
+            # Clean up Failed/Succeeded warm pods so they never leak or wedge the warm pool.
             if phase in ("Failed", "Succeeded"):
                 try:
                     self._delete_pod_and_secret_sync(pod_name)
@@ -670,6 +693,15 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
             if owned is None or str(meta.get("uid") or "") != owned[0]:
                 continue
             if meta.get("deletionTimestamp"):
+                continue
+            # R2-H1: Proactively recycle idle warm pods older than warm_pod_max_age_seconds
+            # so a user never claims a pod minutes away from its activeDeadlineSeconds kill.
+            created_at = self._pod_created_at.get(pod_name, now)
+            if (now - created_at) >= self.warm_pod_max_age_seconds:
+                try:
+                    self._delete_pod_and_secret_sync(pod_name, owned[1])
+                except Exception:  # noqa: BLE001
+                    pass
                 continue
             if phase in ("Pending", "Running", ""):
                 active_owned_warm += 1
@@ -691,22 +723,49 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
         self._last_ready_count = ready_owned_warm
         return created
 
+    def _reconcile_sync(self, active_slot_ids: set[str]) -> int:
+        """Reaps leaked claimed pods absent from active broker sessions + reconciles warm pool (R2-H1)."""
+        if self._shutting_down:
+            return 0
+        now = time.time()
+        all_pods = self._list_session_pods_sync()
+        protected = active_slot_ids | self._in_flight_claims
+        for pod in all_pods:
+            meta = pod.get("metadata") or {}
+            labels = meta.get("labels") or {}
+            pod_name = str(meta.get("name") or "")
+            if not pod_name or pod_name in protected:
+                continue
+            owned = self._owned_pods.get(pod_name)
+            if owned is None or str(meta.get("uid") or "") != owned[0]:
+                continue
+            if labels.get(f"{self.label_prefix}/warm-pool") == "claimed":
+                claimed_at = self._pod_claimed_at.get(pod_name, 0.0)
+                if (now - claimed_at) < self.claimed_orphan_grace_seconds:
+                    continue
+                try:
+                    self._delete_pod_and_secret_sync(pod_name, owned[1])
+                except Exception:  # noqa: BLE001
+                    pass
+        return self._ensure_warm_pods_sync()
+
     def _schedule_replenish(self) -> None:
-        """Serialized single-inflight replenishment preventing warm-pool creation storms (H6)."""
+        """Serialized single-inflight replenishment with re-loop flag preventing dropped triggers (H6/R2-H1)."""
         if self._shutting_down or self.warm_pool_size <= 0:
             return
+        self._replenish_needed = True
         if self._replenish_task is not None and not self._replenish_task.done():
             return
         self._replenish_task = asyncio.create_task(self._replenish_serialized())
 
     async def _replenish_serialized(self) -> None:
         async with self._replenish_lock:
-            if self._shutting_down:
-                return
-            try:
-                await asyncio.to_thread(self._ensure_warm_pods_sync)
-            except Exception:  # noqa: BLE001
-                pass
+            while self._replenish_needed and not self._shutting_down:
+                self._replenish_needed = False
+                try:
+                    await asyncio.to_thread(self._ensure_warm_pods_sync)
+                except Exception:  # noqa: BLE001
+                    pass
 
     def _claim_pod_sync(self, owner_sub_hash: str, session_id: str) -> tuple[SlotHandle, bool, float]:
         t0 = time.perf_counter()
@@ -760,6 +819,8 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
 
             claimed_pod = resp if isinstance(resp, dict) and resp.get("spec") else pod
             pod_ip, port = self._extract_pod_endpoint(claimed_pod, pod_name)
+            self._in_flight_claims.add(pod_name)
+            self._pod_claimed_at[pod_name] = time.time()
             self._pod_endpoints[pod_name] = (pod_ip, port, pod_secret)
 
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -843,10 +904,23 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
             except asyncio.TimeoutError:
                 pass
 
+    async def reconcile(self, active_slot_ids: set[str]) -> None:
+        """Periodic reconciliation reaping failed/aged warm pods and leaked claimed pods (R2-H1)."""
+        async with self._replenish_lock:
+            if self._shutting_down:
+                return
+            await asyncio.to_thread(self._reconcile_sync, active_slot_ids)
+
     async def claim_slot(self, owner_sub_hash: str, session_id: str) -> tuple[SlotHandle, bool, float]:
-        slot, warm_hit, latency_ms = await asyncio.to_thread(self._claim_pod_sync, owner_sub_hash, session_id)
-        self._schedule_replenish()
-        return slot, warm_hit, latency_ms
+        slot: SlotHandle | None = None
+        try:
+            slot, warm_hit, latency_ms = await asyncio.to_thread(self._claim_pod_sync, owner_sub_hash, session_id)
+            return slot, warm_hit, latency_ms
+        finally:
+            if slot is not None and slot.pod_name:
+                self._in_flight_claims.discard(slot.pod_name)
+            # R2-H1: Always schedule replenish (even on empty/Failed pool errors) so pool never wedges.
+            self._schedule_replenish()
 
     async def reset_slot(
         self,
@@ -855,23 +929,29 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
         session_id: str,
     ) -> tuple[SlotHandle, bool, float]:
         t0 = time.perf_counter()
-        new_slot, warm_hit, _claim_ms = await asyncio.to_thread(
-            self._claim_pod_sync, owner_sub_hash, session_id
-        )
-        if old_slot.pod_name:
-            try:
-                await asyncio.to_thread(self._delete_owned_pod_sync, old_slot.pod_name, owner_sub_hash)
-            except Exception:
-                # M3: Clean up newly claimed pod so reset failure never leaks an orphan pod.
-                if new_slot.pod_name:
-                    try:
-                        await asyncio.to_thread(self._delete_owned_pod_sync, new_slot.pod_name, owner_sub_hash)
-                    except Exception:  # noqa: BLE001
-                        pass
-                raise
-        total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        self._schedule_replenish()
-        return new_slot, warm_hit, total_ms
+        new_slot: SlotHandle | None = None
+        try:
+            new_slot, warm_hit, _claim_ms = await asyncio.to_thread(
+                self._claim_pod_sync, owner_sub_hash, session_id
+            )
+            if old_slot.pod_name:
+                try:
+                    await asyncio.to_thread(self._delete_owned_pod_sync, old_slot.pod_name, owner_sub_hash)
+                except Exception:
+                    # M3: Clean up newly claimed pod so reset failure never leaks an orphan pod.
+                    if new_slot.pod_name:
+                        try:
+                            await asyncio.to_thread(self._delete_owned_pod_sync, new_slot.pod_name, owner_sub_hash)
+                        except Exception:  # noqa: BLE001
+                            pass
+                    raise
+            total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            return new_slot, warm_hit, total_ms
+        finally:
+            if new_slot is not None and new_slot.pod_name:
+                self._in_flight_claims.discard(new_slot.pod_name)
+            # R2-H1: Always schedule replenish on both success and failure.
+            self._schedule_replenish()
 
     async def destroy_slot(self, slot: SlotHandle) -> None:
         if slot.pod_name and slot.owner_sub_hash:

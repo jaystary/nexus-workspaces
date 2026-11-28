@@ -16,7 +16,7 @@ rules:
     verbs: ["get", "list", "watch", "create", "patch", "delete"]
   - apiGroups: [""]
     resources: ["secrets"]
-    # C1: Broker writes per-pod 0400 agent-secret Secrets with Pod ownerReferences and deletes them on teardown;
+    # C1: Broker writes per-pod 0440 (root:65532) agent-secret Secrets with Pod ownerReferences and deletes them on teardown;
     # ZERO get/list/watch/update/patch access to any Secret in the namespace.
     verbs: ["create", "delete"]
 ---

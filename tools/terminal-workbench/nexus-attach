@@ -164,8 +164,11 @@ def attach_session(
                     break
                 client.send_binary(data)
 
-    except (WebSocketClosed, WebSocketError):
-        pass
+    except WebSocketClosed as exc:
+        if exc.code == 4401:
+            print("\r\n[nexus-attach] authentication expired — mint a new attach token to reconnect.", file=sys.stderr)
+    except WebSocketError as exc:
+        print(f"\r\n[nexus-attach] connection error: {exc}", file=sys.stderr)
     finally:
         if prev_winch is not None:
             try:
@@ -199,6 +202,13 @@ def _handle_incoming(opcode: int, payload: bytes, stdout_fd: int) -> None:
             return
         if isinstance(ctrl, dict) and ctrl.get("type") == "session_reset":
             banner = f"\r\n\x1b[36m[nexus-attach] throwaway reset -> slot {ctrl.get('slot_id')} ({ctrl.get('latency_ms')} ms)\x1b[0m\r\n"
+            os.write(stdout_fd, banner.encode("utf-8"))
+        elif isinstance(ctrl, dict) and ctrl.get("type") == "auth_expired":
+            banner = "\r\n\x1b[33m[nexus-attach] authentication expired — mint a new attach token to reconnect\x1b[0m\r\n"
+            os.write(stdout_fd, banner.encode("utf-8"))
+        elif isinstance(ctrl, dict) and ctrl.get("type") == "session_closed":
+            reason = str(ctrl.get("reason") or "session closed")
+            banner = f"\r\n\x1b[33m[nexus-attach] session closed ({reason})\x1b[0m\r\n"
             os.write(stdout_fd, banner.encode("utf-8"))
 
 

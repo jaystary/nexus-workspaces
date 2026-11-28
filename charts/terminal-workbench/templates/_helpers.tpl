@@ -71,7 +71,7 @@
 {{- if or (lt $maxWsLife 60) (gt $maxWsLife 900) -}}
 {{- fail (printf "terminal.maxWsLifetimeSeconds must be in 60..900 (matching apps-login 15m cookie), got %d" $maxWsLife) -}}
 {{- end -}}
-{{- $brokerReplicas := int (.Values.broker.replicas | default 1) -}}
+{{- $brokerReplicas := int (ternary 1 .Values.broker.replicas (kindIs "invalid" .Values.broker.replicas)) -}}
 {{- if ne $brokerReplicas 1 -}}
 {{- fail (printf "broker.replicas must be 1 (single active warm-pool & token state owner, H4), got %d" $brokerReplicas) -}}
 {{- end -}}
@@ -88,8 +88,8 @@
 {{- fail (printf "taskLabel %q must match A5 task label regex" $task) -}}
 {{- end -}}
 {{- end -}}
-{{- $brokerGrace := int (.Values.broker.terminationGracePeriodSeconds | default 30) -}}
-{{- $sessGrace := int (.Values.sessionPod.terminationGracePeriodSeconds | default 15) -}}
+{{- $brokerGrace := int (ternary 30 .Values.broker.terminationGracePeriodSeconds (kindIs "invalid" .Values.broker.terminationGracePeriodSeconds)) -}}
+{{- $sessGrace := int (ternary 15 .Values.sessionPod.terminationGracePeriodSeconds (kindIs "invalid" .Values.sessionPod.terminationGracePeriodSeconds)) -}}
 {{- if or (lt $brokerGrace 0) (gt $brokerGrace 30) -}}
 {{- fail (printf "broker.terminationGracePeriodSeconds must be in 0..30 (A7), got %d" $brokerGrace) -}}
 {{- end -}}

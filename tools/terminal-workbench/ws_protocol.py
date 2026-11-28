@@ -24,7 +24,24 @@ OP_PONG = 0xA
 
 MAX_FRAME_BYTES = 1024 * 1024  # 1 MiB DoS cap per frame/message
 MAX_CONTROL_BYTES = 125
+WS_DRAIN_TIMEOUT_SECONDS = 10.0
+WS_CLOSE_TIMEOUT_SECONDS = 2.0
 RESERVED_CLOSE_CODES: frozenset[int] = frozenset({1004, 1005, 1006, 1015})
+
+
+def _abort_transport(writer: asyncio.StreamWriter) -> None:
+    """Force-aborts a stalled asyncio StreamWriter transport without waiting for peer ACK."""
+    transport = getattr(writer, "transport", None)
+    if transport is not None and hasattr(transport, "abort"):
+        try:
+            transport.abort()
+            return
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        writer.close()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def sanitize_close_code(code: int) -> int:
@@ -132,24 +149,39 @@ def encode_frame(opcode: int, payload: bytes, *, masked: bool = False) -> bytes:
 class AsyncWebSocketServerConn:
     """Server-side RFC 6455 WebSocket connection over asyncio StreamReader/StreamWriter."""
 
-    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    def __init__(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        *,
+        drain_timeout: float = WS_DRAIN_TIMEOUT_SECONDS,
+        close_timeout: float = WS_CLOSE_TIMEOUT_SECONDS,
+    ) -> None:
         self._reader = reader
         self._writer = writer
         self._write_lock = asyncio.Lock()
+        self._drain_timeout = drain_timeout
+        self._close_timeout = close_timeout
         self.closed = False
 
     async def send_frame(self, opcode: int, payload: bytes) -> None:
         if self.closed:
             return
         raw = encode_frame(opcode, payload, masked=False)
-        async with self._write_lock:
+        acquired = False
+        try:
+            await asyncio.wait_for(self._write_lock.acquire(), timeout=self._drain_timeout)
+            acquired = True
             if self.closed:
                 return
-            try:
-                self._writer.write(raw)
-                await self._writer.drain()
-            except (ConnectionError, OSError):
-                self.closed = True
+            self._writer.write(raw)
+            await asyncio.wait_for(self._writer.drain(), timeout=self._drain_timeout)
+        except (asyncio.TimeoutError, ConnectionError, OSError):
+            self.closed = True
+            _abort_transport(self._writer)
+        finally:
+            if acquired:
+                self._write_lock.release()
 
     async def send_text(self, text: str) -> None:
         await self.send_frame(OP_TEXT, text.encode("utf-8"))
@@ -163,17 +195,23 @@ class AsyncWebSocketServerConn:
     async def close(self, code: int = 1000, reason: str = "") -> None:
         if self.closed:
             return
+        self.closed = True
         safe_code = sanitize_close_code(code)
         body = struct.pack("!H", safe_code) + reason.encode("utf-8")[:120]
+        raw = encode_frame(OP_CLOSE, body, masked=False)
+        acquired = False
         try:
-            await self.send_frame(OP_CLOSE, body)
+            await asyncio.wait_for(self._write_lock.acquire(), timeout=self._close_timeout)
+            acquired = True
+            self._writer.write(raw)
+            await asyncio.wait_for(self._writer.drain(), timeout=self._close_timeout)
+            self._writer.close()
+            await asyncio.wait_for(self._writer.wait_closed(), timeout=self._close_timeout)
+        except Exception:  # noqa: BLE001
+            _abort_transport(self._writer)
         finally:
-            self.closed = True
-            try:
-                self._writer.close()
-                await self._writer.wait_closed()
-            except Exception:  # noqa: BLE001
-                pass
+            if acquired:
+                self._write_lock.release()
 
     async def _read_single_frame(self) -> tuple[bool, int, bytes]:
         try:
@@ -281,10 +319,19 @@ class AsyncWebSocketServerConn:
 class AsyncWebSocketClient:
     """Asyncio RFC 6455 WebSocket client (masked outgoing frames) for broker -> session_agent proxying."""
 
-    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    def __init__(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        *,
+        drain_timeout: float = WS_DRAIN_TIMEOUT_SECONDS,
+        close_timeout: float = WS_CLOSE_TIMEOUT_SECONDS,
+    ) -> None:
         self._reader = reader
         self._writer = writer
         self._write_lock = asyncio.Lock()
+        self._drain_timeout = drain_timeout
+        self._close_timeout = close_timeout
         self.closed = False
 
     @classmethod
@@ -359,14 +406,20 @@ class AsyncWebSocketClient:
         if self.closed:
             return
         raw = encode_frame(opcode, payload, masked=True)
-        async with self._write_lock:
+        acquired = False
+        try:
+            await asyncio.wait_for(self._write_lock.acquire(), timeout=self._drain_timeout)
+            acquired = True
             if self.closed:
                 return
-            try:
-                self._writer.write(raw)
-                await self._writer.drain()
-            except (ConnectionError, OSError):
-                self.closed = True
+            self._writer.write(raw)
+            await asyncio.wait_for(self._writer.drain(), timeout=self._drain_timeout)
+        except (asyncio.TimeoutError, ConnectionError, OSError):
+            self.closed = True
+            _abort_transport(self._writer)
+        finally:
+            if acquired:
+                self._write_lock.release()
 
     async def send_text(self, text: str) -> None:
         await self.send_frame(OP_TEXT, text.encode("utf-8"))
@@ -380,17 +433,23 @@ class AsyncWebSocketClient:
     async def close(self, code: int = 1000, reason: str = "") -> None:
         if self.closed:
             return
+        self.closed = True
         safe_code = sanitize_close_code(code)
         body = struct.pack("!H", safe_code) + reason.encode("utf-8")[:120]
+        raw = encode_frame(OP_CLOSE, body, masked=True)
+        acquired = False
         try:
-            await self.send_frame(OP_CLOSE, body)
+            await asyncio.wait_for(self._write_lock.acquire(), timeout=self._close_timeout)
+            acquired = True
+            self._writer.write(raw)
+            await asyncio.wait_for(self._writer.drain(), timeout=self._close_timeout)
+            self._writer.close()
+            await asyncio.wait_for(self._writer.wait_closed(), timeout=self._close_timeout)
+        except Exception:  # noqa: BLE001
+            _abort_transport(self._writer)
         finally:
-            self.closed = True
-            try:
-                self._writer.close()
-                await self._writer.wait_closed()
-            except Exception:  # noqa: BLE001
-                pass
+            if acquired:
+                self._write_lock.release()
 
     async def _read_single_frame(self) -> tuple[bool, int, bytes]:
         try:
