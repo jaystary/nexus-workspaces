@@ -38,9 +38,10 @@ Security & contract invariants:
 from __future__ import annotations
 
 import argparse
+import calendar
 import csv
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 import io
 import json
 import math
@@ -108,6 +109,15 @@ CURRENCY_SYMBOL_RE = re.compile(r"[$€£¥]")
 # Fail-closed patterns for unredacted AWS account IDs, PII, and secrets (built without literal triggers).
 AWS_ARN_ACCOUNT_RE = re.compile(r"arn:aws[a-z-]*:[a-z0-9-]+:[a-z0-9-]*:\d{12}:", re.IGNORECASE)
 AWS_ECR_ACCOUNT_RE = re.compile(r"\b\d{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com\b", re.IGNORECASE)
+# EKS SCAD pod ARN UID segment (`arn:aws:eks:<region>:<redacted>:pod/<cluster>/<ns>/<pod>/<uuid>`)
+# whose final 12 hex characters may legitimately consist solely of decimal digits; masked ONLY
+# inside matching EKS pod ARNs and never in account or billing-identity columns.
+EKS_POD_ARN_UID_RE = re.compile(
+    r"(arn:aws[a-z-]*:eks:[a-z0-9-]+:[^:\s,\"']+:pod/(?:[A-Za-z0-9._-]+/){2,3})"
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}"
+    r"(?![0-9a-fA-F])",
+    re.IGNORECASE,
+)
 # Negative lookaround on `.` prevents false positives on 12-digit decimal fractions (M4).
 STANDALONE_12_DIGIT_RE = re.compile(r"(?<![A-Za-z0-9.])\d{12}(?![A-Za-z0-9.])")
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
@@ -210,7 +220,7 @@ def scan_for_unredacted_aws_identifiers(raw_text: str, *, source: str = "<input>
             findings.append(f"UNREDACTED_AWS_ARN {loc}: ARN containing 12-digit AWS account ID is forbidden")
         if AWS_ECR_ACCOUNT_RE.search(line):
             findings.append(f"UNREDACTED_AWS_ECR {loc}: ECR URL containing 12-digit AWS account ID is forbidden")
-        if STANDALONE_12_DIGIT_RE.search(line):
+        if STANDALONE_12_DIGIT_RE.search(EKS_POD_ARN_UID_RE.sub(r"\1<pod-uid>", line)):
             findings.append(f"UNREDACTED_AWS_ACCOUNT_ID {loc}: 12-digit AWS account number is forbidden")
         if EMAIL_RE.search(line):
             findings.append(f"UNREDACTED_EMAIL {loc}: email address is forbidden in sanitized billing data")
@@ -264,7 +274,12 @@ def _scan_value_recursive(
         findings.append(f"UNREDACTED_AWS_ARN {path}: ARN containing 12-digit AWS account ID is forbidden")
     if AWS_ECR_ACCOUNT_RE.search(text):
         findings.append(f"UNREDACTED_AWS_ECR {path}: ECR URL containing 12-digit AWS account ID is forbidden")
-    if STANDALONE_12_DIGIT_RE.search(text):
+    text_for_standalone = (
+        text
+        if (in_account_col or in_sensitive_identity_col)
+        else EKS_POD_ARN_UID_RE.sub(r"\1<pod-uid>", text)
+    )
+    if STANDALONE_12_DIGIT_RE.search(text_for_standalone):
         findings.append(f"UNREDACTED_AWS_ACCOUNT_ID {path}: 12-digit AWS account number is forbidden")
     if EMAIL_RE.search(text):
         findings.append(f"UNREDACTED_EMAIL {path}: email address is forbidden in sanitized billing data")
@@ -302,6 +317,8 @@ class CurLineItem:
     resource_scope: str  # "workspace" | "installation" | "auto"
     unused_cost: float | None = None
     line_item_type: str = ""
+    pricing_unit: str = ""
+    billing_period_hours: float | None = None
 
 
 @dataclass(frozen=True)
@@ -357,6 +374,8 @@ class ReconciliationReport:
     per_stream: tuple[StreamReconciliation, ...]
     anomalies: tuple[str, ...]
     passed: bool
+    system_namespaces: tuple[str, ...] = ()
+    extra_system_namespaces: tuple[str, ...] = ()
 
 
 def _is_nan_or_inf(val: Any) -> bool:
@@ -420,6 +439,49 @@ def _to_float(val: Any, default: float = 0.0) -> float:
     return parsed
 
 
+CUR_TIMESTAMP_RE = re.compile(
+    r"^([0-9]{4}-[0-9]{2}-[0-9]{2})(?:[T ]([0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.[0-9]+)?(?:Z|[+-]00:?00)?)?$"
+)
+
+
+def _parse_cur_utc_datetime(raw: str) -> datetime:
+    text = raw.strip()
+    m = CUR_TIMESTAMP_RE.match(text)
+    if m is None:
+        raise ValueError(f"invalid CUR UTC timestamp {raw!r}")
+    time_part = m.group(2) or "00:00:00"
+    return datetime.strptime(f"{m.group(1)}T{time_part}", "%Y-%m-%dT%H:%M:%S").replace(
+        tzinfo=timezone.utc
+    )
+
+
+def _compute_billing_period_hours(row: dict[str, Any], hour_utc: str | None) -> float | None:
+    start_raw = row.get("bill_billing_period_start_date")
+    end_raw = row.get("bill_billing_period_end_date")
+    has_start = _nonempty_field(start_raw)
+    has_end = _nonempty_field(end_raw)
+    if has_start != has_end:
+        raise ValueError(
+            "incomplete bill_billing_period_{start,end}_date pair: both start and end dates must be set together"
+        )
+    if has_start and has_end:
+        start_dt = _parse_cur_utc_datetime(str(start_raw))
+        end_dt = _parse_cur_utc_datetime(str(end_raw))
+        delta_secs = (end_dt - start_dt).total_seconds()
+        if delta_secs <= 0:
+            raise ValueError(
+                f"bill_billing_period_end_date ({end_raw!r}) must be later than start date ({start_raw!r})"
+            )
+        if round(delta_secs) % 3600 == 3599:
+            delta_secs = float(round(delta_secs) + 1)
+        return delta_secs / 3600.0
+    if hour_utc is not None:
+        year = int(hour_utc[0:4])
+        month = int(hour_utc[5:7])
+        return float(calendar.monthrange(year, month)[1] * 24)
+    return None
+
+
 def _row_to_cur_line(row: dict[str, Any], idx: int) -> CurLineItem:
     raw_line_id = row.get("identity_line_item_id")
     if not _nonempty_field(raw_line_id):
@@ -437,26 +499,8 @@ def _row_to_cur_line(row: dict[str, Any], idx: int) -> CurLineItem:
     if not _nonempty_field(raw_lt):
         raw_lt = row.get("line_type")
     line_item_type = str(raw_lt).strip() if _nonempty_field(raw_lt) else ""
-    split_usage = row.get("split_line_item_split_usage")
-    if _nonempty_field(split_usage):
-        usage_amount = _to_float(split_usage)
-    else:
-        raw_usage = row.get("line_item_usage_amount")
-        if not _nonempty_field(raw_usage):
-            raw_usage = row.get("usage_amount")
-        usage_amount = _to_float(raw_usage) if _nonempty_field(raw_usage) else 0.0
-
-    split_cost = row.get("split_line_item_split_cost")
-    if _nonempty_field(split_cost):
-        unblended_cost = _to_float(split_cost)
-    else:
-        raw_cost = row.get("line_item_unblended_cost")
-        if not _nonempty_field(raw_cost):
-            raw_cost = row.get("unblended_cost")
-        unblended_cost = _to_float(raw_cost) if _nonempty_field(raw_cost) else 0.0
-
-    split_unused = row.get("split_line_item_unused_cost")
-    unused_cost = _to_float(split_unused) if _nonempty_field(split_unused) else None
+    raw_pu = row.get("pricing_unit")
+    pricing_unit = str(raw_pu).strip() if _nonempty_field(raw_pu) else ""
 
     raw_res_id = row.get("line_item_resource_id")
     if not _nonempty_field(raw_res_id):
@@ -465,10 +509,40 @@ def _row_to_cur_line(row: dict[str, Any], idx: int) -> CurLineItem:
     parent_raw = row.get("split_line_item_parent_resource_id")
     parent_resource_id = str(parent_raw).strip() if _nonempty_field(parent_raw) else None
 
+    # AWS 37-column CUR 2.0 Parquet emits 0.0 (not NULL) in split_line_item_split_{usage,cost}
+    # on non-SCAD AmazonEC2 (EBS / EC2 instance) and non-SCAD AmazonEKS (perCluster) rows where
+    # split_line_item_parent_resource_id is NULL; only consume split_* fields on genuine SCAD pod rows.
+    is_scad_split_row = (
+        parent_resource_id is not None
+        or "eks-ec2-" in usage_type.lower()
+    )
+
+    split_usage = row.get("split_line_item_split_usage")
+    if is_scad_split_row and _nonempty_field(split_usage):
+        usage_amount = _to_float(split_usage)
+    else:
+        raw_usage = row.get("line_item_usage_amount")
+        if not _nonempty_field(raw_usage):
+            raw_usage = row.get("usage_amount")
+        usage_amount = _to_float(raw_usage) if _nonempty_field(raw_usage) else 0.0
+
+    split_cost = row.get("split_line_item_split_cost")
+    if is_scad_split_row and _nonempty_field(split_cost):
+        unblended_cost = _to_float(split_cost)
+    else:
+        raw_cost = row.get("line_item_unblended_cost")
+        if not _nonempty_field(raw_cost):
+            raw_cost = row.get("unblended_cost")
+        unblended_cost = _to_float(raw_cost) if _nonempty_field(raw_cost) else 0.0
+
+    split_unused = row.get("split_line_item_unused_cost")
+    unused_cost = _to_float(split_unused) if (is_scad_split_row and _nonempty_field(split_unused)) else None
+
     start_raw = row.get("line_item_usage_start_date")
     if not _nonempty_field(start_raw):
         start_raw = row.get("hour_utc")
     hour_utc = parse_cur_utc_hour(str(start_raw)) if _nonempty_field(start_raw) else None
+    billing_period_hours = _compute_billing_period_hours(row, hour_utc)
 
     raw_scope = row.get("resource_scope")
     scope = str(raw_scope).strip().lower() if _nonempty_field(raw_scope) else "auto"
@@ -487,6 +561,8 @@ def _row_to_cur_line(row: dict[str, Any], idx: int) -> CurLineItem:
         resource_scope=scope,
         unused_cost=unused_cost,
         line_item_type=line_item_type,
+        pricing_unit=pricing_unit,
+        billing_period_hours=billing_period_hours,
     )
 
 
@@ -650,12 +726,31 @@ def load_k3_file(path: Path, installation: dict[str, Any]) -> list[K3UsageRecord
     return parse_k3_records(records, installation)
 
 
-def _installation_system_namespaces(installation: dict[str, Any]) -> set[str]:
-    """Derives all non-Stream core/Zentrale/system namespaces dynamically from installation.yaml."""
-    ns_set: set[str] = {"kube-system", "kube-public", "kube-node-lease", "karpenter"}
+def _installation_system_namespaces(
+    installation: dict[str, Any],
+    *,
+    extra_system_namespaces: set[str] | None = None,
+) -> set[str]:
+    """Derives all non-Stream core/Zentrale/host-addon system namespaces dynamically from installation.yaml."""
+    ns_set: set[str] = {
+        "kube-system",
+        "kube-public",
+        "kube-node-lease",
+        "karpenter",
+        "cert-manager",
+        "external-secrets",
+        "kata-system",
+        "kosten",
+    }
     ns_set.add(str(installation["delivery"]["namespace"]))
     ns_set.add(str(installation["controller"]["namespace"]))
-    ns_set.add(str(installation["entry"]["dataPlaneNamespace"]))
+    entry_cfg = installation["entry"]
+    ns_set.add(str(entry_cfg["dataPlaneNamespace"]))
+    entry_gw = entry_cfg.get("gateway")
+    if isinstance(entry_gw, str) and "/" in entry_gw:
+        gw_ns = entry_gw.split("/", 1)[0].strip()
+        if gw_ns:
+            ns_set.add(gw_ns)
     ns_set.add(str(installation["host"]["dns"]["namespace"]))
     for core_key in ("kernel", "gateway", "telemetry"):
         svc = str(installation["core"][core_key]["service"])
@@ -667,16 +762,45 @@ def _installation_system_namespaces(installation: dict[str, Any]) -> set[str]:
     id_svc = installation["identity"].get("service")
     if isinstance(id_svc, str) and "/" in id_svc:
         ns_set.add(id_svc.split("/", 1)[0])
+    budgets_cfg = installation.get("budgets")
+    if isinstance(budgets_cfg, dict):
+        spend_cm = budgets_cfg.get("spendConfigMap")
+        if isinstance(spend_cm, dict):
+            scm_ns = spend_cm.get("namespace")
+            if isinstance(scm_ns, str) and scm_ns.strip():
+                ns_set.add(scm_ns.strip())
     core = installation.get("core")
     if isinstance(core, dict):
         adapters_cfg = core.get("adapters")
         if isinstance(adapters_cfg, dict):
+            cred_gw = adapters_cfg.get("credentialGateway")
+            if isinstance(cred_gw, dict):
+                cred_gw_svc = cred_gw.get("service")
+                if isinstance(cred_gw_svc, str) and "/" in cred_gw_svc:
+                    cred_gw_ns = cred_gw_svc.split("/", 1)[0].strip()
+                    if cred_gw_ns:
+                        ns_set.add(cred_gw_ns)
             for adapter in adapters_cfg.get("declared") or ():
                 if isinstance(adapter, dict) and isinstance(adapter.get("name"), str) and adapter["name"].strip():
                     ns_set.add(f"adapter-{adapter['name'].strip()}")
         for sched in core.get("schedulers") or ():
             if isinstance(sched, dict) and isinstance(sched.get("name"), str) and sched["name"].strip():
                 ns_set.add(f"scheduler-{sched['name'].strip()}")
+    if extra_system_namespaces:
+        for raw_ns in extra_system_namespaces:
+            ns = raw_ns.strip()
+            if not ns:
+                continue
+            if ns.startswith("stream-") or not DNS_LABEL_RE.match(ns):
+                raise ValueError(
+                    f"invalid extra system namespace {raw_ns!r}: must be a non-stream DNS label"
+                )
+            ns_set.add(ns)
+    for ns in sorted(ns_set):
+        if ns.startswith("stream-"):
+            raise ValueError(
+                f"invalid system namespace {ns!r}: system namespaces must not use reserved stream-* prefix"
+            )
     return ns_set
 
 
@@ -813,6 +937,64 @@ def _convert_cur_usage_to_k3_units(role: str, cur_amount: float, declared_unit: 
     return cur_amount * factor
 
 
+def _normalize_storage_usage_gib_h(item: CurLineItem) -> tuple[float | None, str | None]:
+    """Converts EBS CUR volume usage into GiB-hours for K3 `gib-h` PVC capacity parity.
+
+    Returns `(gib_h, anomaly_or_none)`:
+      - EBS snapshot lines (`EBS:SnapshotUsage`, `SnapshotUsage`) -> `(None, None)` so snapshot
+        cost is attributed to the Stream while K3 PVC capacity (`gib-h`, SPEC.md §9.4) stays
+        unpolluted by backup snapshots (matching own-pool root volumes).
+      - `pricing_unit` empty or `GB-Hr`/`GiB-Hr`/`gib-h` -> `item.usage_amount` (already GiB-hours).
+      - `pricing_unit` `GB-Mo`/`GiB-Mo` (standard AWS `EUC1-EBS:VolumeUsage.gp3`; calendar-month
+        hour proration & EBS GB=GiB assumption pending live U13 storage readback) -> multiplies by
+        billing-period hours (`bill_billing_period_{start,end}_date` or calendar month hours).
+      - Non-capacity EBS charge units (`IOPS-Mo`, `GiBps-mo`, `MBps-mo`, `Requests`, `IOs`;
+        exact live unit strings beyond `GB-Mo` pending U13 readback) -> `(None, None)` so cost is
+        attributed to the Stream without distorting `gib-h` capacity parity.
+      - Any other unrecognized pricing unit -> fail-closed anomaly.
+    """
+    ut = item.usage_type.strip().lower()
+    if "ebs:snapshot" in ut or "snapshotusage" in ut:
+        return None, None
+    pu = item.pricing_unit.strip().lower()
+    if pu in {"", "gb-hr", "gib-hr", "gb-hour", "gib-hour", "gib-h", "gb-h"}:
+        return item.usage_amount, None
+    if pu in {"gb-mo", "gib-mo"}:
+        if item.billing_period_hours is None or item.billing_period_hours <= 0.0:
+            return None, (
+                f"MISSING_BILLING_PERIOD_HOURS {item.line_id}: pricing_unit={item.pricing_unit!r} "
+                "requires bill_billing_period_{start,end}_date or line_item_usage_start_date to convert to gib-h"
+            )
+        return item.usage_amount * item.billing_period_hours, None
+    if pu in {"iops-mo", "gibps-mo", "mbps-mo", "requests", "ios"}:
+        return None, None
+    return None, (
+        f"UNSUPPORTED_STORAGE_PRICING_UNIT {item.line_id}: unrecognized storage pricing_unit={item.pricing_unit!r}"
+    )
+
+
+def _normalize_own_node_instance_hours(item: CurLineItem) -> tuple[float | None, str | None]:
+    """Extracts EC2 instance-hours for K3 `ownNode` (`node-s`) parity on own-pool rows.
+
+    Returns `(instance_hours, anomaly_or_none)`:
+      - Burstable T-family CPU credit charges (`CPUCredits`, e.g. `EUC1-CPUCredits:t3a`,
+        `pricing_unit="vCPU-Hours"`) -> `(None, None)` so burst credit cost is attributed to the
+        Stream's own-pool node cost without inflating K3 `node-s` instance-hour parity or the
+        SCAD parent instance-hour residual sum (unverified pending live U13 parity writeup).
+      - Standard EC2 instance-hour units (`""`, `Hrs`, `Hours`, `Hour`) -> `item.usage_amount`.
+      - Any other unrecognized pricing unit -> fail-closed anomaly.
+    """
+    ut = item.usage_type.strip().lower()
+    if "cpucredit" in ut:
+        return None, None
+    pu = item.pricing_unit.strip().lower()
+    if pu in {"", "hrs", "hours", "hour"}:
+        return item.usage_amount, None
+    return None, (
+        f"UNSUPPORTED_OWN_NODE_PRICING_UNIT {item.line_id}: unrecognized own-node pricing_unit={item.pricing_unit!r}"
+    )
+
+
 def reconcile_cur_with_k3(
     installation: dict[str, Any],
     streams: dict[str, dict[str, Any]],
@@ -821,6 +1003,7 @@ def reconcile_cur_with_k3(
     *,
     tombstones: set[str] | None = None,
     quantity_tolerance_ratio: float = DEFAULT_QUANTITY_TOLERANCE_RATIO,
+    extra_system_namespaces: set[str] | None = None,
 ) -> ReconciliationReport:
     """Reconciles sanitized AWS CUR 2.0 / SCAD items against K3 `betrieb/<stream>` records."""
     if not (0.0 <= quantity_tolerance_ratio <= 1.0):
@@ -876,7 +1059,9 @@ def reconcile_cur_with_k3(
         f"user:{factory_tag_key}",
         factory_tag_flat,
     )
-    system_namespaces = _installation_system_namespaces(installation)
+    system_namespaces = _installation_system_namespaces(
+        installation, extra_system_namespaces=extra_system_namespaces
+    )
     tombstone_set = set(tombstones or set())
     usage_kinds_cfg = installation["core"]["usageKinds"]
 
@@ -1175,19 +1360,27 @@ def reconcile_cur_with_k3(
                         f"TAG_CONFLICT {item.line_id}: karpenter.sh/nodepool={nodepool_tag!r} conflicts with Stream tag {label_stream!r}"
                     )
                     continue
+                node_hours, node_unit_anomaly = _normalize_own_node_instance_hours(item)
+                if node_unit_anomaly is not None:
+                    untagged_workspace_lines += 1
+                    untagged_workspace_cost += item.unblended_cost
+                    anomalies.append(node_unit_anomaly)
+                    continue
                 tagged_workspace_lines += 1
                 tagged_workspace_cost += item.unblended_cost
-                cur_node_by_stream[np_stream] = cur_node_by_stream.get(np_stream, 0.0) + item.usage_amount
-                if item.hour_utc is not None:
-                    key = (np_stream, item.hour_utc, "ownNode")
-                    cur_by_hour_role[key] = cur_by_hour_role.get(key, 0.0) + item.usage_amount
+                if node_hours is not None:
+                    cur_node_by_stream[np_stream] = cur_node_by_stream.get(np_stream, 0.0) + node_hours
+                    if item.hour_utc is not None:
+                        key = (np_stream, item.hour_utc, "ownNode")
+                        cur_by_hour_role[key] = cur_by_hour_role.get(key, 0.0) + node_hours
                 cur_node_cost_by_stream[np_stream] = cur_node_cost_by_stream.get(np_stream, 0.0) + item.unblended_cost
                 if item.resource_id:
                     own_node_instance_ids_by_stream.setdefault(np_stream, set()).add(item.resource_id)
-                    p_hr_key = (item.resource_id, item.hour_utc)
-                    own_node_parent_cost_by_id_hour[p_hr_key] = (
-                        own_node_parent_cost_by_id_hour.get(p_hr_key, 0.0) + item.unblended_cost
-                    )
+                    if node_hours is not None:
+                        p_hr_key = (item.resource_id, item.hour_utc)
+                        own_node_parent_cost_by_id_hour[p_hr_key] = (
+                            own_node_parent_cost_by_id_hour.get(p_hr_key, 0.0) + item.unblended_cost
+                        )
             elif label_stream is not None:
                 untagged_workspace_lines += 1
                 untagged_workspace_cost += item.unblended_cost
@@ -1399,12 +1592,19 @@ def reconcile_cur_with_k3(
                         f"karpenter.sh/nodepool, stream-<name> PVC namespace, or {stream_tag_key} tag"
                     )
                     continue
+            storage_gib_h, storage_unit_anomaly = _normalize_storage_usage_gib_h(item)
+            if storage_unit_anomaly is not None:
+                untagged_workspace_lines += 1
+                untagged_workspace_cost += item.unblended_cost
+                anomalies.append(storage_unit_anomaly)
+                continue
             tagged_workspace_lines += 1
             tagged_workspace_cost += item.unblended_cost
-            cur_storage_by_stream[resolved] = cur_storage_by_stream.get(resolved, 0.0) + item.usage_amount
-            if item.hour_utc is not None:
-                key = (resolved, item.hour_utc, "storage")
-                cur_by_hour_role[key] = cur_by_hour_role.get(key, 0.0) + item.usage_amount
+            if storage_gib_h is not None:
+                cur_storage_by_stream[resolved] = cur_storage_by_stream.get(resolved, 0.0) + storage_gib_h
+                if item.hour_utc is not None:
+                    key = (resolved, item.hour_utc, "storage")
+                    cur_by_hour_role[key] = cur_by_hour_role.get(key, 0.0) + storage_gib_h
             cur_storage_cost_by_stream[resolved] = cur_storage_cost_by_stream.get(resolved, 0.0) + item.unblended_cost
         else:
             not_covered_spec_lines += 1
@@ -1469,6 +1669,7 @@ def reconcile_cur_with_k3(
         set(cur_cpu_by_stream)
         | set(cur_mem_by_stream)
         | set(cur_node_by_stream)
+        | set(cur_node_cost_by_stream)
         | set(cur_storage_by_stream)
         | set(cur_storage_cost_by_stream)
     )
@@ -1517,7 +1718,7 @@ def reconcile_cur_with_k3(
 
         # 2. Own-pool node presence parity
         if pool == "own":
-            if not awake and (node_u > 0.0 or k3_s["ownNode"] > 0):
+            if not awake and (node_u > 0.0 or node_cost > 0.0 or k3_s["ownNode"] > 0):
                 issues.append(
                     f"PARITY_STOPPED_OWN_POOL_NODES: {lifecycle} own-pool Stream {s_name!r} should have zero own-pool node usage (W33)"
                 )
@@ -1526,7 +1727,7 @@ def reconcile_cur_with_k3(
                     f"PARITY_OWN_NODE_MISMATCH: own-pool Stream {s_name!r} CUR own_node={node_u} vs K3 ownNode={k3_s['ownNode']}"
                 )
         else:
-            if node_u > 0.0 or k3_s["ownNode"] > 0:
+            if node_u > 0.0 or node_cost > 0.0 or k3_s["ownNode"] > 0:
                 issues.append(
                     f"PARITY_SHARED_STREAM_OWN_NODE: shared-pool Stream {s_name!r} unexpectedly billed own-pool node usage"
                 )
@@ -1617,6 +1818,10 @@ def reconcile_cur_with_k3(
         per_stream=tuple(per_stream_results),
         anomalies=sorted_anomalies,
         passed=passed,
+        system_namespaces=tuple(sorted(system_namespaces)),
+        extra_system_namespaces=tuple(
+            sorted(ns.strip() for ns in (extra_system_namespaces or ()) if ns and ns.strip())
+        ),
     )
 
 
@@ -1645,6 +1850,12 @@ def main(argv: list[str] | None = None) -> int:
         default=DEFAULT_QUANTITY_TOLERANCE_RATIO,
         help="Maximum relative quantity drift between normalized CUR and K3 (default: 0.15).",
     )
+    parser.add_argument(
+        "--system-namespace",
+        action="append",
+        default=[],
+        help="Optional extra host-addon system namespace to exclude as installation overhead (repeatable).",
+    )
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report.")
     args = parser.parse_args(argv)
 
@@ -1670,15 +1881,23 @@ def main(argv: list[str] | None = None) -> int:
     except (UnsanitizedBillingInputError, K3ContractError) as exc:
         print(f"REJECTED: {exc}", file=sys.stderr)
         return 3
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
-    report = reconcile_cur_with_k3(
-        inst,
-        streams,
-        cur_items,
-        k3_records,
-        tombstones=tombstones,
-        quantity_tolerance_ratio=args.tolerance,
-    )
+    try:
+        report = reconcile_cur_with_k3(
+            inst,
+            streams,
+            cur_items,
+            k3_records,
+            tombstones=tombstones,
+            quantity_tolerance_ratio=args.tolerance,
+            extra_system_namespaces=set(args.system_namespace),
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     if args.as_json:
         print(json.dumps(asdict(report), indent=2, sort_keys=True))
     else:

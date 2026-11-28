@@ -1944,6 +1944,606 @@ class CurReconcileTests(unittest.TestCase):
         self.assertIsNone(nan_item.parent_resource_id)
         self.assertEqual(CUR_RECONCILE._classify_line_category(nan_item), "own_node")
 
+    def test_live_parquet_zero_override_gb_mo_host_addons_and_pod_uuid_sanitizer(self) -> None:
+        """Regression suite for all 4 real-data AWS 37-col CUR 2.0 Parquet bugs."""
+        base = FIXTURES_DIR / "nordwerk"
+        inst = copy.deepcopy(yaml.safe_load((base / "installation.yaml").read_text(encoding="utf-8"))["installation"])
+        inst["budgets"] = {"spendConfigMap": {"namespace": "billing-ops", "name": "workspace-epic-spend"}}
+        streams = CUR_RECONCILE.load_streams_from_dir(base / "streams")
+        tombstones = {
+            str(x) for x in yaml.safe_load((base / "tombstones.yaml").read_text(encoding="utf-8"))["tombstones"]
+        }
+        inst_name = inst["name"]
+        factory = inst["factory"]
+        usage_kinds = inst["core"]["usageKinds"]
+        start_ts = "2026-11-27 15:00:00+00:00"
+        end_ts = "2026-11-27 16:00:00+00:00"
+        hour_short = "2026-11-27T15Z"
+        # Invented 12-decimal-digit UUID tail built at runtime so source hygiene stays clean (M1).
+        invented_uuid_tail = "".join(("4102", "8394", "7561"))
+
+        def _parquet_row(line_id: str, **overrides: Any) -> dict[str, Any]:
+            row: dict[str, Any] = {
+                "identity_line_item_id": line_id,
+                "bill_billing_period_start_date": "2026-11-01 00:00:00+00:00",
+                "bill_billing_period_end_date": "2026-12-01 00:00:00+00:00",
+                "line_item_usage_start_date": start_ts,
+                "line_item_usage_end_date": end_ts,
+                "line_item_line_item_type": "Usage",
+                "line_item_product_code": "AmazonEC2",
+                "line_item_usage_type": "",
+                "line_item_resource_id": "",
+                "line_item_usage_amount": 0.0,
+                "pricing_unit": "",
+                "line_item_unblended_cost": 0.0,
+                # Real AWS 37-col CUR 2.0 Parquet emits numeric 0.0 (not NULL) on non-SCAD rows!
+                "split_line_item_parent_resource_id": None,
+                "split_line_item_split_usage": 0.0,
+                "split_line_item_split_cost": 0.0,
+                "split_line_item_unused_cost": 0.0,
+                "factory": factory,
+                "cell": inst_name,
+                "eks_cluster": inst_name,
+            }
+            row.update(overrides)
+            return row
+
+        rows: list[dict[str, Any]] = []
+        k3_rows: list[dict[str, Any]] = []
+
+        # Bug 1 + non-SCAD AmazonEKS perCluster fee with split_*=0.0 retains real usage/cost and stays not_covered
+        eks_fee = _parquet_row(
+            "eks-per-cluster",
+            line_item_product_code="AmazonEKS",
+            line_item_usage_type="EUC1-AmazonEKS-Hours:perCluster",
+            line_item_usage_amount=1.0,
+            line_item_unblended_cost=0.10,
+        )
+        eks_fee_item = CUR_RECONCILE._row_to_cur_line(eks_fee, 0)
+        self.assertAlmostEqual(eks_fee_item.usage_amount, 1.0, places=6)
+        self.assertAlmostEqual(eks_fee_item.unblended_cost, 0.10, places=6)
+        self.assertIsNone(eks_fee_item.unused_cost)
+        rows.append(eks_fee)
+
+        # Bug 3: Real EKS host-addon namespaces + dynamic budgets.spendConfigMap.namespace + extra_system_namespaces
+        for idx_ns, addon_ns in enumerate(
+            ("cert-manager", "external-secrets", "kata-system", "kosten", "billing-ops", "custom-addon")
+        ):
+            rows.append(
+                _parquet_row(
+                    f"addon-pod-{idx_ns}",
+                    line_item_product_code="AmazonEKS",
+                    line_item_usage_type="EUC1-EKS-EC2-vCPU-Hours",
+                    line_item_resource_id=(
+                        f"arn:aws:eks:eu-central-1:REDACTED:pod/{inst_name}/{addon_ns}/ctrl-0/"
+                        f"a1b2c3d{idx_ns}-e5f6-4a7b-8c9d-{invented_uuid_tail}"
+                    ),
+                    split_line_item_parent_resource_id="i-shared0001",
+                    split_line_item_split_usage=0.1,
+                    split_line_item_split_cost=0.005,
+                    split_line_item_unused_cost=0.002,
+                    eks_namespace=addon_ns,
+                )
+            )
+
+        # Shared node base row (non-SCAD with split_*=0.0)
+        rows.append(
+            _parquet_row(
+                "shared-node-1",
+                line_item_usage_type="EUC1-BoxUsage:t4g.large",
+                line_item_resource_id="i-shared0001",
+                line_item_usage_amount=1.0,
+                line_item_unblended_cost=0.075,
+                karpenter_nodepool="shared",
+            )
+        )
+
+        # Build Stream lines using real Parquet 0.0 split_* fields, GB-Mo EBS units, non-capacity IOPS/Throughput,
+        # GB-Mo EBS snapshot (cost-only outside K3 PVC parity), and EKS pod ARNs ending in 12 decimal digits.
+        for idx, (s_name, st) in enumerate(sorted(streams.items()), start=1):
+            awake = st["lifecycle"] in {"active", "draining"}
+            pool = st["pool"]
+            # Bug 1 + Bug 2: 5 GiB over 1 hour in 30-day Nov (720h) = 5/720 GB-Mo = 0.0069444444 GB-Mo
+            rows.append(
+                _parquet_row(
+                    f"ebs-cap-{idx}",
+                    line_item_usage_type="EUC1-EBS:VolumeUsage.gp3",
+                    line_item_resource_id=f"vol-cap000{idx:04d}",
+                    line_item_usage_amount=5.0 / 720.0,
+                    pricing_unit="GB-Mo",
+                    line_item_unblended_cost=0.02,
+                    installation_pvc=f"{inst_name}/stream-{s_name}/data-vc-{s_name}-0",
+                )
+            )
+            # Non-capacity EBS IOPS + throughput lines attribute cost without distorting gib-h capacity parity
+            rows.append(
+                _parquet_row(
+                    f"ebs-iops-{idx}",
+                    line_item_usage_type="EUC1-EBS:VolumeP-IOPS.gp3",
+                    line_item_resource_id=f"vol-cap000{idx:04d}",
+                    line_item_usage_amount=4.1667,
+                    pricing_unit="IOPS-Mo",
+                    line_item_unblended_cost=0.005,
+                    installation_pvc=f"{inst_name}/stream-{s_name}/data-vc-{s_name}-0",
+                )
+            )
+            rows.append(
+                _parquet_row(
+                    f"ebs-tput-{idx}",
+                    line_item_usage_type="EUC1-EBS:VolumeP-Throughput.gp3",
+                    line_item_resource_id=f"vol-cap000{idx:04d}",
+                    line_item_usage_amount=0.25,
+                    pricing_unit="GiBps-mo",
+                    line_item_unblended_cost=0.003,
+                    installation_pvc=f"{inst_name}/stream-{s_name}/data-vc-{s_name}-0",
+                )
+            )
+            # M2: EBS backup snapshot in GB-Mo attributes cost (0.015) without polluting K3 PVC gib-h parity!
+            rows.append(
+                _parquet_row(
+                    f"ebs-snap-{idx}",
+                    line_item_usage_type="EUC1-EBS:SnapshotUsage",
+                    line_item_resource_id=f"snap-cap000{idx:04d}",
+                    line_item_usage_amount=50.0 / 720.0,
+                    pricing_unit="GB-Mo",
+                    line_item_unblended_cost=0.015,
+                    resource_tags={f"{inst['labelPrefix']}/stream": s_name},
+                )
+            )
+            k3_rows.append(
+                {
+                    "idempotency_key": f"host-usage.{factory}.{s_name}.{hour_short}.{usage_kinds['storage']['name']}",
+                    "factory": factory,
+                    "stream": s_name,
+                    "task": f"betrieb/{s_name}",
+                    "hour_utc": hour_short,
+                    "usage_kind": usage_kinds["storage"]["name"],
+                    "quantity": _k3_expected_int("storage", 5.0, usage_kinds["storage"]["unit"]),
+                }
+            )
+            if awake:
+                parent_id = f"i-ownlive{idx:04d}" if pool == "own" else "i-shared0001"
+                if pool == "own":
+                    # Bug 1: Own-pool EC2 instance with split_*=0.0 retains real usage_amount=1.0 & cost=0.21
+                    rows.append(
+                        _parquet_row(
+                            f"own-ec2-{idx}",
+                            line_item_usage_type="EUC1-BoxUsage:t3a.micro",
+                            line_item_resource_id=parent_id,
+                            line_item_usage_amount=1.0,
+                            pricing_unit="Hrs",
+                            line_item_unblended_cost=0.21,
+                            karpenter_nodepool=f"workspace-own-{s_name}",
+                        )
+                    )
+                    # Bug 5: Own-pool burstable T-family CPUCredits (pricing_unit="vCPU-Hours") adds cost (0.04)
+                    # to own-pool EC2 cost WITHOUT inflating K3 node-s instance-hours or SCAD parent residual!
+                    rows.append(
+                        _parquet_row(
+                            f"own-ec2-credits-{idx}",
+                            line_item_usage_type="EUC1-CPUCredits:t3a",
+                            line_item_resource_id=parent_id,
+                            line_item_usage_amount=0.8,
+                            pricing_unit="vCPU-Hours",
+                            line_item_unblended_cost=0.04,
+                            karpenter_nodepool=f"workspace-own-{s_name}",
+                        )
+                    )
+                    k3_rows.append(
+                        {
+                            "idempotency_key": f"host-usage.{factory}.{s_name}.{hour_short}.{usage_kinds['ownNode']['name']}",
+                            "factory": factory,
+                            "stream": s_name,
+                            "task": f"betrieb/{s_name}",
+                            "hour_utc": hour_short,
+                            "usage_kind": usage_kinds["ownNode"]["name"],
+                            "quantity": _k3_expected_int("ownNode", 1.0, usage_kinds["ownNode"]["unit"]),
+                        }
+                    )
+                # Bug 4: Pod ARN carrying RFC 4122 UUID whose final 12 hex digits are all decimal
+                # Also verifies genuine SCAD rows prefer split_* even when line_item_usage_amount/cost are non-zero.
+                pod_arn = (
+                    f"arn:aws:eks:eu-central-1:REDACTED:pod/{inst_name}/stream-{s_name}/vc-{s_name}-0/"
+                    f"1234abcd-5678-4abc-9def-{invented_uuid_tail}"
+                )
+                rows.append(
+                    _parquet_row(
+                        f"pod-cpu-{idx}",
+                        line_item_product_code="AmazonEKS",
+                        line_item_usage_type="EUC1-EKS-EC2-vCPU-Hours",
+                        line_item_resource_id=pod_arn,
+                        line_item_usage_amount=99.0,
+                        line_item_unblended_cost=99.0,
+                        split_line_item_parent_resource_id=parent_id,
+                        split_line_item_split_usage=1.5,
+                        split_line_item_split_cost=0.09,
+                        split_line_item_unused_cost=0.05,
+                        eks_namespace=f"stream-{s_name}",
+                    )
+                )
+                rows.append(
+                    _parquet_row(
+                        f"pod-mem-{idx}",
+                        line_item_product_code="AmazonEKS",
+                        line_item_usage_type="EUC1-EKS-EC2-GB-Hours",
+                        line_item_resource_id=pod_arn,
+                        line_item_usage_amount=99.0,
+                        line_item_unblended_cost=99.0,
+                        split_line_item_parent_resource_id=parent_id,
+                        split_line_item_split_usage=3.0,
+                        split_line_item_split_cost=0.04,
+                        split_line_item_unused_cost=0.03,
+                        eks_namespace=f"stream-{s_name}",
+                    )
+                )
+                k3_rows.extend(
+                    [
+                        {
+                            "idempotency_key": f"host-usage.{factory}.{s_name}.{hour_short}.{usage_kinds['cpu']['name']}",
+                            "factory": factory,
+                            "stream": s_name,
+                            "task": f"betrieb/{s_name}",
+                            "hour_utc": hour_short,
+                            "usage_kind": usage_kinds["cpu"]["name"],
+                            "quantity": _k3_expected_int("cpu", 1.5, usage_kinds["cpu"]["unit"]),
+                        },
+                        {
+                            "idempotency_key": f"host-usage.{factory}.{s_name}.{hour_short}.{usage_kinds['memory']['name']}",
+                            "factory": factory,
+                            "stream": s_name,
+                            "task": f"betrieb/{s_name}",
+                            "hour_utc": hour_short,
+                            "usage_kind": usage_kinds["memory"]["name"],
+                            "quantity": _k3_expected_int("memory", 3.0, usage_kinds["memory"]["unit"]),
+                        },
+                    ]
+                )
+
+        parsed_items = CUR_RECONCILE.parse_cur_json_text(json.dumps({"records": rows}))
+        k3_parsed = CUR_RECONCILE.parse_k3_records(k3_rows, inst)
+        rep = CUR_RECONCILE.reconcile_cur_with_k3(
+            inst,
+            streams,
+            parsed_items,
+            k3_parsed,
+            tombstones=tombstones,
+            extra_system_namespaces={"custom-addon"},
+        )
+        self.assertTrue(rep.passed, f"live Parquet regression failed: {rep.anomalies}")
+        self.assertEqual(rep.tag_coverage_ratio, 1.0)
+        self.assertEqual(rep.excluded_installation_lines, 7)  # 6 addon pods + 1 shared node
+        self.assertEqual(rep.not_covered_spec_lines, 1)  # 1 EKS perCluster fee
+        self.assertEqual(rep.scad_deduplicated_child_lines, 2)
+        # S4: excluded system namespaces and extra_system_namespaces are recorded in the report
+        self.assertEqual(rep.extra_system_namespaces, ("custom-addon",))
+        for expected_ns in ("cert-manager", "external-secrets", "kata-system", "kosten", "billing-ops", "custom-addon"):
+            self.assertIn(expected_ns, rep.system_namespaces)
+
+        own_awake = next(s for s in rep.per_stream if s.pool == "own" and s.lifecycle == "active")
+        self.assertAlmostEqual(own_awake.cur_storage_usage, 5.0, places=6)
+        self.assertAlmostEqual(own_awake.cur_storage_cost, 0.043, places=6)  # 0.02 + 0.005 + 0.003 + 0.015 snapshot
+        self.assertAlmostEqual(own_awake.cur_own_node_usage, 1.0, places=6)  # BoxUsage Hrs only (CPUCredits excluded!)
+        self.assertAlmostEqual(own_awake.cur_own_node_cost, 0.25, places=6)  # 0.21 BoxUsage + 0.04 CPUCredits
+        self.assertAlmostEqual(own_awake.cur_net_attributed_cost, 0.293, places=6)
+
+        # Bug 5 planted fault: unrecognized own-node pricing_unit fails closed (`UNSUPPORTED_OWN_NODE_PRICING_UNIT`),
+        # and a tombstoned Stream carrying ONLY a CPUCredits row still triggers `TOMBSTONED_STREAM_ACTIVE`.
+        bad_own_pu_rows = copy.deepcopy(rows)
+        for r in bad_own_pu_rows:
+            if r["identity_line_item_id"].startswith("own-ec2-") and "credits" not in r["identity_line_item_id"]:
+                r["pricing_unit"] = "Unknown-Node-Unit"
+                break
+        rep_bad_own_pu = CUR_RECONCILE.reconcile_cur_with_k3(
+            inst,
+            streams,
+            CUR_RECONCILE.parse_cur_json_text(json.dumps(bad_own_pu_rows)),
+            k3_parsed,
+            tombstones=tombstones,
+            extra_system_namespaces={"custom-addon"},
+        )
+        self.assertFalse(rep_bad_own_pu.passed)
+        self.assertTrue(any("UNSUPPORTED_OWN_NODE_PRICING_UNIT" in a for a in rep_bad_own_pu.anomalies))
+
+        tomb_credits_rows = copy.deepcopy(rows) + [
+            _parquet_row(
+                "tomb-cpu-credits",
+                line_item_usage_type="EUC1-CPUCredits:t3a",
+                line_item_resource_id="i-tomb0001",
+                line_item_usage_amount=0.1,
+                pricing_unit="vCPU-Hours",
+                line_item_unblended_cost=0.005,
+                karpenter_nodepool=f"workspace-own-{next(iter(sorted(tombstones)))}",
+            )
+        ]
+        rep_tomb_credits = CUR_RECONCILE.reconcile_cur_with_k3(
+            inst,
+            streams,
+            CUR_RECONCILE.parse_cur_json_text(json.dumps(tomb_credits_rows)),
+            k3_parsed,
+            tombstones=tombstones,
+            extra_system_namespaces={"custom-addon"},
+        )
+        self.assertFalse(rep_tomb_credits.passed)
+        self.assertTrue(any("TOMBSTONED_STREAM_ACTIVE" in a for a in rep_tomb_credits.anomalies))
+
+        # S-1: A credits-only row on a shared-pool Stream MUST still fail with PARITY_SHARED_STREAM_OWN_NODE,
+        # and S-2: core.adapters.credentialGateway.service namespace is excluded as system overhead.
+        shared_stream_name = next(s for s, st in sorted(streams.items()) if st["pool"] == "shared")
+        shared_credits_rows = copy.deepcopy(rows) + [
+            _parquet_row(
+                "shared-cpu-credits",
+                line_item_usage_type="EUC1-CPUCredits:t3a",
+                line_item_resource_id="i-sharedcredit0001",
+                line_item_usage_amount=0.1,
+                pricing_unit="vCPU-Hours",
+                line_item_unblended_cost=0.005,
+                karpenter_nodepool=f"workspace-own-{shared_stream_name}",
+            )
+        ]
+        rep_shared_credits = CUR_RECONCILE.reconcile_cur_with_k3(
+            inst,
+            streams,
+            CUR_RECONCILE.parse_cur_json_text(json.dumps(shared_credits_rows)),
+            k3_parsed,
+            tombstones=tombstones,
+            extra_system_namespaces={"custom-addon"},
+        )
+        self.assertFalse(rep_shared_credits.passed)
+        self.assertTrue(any("PARITY_SHARED_STREAM_OWN_NODE" in a for a in rep_shared_credits.anomalies))
+
+        inst_cred_gw = copy.deepcopy(inst)
+        inst_cred_gw["core"]["adapters"] = {"credentialGateway": {"service": "cred-gw-sys/internal-gw"}}
+        cred_gw_rows = copy.deepcopy(rows) + [
+            _parquet_row(
+                "cred-gw-pod",
+                line_item_product_code="AmazonEKS",
+                line_item_usage_type="EUC1-EKS-EC2-vCPU-Hours",
+                line_item_resource_id=f"arn:aws:eks:eu-central-1:REDACTED:pod/{inst_name}/cred-gw-sys/gw-0",
+                split_line_item_parent_resource_id="i-shared0001",
+                split_line_item_split_usage=0.1,
+                split_line_item_split_cost=0.005,
+                eks_namespace="cred-gw-sys",
+            )
+        ]
+        rep_cred_gw = CUR_RECONCILE.reconcile_cur_with_k3(
+            inst_cred_gw,
+            streams,
+            CUR_RECONCILE.parse_cur_json_text(json.dumps(cred_gw_rows)),
+            k3_parsed,
+            tombstones=tombstones,
+            extra_system_namespaces={"custom-addon"},
+        )
+        self.assertTrue(rep_cred_gw.passed, f"credentialGateway namespace exclusion failed: {rep_cred_gw.anomalies}")
+        self.assertIn("cred-gw-sys", rep_cred_gw.system_namespaces)
+
+        # M2 planted fault: if a Stream's PVC volume loses its tag while its backup snapshot remains tagged,
+        # PARITY_MISSING_CUR_STORAGE MUST still fire (snapshot does not mask missing PVC capacity).
+        lost_pvc_rows = copy.deepcopy(rows)
+        for r in lost_pvc_rows:
+            if r["identity_line_item_id"] == "ebs-cap-1":
+                r["installation_pvc"] = ""
+                break
+        rep_lost_pvc = CUR_RECONCILE.reconcile_cur_with_k3(
+            inst,
+            streams,
+            CUR_RECONCILE.parse_cur_json_text(json.dumps(lost_pvc_rows)),
+            k3_parsed,
+            tombstones=tombstones,
+            extra_system_namespaces={"custom-addon"},
+        )
+        self.assertFalse(rep_lost_pvc.passed)
+        self.assertTrue(any("PARITY_MISSING_CUR_STORAGE" in a for a in rep_lost_pvc.anomalies))
+
+        # Bug 2 & S3 edge cases: date-only YYYY-MM-DD billing period (pandas to_csv midnight), inclusive end 23:59:59,
+        # 31-day Oct (744h), leap Feb 2024 (696h), non-leap Feb 2026 (672h), incomplete pair / inverted dates ValueError,
+        # missing billing period/hour fail-closed, unknown pricing_unit.
+        self.assertAlmostEqual(
+            CUR_RECONCILE._compute_billing_period_hours(
+                {
+                    "bill_billing_period_start_date": "2026-11-01",
+                    "bill_billing_period_end_date": "2026-12-01",
+                },
+                None,
+            )
+            or 0.0,
+            720.0,
+            places=6,
+        )
+        self.assertAlmostEqual(
+            CUR_RECONCILE._compute_billing_period_hours(
+                {
+                    "bill_billing_period_start_date": "2026-11-01T00:00:00Z",
+                    "bill_billing_period_end_date": "2026-11-30T23:59:59Z",
+                },
+                None,
+            )
+            or 0.0,
+            720.0,
+            places=6,
+        )
+        self.assertAlmostEqual(CUR_RECONCILE._compute_billing_period_hours({}, "2026-10-15T00Z") or 0.0, 744.0, places=6)
+        self.assertAlmostEqual(CUR_RECONCILE._compute_billing_period_hours({}, "2024-02-15T00Z") or 0.0, 696.0, places=6)
+        self.assertAlmostEqual(CUR_RECONCILE._compute_billing_period_hours({}, "2026-02-15T00Z") or 0.0, 672.0, places=6)
+        with self.assertRaises(ValueError):
+            CUR_RECONCILE._compute_billing_period_hours(
+                {"bill_billing_period_start_date": "2026-11-01T00:00:00Z"}, None
+            )
+        with self.assertRaises(ValueError):
+            CUR_RECONCILE._compute_billing_period_hours(
+                {
+                    "bill_billing_period_start_date": "2026-12-01T00:00:00Z",
+                    "bill_billing_period_end_date": "2026-11-01T00:00:00Z",
+                },
+                None,
+            )
+
+        no_period_rows = copy.deepcopy(rows)
+        for r in no_period_rows:
+            if r["identity_line_item_id"] == "ebs-cap-1":
+                r["bill_billing_period_start_date"] = ""
+                r["bill_billing_period_end_date"] = ""
+                r["line_item_usage_start_date"] = ""
+                break
+        rep_no_period = CUR_RECONCILE.reconcile_cur_with_k3(
+            inst,
+            streams,
+            CUR_RECONCILE.parse_cur_json_text(json.dumps(no_period_rows)),
+            k3_parsed,
+            tombstones=tombstones,
+            extra_system_namespaces={"custom-addon"},
+        )
+        self.assertFalse(rep_no_period.passed)
+        self.assertTrue(any("MISSING_BILLING_PERIOD_HOURS" in a for a in rep_no_period.anomalies))
+
+        bad_pu_rows = copy.deepcopy(rows)
+        for r in bad_pu_rows:
+            if r["identity_line_item_id"] == "ebs-cap-1":
+                r["pricing_unit"] = "Mystery-Units"
+                break
+        rep_bad_pu = CUR_RECONCILE.reconcile_cur_with_k3(
+            inst,
+            streams,
+            CUR_RECONCILE.parse_cur_json_text(json.dumps(bad_pu_rows)),
+            k3_parsed,
+            tombstones=tombstones,
+            extra_system_namespaces={"custom-addon"},
+        )
+        self.assertFalse(rep_bad_pu.passed)
+        self.assertTrue(any("UNSUPPORTED_STORAGE_PRICING_UNIT" in a for a in rep_bad_pu.anomalies))
+
+        # Bug 3 & N2 edge cases: host-addon namespace with conflicting Stream tag still fails closed;
+        # extra_system_namespaces and misconfigured spendConfigMap.namespace both refuse stream-* prefixes.
+        conflict_addon_rows = copy.deepcopy(rows)
+        conflict_addon_rows[1]["resource_tags"] = {f"{inst['labelPrefix']}/stream": "werkstatt"}
+        rep_conflict_addon = CUR_RECONCILE.reconcile_cur_with_k3(
+            inst,
+            streams,
+            CUR_RECONCILE.parse_cur_json_text(json.dumps(conflict_addon_rows)),
+            k3_parsed,
+            tombstones=tombstones,
+            extra_system_namespaces={"custom-addon"},
+        )
+        self.assertFalse(rep_conflict_addon.passed)
+        self.assertTrue(any("TAG_CONFLICT" in a for a in rep_conflict_addon.anomalies))
+
+        with self.assertRaises(ValueError):
+            CUR_RECONCILE.reconcile_cur_with_k3(
+                inst,
+                streams,
+                parsed_items,
+                k3_parsed,
+                tombstones=tombstones,
+                extra_system_namespaces={"stream-werkstatt"},
+            )
+        bad_inst = copy.deepcopy(inst)
+        bad_inst["budgets"] = {"spendConfigMap": {"namespace": "stream-werkstatt", "name": "workspace-epic-spend"}}
+        with self.assertRaises(ValueError):
+            CUR_RECONCILE.reconcile_cur_with_k3(
+                bad_inst, streams, parsed_items, k3_parsed, tombstones=tombstones
+            )
+
+        # Bug 4 & S1 edge cases: real 12-digit AWS account ID alongside valid EKS pod ARN STILL rejected;
+        # bare UUIDv4 or nil-UUID outside EKS pod ARN STILL rejected; account column carrying UUID or pod ARN STILL rejected!
+        fake_acct = "".join(("1234", "5678", "9012"))
+        arn_with_acct_and_uuid = (
+            f"arn:aws:eks:eu-central-1:{fake_acct}:pod/{inst_name}/stream-a/vc-0/"
+            f"1234abcd-5678-4abc-9def-{invented_uuid_tail}"
+        )
+        findings_arn = CUR_RECONCILE.scan_for_unredacted_aws_identifiers(arn_with_acct_and_uuid)
+        self.assertTrue(any("UNREDACTED_AWS_ARN" in f for f in findings_arn))
+        self.assertTrue(any("UNREDACTED_AWS_ACCOUNT_ID" in f for f in findings_arn))
+
+        for smuggled_val in (
+            "-".join(("00000000", "0000", "0000", "0000", fake_acct)),
+            "-".join(("00000000", "0000", "4000", "8000", fake_acct)),
+            "-".join(("a1b2c3d4", "e5f6", "4a7b", "8c9d", fake_acct)),
+        ):
+            with self.subTest(smuggled_uuid=smuggled_val):
+                findings_smuggle = CUR_RECONCILE.scan_for_unredacted_aws_identifiers(smuggled_val)
+                self.assertTrue(any("UNREDACTED_AWS_ACCOUNT_ID" in f for f in findings_smuggle))
+
+        # S1: account column carrying UUID or EKS pod ARN with 12-digit tail MUST fail closed in assert_sanitized_records!
+        for bad_acct_val in (
+            f"a1b2c3d4-e5f6-4a7b-8c9d-{fake_acct}",
+            f"arn:aws:eks:eu-central-1:REDACTED:pod/{inst_name}/stream-a/vc-0/a1b2c3d4-e5f6-4a7b-8c9d-{fake_acct}",
+        ):
+            with self.subTest(bad_account_col=bad_acct_val):
+                with self.assertRaises(CUR_RECONCILE.UnsanitizedBillingInputError) as acct_ctx:
+                    CUR_RECONCILE.assert_sanitized_records([{"line_item_usage_account_id": bad_acct_val}])
+                self.assertIn("UNREDACTED_AWS_ACCOUNT_ID", str(acct_ctx.exception))
+
+        # CLI --system-namespace accepts valid extra host addon (recorded in JSON output), rejects stream-* with exit code 2,
+        # and returns exit code 2 (not 1/traceback) on malformed billing-period parse ValueError (S2).
+        with tempfile.TemporaryDirectory(prefix="ws10b-cur-sysns-") as tmp_dir:
+            cur_json_path = Path(tmp_dir) / "cur.json"
+            bad_parse_cur_path = Path(tmp_dir) / "cur_bad_period.json"
+            k3_json_path = Path(tmp_dir) / "k3.json"
+            inst_yaml_path = Path(tmp_dir) / "installation.yaml"
+            cur_json_path.write_text(json.dumps({"records": rows}), encoding="utf-8")
+            bad_period_rows = copy.deepcopy(rows)
+            bad_period_rows[0]["bill_billing_period_start_date"] = "2026-12-01"
+            bad_period_rows[0]["bill_billing_period_end_date"] = "2026-11-01"
+            bad_parse_cur_path.write_text(json.dumps({"records": bad_period_rows}), encoding="utf-8")
+            k3_json_path.write_text(json.dumps({"records": k3_rows}), encoding="utf-8")
+            inst_yaml_path.write_text(yaml.safe_dump({"installation": inst}), encoding="utf-8")
+            out_ok, err_ok = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out_ok), contextlib.redirect_stderr(err_ok):
+                rc_ok = CUR_RECONCILE.main(
+                    [
+                        "--installation",
+                        str(inst_yaml_path),
+                        "--streams-dir",
+                        str(base / "streams"),
+                        "--cur",
+                        str(cur_json_path),
+                        "--k3",
+                        str(k3_json_path),
+                        "--tombstones",
+                        str(base / "tombstones.yaml"),
+                        "--system-namespace",
+                        "custom-addon",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc_ok, 0, err_ok.getvalue())
+            cli_payload = json.loads(out_ok.getvalue())
+            self.assertEqual(cli_payload["extra_system_namespaces"], ["custom-addon"])
+            self.assertIn("cert-manager", cli_payload["system_namespaces"])
+
+            err_bad = io.StringIO()
+            with contextlib.redirect_stderr(err_bad):
+                rc_bad = CUR_RECONCILE.main(
+                    [
+                        "--installation",
+                        str(inst_yaml_path),
+                        "--streams-dir",
+                        str(base / "streams"),
+                        "--cur",
+                        str(cur_json_path),
+                        "--k3",
+                        str(k3_json_path),
+                        "--system-namespace",
+                        "stream-werkstatt",
+                    ]
+                )
+            self.assertEqual(rc_bad, 2)
+
+            err_parse = io.StringIO()
+            with contextlib.redirect_stderr(err_parse):
+                rc_parse = CUR_RECONCILE.main(
+                    [
+                        "--installation",
+                        str(inst_yaml_path),
+                        "--streams-dir",
+                        str(base / "streams"),
+                        "--cur",
+                        str(bad_parse_cur_path),
+                        "--k3",
+                        str(k3_json_path),
+                    ]
+                )
+            self.assertEqual(rc_parse, 2)
+
     def test_cur_reconcile_cli_pass_reject_and_missing_tombstones_error(self) -> None:
         inst, _streams, _tb, cur_rows, k3_rows = _build_sanitized_cur_and_k3_for_fixture("suedlicht")
         base = FIXTURES_DIR / "suedlicht"
