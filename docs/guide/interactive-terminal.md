@@ -1,6 +1,16 @@
-# Interactive per-person terminal workbench
+# Interactive per-person terminal and hybrid desktop workbench
 
-Each eligible Stream can expose a multi-person interactive TUI workspace at `https://<stream>.<entry.appDomain>/terminal/` (or from the **Open Terminal** launch link on the Connect Portal, `SPEC.md` §§5.8, 5.10). Multiple people in the same Stream work concurrently inside strictly isolated per-person Kata microVM pods with zero shared filesystem, PID namespace, or PTY, fast throwaway resets from a standing zero-credential warm pool, and optional native terminal attach via `nexus-attach`.
+Each eligible Stream can expose a multi-person interactive TUI workspace at `https://<stream>.<entry.appDomain>/terminal/` and an opt-in **Hybrid Unkernel Desktop** at `https://<stream>.<entry.appDomain>/desktop/` — both fronted by the unified upfront **Connect Portal** (`https://connect.<entry.domain>/`, `SPEC.md` §§5.8, 5.10). Multiple people in the same Stream work concurrently inside strictly isolated per-person Kata microVM pods with zero shared PID namespace, PTY, or credentials, fast throwaway resets from a standing zero-credential warm pool (or optional per-person persistent `/work` PVCs), and optional native terminal attach via `nexus-attach`.
+
+## Unified upfront login flow (`connect.<entry.domain>`)
+
+1. Open `https://connect.<entry.domain>/`. Unauthenticated visitors are redirected (`302`) immediately to Keycloak's upfront sign-in screen (`workspace-connect`, PKCE `S256`).
+2. After signing in once, the zero-JavaScript **Accessible Workspaces** grid renders **only** the non-detached Streams granted by your verified `X-Forwarded-Groups` (zero cluster-wide Namespace listing, zero secrets, zero unauthorized Stream leakage):
+   - **Open Desktop (`/desktop/`)** — primary launch CTA when `stream.terminal.desktop.enabled: true` and you hold a role in `stream.terminal.roles`.
+   - **Open Terminal (`/terminal/`)** — lightweight dark-mode Split Cockpit / Pure TUI workspace onto the exact same per-person Kata pod.
+   - **Open `<service>` (`<path>`)** — declared Stream web applications when you hold a role in `stream.applicationRoles`.
+   - **Developer access (`<details>`)** — collapsible kubeconfig download and `kubectl` command shown only when you hold `stream.access` (`admin` or `gitops`).
+3. Clicking **Open Desktop** or **Open Terminal** enters `https://<stream>.<entry.appDomain>/desktop/` or `/terminal/` through the Stream's isolated `apps-login` proxy via **Silent SSO** (reusing your existing Keycloak SSO session with zero second login prompt). Sleeping or budget-suspended Streams degrade fail-closed to non-clickable `paused (sleeping)` / `suspended (budget)` badges.
 
 ## How traffic and isolation work
 
@@ -40,13 +50,17 @@ Host-CNI policies rendered by `charts/boundary` exclude `terminal.namespace` fro
 
 Ready-to-copy sample Stream declarations live in [`deploy/sample-terminal/`](../../deploy/sample-terminal):
 
-- [`deploy/sample-terminal/stream-terminal-sample.yaml`](../../deploy/sample-terminal/stream-terminal-sample.yaml) — standalone (`usesKernel: false`), `runtime: sandboxed`, `pool: own`, `access: gitops`.
-- [`deploy/sample-terminal/stream-terminal-kernel-sample.yaml`](../../deploy/sample-terminal/stream-terminal-kernel-sample.yaml) — kernel-integrated (`usesKernel: true`) variant.
+- [`deploy/sample-terminal/stream-terminal-sample.yaml`](../../deploy/sample-terminal/stream-terminal-sample.yaml) — standalone TUI (`usesKernel: false`), `runtime: sandboxed`, `pool: own`, `access: gitops`.
+- [`deploy/sample-terminal/stream-terminal-kernel-sample.yaml`](../../deploy/sample-terminal/stream-terminal-kernel-sample.yaml) — kernel-integrated TUI (`usesKernel: true`) variant.
+- [`deploy/sample-terminal/stream-desktop-sample.yaml`](../../deploy/sample-terminal/stream-desktop-sample.yaml) — kernel-integrated Hybrid Desktop (`usesKernel: true`, `stream.terminal.desktop.enabled: true`, `path: /desktop/`, `codexMode: pod`, `storageMode: ephemeral`, `routingJudge: table-only`, `workVolume: { mode: persistent-per-user, size: 10Gi }`).
 
-Prerequisites in `installation.yaml`:
+Prerequisites in `installation.yaml` and host cluster:
 - `installation.entry.appDomain` is set (wildcard TLS listener `*.<entry.appDomain>` on `entry.gateway`).
 - `installation.runtimes.sandboxed` names the host's Kata `RuntimeClass` (for example `kata` or `kata-clh-runtime-rs`).
 - `stream.isolatedConfirmationOrigin` is absent/`false` (`W5`) and `stream.pushBroker` is absent (`W26`).
+- **Additional Hybrid Desktop prerequisites (`stream.terminal.desktop.enabled: true`):**
+  - When `desktop.gateway.enabled: true`, the host cluster runs the `csi.spiffe.io` CSI driver DaemonSet and SPIRE issues `spiffe://<installation.core.trustDomain>/stream/<stream>` to synced Stream workload pods (`U23`, `A8`).
+  - When `desktop.workVolume.mode: persistent-per-user`, the host cluster provides an encrypted `ReadWriteOnce` / `ReadWriteOncePod` `StorageClass` reachable by the Stream vCluster's PVC syncer (`charts/vcluster-values` keeps `fromHost.storageClasses` disabled by default, so name the host `StorageClass` explicitly via `desktop.workVolume.storageClassName` and use `reclaimPolicy: Delete` if user-initiated `Wipe /work` should release the backing volume).
 
 Copy the sample into your declaration repository as `streams/<name>.yaml`, update `stream.name`, `delivery.repo`, and `boardItem`, and validate locally before opening the pull request:
 
@@ -69,33 +83,45 @@ deploy/sample-terminal/push-terminal-artifacts.sh \
   --registry <registry-host> \
   --dry-run
 
-# Build multi-arch image via tools/terminal-workbench/build-image.sh and push image + chart:
+# Build multi-arch terminal image via tools/terminal-workbench/build-image.sh and push image + chart:
 deploy/sample-terminal/push-terminal-artifacts.sh \
+  --registry <registry-host>
+
+# Build and push the Hybrid Desktop flavor (`Containerfile.desktop`, same-origin SHA-256 static bundle):
+deploy/sample-terminal/push-terminal-artifacts.sh \
+  --flavor desktop \
   --registry <registry-host>
 ```
 
-The helper tags each build with a commit-unique tag (`3.14.10-alpine3.24-<git-short-12-sha>`, refusing mutable `latest`), reads `containerimage.digest` atomically from BuildKit's `--metadata-file`, refuses to overwrite an existing OCI chart version unless `--force-chart` is passed, and prints the exact immutable multi-arch image digest (`sha256:...`) and OCI chart reference. `charts/terminal-workbench` fails closed if `image.digest` is empty, all-zero, or the vanilla upstream Python base digest.
+The helper tags each build with a commit-unique tag (`3.14.10-alpine3.24-<git-short-12-sha>`, refusing mutable `latest`), reads `containerimage.digest` atomically from BuildKit's `--metadata-file`, verifies same-origin desktop static bundle SHA-256 digests offline when `--flavor desktop` is selected (also runnable directly via `sh tools/terminal-workbench/build-image.sh --desktop --verify-bundle-only` or `make desktop-workbench-image`), refuses to overwrite an existing OCI chart version unless `--force-chart` is passed, and prints the exact immutable multi-arch image digest (`sha256:...`) and OCI chart reference. `charts/terminal-workbench` fails closed if `image.digest` is empty, all-zero, or the vanilla upstream Python base digest.
 
 ## 3. Deploy `charts/terminal-workbench` inside the Stream
 
-Target the Stream's virtual cluster (via GitOps `delivery` or, on an `admin` test Stream, `helm upgrade --install`) using [`deploy/sample-terminal/terminal-workbench-values.yaml`](../../deploy/sample-terminal/terminal-workbench-values.yaml):
+Target the Stream's virtual cluster (via GitOps `delivery` or, on an `admin` test Stream, `helm upgrade --install`) using [`deploy/sample-terminal/terminal-workbench-values.yaml`](../../deploy/sample-terminal/terminal-workbench-values.yaml) (TUI-only) or [`deploy/sample-terminal/desktop-workbench-values.yaml`](../../deploy/sample-terminal/desktop-workbench-values.yaml) (Hybrid Desktop + persistent per-user `/work` PVC + SPIFFE mTLS gateway bridge + host-pinned Git identity):
 
 ```sh
+# Hybrid Desktop deployment (use terminal-workbench-values.yaml for TUI-only Streams):
 helm upgrade --install terminal-workbench \
   oci://<registry-host>/spiegel/nexus-workspaces/charts/terminal-workbench \
   --version 0.1.0 \
   --namespace workbench --create-namespace \
-  -f deploy/sample-terminal/terminal-workbench-values.yaml \
+  -f deploy/sample-terminal/desktop-workbench-values.yaml \
   --set registry=<registry-host> \
   --set labelPrefix=<installation.labelPrefix> \
   --set factoryName=<installation.factory> \
   --set streamName=<stream.name> \
   --set sessionPod.runtimeClassName=<installation.runtimes.sandboxed> \
+  --set desktop.workVolume.storageClassName=<encrypted-rwo-delete-storage-class> \
+  --set desktop.gateway.url=https://gateway.workspace.svc.cluster.local:<installation.core.gateway.port> \
+  --set desktop.gateway.spiffeHelperImage=<registry-host>/spiegel/spiffe/spiffe-helper:0.12.3@sha256:58f28329f6be32ab5a80248931845157d858f0aebdf7e462217a43f019e3452f \
+  --set desktop.gateway.trustDomain=<installation.core.trustDomain> \
+  --set desktop.gateway.delegatedActorKeySecret=<ed25519-actor-signing-secret-name> \
+  --set desktop.git.allowedHost=<declared-git-host> \
   --set image.tag=<tag-printed-in-step-2> \
   --set image.digest=sha256:<digest-printed-in-step-2>
 ```
 
-Keep every `terminal.*` field (`namespace`, `service`, `port`, `path`, `roles`, `warmPoolSize`, `maxSessionsPerUser`, `maxTotalSessions`, `idleTimeoutMinutes`, `allowNativeAttach`, `cockpitSplitPane`) aligned with `streams/<name>.yaml`. For `usesKernel: true` Streams, keep a non-`betrieb` `taskLabel` (default `terminal`) so both broker and session pods satisfy host admission rule `A5`.
+Keep every `terminal.*` and `desktop.*` field (`namespace`, `service`, `port`, `path`, `roles`, `warmPoolSize`, `maxSessionsPerUser`, `maxTotalSessions`, `idleTimeoutMinutes`, `allowNativeAttach`, `cockpitSplitPane`, `desktop.enabled`, `desktop.path`, `desktop.codexMode`, `desktop.storageMode`, `desktop.routingJudge`, `desktop.workVolume`) aligned with `streams/<name>.yaml`. For `usesKernel: true` Streams, keep a non-`betrieb` `taskLabel` (default `terminal`) so both broker and session pods satisfy host admission rule `A5`.
 
 ## 4. Day-to-day usage
 
@@ -138,9 +164,49 @@ NEXUS_ATTACH_TOKEN='<single-use-token>' \
 
 Pass `--ca-file /path/to/ca.pem` when the installation uses a private CA. `nexus-attach` sends zero browser cookies, authenticates exclusively via `X-Nexus-Attach-Token` on `/terminal/ws/attach/<session_id>`, forwards terminal window resizes (`SIGWINCH`), and detaches cleanly on `Ctrl+]` without terminating the remote session.
 
-## 5. Real-cluster multi-user acceptance probe
+## 5. Hybrid Desktop runtime (`/desktop/`)
 
-On an owner-approved cluster (`AGENTS.md`), verify the complete live path end-to-end with [`harness/probes/terminal/`](../../harness/probes/terminal):
+When `stream.terminal.desktop.enabled: true`, `terminal-broker` serves a 100% same-origin Unkernel desktop shell at `https://<stream>.<entry.appDomain>/desktop/` with strict cross-origin isolation (`Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Embedder-Policy: require-corp`, `Cross-Origin-Resource-Policy: same-origin`), strict Desktop CSP (`script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'`), zero external CDN fetches, and a broker-locked Wisp v1 multiplexer accepting **only** `pod:7682` (`nexus-exec` remote execution, zero `sshd`/`sudo`/SSH keys) and `pod:5640` (non-root `9p2000.L` `/work` export as UID `65532`) routed strictly to the caller's own isolated Kata pod (all raw IPs, IMDS, cluster DNS, external hosts, and UDP targets fail closed with `WISP_CLOSE_BLOCKED 0x47`).
+
+### `/work` `9p2000.L` storage (`ephemeral` vs `persistent-per-user`, zero bytes on laptop SSD)
+
+- **Browser storage (`desktop.storageMode`):**
+  - `ephemeral` (default, **mandatory fail-closed** whenever `stream.dataClass` exceeds `installation.hostedModelClearance`): Unkernel boots strictly in RAM (`Clear-Site-Data: "storage", "cache"`, `Cache-Control: no-store`, `X-Nexus-Desktop-Ram-Only: true`, `opfs: false`, `indexedDb: false`). Zero user files or transcripts persist on the laptop SSD; all workspace files live inside the Kata pod over `9p2000.L` `/work`.
+  - `browser-cache` (opt-in on `public`/`normal` Streams at or below `hostedModelClearance`): enables OPFS caching of base runtime state while keeping `/work` exclusively on the Kubernetes pod.
+- **Pod `/work` volume (`desktop.workVolume.mode`):**
+  - `ephemeral` (default): claims clean throwaway pods from the standing warm pool (`< 200 ms` *(Vorschlag)* on warm hit).
+  - `persistent-per-user` (`size: 1Gi..100Gi`): provisions a per-person `ReadWriteOnce` / `ReadWriteOncePod` PVC (`work-<owner-sub-hash>`) strictly inside `terminal.namespace` via narrow namespace-scoped PVC RBAC (`warmPoolSize: 0`, `maxSessionsPerUser: 1`; supply a host-provisioned encrypted `StorageClass` with `reclaimPolicy: Delete` so user-initiated wipes release the backing volume). **Reset VM** recycles the Kata pod while preserving `work-<owner-sub-hash>`; **Wipe `/work`** (`POST /desktop/api/work-volume/wipe`) requires the explicit confirmation phrase `WIPE work-<owner-sub-hash>` and tears down the caller's sessions before deleting the PVC. Cross-user access returns uniform `404`.
+- **Surviving the 15-minute WebSocket lifetime cap:** At `T = 13m` (`780 s` of the `900 s` cap matching `apps-login` `--cookie-expire=15m`), `desktop.js` performs same-origin `GET /desktop/api/auth/ping` through `apps-login`. When `apps-login` returns `200 OK`, it opens a second authenticated WebSocket (`/desktop/ws/wisp/<session_id>?epoch=N+1&handover=<prev_conn_id>`) and runs a bidirectional-fenced dual-socket `HANDOVER` (`handover_client_fence` -> `handover_server_fence` -> `handover_ack`), atomically migrating all open `nexus-exec` and `9p2000.L` streams with zero dropped bytes before retiring the old socket. Revoked sessions fail the ping and still hard-close at `15m`. *(Note: multi-cycle renewal beyond a single `15m` `--cookie-expire` window requires `--cookie-refresh` on `apps-login` / `oauth2-proxy` and remains `(unverified)` on a live cluster.)*
+
+### Coding-agent execution (`codexMode`: `pod` default vs `tab` opt-in)
+
+- **`pod` (default):** The coding-agent CLI runs inside your isolated Kata pod (`tmux`/`session_agent`), survives browser tab closure and laptop sleep, requires zero browser OPFS download, and sends `/v1/hosted/responses` requests through the pod's loopback `SpiffeGatewayForwarder` (`127.0.0.1:18080`) over TLS 1.3 SPIFFE X.509-SVID mTLS to `core.gateway` with zero model-provider API keys in pod or browser.
+- **`tab` (opt-in):** Runs the coding-agent CLI inside the browser tab while delegating command execution and subagents to the Kata pod via `nexus-exec` (`pod:7682`) and authenticating to the gateway bridge via short-lived (`<= 300 s`, `human: false`) broker session tokens (`POST /desktop/api/sessions/<id>/gateway-token`), which are validated and stripped before SPIFFE mTLS egress.
+
+### Command routing (`table-only` default vs optional `gateway-systemone`)
+
+- **`table-only` (default, air-gapped ready):** Known light utilities execute in the browser tab, known heavy and all unknown commands route fail-safe to the Kata pod, and any local command exceeding `2 s` CPU auto-demotes to the pod in `/work/.tabsplit/verdicts`.
+- **`gateway-systemone` (opt-in, requires `installation.core`):** Queries `core.gateway` `/v1/hosted/systemone` over SPIFFE mTLS with zero external API keys, applies the `0.7` / `0.3` routing threshold table, and degrades fail-safe to `"pod"` (never caching failed lookups) whenever SystemOne is absent (`404`/`502`/`503`), unreachable, or times out.
+
+### Downstream Git identity and `X-Nexus-Delegated-Actor` (`human: false`)
+
+- **Git author/committer identity:** `terminal-broker` derives sanitized `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME`, and `GIT_COMMITTER_EMAIL` strictly from verified `apps-login` headers (`X-Forwarded-Preferred-Username`, `X-Forwarded-Email`), stripping control characters and refusing client overrides (`400`).
+- **Host-pinned memory-only `git-credential-nexus`:** Installed inside the session pod for the single declared HTTPS Git/Forgejo host (`desktop.git.allowedHost`). Requires an active verified browser session and an explicit human-confirmed short-lived push grant (`<= 300 s`, repository-bounded, refusing `human: true` JWTs, foreign hosts, and raw IPs). Its `store` command is an unconditional no-op writing zero PATs or SSH keys to `/work` or `~/.git-credentials`. *(Live Forgejo OIDC HTTP bearer push acceptance remains `(unverified)` until exercised on an owner-approved cluster.)*
+- **Signed `X-Nexus-Delegated-Actor` (`human: false`):** `SpiffeGatewayForwarder` strips all client-supplied `Authorization`/`X-Api-Key`/spoofed identity headers and attaches a short-lived (`<= 300 s`) broker-signed `X-Nexus-Delegated-Actor` assertion carrying `{iss: "terminal-broker", stream, sub_hash: <12-hex-owner-sub-hash>, session_id, act: {sub: "spiffe://<trustDomain>/stream/<stream>"}, human: false}` — giving downstream audit logs pseudonymous per-session attribution with zero person PII (`D26`) while structurally preventing autonomous agent loops from passing a `human: true` Governance Hold check (`D19`/`W5`).
+
+### Browser support, Microsoft Edge policy guidance, and automatic `/terminal/` fallback
+
+- **Supported browsers:** Chromium / **Microsoft Edge 137+** *(unverified)* (requires WebAssembly JSPI `WebAssembly.Suspending` and Cross-Origin Isolation `self.crossOriginIsolated` for `SharedArrayBuffer`).
+- **Automatic graceful fallback:** On `/desktop/` load, `desktop.js` checks `typeof WebAssembly?.Suspending === "function" && self.crossOriginIsolated`. On older browsers, Firefox/Safari, mobile devices, or corporate Edge profiles blocking WebAssembly JSPI, the page surfaces a fallback banner with a 1-click **Open Terminal (`/terminal/`)** link onto the exact same per-person Kata pod with zero WebAssembly required.
+- **Corporate Microsoft Edge policy guidance *(unverified)*:** Where enterprise Enhanced Security Mode or Sleeping Tabs is enabled, verify the exact policy names and Chromium URL-filter syntax against your enterprise Edge ADMX/documentation before rollout:
+  - `EnhanceSecurityModeBypassListDomains` *(unverified)*: exempt `*.<entry.appDomain>` so WebAssembly JSPI remains enabled for authorized Streams.
+  - `SleepingTabsBlockedForUrls` *(unverified)*: exempt `[*.]<entry.appDomain>` (Chromium URL-pattern syntax) so long-lived desktop tabs are not suspended mid-handover.
+
+## 6. Real-cluster multi-user acceptance probes
+
+On an owner-approved cluster (`AGENTS.md`), verify the live terminal or Hybrid Desktop path end-to-end with [`harness/probes/terminal/`](../../harness/probes/terminal):
+
+### Terminal-only 6-check probe (`WS-UX-3c`)
 
 1. Copy [`harness/probes/terminal/probe.example.yaml`](../../harness/probes/terminal/probe.example.yaml) to a local file (outside Git), set `terminalUrl`, two distinct test users in `stream.terminal.roles`, and `terminalNamespace` for read-only Pod label/RuntimeClass verification (or explicitly set `allowHttpOnly: true` for HTTP/WSS-only checks), plus optional `kubeconfig`. Never put passwords or cookies in YAML.
 2. Validate the config offline:
@@ -149,7 +215,7 @@ On an owner-approved cluster (`AGENTS.md`), verify the complete live path end-to
 python3 -m harness.probes.terminal validate-config --config /tmp/terminal-probe.yaml
 ```
 
-3. Run all six live checks (unauthenticated OIDC redirect + `X-Forwarded-Uri` spoof defense, multi-user concurrent TUIs + tmpfs/Pod isolation + cross-user `404`, disconnect/reattach persistence, Throwaway Reset + warm-pool replenishment, `nexus-attach` co-attach + resize + replay refusal, and CSWSH `Origin` `403` defense):
+3. Run all six live terminal checks (unauthenticated OIDC redirect + `X-Forwarded-Uri` spoof defense, multi-user concurrent TUIs + tmpfs/Pod isolation + cross-user `404`, disconnect/reattach persistence, Throwaway Reset + warm-pool replenishment, `nexus-attach` co-attach + resize + replay refusal, and CSWSH `Origin` `403` defense):
 
 ```sh
 export TERMINAL_PROBE_USER_A_PASSWORD='...'
@@ -157,4 +223,21 @@ export TERMINAL_PROBE_USER_B_PASSWORD='...'
 make probe-terminal TERMINAL_PROBE_CONFIG=/tmp/terminal-probe.yaml
 ```
 
-The probe automatically deletes every session it created in its `finally` block and prints a structured JSON report containing zero passwords, cookies, or attach tokens. Offline verification of the same probe against real `broker.py`, `KubernetesWarmPoolBackend`, `session_agent.py`, and `nexus-attach` runs automatically in `make pre-ci` (`harness/tests/test_sample_terminal_e2e.py`).
+### Full Hybrid Desktop 6-check probe (`WS-UX-4e`)
+
+1. Copy [`harness/probes/terminal/probe.desktop.example.yaml`](../../harness/probes/terminal/probe.desktop.example.yaml) to a local file (outside Git), set `connectUrl`, `terminalUrl`, `desktopUrl`, `streamName`, optional `unauthorizedStreamName`, `expectedRouteTier` (`hosted` or `self-hosted` for elevated Streams), `responsesModel`, `expectedSystemOneState` (`absent` or `available`), `expectedGitHost`, `spiffeTrustDomain`, `terminalNamespace`, and two distinct test users. Prefer `delegatedActorPublicKeyFile` (EdDSA Ed25519 public PEM) over symmetric `delegatedActorHmacEnv`, leave `gatewayLoopbackUrl`/`gitCredentialEndpoint` empty on live clusters for `codexMode: pod` so Check 6 runs inside the live session pod over Wisp `nexus-exec` (`codexMode: tab` requires either an explicit `gatewayLoopbackUrl` or `allowSkipInPodChecks: true`), and keep `wipeTestPvcsOnCleanup: false` unless using dedicated disposable probe accounts.
+2. Validate the config offline:
+
+```sh
+python3 -m harness.probes.terminal validate-config --desktop --config /tmp/desktop-probe.yaml
+```
+
+3. Run all six live Hybrid Desktop checks (upfront `connect.<domain>` login + authorized Stream card with **Open Desktop** / **Open Terminal** targeting the Stream origin and zero JS/secrets/leakage, Silent SSO into `/desktop/` with `COOP`/`COEP`/`CORP` + Desktop CSP + RAM-only headers + zero external URLs, capability check + `/terminal/` fallback, locked Wisp mux `nexus-exec` + non-root `9p2000.L` `/work` + `CLOSE 0x47` allowlist refusal + immediate `/desktop/api/auth/ping` & bidirectional fenced JSON + binary `0x05` `HANDOVER` with active in-flight traffic + stale replay `404`, multi-user uniform `404` isolation across sessions/handover/PVC wipe, and in-pod `GIT_*` identity / `git-credential-nexus` / signed `X-Nexus-Delegated-Actor` / zero-key Responses API + SystemOne verification):
+
+```sh
+export TERMINAL_PROBE_USER_A_PASSWORD='...'
+export TERMINAL_PROBE_USER_B_PASSWORD='...'
+make probe-desktop DESKTOP_PROBE_CONFIG=/tmp/desktop-probe.yaml
+```
+
+Both probes automatically delete every session they created in their `finally` blocks and print a structured JSON report containing zero passwords, cookies, grant secrets, or attach tokens. Offline full-stack verification of both probes runs automatically in `make pre-ci` (`harness/tests/test_sample_terminal_e2e.py` and `harness/tests/test_desktop_sample_e2e.py`); live real-cluster execution of `make probe-terminal` and `make probe-desktop` remains *(unverified)* until executed on an owner-approved cluster.
