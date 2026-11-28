@@ -1,4 +1,4 @@
-{{- /* Feature: WS1c, WS-COST-6, WS-ENT-4, WS-UX-3a */ -}}
+{{- /* Feature: WS1c, WS-COST-6, WS-ENT-4, WS-UX-3a, WS-UX-4a */ -}}
 {{- /* SPEC.md sections 4.4 (item 1), 5.3, 5.8, 5.10, 9.8, and W1/W3/W37: single host Namespace per Stream. */ -}}
 {{- include "boundary.requireInputs" . -}}
 {{- if eq (include "boundary.includeStream" .) "true" }}

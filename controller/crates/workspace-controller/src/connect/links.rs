@@ -1,7 +1,7 @@
 //! Safe per-Stream identity-group and declaration-repository rights link builders
-//! (`SPEC.md` §§5.8, 5.10, owner decision 2026-11-25, `WS-UX-1`, `WS-UX-3a`).
+//! (`SPEC.md` §§5.8, 5.10, owner decision 2026-11-25, `WS-UX-1`, `WS-UX-3a`, `WS-UX-4a`).
 //!
-//! Feature: WS-UX-1, WS-UX-3a
+//! Feature: WS-UX-1, WS-UX-3a, WS-UX-4a
 //!
 //! Builds strictly validated `https://` links pointing to:
 //! 1. The Stream's group console in the identity service (Keycloak 26 realm admin console
@@ -15,6 +15,9 @@
 
 use percent_encoding::{
     AsciiSet, NON_ALPHANUMERIC, percent_decode_str, percent_encode, utf8_percent_encode,
+};
+use workspace_model::declarations::{
+    DesktopCodexMode, DesktopRoutingJudge, DesktopStorageMode, DesktopWorkVolumeMode,
 };
 use workspace_model::domain::{AccessMode, StreamName};
 
@@ -60,6 +63,28 @@ pub struct TerminalLaunchLink {
     pub allow_native_attach: bool,
     /// Whether multi-pane Split Cockpit layout is enabled on this Stream.
     pub cockpit_split_pane: bool,
+}
+
+/// Validated read-only portal launch link to a Stream's opt-in hybrid in-browser desktop
+/// (`SPEC.md` §§5.8, 5.10, `WS-UX-4a`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopLaunchLink {
+    /// Declared Kubernetes Service name (RFC 1035 label, 1..=59 chars).
+    pub service: String,
+    /// Declared non-root URL path prefix (starts and ends with `/`, never `/` or `/oauth2/`).
+    pub path: String,
+    /// Verified `https://<stream>.<entry.appDomain>[:<entryPort>]<path>` launch URL.
+    pub url: String,
+    /// Coding-agent execution placement (`pod` or `tab`).
+    pub codex_mode: DesktopCodexMode,
+    /// Browser storage policy (`ephemeral` or `browser-cache`).
+    pub storage_mode: DesktopStorageMode,
+    /// Routing judge mode (`table-only` or `gateway-systemone`).
+    pub routing_judge: DesktopRoutingJudge,
+    /// Session work-volume persistence mode (`ephemeral` or `persistent-per-user`).
+    pub work_volume_mode: DesktopWorkVolumeMode,
+    /// Optional validated PVC size (`1Gi`..`100Gi`) when `work_volume_mode == PersistentPerUser`.
+    pub work_volume_size: Option<String>,
 }
 
 /// Validates `stream.applications[].path` against `SPEC.md` §5.9 rules:
@@ -109,6 +134,22 @@ pub fn build_app_launch_url(
         format!("https://{host}:{entry_port}{path}")
     };
     validate_safe_https_link(&raw)
+}
+
+/// Builds a strictly validated `https://<stream>.<app_domain>[:<entry_port>]<desktop_path>` launch
+/// URL for an opt-in hybrid in-browser desktop (`SPEC.md` §§5.8, 5.10, `WS-UX-4a`). Rejects `"/"`
+/// and `/oauth2/` fail-closed.
+#[must_use]
+pub fn build_desktop_launch_url(
+    stream: &StreamName,
+    app_domain: &str,
+    entry_port: u16,
+    path: &str,
+) -> Option<String> {
+    if path == "/" {
+        return None;
+    }
+    build_app_launch_url(stream, app_domain, entry_port, path)
 }
 
 /// Builds the identity-provider self-service Account Console URL (`<issuer>/account`) for the

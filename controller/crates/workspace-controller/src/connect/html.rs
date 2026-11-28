@@ -1,25 +1,29 @@
-//! Strictly escaped, zero-JavaScript, zero-external-CDN HTML5 renderer for the read-only Stream
-//! connect page (`SPEC.md` §§5.8, 5.10, `WS-UX-1`, `WS-UX-3a`).
+//! Strictly escaped, zero-JavaScript, zero-external-CDN HTML5 renderer for the read-only
+//! workspace-first Stream connect portal (`SPEC.md` §§5.8, 5.10, `WS-UX-1`, `WS-UX-3a`, `WS-UX-4a`).
 //!
-//! Feature: WS-UX-1, WS-COST-6, WS-UX-3a
+//! Feature: WS-UX-1, WS-COST-6, WS-UX-3a, WS-UX-4a
 //!
-//! Renders ONLY the Streams authorized by the caller's verified groups, with:
-//! - Stream name, lifecycle state, access tier, entry host, and access group path,
-//! - Copy-ready `kubectl` connect command (one-click `user-select: all`, zero JavaScript),
-//! - Downloadable `kubelogin` kubeconfig link (`/kubeconfig/<stream>`),
-//! - Owner's 2026-11-25 two read-only links per Stream:
-//!   (a) Identity group link (Keycloak realm groups console), and
-//!   (b) Rights file link (`main` branch of `git.declarationRepo`).
+//! Renders ONLY the workspaces authorized by the caller's verified groups, with:
+//! - Workspace-first hero launch strip (`Open Desktop`, `Open Terminal`, `Open <service>`) with
+//!   clean non-clickable `paused (sleeping)` / `suspended (budget)` badges when inactive,
+//! - Crisp metadata chips (lifecycle, access/surface, `sandboxed`, `desktop: hybrid`,
+//!   `codexMode: pod|tab`, `storage: ephemeral|persistent`, optional `cache: browser`, budget),
+//! - Dynamic quickstart omitting `kubectl` prose for workspace/terminal/desktop/app-only callers,
+//! - Zero-JS collapsible `<details class="kubectl-drawer">` shown strictly when
+//!   `has_kubectl_access == true` (downloadable `kubelogin` kubeconfig `/kubeconfig/<stream>`,
+//!   entry/API/OIDC/group metadata, copy-ready `kubectl` command, Identity group link, and
+//!   declaration-repo `main` rights link).
 //!
 //! Lists zero members and joins nothing. Styled strictly with dark v3 design tokens, chip forms,
 //! and button forms.
 
 use workspace_model::budgets::BudgetState;
-use workspace_model::domain::{AccessMode, Lifecycle};
+use workspace_model::declarations::{DesktopStorageMode, DesktopWorkVolumeMode};
+use workspace_model::domain::{AccessMode, Lifecycle, RuntimeKind};
 
 use crate::budget::StreamBudgetCard;
 use crate::connect::links::{
-    AppLaunchLink, RightsFileLink, TerminalLaunchLink, validate_safe_https_link,
+    AppLaunchLink, DesktopLaunchLink, RightsFileLink, TerminalLaunchLink, validate_safe_https_link,
 };
 
 /// View model for one authorized Stream row rendered on the connect page.
@@ -28,6 +32,7 @@ pub struct StreamConnectCard {
     pub name: String,
     pub lifecycle: Lifecycle,
     pub access: AccessMode,
+    pub runtime: Option<RuntimeKind>,
     pub has_kubectl_access: bool,
     pub uses_kernel: bool,
     pub entry_host: String,
@@ -42,6 +47,7 @@ pub struct StreamConnectCard {
     pub rights_file_link: Option<RightsFileLink>,
     pub applications: Vec<AppLaunchLink>,
     pub terminal: Option<TerminalLaunchLink>,
+    pub desktop: Option<DesktopLaunchLink>,
     pub budget: Option<StreamBudgetCard>,
 }
 
@@ -96,8 +102,13 @@ pub fn render_connect_page_html(view: &ConnectPageView) -> String {
         .as_deref()
         .and_then(validate_safe_https_link);
     let count = view.streams.len();
+    let any_kubectl = view.streams.iter().any(|c| c.has_kubectl_access);
+    let any_interactive = view
+        .streams
+        .iter()
+        .any(|c| c.desktop.is_some() || c.terminal.is_some() || !c.applications.is_empty());
 
-    let mut html = String::with_capacity(6144 + count * 1536);
+    let mut html = String::with_capacity(6144 + count * 1792);
     html.push_str(
         "<!DOCTYPE html>\n<html lang=\"en\" data-theme=\"dark\">\n<head>\n<meta charset=\"utf-8\">\n",
     );
@@ -114,7 +125,11 @@ pub fn render_connect_page_html(view: &ConnectPageView) -> String {
     html.push_str(" <span class=\"muted-sep\">&middot;</span> Connect</h1>\n");
     html.push_str("<p class=\"subtitle\">Factory <code>");
     html.push_str(&factory);
-    html.push_str("</code> &middot; Unified workspace portal &middot; Short-lived per-Stream OIDC tokens (&le; 900 s, PKCE S256) via <code>kubectl oidc-login</code>. Zero static tokens or private keys.</p>\n");
+    if any_kubectl {
+        html.push_str("</code> &middot; Unified workspace portal &middot; 1-click SSO launch for authorized workspaces, plus short-lived per-Stream OIDC tokens (&le; 900 s, PKCE S256) for <code>kubectl</code>. Zero static tokens or private keys.</p>\n");
+    } else {
+        html.push_str("</code> &middot; Unified workspace portal &middot; 1-click SSO launch for your authorized workspaces. Zero static tokens or private keys.</p>\n");
+    }
     html.push_str("</div>\n<div class=\"topbar-actions\">\n");
     html.push_str("<details class=\"profile-menu\">\n");
     html.push_str("<summary class=\"user-pill\" aria-label=\"Profile and verified groups\">\n");
@@ -177,11 +192,31 @@ pub fn render_connect_page_html(view: &ConnectPageView) -> String {
     html.push_str("<main class=\"wrap\">\n");
     html.push_str("<section class=\"mb-karte quickstart\" aria-label=\"How to connect\">\n");
     html.push_str("<div class=\"qs-title\">How to connect</div>\n");
-    html.push_str("<ol class=\"qs-steps\">\n");
-    html.push_str("<li>Download a Stream's kubeconfig below (contains only the public virtual cluster CA and <code>kubectl oidc-login</code> exec settings).</li>\n");
-    html.push_str("<li>Click the connect command to select it and run it in your terminal (requires <code>kubectl</code> and <code>int128/kubelogin</code>).</li>\n");
-    html.push_str("<li>Complete browser sign-in once per Stream client (<code>stream-&lt;name&gt;-login</code>); subsequent commands renew tokens automatically.</li>\n");
-    html.push_str("</ol>\n");
+    match (any_interactive, any_kubectl) {
+        (true, true) => {
+            html.push_str("<ol class=\"qs-steps\">\n");
+            html.push_str("<li>Click a workspace launch button below to open your authorized desktop, terminal, or web app directly in a new tab via single sign-on.</li>\n");
+            html.push_str("<li>For direct Kubernetes API access, expand <strong>Developer access</strong> on a workspace card to download its zero-secret kubeconfig and copy the <code>kubectl oidc-login</code> command (requires <code>kubectl</code> and <code>int128/kubelogin</code>).</li>\n");
+            html.push_str("<li>Complete browser sign-in once per Stream client (<code>stream-&lt;name&gt;-login</code>); subsequent commands renew tokens automatically.</li>\n");
+            html.push_str("</ol>\n");
+        }
+        (true, false) => {
+            html.push_str("<ol class=\"qs-steps\">\n");
+            html.push_str("<li>Click a workspace launch button below to open your authorized desktop, terminal, or web app directly in a new tab.</li>\n");
+            html.push_str("<li>Each workspace reuses your identity single sign-on session behind its own isolated per-Stream login proxy &mdash; zero local CLI setup or static credentials required.</li>\n");
+            html.push_str("</ol>\n");
+        }
+        (false, true) => {
+            html.push_str("<ol class=\"qs-steps\">\n");
+            html.push_str("<li>Expand <strong>Developer access</strong> on a workspace card below and download its zero-secret kubeconfig (contains only the public virtual cluster CA and <code>kubectl oidc-login</code> exec settings).</li>\n");
+            html.push_str("<li>Click the connect command to select it and run it in your terminal (requires <code>kubectl</code> and <code>int128/kubelogin</code>).</li>\n");
+            html.push_str("<li>Complete browser sign-in once per Stream client (<code>stream-&lt;name&gt;-login</code>); subsequent commands renew tokens automatically.</li>\n");
+            html.push_str("</ol>\n");
+        }
+        (false, false) => {
+            html.push_str("<p class=\"qs-empty\">Your signed-in identity currently has no active workspace assignments in this factory.</p>\n");
+        }
+    }
     html.push_str("<div class=\"qs-meta\">");
     html.push_str("<span><strong>Host:</strong> <code class=\"fx-code\">");
     html.push_str(&host);
@@ -189,25 +224,25 @@ pub fn render_connect_page_html(view: &ConnectPageView) -> String {
     html.push_str("<span><strong>Issuer:</strong> <code class=\"fx-code\">");
     html.push_str(&issuer);
     html.push_str("</code></span>");
-    if view.has_custom_identity_ca {
+    if view.has_custom_identity_ca && any_kubectl {
         html.push_str("<span><strong>Private Issuer CA:</strong> embedded in kubeconfig</span>");
     }
     html.push_str("</div>\n</section>\n");
 
     html.push_str(
-        "<div class=\"section-head\">\n<h2>Accessible Streams</h2>\n<span class=\"fx-chip fx-num\">",
+        "<div class=\"section-head\">\n<h2>Accessible Workspaces</h2>\n<span class=\"fx-chip fx-num\">",
     );
     html.push_str(&count.to_string());
     if count == 1 {
-        html.push_str(" Stream");
+        html.push_str(" Workspace");
     } else {
-        html.push_str(" Streams");
+        html.push_str(" Workspaces");
     }
     html.push_str("</span>\n</div>\n");
 
     if view.streams.is_empty() {
         html.push_str("<section class=\"empty-state\">\n");
-        html.push_str("<h3>No accessible Streams</h3>\n");
+        html.push_str("<h3>No accessible Workspaces</h3>\n");
         html.push_str("<p>Your signed-in groups do not currently grant access to any non-detached Stream in Factory <code class=\"fx-code\">");
         html.push_str(&factory);
         html.push_str("</code>. Ask a Stream lead or administrator to add you to the Stream's group in the identity service.</p>\n");
@@ -222,7 +257,7 @@ pub fn render_connect_page_html(view: &ConnectPageView) -> String {
 
     html.push_str("</main>\n");
     html.push_str("<footer class=\"wrap footer\">\n");
-    html.push_str("Read-only connect endpoint &middot; Shows only Streams granted by your verified groups &middot; Lists no members and serves no tokens or private keys.\n");
+    html.push_str("Read-only connect endpoint &middot; Shows only workspaces granted by your verified groups &middot; Lists no members and serves no tokens or private keys.\n");
     html.push_str("</footer>\n</body>\n</html>\n");
     html
 }
@@ -246,6 +281,11 @@ fn render_stream_card(html: &mut String, card: &StreamConnectCard) {
         AccessMode::Admin => "cluster-admin inside virtual cluster",
         AccessMode::Gitops => "read-only view inside virtual cluster (changes via Git)",
     };
+    let budget_suspended = card
+        .budget
+        .as_ref()
+        .is_some_and(|b| b.state == BudgetState::Suspended);
+    let sleeping = card.lifecycle == Lifecycle::Sleeping;
 
     html.push_str("<article class=\"mb-karte stream-card\" data-stream=\"");
     html.push_str(&name);
@@ -275,10 +315,36 @@ fn render_stream_card(html: &mut String, card: &StreamConnectCard) {
     } else {
         html.push_str("<span class=\"fx-chip\">apps</span>\n");
     }
+    if card.runtime == Some(RuntimeKind::Sandboxed) {
+        html.push_str("<span class=\"fx-chip\">sandboxed</span>\n");
+    }
     if card.uses_kernel {
         html.push_str("<span class=\"fx-chip\">kernel</span>\n");
     } else {
         html.push_str("<span class=\"fx-chip\">standalone</span>\n");
+    }
+    if let Some(ref desk) = card.desktop {
+        html.push_str("<span class=\"fx-chip\" data-tone=\"accent\">desktop: hybrid</span>\n");
+        html.push_str("<span class=\"fx-chip\">codexMode: ");
+        html.push_str(desk.codex_mode.as_str());
+        html.push_str("</span>\n");
+        match desk.work_volume_mode {
+            DesktopWorkVolumeMode::Ephemeral => {
+                html.push_str("<span class=\"fx-chip\">storage: ephemeral</span>\n");
+            }
+            DesktopWorkVolumeMode::PersistentPerUser => {
+                html.push_str("<span class=\"fx-chip\">storage: persistent");
+                if let Some(ref size) = desk.work_volume_size {
+                    html.push_str(" (");
+                    html.push_str(&escape_html(size));
+                    html.push(')');
+                }
+                html.push_str("</span>\n");
+            }
+        }
+        if desk.storage_mode == DesktopStorageMode::BrowserCache {
+            html.push_str("<span class=\"fx-chip\">cache: browser</span>\n");
+        }
     }
     if let Some(ref b) = card.budget {
         match b.state {
@@ -307,16 +373,7 @@ fn render_stream_card(html: &mut String, card: &StreamConnectCard) {
             }
         }
     }
-    html.push_str("</div>\n");
-
-    if card.has_kubectl_access && is_safe_relative_kubeconfig_path(&card.kubeconfig_path) {
-        html.push_str("<a class=\"fx-btn\" data-variant=\"primary\" href=\"");
-        html.push_str(&escape_html(&card.kubeconfig_path));
-        html.push_str("\" download=\"");
-        html.push_str(&filename);
-        html.push_str("\">Download kubeconfig</a>\n");
-    }
-    html.push_str("</div>\n");
+    html.push_str("</div>\n</div>\n");
 
     if card.lifecycle == Lifecycle::Sleeping {
         html.push_str("<div class=\"notice notice-sleep\">This Stream is currently <strong>sleeping</strong> (virtual control plane scaled to 0). Waking happens only through a declaration pull request.</div>\n");
@@ -379,14 +436,59 @@ fn render_stream_card(html: &mut String, card: &StreamConnectCard) {
         }
     }
 
-    if !card.applications.is_empty() {
-        let budget_suspended = card
-            .budget
-            .as_ref()
-            .is_some_and(|b| b.state == BudgetState::Suspended);
-        let sleeping = card.lifecycle == Lifecycle::Sleeping;
-        html.push_str("<div class=\"apps-block\" aria-label=\"Stream browser applications\">\n");
-        html.push_str("<div class=\"apps-label\">Applications</div>\n<div class=\"apps-list\">\n");
+    let has_hero =
+        card.desktop.is_some() || card.terminal.is_some() || !card.applications.is_empty();
+    if has_hero {
+        html.push_str(
+            "<div class=\"hero-actions\" aria-label=\"Workspace launch actions\">\n<div class=\"hero-list\">\n",
+        );
+        if let Some(ref desk) = card.desktop {
+            let path = escape_html(&desk.path);
+            if sleeping {
+                html.push_str(
+                    "<span class=\"app-pill-paused\"><span>Desktop</span> <code class=\"fx-code\">",
+                );
+                html.push_str(&path);
+                html.push_str("</code> <span class=\"fx-chip\">paused (sleeping)</span></span>\n");
+            } else if budget_suspended {
+                html.push_str(
+                    "<span class=\"app-pill-paused\"><span>Desktop</span> <code class=\"fx-code\">",
+                );
+                html.push_str(&path);
+                html.push_str("</code> <span class=\"fx-chip\" data-tone=\"critical\">suspended (budget)</span></span>\n");
+            } else if let Some(safe_url) = validate_safe_https_link(&desk.url) {
+                html.push_str(
+                    "<a class=\"fx-btn app-launch desktop-launch\" data-variant=\"primary\" href=\"",
+                );
+                html.push_str(&escape_html(&safe_url));
+                html.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\">Open Desktop <code class=\"fx-code\">");
+                html.push_str(&path);
+                html.push_str("</code> &nearr;</a>\n");
+            }
+        }
+        if let Some(ref term) = card.terminal {
+            let path = escape_html(&term.path);
+            if sleeping {
+                html.push_str("<span class=\"app-pill-paused\"><span>Terminal</span> <code class=\"fx-code\">");
+                html.push_str(&path);
+                html.push_str("</code> <span class=\"fx-chip\">paused (sleeping)</span></span>\n");
+            } else if budget_suspended {
+                html.push_str("<span class=\"app-pill-paused\"><span>Terminal</span> <code class=\"fx-code\">");
+                html.push_str(&path);
+                html.push_str("</code> <span class=\"fx-chip\" data-tone=\"critical\">suspended (budget)</span></span>\n");
+            } else if let Some(safe_url) = validate_safe_https_link(&term.url) {
+                if card.desktop.is_none() {
+                    html.push_str("<a class=\"fx-btn app-launch terminal-launch\" data-variant=\"primary\" href=\"");
+                } else {
+                    html.push_str("<a class=\"fx-btn app-launch terminal-launch\" href=\"");
+                }
+                html.push_str(&escape_html(&safe_url));
+                html.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\">Open Terminal <code class=\"fx-code\">");
+                html.push_str(&path);
+                html.push_str("</code> &nearr;</a>\n");
+            }
+        }
+        let apps_are_primary = card.desktop.is_none() && card.terminal.is_none();
         for app in &card.applications {
             let svc = escape_html(&app.service);
             let path = escape_html(&app.path);
@@ -405,7 +507,13 @@ fn render_stream_card(html: &mut String, card: &StreamConnectCard) {
                     "</code> <span class=\"fx-chip\" data-tone=\"critical\">suspended (budget)</span></span>\n",
                 );
             } else if let Some(safe_url) = validate_safe_https_link(&app.url) {
-                html.push_str("<a class=\"fx-btn app-launch\" href=\"");
+                if apps_are_primary {
+                    html.push_str(
+                        "<a class=\"fx-btn app-launch\" data-variant=\"primary\" href=\"",
+                    );
+                } else {
+                    html.push_str("<a class=\"fx-btn app-launch\" href=\"");
+                }
                 html.push_str(&escape_html(&safe_url));
                 html.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\">Open ");
                 html.push_str(&svc);
@@ -417,43 +525,63 @@ fn render_stream_card(html: &mut String, card: &StreamConnectCard) {
         html.push_str("</div>\n</div>\n");
     }
 
-    if let Some(ref term) = card.terminal {
-        let budget_suspended = card
-            .budget
-            .as_ref()
-            .is_some_and(|b| b.state == BudgetState::Suspended);
-        let sleeping = card.lifecycle == Lifecycle::Sleeping;
-        let path = escape_html(&term.path);
-        html.push_str("<div class=\"apps-block\" aria-label=\"Stream interactive terminal\">\n");
-        html.push_str(
-            "<div class=\"apps-label\">Interactive Terminal</div>\n<div class=\"apps-list\">\n",
-        );
-        if sleeping {
-            html.push_str(
-                "<span class=\"app-pill-paused\"><span>Terminal</span> <code class=\"fx-code\">",
-            );
-            html.push_str(&path);
-            html.push_str("</code> <span class=\"fx-chip\">paused (sleeping)</span></span>\n");
-        } else if budget_suspended {
-            html.push_str(
-                "<span class=\"app-pill-paused\"><span>Terminal</span> <code class=\"fx-code\">",
-            );
-            html.push_str(&path);
-            html.push_str(
-                "</code> <span class=\"fx-chip\" data-tone=\"critical\">suspended (budget)</span></span>\n",
-            );
-        } else if let Some(safe_url) = validate_safe_https_link(&term.url) {
-            html.push_str("<a class=\"fx-btn app-launch terminal-launch\" href=\"");
-            html.push_str(&escape_html(&safe_url));
-            html.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\">Open Terminal <code class=\"fx-code\">");
-            html.push_str(&path);
-            html.push_str("</code> &nearr;</a>\n");
+    if card.app_host.is_some() || card.budget.is_some() {
+        html.push_str("<dl class=\"meta-grid\">\n");
+        if let Some(ref app_host) = card.app_host {
+            html.push_str("<div><dt>Workspace host</dt><dd><code class=\"fx-code\">");
+            html.push_str(&escape_html(app_host));
+            html.push_str("</code></dd></div>\n");
         }
-        html.push_str("</div>\n</div>\n");
+        if let Some(ref b) = card.budget {
+            let month_str = escape_html(&b.month);
+            if b.board_item > 0 {
+                html.push_str("<div><dt>Epic</dt><dd><code class=\"fx-code\">#");
+                html.push_str(&b.board_item.to_string());
+                html.push_str("</code></dd></div>\n");
+            }
+            if !b.allocation_key.is_empty() {
+                let alloc = escape_html(&b.allocation_key);
+                html.push_str("<div><dt>Allocation key</dt><dd><code class=\"fx-code\">");
+                html.push_str(&alloc);
+                html.push_str("</code></dd></div>\n");
+            }
+            html.push_str("<div><dt>Monthly budget (");
+            html.push_str(&month_str);
+            html.push_str(")</dt><dd class=\"fx-num\">");
+            if let (Some(cur), Some(spent), Some(cap)) =
+                (b.currency, b.spent_cents, b.monthly_budget_cents)
+            {
+                let spent_str = escape_html(&cur.format_cents(spent));
+                let budget_str = escape_html(&cur.format_cents(cap));
+                let prov = if b.provisional { " (provisional)" } else { "" };
+                html.push_str("<code class=\"fx-code\">");
+                html.push_str(&spent_str);
+                html.push_str(" / ");
+                html.push_str(&budget_str);
+                html.push_str("</code>");
+                html.push_str(prov);
+            } else {
+                html.push_str("Unavailable");
+            }
+            html.push_str(" &middot; ");
+            html.push_str(b.state.as_str());
+            html.push_str("</dd></div>\n");
+        }
+        html.push_str("</dl>\n");
     }
 
-    html.push_str("<dl class=\"meta-grid\">\n");
     if card.has_kubectl_access {
+        html.push_str("<details class=\"kubectl-drawer\">\n");
+        html.push_str("<summary class=\"kubectl-drawer-summary\"><span>Developer access (<code class=\"fx-code\">kubectl</code> &amp; governance)</span><span class=\"kubectl-drawer-hint\">kubeconfig, CLI, group &amp; rights &#9662;</span></summary>\n");
+        html.push_str("<div class=\"kubectl-drawer-body\">\n");
+        if is_safe_relative_kubeconfig_path(&card.kubeconfig_path) {
+            html.push_str("<div class=\"kubectl-drawer-actions\">\n<a class=\"fx-btn\" data-variant=\"primary\" href=\"");
+            html.push_str(&escape_html(&card.kubeconfig_path));
+            html.push_str("\" download=\"");
+            html.push_str(&filename);
+            html.push_str("\">Download kubeconfig</a>\n</div>\n");
+        }
+        html.push_str("<dl class=\"meta-grid\">\n");
         html.push_str("<div><dt>Entry host</dt><dd><code class=\"fx-code\">");
         html.push_str(&entry_host);
         html.push_str("</code></dd></div>\n");
@@ -466,50 +594,8 @@ fn render_stream_card(html: &mut String, card: &StreamConnectCard) {
         html.push_str("<div><dt>Access group</dt><dd><code class=\"fx-code\">");
         html.push_str(&group);
         html.push_str("</code></dd></div>\n");
-    }
-    if let Some(ref app_host) = card.app_host {
-        html.push_str("<div><dt>App host</dt><dd><code class=\"fx-code\">");
-        html.push_str(&escape_html(app_host));
-        html.push_str("</code></dd></div>\n");
-    }
-    if let Some(ref b) = card.budget {
-        let month_str = escape_html(&b.month);
-        if b.board_item > 0 {
-            html.push_str("<div><dt>Epic</dt><dd><code class=\"fx-code\">#");
-            html.push_str(&b.board_item.to_string());
-            html.push_str("</code></dd></div>\n");
-        }
-        if !b.allocation_key.is_empty() {
-            let alloc = escape_html(&b.allocation_key);
-            html.push_str("<div><dt>Allocation key</dt><dd><code class=\"fx-code\">");
-            html.push_str(&alloc);
-            html.push_str("</code></dd></div>\n");
-        }
-        html.push_str("<div><dt>Monthly budget (");
-        html.push_str(&month_str);
-        html.push_str(")</dt><dd class=\"fx-num\">");
-        if let (Some(cur), Some(spent), Some(cap)) =
-            (b.currency, b.spent_cents, b.monthly_budget_cents)
-        {
-            let spent_str = escape_html(&cur.format_cents(spent));
-            let budget_str = escape_html(&cur.format_cents(cap));
-            let prov = if b.provisional { " (provisional)" } else { "" };
-            html.push_str("<code class=\"fx-code\">");
-            html.push_str(&spent_str);
-            html.push_str(" / ");
-            html.push_str(&budget_str);
-            html.push_str("</code>");
-            html.push_str(prov);
-        } else {
-            html.push_str("Unavailable");
-        }
-        html.push_str(" &middot; ");
-        html.push_str(b.state.as_str());
-        html.push_str("</dd></div>\n");
-    }
-    html.push_str("</dl>\n");
+        html.push_str("</dl>\n");
 
-    if card.has_kubectl_access {
         html.push_str("<div class=\"cmd-block\">\n<div class=\"cmd-label\">Copy-ready connect command <span class=\"cmd-hint\">(click command to select)</span></div>\n");
         html.push_str("<pre class=\"cmd\"><code class=\"fx-code\">");
         html.push_str(&cmd);
@@ -538,7 +624,7 @@ fn render_stream_card(html: &mut String, card: &StreamConnectCard) {
             html.push_str(&escape_html(&rf.repo_path));
             html.push_str("</code> at <code class=\"fx-code\">main</code> &nearr;</span></a>\n");
         }
-        html.push_str("</div>\n");
+        html.push_str("</div>\n</div>\n</details>\n");
     }
     html.push_str("</article>\n");
 }
@@ -999,25 +1085,68 @@ pre.cmd {
   font-size: 15px;
   color: var(--db-adaptive-on-bg-basic-emphasis-80-default);
 }
-.apps-block {
+.qs-empty {
+  margin: 0;
+  font-size: 14.5px;
+  color: var(--db-adaptive-on-bg-basic-emphasis-80-default);
+}
+.hero-actions {
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
-.apps-label {
-  font-size: 12px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: .04em;
-  color: var(--db-adaptive-on-bg-basic-emphasis-70-default);
-}
-.apps-list {
+.hero-list {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 10px;
+  align-items: center;
 }
 .app-launch {
   gap: 6px;
+}
+.fx-btn[data-variant="primary"] .fx-code {
+  color: var(--fx-on-accent);
+  opacity: .85;
+}
+.kubectl-drawer {
+  border: 1px solid var(--db-adaptive-on-bg-basic-emphasis-40-default);
+  border-radius: var(--fx-radius-sm);
+  background: var(--db-adaptive-bg-basic-level-1-default);
+}
+.kubectl-drawer-summary {
+  list-style: none;
+  cursor: pointer;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--db-adaptive-on-bg-basic-emphasis-90-default);
+}
+.kubectl-drawer-summary::-webkit-details-marker { display: none; }
+.kubectl-drawer-summary:hover {
+  background: var(--db-adaptive-bg-basic-transparent-hovered);
+}
+.kubectl-drawer-hint {
+  font-size: 12.5px;
+  font-weight: 400;
+  color: var(--db-adaptive-on-bg-basic-emphasis-70-default);
+}
+.kubectl-drawer-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px 14px 14px;
+  border-top: 1px solid var(--db-adaptive-on-bg-basic-emphasis-40-default);
+}
+.kubectl-drawer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
 }
 .app-pill-paused {
   display: inline-flex;
@@ -1059,6 +1188,7 @@ mod tests {
                 name: "orchard".to_owned(),
                 lifecycle: Lifecycle::Active,
                 access: AccessMode::Gitops,
+                runtime: None,
                 has_kubectl_access: true,
                 uses_kernel: false,
                 entry_host: "orchard.streams.kestrel.example.org".to_owned(),
@@ -1077,6 +1207,7 @@ mod tests {
                 }),
                 applications: Vec::new(),
                 terminal: None,
+                desktop: None,
                 budget: None,
             }],
         };
@@ -1117,6 +1248,7 @@ mod tests {
             name: name.to_owned(),
             lifecycle: Lifecycle::Active,
             access: AccessMode::Gitops,
+            runtime: None,
             has_kubectl_access: true,
             uses_kernel: true,
             entry_host: format!("{name}.streams.kestrel.example.org"),
@@ -1131,6 +1263,7 @@ mod tests {
             rights_file_link: None,
             applications: Vec::new(),
             terminal: None,
+            desktop: None,
             budget: Some(budget),
         };
 
@@ -1207,5 +1340,126 @@ mod tests {
         assert!(html.contains("four-eyes-approved pull request"));
         assert!(!html.contains("PspElement"));
         assert!(!html.contains("Kostenstelle"));
+    }
+
+    #[test]
+    fn renders_ws_ux4a_workspace_first_hero_chips_and_kubectl_drawer() {
+        use workspace_model::declarations::{DesktopCodexMode, DesktopRoutingJudge};
+
+        let make_view = |has_kubectl: bool, lifecycle: Lifecycle| {
+            ConnectPageView {
+            installation_name: "kestrel-eu".to_owned(),
+            factory_name: "kestrel".to_owned(),
+            connect_hostname: "connect.streams.kestrel.example.org".to_owned(),
+            identity_issuer: "https://id.kestrel.example.org/realms/kestrel".to_owned(),
+            caller_display_name: "Workspace User".to_owned(),
+            caller_user: "uid-user".to_owned(),
+            caller_groups: vec!["/kestrel/meadow/dev".to_owned()],
+            account_console_url: Some(
+                "https://id.kestrel.example.org/realms/kestrel/account".to_owned(),
+            ),
+            sign_out_url: "/oauth2/sign_out".to_owned(),
+            has_custom_identity_ca: true,
+            streams: vec![StreamConnectCard {
+                name: "meadow".to_owned(),
+                lifecycle,
+                access: AccessMode::Gitops,
+                runtime: Some(RuntimeKind::Sandboxed),
+                has_kubectl_access: has_kubectl,
+                uses_kernel: false,
+                entry_host: "meadow.streams.kestrel.example.org".to_owned(),
+                app_host: Some("meadow.apps.kestrel.example.org".to_owned()),
+                server_url: "https://meadow.streams.kestrel.example.org".to_owned(),
+                login_client_id: "stream-meadow-login".to_owned(),
+                access_group: "/kestrel/meadow/gitops".to_owned(),
+                connect_command: "kubectl --kubeconfig ./nexus-meadow.kubeconfig get namespaces"
+                    .to_owned(),
+                kubeconfig_filename: "nexus-meadow.kubeconfig".to_owned(),
+                kubeconfig_path: "/kubeconfig/meadow".to_owned(),
+                identity_group_url: Some(
+                    "https://id.kestrel.example.org/admin/kestrel/console/#/kestrel/groups"
+                        .to_owned(),
+                ),
+                rights_file_link: Some(RightsFileLink {
+                    repo_path: "streams/meadow.yaml".to_owned(),
+                    url: "https://git.kestrel.example.org/kestrel/declarations/src/branch/main/streams/meadow.yaml".to_owned(),
+                }),
+                applications: vec![AppLaunchLink {
+                    service: "docs-ui".to_owned(),
+                    path: "/docs/".to_owned(),
+                    url: "https://meadow.apps.kestrel.example.org/docs/".to_owned(),
+                }],
+                terminal: Some(TerminalLaunchLink {
+                    service: "terminal-broker".to_owned(),
+                    path: "/terminal/".to_owned(),
+                    url: "https://meadow.apps.kestrel.example.org/terminal/".to_owned(),
+                    allow_native_attach: true,
+                    cockpit_split_pane: true,
+                }),
+                desktop: Some(DesktopLaunchLink {
+                    service: "terminal-broker".to_owned(),
+                    path: "/desktop/".to_owned(),
+                    url: "https://meadow.apps.kestrel.example.org/desktop/".to_owned(),
+                    codex_mode: DesktopCodexMode::Tab,
+                    storage_mode: DesktopStorageMode::BrowserCache,
+                    routing_judge: DesktopRoutingJudge::TableOnly,
+                    work_volume_mode: DesktopWorkVolumeMode::PersistentPerUser,
+                    work_volume_size: Some("20Gi<xss>".to_owned()),
+                }),
+                budget: None,
+            }],
+        }
+        };
+
+        // 1. User with desktop + terminal + app + kubectl sees hero launch buttons BEFORE collapsible kubectl drawer.
+        let full_html = render_connect_page_html(&make_view(true, Lifecycle::Active));
+        assert!(!full_html.contains("<script"));
+        assert!(full_html.contains("Accessible Workspaces"));
+        assert!(full_html.contains("1 Workspace"));
+        assert!(full_html.contains("<span class=\"fx-chip\">sandboxed</span>"));
+        assert!(full_html.contains("desktop: hybrid"));
+        assert!(full_html.contains("codexMode: tab"));
+        assert!(full_html.contains("storage: persistent (20Gi&lt;xss&gt;)"));
+        assert!(full_html.contains("cache: browser"));
+        let desktop_pos = full_html
+            .find("Open Desktop")
+            .expect("Open Desktop primary CTA must render");
+        let terminal_pos = full_html
+            .find("Open Terminal")
+            .expect("Open Terminal CTA must render");
+        let app_pos = full_html
+            .find("Open docs-ui")
+            .expect("Open docs-ui CTA must render");
+        let drawer_pos = full_html
+            .find("<details class=\"kubectl-drawer\">")
+            .expect("kubectl drawer must render when has_kubectl_access == true");
+        assert!(
+            desktop_pos < terminal_pos && terminal_pos < app_pos && app_pos < drawer_pos,
+            "workspace-first order must be Desktop -> Terminal -> App -> kubectl drawer"
+        );
+        assert!(full_html.contains("desktop-launch\" data-variant=\"primary\""));
+        assert!(full_html.contains("href=\"/kubeconfig/meadow\""));
+        assert!(full_html.contains("Private Issuer CA"));
+
+        // 2. Non-kubectl caller sees hero launch buttons, ZERO kubectl drawer, and ZERO kubectl quickstart prose.
+        let ws_only_html = render_connect_page_html(&make_view(false, Lifecycle::Active));
+        let ws_only_body = ws_only_html
+            .split_once("</style>")
+            .expect("rendered HTML must contain inline style block")
+            .1;
+        assert!(ws_only_body.contains("Open Desktop"));
+        assert!(ws_only_body.contains("Open Terminal"));
+        assert!(ws_only_body.contains("Open docs-ui"));
+        assert!(!ws_only_body.contains("<details class=\"kubectl-drawer\""));
+        assert!(!ws_only_body.contains("Download kubeconfig"));
+        assert!(!ws_only_body.contains("kubectl"));
+        assert!(!ws_only_body.contains("Private Issuer CA"));
+
+        // 3. Sleeping Stream degrades desktop/terminal/app links to non-clickable paused badges.
+        let sleep_html = render_connect_page_html(&make_view(false, Lifecycle::Sleeping));
+        assert!(!sleep_html.contains("Open Desktop"));
+        assert!(!sleep_html.contains("Open Terminal"));
+        assert!(!sleep_html.contains("Open docs-ui"));
+        assert!(sleep_html.contains("paused (sleeping)"));
     }
 }

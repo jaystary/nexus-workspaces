@@ -1,6 +1,6 @@
 //! Pure declaration and runtime configuration model for the workspace controller.
 //!
-//! Feature: WS4a, WS4b, WS-ENT-2, WS-ENT-1, WS-ENT-3, WS-ENT-4, WS-COST-6, WS-UX-3a
+//! Feature: WS4a, WS4b, WS-ENT-2, WS-ENT-1, WS-ENT-3, WS-ENT-4, WS-COST-6, WS-UX-3a, WS-UX-4a
 //!
 //! This crate is intentionally free of Kubernetes client, async runtime, and network I/O
 //! dependencies so declaration parsing and validation remain deterministic and offline-testable.
@@ -123,6 +123,15 @@ pub const MAX_TERMINAL_IDLE_TIMEOUT_MINUTES: u64 = 1440;
 /// Fixed TCP PTY port admitted strictly from `component: terminal-broker` to
 /// `component: terminal-session` pods (`SPEC.md` §5.10, `WS-UX-3a`).
 pub const TERMINAL_SESSION_PTY_PORT: u16 = 7682;
+
+/// Default URL path prefix for `stream.terminal.desktop.path` (`SPEC.md` §§4.3, 5.10, `WS-UX-4a`).
+pub const DEFAULT_DESKTOP_PATH: &str = "/desktop/";
+
+/// Minimum permitted byte size (`1Gi`) for `stream.terminal.desktop.workVolume.size` (`WS-UX-4a`).
+pub const MIN_DESKTOP_WORK_VOLUME_BYTES: u128 = 1u128 << 30;
+
+/// Maximum permitted byte size (`100Gi`) for `stream.terminal.desktop.workVolume.size` (`WS-UX-4a`).
+pub const MAX_DESKTOP_WORK_VOLUME_BYTES: u128 = 100u128 << 30;
 
 /// Maximum length of a Factory name (`SPEC.md` section 4.2).
 pub const MAX_FACTORY_NAME_LEN: usize = 30;

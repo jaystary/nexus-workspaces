@@ -1,6 +1,6 @@
-//! Bounded, strictly read-only HTTP/1.1 connect server (`SPEC.md` §§5.8, 5.10, `WS-UX-1`, `WS-UX-3a`).
+//! Bounded, strictly read-only HTTP/1.1 connect server (`SPEC.md` §§5.8, 5.10, `WS-UX-1`, `WS-UX-3a`, `WS-UX-4a`).
 //!
-//! Feature: WS-UX-1, WS-COST-6, WS-UX-3a
+//! Feature: WS-UX-1, WS-COST-6, WS-UX-3a, WS-UX-4a
 //!
 //! Binds strictly to pod loopback (`127.0.0.1:<connect.controllerPort>`, default `8082`) so only
 //! the co-located `oauth2-proxy` sidecar container inside the same pod network namespace can
@@ -41,8 +41,9 @@ use crate::connect::kubeconfig::{
     stream_entry_host, stream_kubeconfig_filename, stream_login_client_id, stream_server_url,
 };
 use crate::connect::links::{
-    AppLaunchLink, TerminalLaunchLink, build_account_console_url, build_app_launch_url,
-    build_identity_group_url, build_rights_file_link, build_sign_out_url,
+    AppLaunchLink, DesktopLaunchLink, TerminalLaunchLink, build_account_console_url,
+    build_app_launch_url, build_desktop_launch_url, build_identity_group_url,
+    build_rights_file_link, build_sign_out_url,
 };
 use crate::connect::store::ConnectStreamStore;
 use crate::connect::{ConnectConfig, ConnectError};
@@ -523,10 +524,34 @@ async fn handle_index<S: ConnectStreamStore>(
         } else {
             None
         };
+        let desktop = if has_terminal
+            && let Some(app_domain) = config.app_domain()
+            && let Some(ref term) = rec.terminal
+            && let Some(ref desk) = term.desktop
+            && desk.enabled
+            && !workspace_model::declarations::is_desktop_path_overlapping_terminal(
+                &term.path, &desk.path,
+            ) {
+            build_desktop_launch_url(&rec.name, app_domain, config.entry_port(), &desk.path).map(
+                |url| DesktopLaunchLink {
+                    service: term.service.clone(),
+                    path: desk.path.clone(),
+                    url,
+                    codex_mode: desk.codex_mode,
+                    storage_mode: desk.storage_mode,
+                    routing_judge: desk.routing_judge,
+                    work_volume_mode: desk.work_volume_mode,
+                    work_volume_size: desk.work_volume_size.clone(),
+                },
+            )
+        } else {
+            None
+        };
         cards.push(StreamConnectCard {
             name: rec.name.as_str().to_owned(),
             lifecycle: rec.lifecycle,
             access: rec.access,
+            runtime: rec.runtime,
             has_kubectl_access: has_kubectl,
             uses_kernel: rec.uses_kernel,
             entry_host: stream_entry_host(&rec.name, config.entry_domain()),
@@ -541,6 +566,7 @@ async fn handle_index<S: ConnectStreamStore>(
             rights_file_link,
             applications,
             terminal,
+            desktop,
             budget: budget_cache.get(&rec.name),
         });
     }

@@ -665,9 +665,29 @@
           "type": "boolean",
           "default": true,
           "description": "Enables the Split Cockpit UI surface alongside Pure TUI mode (default true)."
+        },
+        "desktop": {
+          "$ref": "#/$defs/streamTerminalDesktop",
+          "description": "Optional opt-in hybrid in-browser Linux desktop contract behind apps-login (SPEC.md section 5.10, WS-UX-4a; omitted/disabled by default so existing Streams remain bit-identical)."
         }
       },
       "allOf": [
+        {
+          "if": {
+            "required": [
+              "desktop"
+            ]
+          },
+          "then": {
+            "properties": {
+              "path": {
+                "not": {
+                  "const": "/"
+                }
+              }
+            }
+          }
+        },
         {
           "if": {
             "not": {
@@ -967,6 +987,128 @@
           }
         }
       ]
+    },
+    "desktopPath": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 256,
+      "pattern": "^/(?:[A-Za-z0-9_~-][A-Za-z0-9._~-]*/)+$",
+      "not": {
+        "pattern": "^/oauth2/"
+      },
+      "description": "Non-root absolute URL path prefix starting and ending with /, never under /oauth2/, distinct and non-overlapping with terminal.path and applications[].path (SPEC.md sections 5.9, 5.10)."
+    },
+    "desktopWorkVolumeSize": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 32,
+      "pattern": "^(?:(?:[1-9][0-9]?(?:\\.[0-9]+)?|100(?:\\.0+)?)Gi|(?:102[4-9]|10[3-9][0-9]|1[1-9][0-9]{2}|[2-9][0-9]{3}|[1-9][0-9]{4}|10[01][0-9]{3}|102[0-3][0-9]{2}|102400)Mi|(?:[2-9]|[1-9][0-9]|10[0-7])G)$",
+      "description": "Valid Kubernetes storage quantity strictly bounded between 1Gi and 100Gi inclusive (1Gi..100Gi, 1024Mi..102400Mi, or 2G..107G)."
+    },
+    "streamTerminalDesktopWorkVolume": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode"
+      ],
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "ephemeral",
+            "persistent-per-user"
+          ],
+          "default": "ephemeral",
+          "description": "Session work-volume persistence mode: ephemeral (default, size forbidden) or persistent-per-user (size required, 1Gi..100Gi)."
+        },
+        "size": {
+          "$ref": "#/$defs/desktopWorkVolumeSize"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "mode"
+            ],
+            "properties": {
+              "mode": {
+                "const": "persistent-per-user"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "size"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "mode"
+            ],
+            "properties": {
+              "mode": {
+                "const": "ephemeral"
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "required": [
+                "size"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "streamTerminalDesktop": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enables the hybrid in-browser desktop surface behind apps-login (default false)."
+        },
+        "path": {
+          "$ref": "#/$defs/desktopPath",
+          "default": "/desktop/",
+          "description": "Non-root URL path prefix under https://<stream>.<entry.appDomain> (default /desktop/, never under /oauth2/, non-overlapping with terminal.path and applications[].path)."
+        },
+        "codexMode": {
+          "type": "string",
+          "enum": [
+            "pod",
+            "tab"
+          ],
+          "default": "pod",
+          "description": "Coding-agent execution placement for desktop sessions: pod (default, inside per-user session pod) or tab (inside browser Wasm tab)."
+        },
+        "storageMode": {
+          "type": "string",
+          "enum": [
+            "ephemeral",
+            "browser-cache"
+          ],
+          "default": "ephemeral",
+          "description": "Browser-side storage mode: ephemeral (default) or browser-cache (refused fail-closed when stream.dataClass exceeds installation.hostedModelClearance, W10)."
+        },
+        "routingJudge": {
+          "type": "string",
+          "enum": [
+            "table-only",
+            "gateway-systemone"
+          ],
+          "default": "table-only",
+          "description": "Command routing mode: table-only (default) or gateway-systemone (refused fail-closed when installation.core is absent, W20)."
+        },
+        "workVolume": {
+          "$ref": "#/$defs/streamTerminalDesktopWorkVolume"
+        }
+      }
     }
   }
 }

@@ -1,4 +1,4 @@
-{{/* Feature: WS1c, WS-UX-3a */}}
+{{/* Feature: WS1c, WS-UX-3a, WS-UX-4a */}}
 {{/* Helper templates for charts/boundary (SPEC.md sections 4.2-4.6, 5.1-5.4, 5.10). */}}
 
 {{- define "boundary.hasCore" -}}
@@ -579,7 +579,7 @@ false
     {{- fail "stream.terminal is forbidden when stream.isolatedConfirmationOrigin is true (W5, SPEC.md section 5.10)" -}}
   {{- end -}}
   {{- range $tk, $_ := $rawTerm -}}
-    {{- if not (has $tk (list "namespace" "service" "port" "path" "roles" "maxSessionsPerUser" "maxTotalSessions" "warmPoolSize" "idleTimeoutMinutes" "allowNativeAttach" "cockpitSplitPane")) -}}
+    {{- if not (has $tk (list "namespace" "service" "port" "path" "roles" "maxSessionsPerUser" "maxTotalSessions" "warmPoolSize" "idleTimeoutMinutes" "allowNativeAttach" "cockpitSplitPane" "desktop")) -}}
       {{- fail (printf "stream.terminal contains unexpected property %q (SPEC.md section 5.10)" $tk) -}}
     {{- end -}}
   {{- end -}}
@@ -701,6 +701,108 @@ false
       {{- fail (printf "stream.terminal.cockpitSplitPane must be a boolean, got %v" (index $rawTerm "cockpitSplitPane")) -}}
     {{- end -}}
   {{- end -}}
+  {{- $hasDesktopObj := false -}}
+  {{- $deskPath := "/desktop/" -}}
+  {{- if hasKey $rawTerm "desktop" -}}
+    {{- $rawDesk := index $rawTerm "desktop" -}}
+    {{- if not (kindIs "map" $rawDesk) -}}
+      {{- fail "stream.terminal.desktop must be a mapping when present (SPEC.md section 5.10)" -}}
+    {{- end -}}
+    {{- $hasDesktopObj = true -}}
+    {{- range $dk, $_ := $rawDesk -}}
+      {{- if not (has $dk (list "enabled" "path" "codexMode" "storageMode" "routingJudge" "workVolume")) -}}
+        {{- fail (printf "stream.terminal.desktop contains unexpected property %q (SPEC.md section 5.10)" $dk) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if hasKey $rawDesk "enabled" -}}
+      {{- if not (kindIs "bool" (index $rawDesk "enabled")) -}}
+        {{- fail (printf "stream.terminal.desktop.enabled must be a boolean, got %v" (index $rawDesk "enabled")) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if hasKey $rawDesk "path" -}}
+      {{- $rawDeskPath := index $rawDesk "path" -}}
+      {{- if or (not (kindIs "string" $rawDeskPath)) (lt (len $rawDeskPath) 3) (gt (len $rawDeskPath) 256) (not (regexMatch "^/(?:[A-Za-z0-9_~-][A-Za-z0-9._~-]*/)+$" $rawDeskPath)) -}}
+        {{- fail (printf "stream.terminal.desktop.path %v must be a non-root path starting and ending with / holding only URL-safe segments (3..=256 chars)" $rawDeskPath) -}}
+      {{- end -}}
+      {{- if hasPrefix "/oauth2/" $rawDeskPath -}}
+        {{- fail (printf "stream.terminal.desktop.path %q must not be under /oauth2/, which the login proxy serves" $rawDeskPath) -}}
+      {{- end -}}
+      {{- $deskPath = $rawDeskPath -}}
+    {{- end -}}
+    {{- if or (eq $deskPath $termPath) (eq $termPath "/") (hasPrefix $termPath $deskPath) (hasPrefix $deskPath $termPath) -}}
+      {{- fail (printf "stream.terminal.desktop.path %q collides or overlaps with stream.terminal.path %q (SPEC.md section 5.10)" $deskPath $termPath) -}}
+    {{- end -}}
+    {{- if hasKey $rawDesk "codexMode" -}}
+      {{- $rawCodexMode := index $rawDesk "codexMode" -}}
+      {{- if or (not (kindIs "string" $rawCodexMode)) (not (has $rawCodexMode (list "pod" "tab"))) -}}
+        {{- fail (printf "stream.terminal.desktop.codexMode must be pod or tab, got %v" $rawCodexMode) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- $deskStorage := "ephemeral" -}}
+    {{- if hasKey $rawDesk "storageMode" -}}
+      {{- $rawStorage := index $rawDesk "storageMode" -}}
+      {{- if or (not (kindIs "string" $rawStorage)) (not (has $rawStorage (list "ephemeral" "browser-cache"))) -}}
+        {{- fail (printf "stream.terminal.desktop.storageMode must be ephemeral or browser-cache, got %v" $rawStorage) -}}
+      {{- end -}}
+      {{- $deskStorage = $rawStorage -}}
+    {{- end -}}
+    {{- if eq $deskStorage "browser-cache" -}}
+      {{- $dataClasses := $inst.dataClasses | default list -}}
+      {{- $clearance := index $inst "hostedModelClearance" | default "" -}}
+      {{- $streamDc := index $stream "dataClass" | default "" -}}
+      {{- $sIdx := -1 -}}
+      {{- $cIdx := -1 -}}
+      {{- range $idx, $cls := $dataClasses -}}
+        {{- if eq (toString $cls) (toString $streamDc) -}}{{- $sIdx = $idx -}}{{- end -}}
+        {{- if eq (toString $cls) (toString $clearance) -}}{{- $cIdx = $idx -}}{{- end -}}
+      {{- end -}}
+      {{- if or (eq (len $dataClasses) 0) (lt $sIdx 0) (lt $cIdx 0) (gt $sIdx $cIdx) -}}
+        {{- fail (printf "stream.terminal.desktop.storageMode \"browser-cache\" is refused fail-closed: stream.dataClass %q exceeds installation.hostedModelClearance %q (W10, SPEC.md section 5.10)" $streamDc $clearance) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- $deskJudge := "table-only" -}}
+    {{- if hasKey $rawDesk "routingJudge" -}}
+      {{- $rawJudge := index $rawDesk "routingJudge" -}}
+      {{- if or (not (kindIs "string" $rawJudge)) (not (has $rawJudge (list "table-only" "gateway-systemone"))) -}}
+        {{- fail (printf "stream.terminal.desktop.routingJudge must be table-only or gateway-systemone, got %v" $rawJudge) -}}
+      {{- end -}}
+      {{- $deskJudge = $rawJudge -}}
+    {{- end -}}
+    {{- if and (eq $deskJudge "gateway-systemone") (ne (include "boundary.hasCore" .) "true") -}}
+      {{- fail "stream.terminal.desktop.routingJudge \"gateway-systemone\" requires installation.core (W20, SPEC.md section 5.10)" -}}
+    {{- end -}}
+    {{- if hasKey $rawDesk "workVolume" -}}
+      {{- $rawWv := index $rawDesk "workVolume" -}}
+      {{- if not (kindIs "map" $rawWv) -}}
+        {{- fail "stream.terminal.desktop.workVolume must be a mapping when present (SPEC.md section 5.10)" -}}
+      {{- end -}}
+      {{- range $wk, $_ := $rawWv -}}
+        {{- if not (has $wk (list "mode" "size")) -}}
+          {{- fail (printf "stream.terminal.desktop.workVolume contains unexpected property %q (SPEC.md section 5.10)" $wk) -}}
+        {{- end -}}
+      {{- end -}}
+      {{- if not (hasKey $rawWv "mode") -}}
+        {{- fail "stream.terminal.desktop.workVolume.mode is required when workVolume is declared (SPEC.md section 5.10)" -}}
+      {{- end -}}
+      {{- $wvMode := index $rawWv "mode" -}}
+      {{- if or (not (kindIs "string" $wvMode)) (not (has $wvMode (list "ephemeral" "persistent-per-user"))) -}}
+        {{- fail (printf "stream.terminal.desktop.workVolume.mode must be ephemeral or persistent-per-user, got %v" $wvMode) -}}
+      {{- end -}}
+      {{- if eq $wvMode "persistent-per-user" -}}
+        {{- if not (hasKey $rawWv "size") -}}
+          {{- fail "stream.terminal.desktop.workVolume.size is required when workVolume.mode is persistent-per-user (SPEC.md section 5.10)" -}}
+        {{- end -}}
+        {{- $wvSize := index $rawWv "size" -}}
+        {{- if or (not (kindIs "string" $wvSize)) (lt (len $wvSize) 2) (gt (len $wvSize) 32) (not (regexMatch "^(?:(?:[1-9][0-9]?(?:\\.[0-9]+)?|100(?:\\.0+)?)Gi|(?:102[4-9]|10[3-9][0-9]|1[1-9][0-9]{2}|[2-9][0-9]{3}|[1-9][0-9]{4}|10[01][0-9]{3}|102[0-3][0-9]{2}|102400)Mi|(?:[2-9]|[1-9][0-9]|10[0-7])G)$" $wvSize)) -}}
+          {{- fail (printf "stream.terminal.desktop.workVolume.size %v must be a valid Kubernetes storage quantity bounded between 1Gi and 100Gi inclusive (SPEC.md section 5.10)" $wvSize) -}}
+        {{- end -}}
+      {{- else -}}
+        {{- if hasKey $rawWv "size" -}}
+          {{- fail "stream.terminal.desktop.workVolume.size must be omitted when workVolume.mode is ephemeral (SPEC.md section 5.10)" -}}
+        {{- end -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
   {{- $apps := index $stream "applications" | default list -}}
   {{- if gt (len $apps) 0 -}}
     {{- $appRoles := index $stream "applicationRoles" | default list -}}
@@ -721,6 +823,9 @@ false
     {{- if or (eq $appPath $termPath) (eq $termPath "/") (and (ne $appPath "/") (or (hasPrefix $appPath $termPath) (hasPrefix $termPath $appPath))) -}}
       {{- fail (printf "stream.terminal.path %q collides or overlaps with stream.applications[].path %q (SPEC.md section 5.10)" $termPath $appPath) -}}
     {{- end -}}
+    {{- if and $hasDesktopObj (or (eq $appPath $deskPath) (and (ne $appPath "/") (or (hasPrefix $appPath $deskPath) (hasPrefix $deskPath $appPath)))) -}}
+      {{- fail (printf "stream.terminal.desktop.path %q collides or overlaps with stream.applications[].path %q (SPEC.md section 5.10)" $deskPath $appPath) -}}
+    {{- end -}}
   {{- end -}}
   {{- if and (hasKey $stream "mcp") (kindIs "map" (index $stream "mcp")) (not (empty (index $stream "mcp"))) -}}
     {{- $mcp := index $stream "mcp" -}}
@@ -740,6 +845,42 @@ true
 {{- end -}}
 {{- end -}}
 
+{{- /* Returns "true" iff stream.terminal.desktop.enabled is true (assumes boundary.validateTerminal passed). */ -}}
+{{- define "boundary.terminalDesktopEnabled" -}}
+{{- $stream := .Values.stream -}}
+{{- if and (hasKey $stream "terminal") (kindIs "map" (index $stream "terminal")) -}}
+  {{- $term := index $stream "terminal" -}}
+  {{- if and (hasKey $term "desktop") (kindIs "map" (index $term "desktop")) -}}
+    {{- $desk := index $term "desktop" -}}
+    {{- if and (hasKey $desk "enabled") (eq (index $desk "enabled") true) -}}
+true
+    {{- else -}}
+false
+    {{- end -}}
+  {{- else -}}
+false
+  {{- end -}}
+{{- else -}}
+false
+{{- end -}}
+{{- end -}}
+
+{{- /* Returns effective stream.terminal.desktop.path (default "/desktop/"). */ -}}
+{{- define "boundary.terminalDesktopPath" -}}
+{{- $path := "/desktop/" -}}
+{{- $stream := .Values.stream -}}
+{{- if and (hasKey $stream "terminal") (kindIs "map" (index $stream "terminal")) -}}
+  {{- $term := index $stream "terminal" -}}
+  {{- if and (hasKey $term "desktop") (kindIs "map" (index $term "desktop")) -}}
+    {{- $desk := index $term "desktop" -}}
+    {{- if hasKey $desk "path" -}}
+      {{- $path = toString (index $desk "path") -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- $path -}}
+{{- end -}}
+
 {{- /* Emits deterministic JSON for the read-only <labelPrefix>/terminal-json namespace annotation (SPEC.md sections 5.8, 5.10). */ -}}
 {{- define "boundary.terminalPortalJson" -}}
 {{- $term := index .Values.stream "terminal" -}}
@@ -757,7 +898,7 @@ true
 {{- if hasKey $term "allowNativeAttach" -}}{{- $allowNative = index $term "allowNativeAttach" -}}{{- end -}}
 {{- $splitPane := true -}}
 {{- if hasKey $term "cockpitSplitPane" -}}{{- $splitPane = index $term "cockpitSplitPane" -}}{{- end -}}
-{{- dict
+{{- $out := dict
   "allowNativeAttach" $allowNative
   "cockpitSplitPane" $splitPane
   "idleTimeoutMinutes" $idleMin
@@ -767,5 +908,35 @@ true
   "roles" (index $term "roles")
   "service" (toString (index $term "service"))
   "warmPoolSize" $warmPool
-  | toJson -}}
+-}}
+{{- if eq (include "boundary.terminalDesktopEnabled" .) "true" -}}
+  {{- $desk := index $term "desktop" -}}
+  {{- $deskPath := "/desktop/" -}}
+  {{- if hasKey $desk "path" -}}{{- $deskPath = toString (index $desk "path") -}}{{- end -}}
+  {{- $deskCodexMode := "pod" -}}
+  {{- if hasKey $desk "codexMode" -}}{{- $deskCodexMode = toString (index $desk "codexMode") -}}{{- end -}}
+  {{- $deskStorage := "ephemeral" -}}
+  {{- if hasKey $desk "storageMode" -}}{{- $deskStorage = toString (index $desk "storageMode") -}}{{- end -}}
+  {{- $deskJudge := "table-only" -}}
+  {{- if hasKey $desk "routingJudge" -}}{{- $deskJudge = toString (index $desk "routingJudge") -}}{{- end -}}
+  {{- $wvOut := dict "mode" "ephemeral" -}}
+  {{- if hasKey $desk "workVolume" -}}
+    {{- $wv := index $desk "workVolume" -}}
+    {{- $wvMode := toString (index $wv "mode") -}}
+    {{- $wvOut = dict "mode" $wvMode -}}
+    {{- if eq $wvMode "persistent-per-user" -}}
+      {{- $_ := set $wvOut "size" (toString (index $wv "size")) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $deskOut := dict
+    "codexMode" $deskCodexMode
+    "enabled" true
+    "path" $deskPath
+    "routingJudge" $deskJudge
+    "storageMode" $deskStorage
+    "workVolume" $wvOut
+  -}}
+  {{- $_ := set $out "desktop" $deskOut -}}
+{{- end -}}
+{{- $out | toJson -}}
 {{- end -}}

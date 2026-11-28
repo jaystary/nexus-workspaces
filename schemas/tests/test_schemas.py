@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Feature: WS1b, WS-ENT-1, WS-ENT-3, WS-ENT-4, WS-UX-3a
+# Feature: WS1b, WS-ENT-1, WS-ENT-3, WS-ENT-4, WS-UX-3a, WS-UX-4a
 """Schema meta-validation, fixture verification, W7/W18/W21 proofs, and weakening tests."""
 
 from __future__ import annotations
@@ -3463,6 +3463,167 @@ class SchemaSuiteTest(unittest.TestCase):
                 self.assertTrue(
                     list(stream_validator.iter_errors(bad)),
                     f"accepted invalid stream.terminal case {label}",
+                )
+
+    def test_ws_ux4a_stream_terminal_desktop_schema_contract(self) -> None:
+        stream_validator = self.validators["stream.schema.json"]
+        base_doc = load_yaml(FIXTURES_DIR / "nordwerk" / "streams" / "lagerplanung.yaml")
+        base_doc["stream"]["terminal"] = {
+            "namespace": "terminal-wb",
+            "service": "terminal-broker",
+            "port": 7681,
+            "roles": ["dev"],
+        }
+
+        # 1. Valid desktop variants: defaults {}, disabled, minimal enabled, full persistent-per-user,
+        #    and boundary workVolume sizes across Gi/Mi/G.
+        for label, desktop_cfg in (
+            ("empty-defaults", {}),
+            ("disabled", {"enabled": False}),
+            ("enabled-defaults", {"enabled": True}),
+            (
+                "full-persistent",
+                {
+                    "enabled": True,
+                    "path": "/desk/",
+                    "codexMode": "tab",
+                    "storageMode": "browser-cache",
+                    "routingJudge": "gateway-systemone",
+                    "workVolume": {"mode": "persistent-per-user", "size": "20Gi"},
+                },
+            ),
+            ("ephemeral-explicit", {"enabled": True, "workVolume": {"mode": "ephemeral"}}),
+            ("size-1Gi", {"enabled": True, "workVolume": {"mode": "persistent-per-user", "size": "1Gi"}}),
+            ("size-1.5Gi", {"enabled": True, "workVolume": {"mode": "persistent-per-user", "size": "1.5Gi"}}),
+            ("size-100Gi", {"enabled": True, "workVolume": {"mode": "persistent-per-user", "size": "100Gi"}}),
+            ("size-100.0Gi", {"enabled": True, "workVolume": {"mode": "persistent-per-user", "size": "100.0Gi"}}),
+            ("size-1024Mi", {"enabled": True, "workVolume": {"mode": "persistent-per-user", "size": "1024Mi"}}),
+            ("size-102400Mi", {"enabled": True, "workVolume": {"mode": "persistent-per-user", "size": "102400Mi"}}),
+            ("size-2G", {"enabled": True, "workVolume": {"mode": "persistent-per-user", "size": "2G"}}),
+            ("size-107G", {"enabled": True, "workVolume": {"mode": "persistent-per-user", "size": "107G"}}),
+        ):
+            with self.subTest(valid_desktop=label):
+                doc = copy.deepcopy(base_doc)
+                doc["stream"]["terminal"]["desktop"] = desktop_cfg
+                self.assertEqual(list(stream_validator.iter_errors(doc)), [], label)
+
+        # 2. Fail-closed negative matrix for stream.terminal.desktop.
+        for label, mutate in (
+            ("desktop-null", lambda s: s["terminal"].__setitem__("desktop", None)),
+            ("enabled-non-bool", lambda s: s["terminal"].__setitem__("desktop", {"enabled": "true"})),
+            ("path-root-slash", lambda s: s["terminal"].__setitem__("desktop", {"enabled": True, "path": "/"})),
+            (
+                "terminal-path-root-with-desktop",
+                lambda s: s["terminal"].update({"path": "/", "desktop": {"enabled": True}}),
+            ),
+            ("path-oauth2", lambda s: s["terminal"].__setitem__("desktop", {"enabled": True, "path": "/oauth2/desk/"})),
+            ("path-no-trailing-slash", lambda s: s["terminal"].__setitem__("desktop", {"enabled": True, "path": "/desktop"})),
+            ("path-dot-segment", lambda s: s["terminal"].__setitem__("desktop", {"enabled": True, "path": "/../"})),
+            ("path-well-known", lambda s: s["terminal"].__setitem__("desktop", {"enabled": True, "path": "/.well-known/"})),
+            (
+                "path-over-256",
+                lambda s: s["terminal"].__setitem__("desktop", {"enabled": True, "path": "/" + ("d" * 255) + "/"}),
+            ),
+            ("bad-codexMode", lambda s: s["terminal"].__setitem__("desktop", {"enabled": True, "codexMode": "host"})),
+            ("bad-storageMode", lambda s: s["terminal"].__setitem__("desktop", {"enabled": True, "storageMode": "local"})),
+            (
+                "bad-routingJudge",
+                lambda s: s["terminal"].__setitem__("desktop", {"enabled": True, "routingJudge": "custom"}),
+            ),
+            ("workVolume-empty", lambda s: s["terminal"].__setitem__("desktop", {"enabled": True, "workVolume": {}})),
+            (
+                "workVolume-bad-mode",
+                lambda s: s["terminal"].__setitem__("desktop", {"enabled": True, "workVolume": {"mode": "shared"}}),
+            ),
+            (
+                "persistent-missing-size",
+                lambda s: s["terminal"].__setitem__(
+                    "desktop", {"enabled": True, "workVolume": {"mode": "persistent-per-user"}}
+                ),
+            ),
+            (
+                "ephemeral-with-size",
+                lambda s: s["terminal"].__setitem__(
+                    "desktop", {"enabled": True, "workVolume": {"mode": "ephemeral", "size": "10Gi"}}
+                ),
+            ),
+            (
+                "size-below-1Gi-Mi",
+                lambda s: s["terminal"].__setitem__(
+                    "desktop", {"enabled": True, "workVolume": {"mode": "persistent-per-user", "size": "1023Mi"}}
+                ),
+            ),
+            (
+                "size-below-1Gi-512Mi",
+                lambda s: s["terminal"].__setitem__(
+                    "desktop", {"enabled": True, "workVolume": {"mode": "persistent-per-user", "size": "512Mi"}}
+                ),
+            ),
+            (
+                "size-below-1Gi-1G",
+                lambda s: s["terminal"].__setitem__(
+                    "desktop", {"enabled": True, "workVolume": {"mode": "persistent-per-user", "size": "1G"}}
+                ),
+            ),
+            (
+                "size-zero-Gi",
+                lambda s: s["terminal"].__setitem__(
+                    "desktop", {"enabled": True, "workVolume": {"mode": "persistent-per-user", "size": "0Gi"}}
+                ),
+            ),
+            (
+                "size-above-100Gi",
+                lambda s: s["terminal"].__setitem__(
+                    "desktop", {"enabled": True, "workVolume": {"mode": "persistent-per-user", "size": "101Gi"}}
+                ),
+            ),
+            (
+                "size-above-100Gi-frac",
+                lambda s: s["terminal"].__setitem__(
+                    "desktop", {"enabled": True, "workVolume": {"mode": "persistent-per-user", "size": "100.1Gi"}}
+                ),
+            ),
+            (
+                "size-above-100Gi-Mi",
+                lambda s: s["terminal"].__setitem__(
+                    "desktop", {"enabled": True, "workVolume": {"mode": "persistent-per-user", "size": "102401Mi"}}
+                ),
+            ),
+            (
+                "size-above-100Gi-G",
+                lambda s: s["terminal"].__setitem__(
+                    "desktop", {"enabled": True, "workVolume": {"mode": "persistent-per-user", "size": "108G"}}
+                ),
+            ),
+            (
+                "size-1Ti",
+                lambda s: s["terminal"].__setitem__(
+                    "desktop", {"enabled": True, "workVolume": {"mode": "persistent-per-user", "size": "1Ti"}}
+                ),
+            ),
+            (
+                "size-invalid-unit",
+                lambda s: s["terminal"].__setitem__(
+                    "desktop", {"enabled": True, "workVolume": {"mode": "persistent-per-user", "size": "10GB"}}
+                ),
+            ),
+            (
+                "workVolume-unknown-key",
+                lambda s: s["terminal"].__setitem__(
+                    "desktop", {"enabled": True, "workVolume": {"mode": "ephemeral", "extra": True}}
+                ),
+            ),
+            (
+                "desktop-unknown-key",
+                lambda s: s["terminal"].__setitem__("desktop", {"enabled": True, "extra": True}),
+            ),
+        ):
+            with self.subTest(bad_desktop=label):
+                bad = copy.deepcopy(base_doc)
+                mutate(bad["stream"])
+                self.assertTrue(
+                    list(stream_validator.iter_errors(bad)),
+                    f"accepted invalid stream.terminal.desktop case {label}",
                 )
 
 

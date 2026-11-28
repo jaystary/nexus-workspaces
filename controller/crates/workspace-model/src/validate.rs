@@ -1,6 +1,6 @@
 //! Deterministic cross-file and PR-diff declaration validator (`SPEC.md` §§4.1–4.3, 4.6, 5.7, 5.10, 8.4–8.7, 10.3, 12).
 //!
-//! Feature: WS4b, WS-ENT-2, WS-ENT-1, WS-ENT-3, WS-ENT-4, WS-COST-6, WS-UX-3a
+//! Feature: WS4b, WS-ENT-2, WS-ENT-1, WS-ENT-3, WS-ENT-4, WS-COST-6, WS-UX-3a, WS-UX-4a
 //!
 //! Pure offline validation over `base` and `head` declaration snapshots with zero Kubernetes,
 //! filesystem, or network dependencies. Enforces `W2`, `W6`, `W10`, `W15`, `W31`, `W34`, `W35`,
@@ -14,8 +14,8 @@ use crate::adapter::{
 use crate::budgets::{BUDGETS_REPO_PATH, BudgetSingleWriter, BudgetsFile};
 use crate::declarations::{
     CANONICAL_CPU_USAGE_UNIT, CANONICAL_MEMORY_USAGE_UNIT, CANONICAL_OWN_NODE_USAGE_UNIT,
-    CANONICAL_STORAGE_USAGE_UNIT, IdentityTarget, InstallationFile, StreamFile, TombstonesFile,
-    TreeSide, ValidationFinding,
+    CANONICAL_STORAGE_USAGE_UNIT, DesktopRoutingJudge, DesktopStorageMode, IdentityTarget,
+    InstallationFile, StreamFile, TombstonesFile, TreeSide, ValidationFinding,
 };
 use crate::domain::{AccessMode, Lifecycle, PoolKind, RuntimeKind, validate_rfc1035_label};
 use crate::enterprise::{
@@ -450,6 +450,42 @@ fn check_applications(head: &DeclarationSet, findings: &mut Vec<ValidationFindin
                         ),
                     );
                 }
+                if let Some(ref desktop) = terminal.desktop
+                    && crate::declarations::is_terminal_path_overlapping_app(
+                        &app.path,
+                        &desktop.path,
+                    )
+                {
+                    push_head(
+                        findings,
+                        &entry.loaded,
+                        "/stream/terminal/desktop/path",
+                        "terminal-desktop-application-path-collision",
+                        "W6",
+                        format!(
+                            "Stream `{}` `terminal.desktop.path` `{}` collides or overlaps with `applications[].path` `{}` (`SPEC.md` §5.10)",
+                            s.name, desktop.path, app.path
+                        ),
+                    );
+                }
+            }
+            if let Some(ref desktop) = terminal.desktop
+                && crate::declarations::is_desktop_path_overlapping_terminal(
+                    &terminal.path,
+                    &desktop.path,
+                )
+            {
+                push_head(
+                    findings,
+                    &entry.loaded,
+                    "/stream/terminal/desktop/path",
+                    "terminal-desktop-path-collision",
+                    "W6",
+                    format!(
+                        "Stream `{}` `terminal.desktop.path` `{}` collides or overlaps with `terminal.path` `{}` (`SPEC.md` §5.10)",
+                        s.name, desktop.path, terminal.path
+                    ),
+                );
             }
             if let Some(ref mcp) = s.mcp {
                 if mcp.service == terminal.service {
@@ -2091,6 +2127,47 @@ fn check_stream_refs_offers_and_reaches(
                     s.name, s.data_class
                 ),
             );
+        }
+
+        if let Some(ref terminal) = s.terminal
+            && let Some(ref desktop) = terminal.desktop
+        {
+            if desktop.storage_mode == DesktopStorageMode::BrowserCache {
+                let clearance_rank = data_class_rank
+                    .get(inst.hosted_model_clearance.as_str())
+                    .copied();
+                let exceeds_clearance = match (stream_dc_rank, clearance_rank) {
+                    (Some(s_rank), Some(c_rank)) => s_rank > c_rank,
+                    _ => true,
+                };
+                if exceeds_clearance {
+                    push_head(
+                        findings,
+                        &entry.loaded,
+                        "/stream/terminal/desktop/storageMode",
+                        "terminal-desktop-browser-cache-exceeds-clearance",
+                        "W10",
+                        format!(
+                            "Stream `{}` `terminal.desktop.storageMode: browser-cache` is refused fail-closed because `dataClass` `{}` exceeds `installation.hostedModelClearance` `{}` (`SPEC.md` §5.10)",
+                            s.name, s.data_class, inst.hosted_model_clearance
+                        ),
+                    );
+                }
+            }
+            if desktop.routing_judge == DesktopRoutingJudge::GatewaySystemone && inst.core.is_none()
+            {
+                push_head(
+                    findings,
+                    &entry.loaded,
+                    "/stream/terminal/desktop/routingJudge",
+                    "terminal-desktop-routing-judge-requires-core",
+                    "W20",
+                    format!(
+                        "Stream `{}` `terminal.desktop.routingJudge: gateway-systemone` requires `installation.core` (`SPEC.md` §5.10)",
+                        s.name
+                    ),
+                );
+            }
         }
 
         // Offers: unique `service` per Stream and `outputDataClass <= stream.dataClass`
@@ -6800,6 +6877,7 @@ stream:
             idle_timeout_minutes: 60,
             allow_native_attach: true,
             cockpit_split_pane: true,
+            desktop: None,
         };
 
         let mut valid_head = make_set(
@@ -7096,6 +7174,377 @@ stream:
                 .iter()
                 .any(|f| f.code == "terminal-role-group-collision" && f.rule_ref == "W15"),
             "expected W15 terminal-role-group-collision, got {grp_f:?}"
+        );
+    }
+
+    #[test]
+    fn ws_ux4a_stream_terminal_desktop_validation_and_fail_closed_matrix() {
+        use crate::declarations::{
+            ApplicationSpec, DesktopCodexMode, DesktopRoutingJudge, DesktopStorageMode,
+            DesktopWorkVolumeMode, DesktopWorkVolumeSpec, StreamTerminalDesktopSpec,
+            StreamTerminalSpec, validate_stream_value,
+        };
+        use crate::strict_yaml::parse_strict_yaml_with_spans;
+
+        let mk_stream_yaml = |term_path: &str, desktop_block: &str| {
+            format!(
+                "\
+schema: workspaces/v1
+stream:
+  name: alpha
+  lifecycle: active
+  size: small
+  pool: shared
+  runtime: default
+  access: gitops
+  usesKernel: false
+  dataClass: normal
+  modelTokensPerDay: 1000
+  offers: []
+  reaches: []
+  terminal:
+    namespace: terminal-wb
+    service: terminal-broker
+    port: 7681
+    path: {term_path}
+    roles: [dev]
+    desktop:
+{desktop_block}  ring: 0
+  boardItem: 1
+"
+            )
+        };
+
+        // 1. YAML defaults when `desktop: {}` is present under `stream.terminal`.
+        let minimal_desktop_yaml = "\
+schema: workspaces/v1
+stream:
+  name: alpha
+  lifecycle: active
+  size: small
+  pool: shared
+  runtime: default
+  access: gitops
+  usesKernel: false
+  dataClass: normal
+  modelTokensPerDay: 1000
+  offers: []
+  reaches: []
+  terminal:
+    namespace: terminal-wb
+    service: terminal-broker
+    port: 7681
+    roles: [dev]
+    desktop: {}
+  ring: 0
+  boardItem: 1
+";
+        let (val, spans) = parse_strict_yaml_with_spans(minimal_desktop_yaml).unwrap();
+        let (doc_opt, findings) =
+            validate_stream_value(&val, &spans, "streams/alpha.yaml", TreeSide::Head);
+        assert!(
+            findings.is_empty(),
+            "minimal desktop defaults must validate cleanly: {findings:?}"
+        );
+        let desk = doc_opt
+            .unwrap()
+            .stream
+            .terminal
+            .unwrap()
+            .desktop
+            .expect("desktop must be parsed");
+        assert!(!desk.enabled);
+        assert_eq!(desk.path, "/desktop/");
+        assert_eq!(desk.codex_mode, DesktopCodexMode::Pod);
+        assert_eq!(desk.storage_mode, DesktopStorageMode::Ephemeral);
+        assert_eq!(desk.routing_judge, DesktopRoutingJudge::TableOnly);
+        assert_eq!(desk.work_volume.mode, DesktopWorkVolumeMode::Ephemeral);
+        assert_eq!(desk.work_volume.size, None);
+
+        // 2. Full explicit desktop configuration with persistent-per-user workVolume parses cleanly.
+        for valid_size in [
+            "1Gi", "1.5Gi", "20Gi", "100Gi", "1024Mi", "102400Mi", "2G", "107G",
+        ] {
+            let full_yaml = mk_stream_yaml(
+                "/terminal/",
+                &format!(
+                    "      enabled: true\n      path: /workstation/\n      codexMode: tab\n      storageMode: browser-cache\n      routingJudge: gateway-systemone\n      workVolume:\n        mode: persistent-per-user\n        size: {valid_size}\n"
+                ),
+            );
+            let (fval, fspans) = parse_strict_yaml_with_spans(&full_yaml).unwrap();
+            let (fdoc, ffindings) =
+                validate_stream_value(&fval, &fspans, "streams/alpha.yaml", TreeSide::Head);
+            assert!(
+                ffindings.is_empty(),
+                "valid workVolume.size `{valid_size}` must pass: {ffindings:?}"
+            );
+            let parsed = fdoc.unwrap().stream.terminal.unwrap().desktop.unwrap();
+            assert!(parsed.enabled);
+            assert_eq!(parsed.path, "/workstation/");
+            assert_eq!(parsed.codex_mode, DesktopCodexMode::Tab);
+            assert_eq!(parsed.storage_mode, DesktopStorageMode::BrowserCache);
+            assert_eq!(parsed.routing_judge, DesktopRoutingJudge::GatewaySystemone);
+            assert_eq!(
+                parsed.work_volume.mode,
+                DesktopWorkVolumeMode::PersistentPerUser
+            );
+            assert_eq!(parsed.work_volume.size.as_deref(), Some(valid_size));
+        }
+
+        // 3. Single-file fail-closed rejections for invalid desktop fields, paths, overlaps, and workVolume bounds.
+        let invalid_desktop_cases: &[(&str, &str)] = &[
+            ("unknown-key", "      extraKey: true\n"),
+            ("root-path", "      enabled: true\n      path: /\n"),
+            (
+                "oauth2-path",
+                "      enabled: true\n      path: /oauth2/desktop/\n",
+            ),
+            (
+                "no-trailing-slash",
+                "      enabled: true\n      path: /desktop\n",
+            ),
+            (
+                "traversal-path",
+                "      enabled: true\n      path: /desktop/../x/\n",
+            ),
+            (
+                "equal-terminal-path",
+                "      enabled: true\n      path: /terminal/\n",
+            ),
+            (
+                "subpath-of-terminal",
+                "      enabled: true\n      path: /terminal/desktop/\n",
+            ),
+            ("bad-codexMode", "      codexMode: hybrid\n"),
+            ("bad-storage-mode", "      storageMode: disk\n"),
+            ("bad-routing-judge", "      routingJudge: llm\n"),
+            (
+                "ephemeral-with-size",
+                "      workVolume:\n        mode: ephemeral\n        size: 10Gi\n",
+            ),
+            (
+                "persistent-missing-size",
+                "      workVolume:\n        mode: persistent-per-user\n",
+            ),
+            (
+                "persistent-below-1Gi",
+                "      workVolume:\n        mode: persistent-per-user\n        size: 512Mi\n",
+            ),
+            (
+                "persistent-above-100Gi",
+                "      workVolume:\n        mode: persistent-per-user\n        size: 101Gi\n",
+            ),
+            (
+                "persistent-108G-above-100Gi",
+                "      workVolume:\n        mode: persistent-per-user\n        size: 108G\n",
+            ),
+            (
+                "persistent-zero",
+                "      workVolume:\n        mode: persistent-per-user\n        size: 0Gi\n",
+            ),
+            (
+                "persistent-fractional-100.5Gi",
+                "      workVolume:\n        mode: persistent-per-user\n        size: 100.5Gi\n",
+            ),
+            (
+                "workvolume-unknown-key",
+                "      workVolume:\n        mode: ephemeral\n        extra: 1\n",
+            ),
+        ];
+        for &(label, block) in invalid_desktop_cases {
+            let bad_yaml = mk_stream_yaml("/terminal/", block);
+            let (bval, bspans) = parse_strict_yaml_with_spans(&bad_yaml).unwrap();
+            let (bdoc, bfindings) =
+                validate_stream_value(&bval, &bspans, "streams/alpha.yaml", TreeSide::Head);
+            assert!(
+                bdoc.is_none() && !bfindings.is_empty(),
+                "invalid desktop case `{label}` must fail closed, got doc={bdoc:?} findings={bfindings:?}"
+            );
+        }
+
+        // 3b. Terminal path `/` with desktop declared MUST fail closed (`terminal-desktop-path-collision`).
+        let root_term_yaml = mk_stream_yaml("/", "      enabled: true\n      path: /desktop/\n");
+        let (rt_val, rt_spans) = parse_strict_yaml_with_spans(&root_term_yaml).unwrap();
+        let (rt_doc, rt_findings) =
+            validate_stream_value(&rt_val, &rt_spans, "streams/alpha.yaml", TreeSide::Head);
+        assert!(
+            rt_doc.is_none()
+                && rt_findings
+                    .iter()
+                    .any(|f| f.code == "terminal-desktop-path-collision"),
+            "terminal.path `/` with desktop must fail closed: {rt_findings:?}"
+        );
+
+        // 3c. Desktop path prefixing terminal path (`/d/` vs `/d/term/`) MUST fail closed.
+        let parent_desk_yaml = mk_stream_yaml("/d/term/", "      enabled: true\n      path: /d/\n");
+        let (pd_val, pd_spans) = parse_strict_yaml_with_spans(&parent_desk_yaml).unwrap();
+        let (pd_doc, pd_findings) =
+            validate_stream_value(&pd_val, &pd_spans, "streams/alpha.yaml", TreeSide::Head);
+        assert!(
+            pd_doc.is_none()
+                && pd_findings
+                    .iter()
+                    .any(|f| f.code == "terminal-desktop-path-collision"),
+            "desktop.path prefixing terminal.path must fail closed: {pd_findings:?}"
+        );
+
+        // 4. Cross-file PR validation matrix.
+        let opts = ValidationOptions::default();
+        let base = make_set(&[], &[]);
+        let mk_desktop = || StreamTerminalDesktopSpec {
+            enabled: true,
+            path: "/desktop/".to_owned(),
+            codex_mode: DesktopCodexMode::Pod,
+            storage_mode: DesktopStorageMode::Ephemeral,
+            routing_judge: DesktopRoutingJudge::TableOnly,
+            work_volume: DesktopWorkVolumeSpec {
+                mode: DesktopWorkVolumeMode::PersistentPerUser,
+                size: Some("20Gi".to_owned()),
+            },
+        };
+        let mk_term_with_desktop = |desktop: StreamTerminalDesktopSpec| StreamTerminalSpec {
+            namespace: "terminal-wb".to_owned(),
+            service: "terminal-broker".to_owned(),
+            port: 7681,
+            path: "/terminal/".to_owned(),
+            roles: vec!["dev".to_owned()],
+            max_sessions_per_user: 4,
+            max_total_sessions: 16,
+            warm_pool_size: 3,
+            idle_timeout_minutes: 60,
+            allow_native_attach: true,
+            cockpit_split_pane: true,
+            desktop: Some(desktop),
+        };
+
+        let mut head = make_set(
+            &[],
+            &[(
+                "alpha",
+                Lifecycle::Active,
+                AccessMode::Gitops,
+                false,
+                "small",
+                0,
+            )],
+        );
+        head.installation
+            .as_mut()
+            .unwrap()
+            .doc
+            .installation
+            .entry
+            .app_domain = Some("apps.example.org".to_owned());
+        head.streams[0].loaded.doc.stream.application_roles =
+            vec!["operator".to_owned(), "dev".to_owned()];
+        head.streams[0].loaded.doc.stream.applications = vec![ApplicationSpec {
+            namespace: "ui-app".to_owned(),
+            service: "ui-http".to_owned(),
+            port: 8080,
+            path: "/ui/".to_owned(),
+        }];
+        head.streams[0].loaded.doc.stream.terminal = Some(mk_term_with_desktop(mk_desktop()));
+        let ok = validate_declaration_pr(&base, &head, &opts);
+        assert!(
+            ok.is_empty(),
+            "valid non-overlapping app + terminal + desktop must pass: {ok:?}"
+        );
+
+        // 4a. Root app `/` may coexist with non-root `/terminal/` and `/desktop/`,
+        //     while exact or nested app paths MUST fail closed (`W6`).
+        let mut root_app_ok = head.clone();
+        root_app_ok.streams[0].loaded.doc.stream.applications[0].path = "/".to_owned();
+        assert!(
+            validate_declaration_pr(&base, &root_app_ok, &opts).is_empty(),
+            "root app `/` alongside non-root `/terminal/` and `/desktop/` must pass"
+        );
+        for bad_app_path in ["/desktop/", "/desktop/sub/", "/desk/"] {
+            let mut app_coll = head.clone();
+            if bad_app_path == "/desk/" {
+                app_coll.streams[0]
+                    .loaded
+                    .doc
+                    .stream
+                    .terminal
+                    .as_mut()
+                    .unwrap()
+                    .desktop
+                    .as_mut()
+                    .unwrap()
+                    .path = "/desk/sub/".to_owned();
+            }
+            app_coll.streams[0].loaded.doc.stream.applications[0].path = bad_app_path.to_owned();
+            let pf = validate_declaration_pr(&base, &app_coll, &opts);
+            assert!(
+                pf.iter().any(|f| {
+                    f.code == "terminal-desktop-application-path-collision" && f.rule_ref == "W6"
+                }),
+                "expected W6 terminal-desktop-application-path-collision for app path {bad_app_path}, got {pf:?}"
+            );
+        }
+
+        // 4b. `storageMode: browser-cache` allowed at/below `hostedModelClearance`, refused above (`W10`).
+        let mut cache_ok = head.clone();
+        cache_ok.streams[0]
+            .loaded
+            .doc
+            .stream
+            .terminal
+            .as_mut()
+            .unwrap()
+            .desktop
+            .as_mut()
+            .unwrap()
+            .storage_mode = DesktopStorageMode::BrowserCache;
+        cache_ok.streams[0].loaded.doc.stream.data_class = "normal".to_owned();
+        assert!(
+            validate_declaration_pr(&base, &cache_ok, &opts).is_empty(),
+            "browser-cache at hostedModelClearance (`normal`) must pass"
+        );
+        let mut cache_bad = cache_ok.clone();
+        cache_bad.streams[0].loaded.doc.stream.data_class = "restricted".to_owned();
+        let cache_f = validate_declaration_pr(&base, &cache_bad, &opts);
+        assert!(
+            cache_f.iter().any(|f| {
+                f.code == "terminal-desktop-browser-cache-exceeds-clearance" && f.rule_ref == "W10"
+            }),
+            "expected W10 terminal-desktop-browser-cache-exceeds-clearance, got {cache_f:?}"
+        );
+
+        // 4c. `routingJudge: gateway-systemone` allowed when `installation.core` is present,
+        //     refused fail-closed in standalone mode (`installation.core == None`, `W20`).
+        let mut judge_ok = head.clone();
+        judge_ok.streams[0]
+            .loaded
+            .doc
+            .stream
+            .terminal
+            .as_mut()
+            .unwrap()
+            .desktop
+            .as_mut()
+            .unwrap()
+            .routing_judge = DesktopRoutingJudge::GatewaySystemone;
+        let judge_ok_f = validate_declaration_pr(&base, &judge_ok, &opts);
+        assert!(
+            judge_ok_f.is_empty(),
+            "gateway-systemone with installation.core present must pass: {judge_ok_f:?}"
+        );
+
+        let mut judge_bad = judge_ok.clone();
+        judge_bad
+            .installation
+            .as_mut()
+            .unwrap()
+            .doc
+            .installation
+            .core = None;
+        let judge_f = validate_declaration_pr(&base, &judge_bad, &opts);
+        assert!(
+            judge_f.iter().any(|f| {
+                f.code == "terminal-desktop-routing-judge-requires-core" && f.rule_ref == "W20"
+            }),
+            "expected W20 terminal-desktop-routing-judge-requires-core, got {judge_f:?}"
         );
     }
 }

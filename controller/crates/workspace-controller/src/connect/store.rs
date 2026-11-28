@@ -1,7 +1,7 @@
 //! Read-only Kubernetes Stream discovery and public-CA-only extractor for the connect page
-//! (`SPEC.md` §§4.4, 5.6, 5.8, 5.10, `W31`, `WS-UX-1`, `WS-UX-3a`).
+//! (`SPEC.md` §§4.4, 5.6, 5.8, 5.10, `W31`, `WS-UX-1`, `WS-UX-3a`, `WS-UX-4a`).
 //!
-//! Feature: WS-UX-1, WS-UX-3a
+//! Feature: WS-UX-1, WS-UX-3a, WS-UX-4a
 //!
 //! Security boundary:
 //! - Uses exclusively read-only targeted Kubernetes `get` operations (zero cluster-wide
@@ -21,8 +21,12 @@ use std::collections::BTreeSet;
 use k8s_openapi::api::core::v1::{Namespace, Secret};
 use kube::Api;
 use serde_json::Value;
-use workspace_model::domain::{AccessMode, Lifecycle, StreamName};
-use workspace_model::quantities::{is_dns_label, parse_pem_ca_bundle};
+use workspace_model::declarations::{
+    DesktopCodexMode, DesktopRoutingJudge, DesktopStorageMode, DesktopWorkVolumeMode,
+    is_desktop_path_overlapping_terminal,
+};
+use workspace_model::domain::{AccessMode, Lifecycle, RuntimeKind, StreamName};
+use workspace_model::quantities::{is_desktop_work_volume_size, is_dns_label, parse_pem_ca_bundle};
 use workspace_model::strict_yaml::parse_strict_yaml;
 
 use crate::connect::links::is_safe_application_path;
@@ -47,8 +51,21 @@ pub struct ConnectStreamApplication {
     pub path: String,
 }
 
+/// Validated hybrid in-browser desktop metadata read from a Stream's host `Namespace`
+/// `<labelPrefix>/terminal-json` annotation (`SPEC.md` §§5.8, 5.10, `WS-UX-4a`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectStreamDesktop {
+    pub enabled: bool,
+    pub path: String,
+    pub codex_mode: DesktopCodexMode,
+    pub storage_mode: DesktopStorageMode,
+    pub routing_judge: DesktopRoutingJudge,
+    pub work_volume_mode: DesktopWorkVolumeMode,
+    pub work_volume_size: Option<String>,
+}
+
 /// Validated interactive terminal workbench metadata read from a Stream's host `Namespace`
-/// annotations (`SPEC.md` §§5.8, 5.10, `WS-UX-3a`).
+/// annotations (`SPEC.md` §§5.8, 5.10, `WS-UX-3a`, `WS-UX-4a`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectStreamTerminal {
     pub service: String,
@@ -56,6 +73,7 @@ pub struct ConnectStreamTerminal {
     pub roles: Vec<String>,
     pub allow_native_attach: bool,
     pub cockpit_split_pane: bool,
+    pub desktop: Option<ConnectStreamDesktop>,
 }
 
 /// Read-only metadata snapshot of a non-detached Stream belonging to this installation.
@@ -65,6 +83,7 @@ pub struct ConnectStreamRecord {
     pub namespace: String,
     pub lifecycle: Lifecycle,
     pub access: AccessMode,
+    pub runtime: Option<RuntimeKind>,
     pub uses_kernel: bool,
     pub applications: Vec<ConnectStreamApplication>,
     pub application_roles: Vec<String>,
@@ -220,6 +239,13 @@ pub fn parse_connect_stream_namespace(
     }
 
     let access = AccessMode::from_str(labels.get(access_key)?).ok()?;
+    let runtime = match stream_key
+        .strip_suffix("/stream")
+        .and_then(|prefix| labels.get(&format!("{prefix}/runtime")))
+    {
+        Some(raw_rt) => Some(RuntimeKind::from_str(raw_rt).ok()?),
+        None => None,
+    };
     let uses_kernel = match labels.get(uses_kernel_key).map(String::as_str) {
         Some("true") => true,
         Some("false") | None => false,
@@ -235,6 +261,7 @@ pub fn parse_connect_stream_namespace(
         namespace: expected_ns,
         lifecycle,
         access,
+        runtime,
         uses_kernel,
         applications,
         application_roles,
@@ -346,7 +373,8 @@ fn parse_namespace_terminal(
     }
     let val = serde_json::from_str::<Value>(raw_term).ok()?;
     let obj = val.as_object()?;
-    if obj.len() != 9 {
+    let expected_len = if obj.contains_key("desktop") { 10 } else { 9 };
+    if obj.len() != expected_len {
         return None;
     }
     let service = obj.get("service").and_then(Value::as_str)?;
@@ -387,6 +415,10 @@ fn parse_namespace_terminal(
     }
     let allow_native_attach = obj.get("allowNativeAttach").and_then(Value::as_bool)?;
     let cockpit_split_pane = obj.get("cockpitSplitPane").and_then(Value::as_bool)?;
+    let desktop = match obj.get("desktop") {
+        Some(raw_desktop) => Some(parse_namespace_terminal_desktop(path, raw_desktop)?),
+        None => None,
+    };
 
     Some(ConnectStreamTerminal {
         service: service.to_owned(),
@@ -394,6 +426,65 @@ fn parse_namespace_terminal(
         roles,
         allow_native_attach,
         cockpit_split_pane,
+        desktop,
+    })
+}
+
+fn parse_namespace_terminal_desktop(
+    terminal_path: &str,
+    val: &Value,
+) -> Option<ConnectStreamDesktop> {
+    let obj = val.as_object()?;
+    if obj.len() != 6 {
+        return None;
+    }
+    let enabled = obj.get("enabled").and_then(Value::as_bool)?;
+    if !enabled {
+        return None;
+    }
+    let path = obj.get("path").and_then(Value::as_str)?;
+    if path == "/"
+        || !is_safe_application_path(path)
+        || is_desktop_path_overlapping_terminal(terminal_path, path)
+    {
+        return None;
+    }
+    let codex_mode =
+        DesktopCodexMode::from_str(obj.get("codexMode").and_then(Value::as_str)?).ok()?;
+    let storage_mode =
+        DesktopStorageMode::from_str(obj.get("storageMode").and_then(Value::as_str)?).ok()?;
+    let routing_judge =
+        DesktopRoutingJudge::from_str(obj.get("routingJudge").and_then(Value::as_str)?).ok()?;
+    let wv_obj = obj.get("workVolume").and_then(Value::as_object)?;
+    let work_volume_mode =
+        DesktopWorkVolumeMode::from_str(wv_obj.get("mode").and_then(Value::as_str)?).ok()?;
+    let work_volume_size = match work_volume_mode {
+        DesktopWorkVolumeMode::Ephemeral => {
+            if wv_obj.len() != 1 {
+                return None;
+            }
+            None
+        }
+        DesktopWorkVolumeMode::PersistentPerUser => {
+            if wv_obj.len() != 2 {
+                return None;
+            }
+            let size = wv_obj.get("size").and_then(Value::as_str)?;
+            if !is_desktop_work_volume_size(size) {
+                return None;
+            }
+            Some(size.to_owned())
+        }
+    };
+
+    Some(ConnectStreamDesktop {
+        enabled,
+        path: path.to_owned(),
+        codex_mode,
+        storage_mode,
+        routing_judge,
+        work_volume_mode,
+        work_volume_size,
     })
 }
 
