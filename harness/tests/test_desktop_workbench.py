@@ -2278,6 +2278,226 @@ printf 'DEC_SLEEP_AFTER=%s\\n' "$(nexus_route_decide sleep)"
 
         asyncio.run(_unit_m1_m3())
 
+    def test_r3_m1_bulk_stdin_upload_credit_flow_and_r3_m2_early_stdin_close(self) -> None:
+        """Regression suite for R3-M1 (bulk upload credit flow + 4 MiB byte cap) & R3-M2 (early stdin close) + L-a/L-d."""
+        import hashlib
+        from desktop.exec_9p import BoundedExecInputQueue, EXEC_STDIN_MAX_BYTES
+
+        # 1. R3-M1 byte cap: BoundedExecInputQueue refuses > 4 MiB even with < 256 frames!
+        async def _check_byte_cap_and_la() -> None:
+            q = BoundedExecInputQueue(max_frames=256, max_bytes=1024 * 1024)
+            chunk = b"B" * (256 * 1024)
+            for _ in range(4):
+                q.put_nowait((EXEC_STDIN, chunk), pkt_credit=1)
+            with self.assertRaises(asyncio.QueueFull):
+                q.put_nowait((EXEC_STDIN, chunk), pkt_credit=1)
+
+            # L-a: If old_ws.send_text(server_fence) silently marks old_ws.closed=True (swallowing ConnectionError),
+            # execute_handover MUST still fail closed with PermissionError and NOT swap active_ws!
+            class _SwallowCloseWS:
+                def __init__(self) -> None:
+                    self.closed = False
+
+                async def send_binary(self, data: bytes) -> None:
+                    del data
+
+                async def send_text(self, text: str) -> None:
+                    if "handover_server_fence" in text:
+                        self.closed = True
+
+                async def close(self, code: int = 1000, reason: str = "") -> None:
+                    del code, reason
+                    self.closed = True
+
+            mgr = WispMuxManager()
+            old_ws = _SwallowCloseWS()
+            new_ws = _SwallowCloseWS()
+            mux = await mgr.create_session(
+                session_id="tui-la0001",
+                owner_sub_hash="aaaaaaaaaaaa",
+                epoch=1,
+                ws=old_ws,  # type: ignore[arg-type]
+                stream_factory=None,  # type: ignore[arg-type]
+            )
+            try:
+                mux.signal_client_fence(2)
+                with self.assertRaises(PermissionError):
+                    await mgr.execute_handover(
+                        mux,
+                        prev_conn_id=mux.conn_id,
+                        new_epoch=2,
+                        new_ws=new_ws,  # type: ignore[arg-type]
+                        wait_client_fence=True,
+                    )
+                self.assertIs(mux.active_ws, old_ws)
+            finally:
+                await mgr.shutdown()
+
+        asyncio.run(_check_byte_cap_and_la())
+
+        # 2. R3-M1 bulk upload (`sleep 0.25; cat > /work/bulk.bin` with 5.5 MiB / ~352 chunks) +
+        #    R3-M2 early stdin close (`head -1` receiving 512 KiB stdin) through live broker + `nexus-exec`!
+        base, port, _ = self._start_desktop_broker(extra_args=["--max-ws-lifetime-seconds", "30"])
+        alice_hdrs = _alice_headers(port)
+        sid = self._create_session(base, port, alice_hdrs, "R3 Bulk + Early Close")
+        wisp_url = f"ws://127.0.0.1:{port}/desktop/ws/wisp/{sid}?epoch=1"
+
+        bulk_payload = (b"0123456789abcdef" * 1024) * 352  # 5.5 MiB (~352 x 16 KiB Wisp DATA chunks > 256!)
+        expected_sha = hashlib.sha256(bulk_payload).hexdigest()
+
+        bulk_cmd = (
+            "import hashlib, sys, time; "
+            "time.sleep(0.25); "
+            "data = sys.stdin.buffer.read(); "
+            "open('bulk.bin', 'wb').write(data); "
+            "sys.stdout.write(f'{len(data)}:{hashlib.sha256(data).hexdigest()}\\n')"
+        )
+        res_bulk = subprocess.run(
+            [
+                sys.executable,
+                str(DESKTOP_DIR / "nexus-exec"),
+                "--wisp-ws",
+                wisp_url,
+                "--origin",
+                _origin_for(port),
+                "--header",
+                "X-Forwarded-User:alice-sub-001",
+                "--header",
+                "X-Forwarded-Groups:developer",
+                "--stdio",
+                "--",
+                sys.executable,
+                "-c",
+                bulk_cmd,
+            ],
+            input=bulk_payload,
+            capture_output=True,
+            timeout=25.0,
+        )
+        self.assertEqual(
+            res_bulk.returncode,
+            0,
+            f"R3-M1 bulk upload failed (rc={res_bulk.returncode}): stderr={res_bulk.stderr!r}",
+        )
+        self.assertEqual(res_bulk.stdout.decode("utf-8").strip(), f"{len(bulk_payload)}:{expected_sha}")
+
+        # 3. R3-M2: Child reads only 1 line and closes stdin while 512 KiB is streamed -> MUST exit 0 with intact line!
+        early_stdin = b"".join(f"line-{i:05d}\n".encode("ascii") for i in range(45000))
+        early_cmd = (
+            "import sys, time; "
+            "first = sys.stdin.readline(); "
+            "sys.stdin.close(); "
+            "time.sleep(0.1); "
+            "sys.stdout.write('FIRST:' + first); "
+            "sys.stdout.flush()"
+        )
+        res_early = subprocess.run(
+            [
+                sys.executable,
+                str(DESKTOP_DIR / "nexus-exec"),
+                "--wisp-ws",
+                wisp_url,
+                "--origin",
+                _origin_for(port),
+                "--header",
+                "X-Forwarded-User:alice-sub-001",
+                "--header",
+                "X-Forwarded-Groups:developer",
+                "--stdio",
+                "--",
+                sys.executable,
+                "-c",
+                early_cmd,
+            ],
+            input=early_stdin,
+            capture_output=True,
+            timeout=15.0,
+        )
+        self.assertEqual(
+            res_early.returncode,
+            0,
+            f"R3-M2 early stdin close must exit 0 (not SIGKILL): rc={res_early.returncode}, stderr={res_early.stderr!r}",
+        )
+        self.assertEqual(res_early.stdout, b"FIRST:line-00000\n")
+
+        # 4. R3-M1 over full KubernetesWarmPoolBackend -> SessionAgentServer `/exec` (verifies `stream_consumed` credit bridge)!
+        async def _k8s_bulk_upload() -> None:
+            k8s_root = self.tmp_dir / "k8s-r3-bulk"
+            k8s_root.mkdir(parents=True, exist_ok=True)
+            transport = _MockK8sDesktopTransport(k8s_root)
+            transport.bind_loop(asyncio.get_running_loop())
+            pod_cfg = SessionPodConfig(
+                image=BUILT_DESKTOP_IMAGE,
+                agent_port=7682,
+                runtime_class_name="",
+                task_label="",
+            )
+            backend = KubernetesWarmPoolBackend(
+                namespace="workbench",
+                pod_config=pod_cfg,
+                warm_pool_size=1,
+                transport=transport,
+            )
+            auth = Authenticator(dev_login=False, allowed_roles=("developer",))
+            broker = TerminalBroker(
+                host="127.0.0.1",
+                port=0,
+                backend=backend,
+                authenticator=auth,
+                base_path="/terminal",
+                desktop_enabled=True,
+                desktop_path="/desktop/",
+                max_ws_lifetime_seconds=30,
+            )
+            await broker.start()
+            try:
+                bport = broker.bound_port
+                bbase = f"http://127.0.0.1:{bport}"
+                hdrs = _alice_headers(bport)
+                st_c, _, body_c = await asyncio.to_thread(
+                    _http_req, f"{bbase}/desktop/api/sessions", method="POST", headers=hdrs, body={"title": "K8s Bulk"}
+                )
+                self.assertEqual(st_c, 201)
+                ksid = str(json.loads(body_c.decode("utf-8"))["session_id"])
+
+                def _run_k8s_cli() -> subprocess.CompletedProcess[bytes]:
+                    return subprocess.run(
+                        [
+                            sys.executable,
+                            str(DESKTOP_DIR / "nexus-exec"),
+                            "--wisp-ws",
+                            f"ws://127.0.0.1:{bport}/desktop/ws/wisp/{ksid}?epoch=1",
+                            "--origin",
+                            _origin_for(bport),
+                            "--header",
+                            "X-Forwarded-User:alice-sub-001",
+                            "--header",
+                            "X-Forwarded-Groups:developer",
+                            "--stdio",
+                            "--",
+                            sys.executable,
+                            "-c",
+                            bulk_cmd,
+                        ],
+                        input=bulk_payload,
+                        capture_output=True,
+                        timeout=25.0,
+                    )
+
+                res_k8s = await asyncio.to_thread(_run_k8s_cli)
+                self.assertEqual(
+                    res_k8s.returncode,
+                    0,
+                    f"R3-M1 k8s/session_agent bulk upload failed: rc={res_k8s.returncode}, stderr={res_k8s.stderr!r}",
+                )
+                self.assertEqual(res_k8s.stdout.decode("utf-8").strip(), f"{len(bulk_payload)}:{expected_sha}")
+                self.assertEqual(EXEC_STDIN_MAX_BYTES, 4 * 1024 * 1024)
+            finally:
+                await broker.shutdown()
+                await transport.shutdown_agents()
+
+        asyncio.run(_k8s_bulk_upload())
+
 
 if __name__ == "__main__":
     unittest.main()

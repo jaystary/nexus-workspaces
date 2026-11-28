@@ -140,6 +140,9 @@ class _ExecTransport:
     def has_buffered(self) -> bool:
         return False
 
+    def can_send(self) -> bool:
+        return True
+
     def send_exec(self, msg_type: int, payload: bytes = b"") -> None:
         raise NotImplementedError
 
@@ -213,6 +216,7 @@ class _WispWsExecTransport(_ExecTransport):
         self._ws = ws
         self._stream_id = stream_id
         self._decoder = ExecFrameDecoder()
+        self._send_credits = 0
         # Consume initial server CONTINUE(0) and open stream `pod:7682`.
         self._ws.send_binary(encode_wisp_connect(self._stream_id, "pod", 7682))
         deadline_packets = 16
@@ -222,6 +226,7 @@ class _WispWsExecTransport(_ExecTransport):
                 continue
             ptype, sid, payload = decode_wisp_packet(msg.payload)
             if ptype == WISP_PKT_CONTINUE and sid == self._stream_id:
+                self._send_credits = struct.unpack_from("<I", payload, 0)[0] if len(payload) >= 4 else 128
                 return
             if ptype == WISP_PKT_CLOSE and sid == self._stream_id:
                 reason = payload[0] if payload else 0
@@ -234,7 +239,12 @@ class _WispWsExecTransport(_ExecTransport):
     def has_buffered(self) -> bool:
         return self._ws.has_buffered_data()
 
+    def can_send(self) -> bool:
+        # R3-M1: Honor Wisp CONTINUE flow-control credits; pause stdin reads at 0 until CONTINUE refills.
+        return self._send_credits > 0
+
     def send_exec(self, msg_type: int, payload: bytes = b"") -> None:
+        self._send_credits = max(0, self._send_credits - 1)
         self._ws.send_binary(encode_wisp_data(self._stream_id, encode_exec_frame(msg_type, payload)))
 
     def recv_exec_frames(self) -> list[tuple[int, bytes]] | None:
@@ -249,6 +259,11 @@ class _WispWsExecTransport(_ExecTransport):
             return []
         if ptype == WISP_PKT_DATA:
             return self._decoder.feed(payload)
+        if ptype == WISP_PKT_CONTINUE:
+            if len(payload) >= 4:
+                (buf_rem,) = struct.unpack_from("<I", payload, 0)
+                self._send_credits = max(self._send_credits, int(buf_rem))
+            return []
         if ptype == WISP_PKT_CLOSE:
             return None
         return []
@@ -355,7 +370,7 @@ def run_nexus_exec(
                 continue
 
             watch = [transport.fileno(), winch_r]
-            if not stdin_eof:
+            if not stdin_eof and transport.can_send():
                 watch.append(stdin_fd)
             try:
                 readable, _, _ = select.select(watch, [], [], 0.25)
@@ -389,7 +404,7 @@ def run_nexus_exec(
                         done = True
                         break
 
-            if not done and not stdin_eof and stdin_fd in readable:
+            if not done and not stdin_eof and transport.can_send() and stdin_fd in readable:
                 chunk = os.read(stdin_fd, 16384)
                 if not chunk:
                     stdin_eof = True

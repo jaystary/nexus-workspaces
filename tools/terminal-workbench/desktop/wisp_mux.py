@@ -40,6 +40,7 @@ from typing import Awaitable, Callable, Mapping
 
 try:
     from desktop.exec_9p import (
+        BoundedExecInputQueue,
         ExecFrameDecoder,
         NineP2000LServer,
         NinePFrameDecoder,
@@ -57,6 +58,7 @@ try:
     )
 except ImportError:
     from .exec_9p import (
+        BoundedExecInputQueue,
         ExecFrameDecoder,
         NineP2000LServer,
         NinePFrameDecoder,
@@ -239,10 +241,17 @@ def validate_wisp_destination(
 
 OnStreamDataAsync = Callable[[int, bytes], Awaitable[bool]]
 OnStreamCloseAsync = Callable[[int, int], Awaitable[None]]
+OnStreamConsumedAsync = Callable[[int, int], Awaitable[None]]
 
 
 class WispUpstreamStream:
     """Base interface for an upstream channel bound to one Wisp stream_id."""
+
+    self_reports_consumption: bool = False
+    _on_consumed: OnStreamConsumedAsync | None = None
+
+    def set_on_consumed(self, callback: OnStreamConsumedAsync | None) -> None:
+        self._on_consumed = callback
 
     async def write(self, data: bytes) -> None:
         raise NotImplementedError
@@ -252,7 +261,9 @@ class WispUpstreamStream:
 
 
 class _LocalExecWispStream(WispUpstreamStream):
-    """In-process non-root `exec` stream with async backpressure."""
+    """In-process non-root `exec` stream with byte/frame-bounded stdin & consumption-based CONTINUE credits."""
+
+    self_reports_consumption: bool = True
 
     def __init__(
         self,
@@ -267,8 +278,9 @@ class _LocalExecWispStream(WispUpstreamStream):
         self._stream_id = stream_id
         self._on_data = on_data
         self._on_close = on_close
+        self._on_consumed: OnStreamConsumedAsync | None = None
         self._decoder = ExecFrameDecoder()
-        self._in_queue: asyncio.Queue[tuple[int, bytes] | None] = asyncio.Queue(maxsize=256)
+        self._in_queue = BoundedExecInputQueue()
         self._closed = False
         self._task = asyncio.get_running_loop().create_task(
             self._run(work_root, slot_id, home_dir, tmp_dir)
@@ -282,7 +294,10 @@ class _LocalExecWispStream(WispUpstreamStream):
         tmp_dir: Path | None,
     ) -> None:
         async def _recv_frame() -> tuple[int, bytes] | None:
-            return await self._in_queue.get()
+            frame, pkt_credit = await self._in_queue.get()
+            if pkt_credit > 0 and self._on_consumed is not None and not self._closed:
+                await self._on_consumed(self._stream_id, pkt_credit)
+            return frame
 
         async def _send_frame(msg_type: int, payload: bytes) -> None:
             if not self._closed:
@@ -310,6 +325,7 @@ class _LocalExecWispStream(WispUpstreamStream):
         finally:
             was_closed = self._closed
             self._closed = True
+            self._in_queue.close()
             # R2-H3: _on_stream_data already emitted WISP_CLOSE_THROTTLED once on backpressure failure.
             if not was_closed and reason != WISP_CLOSE_THROTTLED:
                 await self._on_close(self._stream_id, reason)
@@ -323,10 +339,17 @@ class _LocalExecWispStream(WispUpstreamStream):
             await self.close()
             await self._on_close(self._stream_id, WISP_CLOSE_INVALID_INFO)
             return
-        for frame in frames:
+        if not frames:
+            if self._on_consumed is not None:
+                await self._on_consumed(self._stream_id, 1)
+            return
+        last_idx = len(frames) - 1
+        for idx, frame in enumerate(frames):
+            pkt_credit = 1 if idx == last_idx else 0
             try:
-                # R2-M3 / R2-M7: Never block inbound_lock on stalled child stdin; throttle cleanly.
-                self._in_queue.put_nowait(frame)
+                # R2-M3 / R3-M1: Enforce 256-frame + 4 MiB byte cap without blocking inbound_lock;
+                # compliant clients honoring CONTINUE credits stay strictly within 128 packets (~2 MiB).
+                self._in_queue.put_nowait(frame, pkt_credit=pkt_credit)
             except asyncio.QueueFull:
                 await self.close()
                 await self._on_close(self._stream_id, WISP_CLOSE_THROTTLED)
@@ -334,14 +357,7 @@ class _LocalExecWispStream(WispUpstreamStream):
 
     async def close(self) -> None:
         self._closed = True
-        try:
-            self._in_queue.put_nowait(None)
-        except asyncio.QueueFull:
-            try:
-                self._in_queue.get_nowait()
-                self._in_queue.put_nowait(None)
-            except Exception:  # noqa: BLE001
-                pass
+        self._in_queue.put_disconnect_nowait()
         # R2-H3: Always cancel and await _task whenever still running (even if _closed was already True).
         if not self._task.done() and asyncio.current_task() is not self._task:
             self._task.cancel()
@@ -406,6 +422,8 @@ class _AgentWsWispStream(WispUpstreamStream):
     per-pod HMAC WebSocket channel to the caller's OWN Kata session pod with async backpressure.
     """
 
+    self_reports_consumption: bool = True
+
     def __init__(
         self,
         stream_id: int,
@@ -417,6 +435,7 @@ class _AgentWsWispStream(WispUpstreamStream):
         self._ws = ws_client
         self._on_data = on_data
         self._on_close = on_close
+        self._on_consumed: OnStreamConsumedAsync | None = None
         self._closed = False
         self._reader_task = asyncio.get_running_loop().create_task(self._pump())
 
@@ -431,6 +450,19 @@ class _AgentWsWispStream(WispUpstreamStream):
                     if not ok:
                         reason = WISP_CLOSE_THROTTLED
                         return
+                elif msg.opcode == OP_TEXT and self._on_consumed is not None:
+                    # R3-M1: Grant Wisp CONTINUE credits strictly as session_agent consumes inbound packets.
+                    try:
+                        ctrl = json.loads(msg.text)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(ctrl, dict) and ctrl.get("type") == "stream_consumed":
+                        try:
+                            pkts = int(ctrl.get("packets", 0))
+                        except (TypeError, ValueError):
+                            pkts = 0
+                        if pkts > 0:
+                            await self._on_consumed(self._stream_id, pkts)
         except (WebSocketClosed, WebSocketError):
             pass
         except asyncio.CancelledError:
@@ -440,12 +472,11 @@ class _AgentWsWispStream(WispUpstreamStream):
         finally:
             was_closed = self._closed
             self._closed = True
-            # R2-H3: Unconditionally close upstream agent WS so _active_clients slot is never leaked!
-            if not self._ws.closed:
-                try:
-                    await self._ws.close(1000, "wisp stream closed")
-                except Exception:  # noqa: BLE001
-                    pass
+            # R2-H3 / L-c: Unconditionally close upstream agent WS so transport and _active_clients slot never leak!
+            try:
+                await self._ws.close(1000, "wisp stream closed")
+            except Exception:  # noqa: BLE001
+                pass
             # R2-H3: _on_stream_data already emitted WISP_CLOSE_THROTTLED once on backpressure failure.
             if not was_closed and reason != WISP_CLOSE_THROTTLED:
                 await self._on_close(self._stream_id, reason)
@@ -463,11 +494,11 @@ class _AgentWsWispStream(WispUpstreamStream):
                 await self._reader_task
             except BaseException:
                 pass
-        if not self._ws.closed:
-            try:
-                await self._ws.close(1000, "wisp stream closed")
-            except Exception:  # noqa: BLE001
-                pass
+        # L-c: Call close unconditionally so writer transport aborts cleanly even if _pump was cancelled mid-close.
+        try:
+            await self._ws.close(1000, "wisp stream closed")
+        except Exception:  # noqa: BLE001
+            pass
 
 
 StreamFactory = Callable[
@@ -495,6 +526,7 @@ class WispMuxSession:
     outbound_backpressure_timeout: float = OUTBOUND_BACKPRESSURE_TIMEOUT_SECONDS
     on_activity: Callable[[], None] | None = None
     streams: dict[int, WispUpstreamStream] = field(default_factory=dict)
+    _stream_in_flight: dict[int, int] = field(default_factory=dict)
     _stream_rx_count: dict[int, int] = field(default_factory=dict)
     _outbound_queue: deque[tuple[int, bytes, bool]] = field(default_factory=deque)
     _outbound_bytes: int = 0
@@ -654,6 +686,8 @@ class WispMuxSession:
                     if ws.closed:
                         await self._requeue_front(stream_id, pkt, is_control)
                         if not self.closed and (self.active_ws is not ws or self.pending_handover):
+                            # L-b: Mark writer idle before waiting/sleeping so execute_handover does not stall 2s!
+                            self.writer_idle.set()
                             await self.handover_pause.wait()
                             await asyncio.sleep(0.01)
                             continue
@@ -663,6 +697,7 @@ class WispMuxSession:
                     if ws.closed:
                         await self._requeue_front(stream_id, pkt, is_control)
                         if not self.closed and (self.active_ws is not ws or self.pending_handover):
+                            self.writer_idle.set()
                             await self.handover_pause.wait()
                             await asyncio.sleep(0.01)
                             continue
@@ -672,6 +707,7 @@ class WispMuxSession:
                 except Exception:  # noqa: BLE001
                     await self._requeue_front(stream_id, pkt, is_control)
                     if not self.closed and (self.active_ws is not ws or self.pending_handover):
+                        self.writer_idle.set()
                         await self.handover_pause.wait()
                         await asyncio.sleep(0.01)
                     else:
@@ -710,6 +746,7 @@ class WispMuxSession:
             if not ok:
                 # Close ONLY the overflowing/throttled stream cleanly instead of popleft() corruption!
                 upstream = self.streams.pop(stream_id, None)
+                self._stream_in_flight.pop(stream_id, None)
                 self._stream_rx_count.pop(stream_id, None)
                 if upstream is not None:
                     self._schedule_bg_task(upstream.close())
@@ -725,6 +762,7 @@ class WispMuxSession:
 
     async def _on_stream_closed(self, stream_id: int, reason: int) -> None:
         self.streams.pop(stream_id, None)
+        self._stream_in_flight.pop(stream_id, None)
         self._stream_rx_count.pop(stream_id, None)
         if not self.closed:
             await self.enqueue_outbound_async(
@@ -732,6 +770,24 @@ class WispMuxSession:
                 stream_id=stream_id,
                 is_control=True,
             )
+
+    async def _on_stream_consumed(self, stream_id: int, count: int) -> None:
+        """R3-M1: Refills Wisp CONTINUE credits strictly after inbound packets are actually consumed."""
+        if self.closed or count <= 0 or stream_id not in self.streams:
+            return
+        in_flight = max(0, self._stream_in_flight.get(stream_id, 0) - count)
+        self._stream_in_flight[stream_id] = in_flight
+        rx_count = self._stream_rx_count.get(stream_id, 0) + count
+        if rx_count >= WISP_CONTINUE_REFILL_THRESHOLD:
+            self._stream_rx_count[stream_id] = 0
+            remaining = max(1, WISP_INITIAL_BUFFER - in_flight)
+            await self.enqueue_outbound_async(
+                encode_wisp_continue(stream_id, remaining),
+                stream_id=stream_id,
+                is_control=True,
+            )
+        else:
+            self._stream_rx_count[stream_id] = rx_count
 
     async def handle_wisp_frame(self, raw: bytes, *, source_ws: AsyncWebSocketServerConn | None = None) -> None:
         """Processes one client-to-broker Wisp v1 binary packet strictly serialized under `inbound_lock`."""
@@ -809,7 +865,9 @@ class WispMuxSession:
                     return
 
                 self.streams[stream_id] = upstream
+                self._stream_in_flight[stream_id] = 0
                 self._stream_rx_count[stream_id] = 0
+                upstream.set_on_consumed(self._on_stream_consumed)
                 await self.enqueue_outbound_async(
                     encode_wisp_continue(stream_id, WISP_INITIAL_BUFFER),
                     stream_id=stream_id,
@@ -826,10 +884,12 @@ class WispMuxSession:
                         is_control=True,
                     )
                     return
+                self._stream_in_flight[stream_id] = self._stream_in_flight.get(stream_id, 0) + 1
                 try:
                     await upstream.write(payload)
                 except Exception:  # noqa: BLE001
                     self.streams.pop(stream_id, None)
+                    self._stream_in_flight.pop(stream_id, None)
                     self._stream_rx_count.pop(stream_id, None)
                     await upstream.close()
                     await self.enqueue_outbound_async(
@@ -839,18 +899,10 @@ class WispMuxSession:
                     )
                     return
 
-                # R1-M6 / L2: Refill Wisp CONTINUE flow-control credits ONLY if stream is still open.
-                if stream_id in self.streams:
-                    rx_count = self._stream_rx_count.get(stream_id, 0) + 1
-                    if rx_count >= WISP_CONTINUE_REFILL_THRESHOLD:
-                        self._stream_rx_count[stream_id] = 0
-                        await self.enqueue_outbound_async(
-                            encode_wisp_continue(stream_id, WISP_INITIAL_BUFFER),
-                            stream_id=stream_id,
-                            is_control=True,
-                        )
-                    else:
-                        self._stream_rx_count[stream_id] = rx_count
+                # R3-M1: Streams with async stdin queues report consumption via _on_stream_consumed;
+                # synchronous streams (e.g. local 9p) consume immediately during write().
+                if not upstream.self_reports_consumption:
+                    await self._on_stream_consumed(stream_id, 1)
                 return
 
             if pkt_type == WISP_PKT_CLOSE:
@@ -858,6 +910,7 @@ class WispMuxSession:
                     await self.close_all()
                     return
                 upstream = self.streams.pop(stream_id, None)
+                self._stream_in_flight.pop(stream_id, None)
                 self._stream_rx_count.pop(stream_id, None)
                 if upstream is not None:
                     await upstream.close()
@@ -893,6 +946,7 @@ class WispMuxSession:
             self._writer_task = None
         streams = list(self.streams.values())
         self.streams.clear()
+        self._stream_in_flight.clear()
         self._stream_rx_count.clear()
         if streams:
             await asyncio.gather(*(s.close() for s in streams), return_exceptions=True)
@@ -1063,6 +1117,9 @@ class WispMuxManager:
                                 )
                             except Exception as exc:  # noqa: BLE001
                                 raise PermissionError(f"failed to send server handover fence: {exc}") from exc
+                            # L-a: send_frame swallows ConnectionError and sets closed=True; verify delivery!
+                            if old_ws.closed:
+                                raise PermissionError("server handover fence not delivered; previous websocket closed")
                         elif not old_ws.closed:
                             try:
                                 await asyncio.wait_for(
@@ -1275,7 +1332,8 @@ async def serve_wisp_connection(
             await ws.close(WS_CLOSE_AUTH_EXPIRED, "auth expired")
         if mux is not None:
             await manager.release_if_active(mux, ws)
-        if current_task is not None and not current_task.done():
+        # L-e: Never self-cancel when _expire_ws() is awaited directly inside serve_wisp_connection().
+        if current_task is not None and current_task is not asyncio.current_task() and not current_task.done():
             current_task.cancel()
 
     def _on_hard_deadline() -> None:

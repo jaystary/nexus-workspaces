@@ -18,6 +18,7 @@ Security invariants:
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from dataclasses import dataclass
 import errno
 import fcntl
@@ -41,6 +42,7 @@ from typing import Awaitable, Callable, Mapping
 _TRACKED_PIDS_LOCK = threading.Lock()
 _TRACKED_CHILD_PIDS: set[int] = set()
 _SPAWN_IN_PROGRESS: int = 0
+_REAP_PENDING: bool = False
 
 
 def begin_child_spawn() -> None:
@@ -51,12 +53,18 @@ def begin_child_spawn() -> None:
 
 
 def end_child_spawn(pid: int | None = None) -> None:
-    """Registers `pid` (if provided) and clears the spawn-in-flight guard atomically."""
-    global _SPAWN_IN_PROGRESS
+    """Registers `pid` (if provided), clears spawn guard atomically, and retries any deferred reap (L-f)."""
+    global _SPAWN_IN_PROGRESS, _REAP_PENDING
+    should_reap = False
     with _TRACKED_PIDS_LOCK:
         if pid is not None and pid > 0:
             _TRACKED_CHILD_PIDS.add(pid)
         _SPAWN_IN_PROGRESS = max(0, _SPAWN_IN_PROGRESS - 1)
+        if _SPAWN_IN_PROGRESS == 0 and _REAP_PENDING:
+            _REAP_PENDING = False
+            should_reap = True
+    if should_reap:
+        reap_untracked_zombies()
 
 
 def register_tracked_child(pid: int) -> None:
@@ -75,13 +83,18 @@ def reap_untracked_zombies() -> list[int]:
     """Reaps ONLY orphaned zombie children not owned by active `exec`/PTY tasks.
 
     Uses non-blocking lock acquisition so even synchronous signal-handler invocations
-    can never self-deadlock on `_TRACKED_PIDS_LOCK` (R2-H1).
+    can never self-deadlock on `_TRACKED_PIDS_LOCK` (R2-H1), and sets `_REAP_PENDING`
+    when deferred during a spawn or lock contention so `end_child_spawn()` retries (L-f).
     """
+    global _REAP_PENDING
     if not _TRACKED_PIDS_LOCK.acquire(blocking=False):
+        _REAP_PENDING = True
         return []
     try:
         if _SPAWN_IN_PROGRESS > 0:
+            _REAP_PENDING = True
             return []
+        _REAP_PENDING = False
         tracked_snapshot = frozenset(_TRACKED_CHILD_PIDS)
     finally:
         _TRACKED_PIDS_LOCK.release()
@@ -174,6 +187,105 @@ EXEC_ERROR = 0x09
 MAX_EXEC_FRAME_BYTES = 512 * 1024  # 512 KiB cap (strictly below 1 MiB WS frame limit)
 MAX_EXEC_ARGV = 256
 MAX_EXEC_ENV_VARS = 128
+EXEC_STDIN_MAX_FRAMES = 256
+EXEC_STDIN_MAX_BYTES = 4 * 1024 * 1024  # 4 MiB byte cap alongside 256 frames (R3-M1)
+EXEC_STDIN_STALL_TIMEOUT_SECONDS = 1.5  # Bounded stall timeout when a sender ignores flow-control credits
+
+
+class BoundedExecInputQueue:
+    """Frame- and byte-bounded exec stdin queue with optional disconnect-aware backpressure (R3-M1)."""
+
+    def __init__(
+        self,
+        *,
+        max_frames: int = EXEC_STDIN_MAX_FRAMES,
+        max_bytes: int = EXEC_STDIN_MAX_BYTES,
+    ) -> None:
+        self.max_frames = max(1, int(max_frames))
+        self.max_bytes = max(MAX_EXEC_FRAME_BYTES, int(max_bytes))
+        self._items: deque[tuple[tuple[int, bytes] | None, int]] = deque()
+        self._queued_bytes = 0
+        self._closed = False
+        self._not_empty = asyncio.Event()
+        self._not_full = asyncio.Event()
+        self._not_full.set()
+
+    def _can_fit(self, payload_len: int) -> bool:
+        if len(self._items) >= self.max_frames:
+            return False
+        if self._items and self._queued_bytes + payload_len > self.max_bytes:
+            return False
+        return True
+
+    def empty(self) -> bool:
+        return not self._items
+
+    def put_nowait(self, frame: tuple[int, bytes], pkt_credit: int = 0) -> None:
+        if self._closed:
+            return
+        flen = len(frame[1])
+        if not self._can_fit(flen):
+            self._not_full.clear()
+            raise asyncio.QueueFull
+        self._items.append((frame, pkt_credit))
+        self._queued_bytes += flen
+        self._not_empty.set()
+        if len(self._items) >= self.max_frames or self._queued_bytes >= self.max_bytes:
+            self._not_full.clear()
+
+    async def put(
+        self,
+        frame: tuple[int, bytes],
+        pkt_credit: int = 0,
+        *,
+        timeout: float = EXEC_STDIN_STALL_TIMEOUT_SECONDS,
+        is_closed_fn: Callable[[], bool] | None = None,
+    ) -> bool:
+        flen = len(frame[1])
+        deadline = time.monotonic() + timeout
+        while not self._closed and not self._can_fit(flen):
+            if is_closed_fn is not None and is_closed_fn():
+                return False
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise asyncio.QueueFull
+            self._not_full.clear()
+            try:
+                await asyncio.wait_for(self._not_full.wait(), timeout=min(0.1, rem))
+            except asyncio.TimeoutError:
+                continue
+        if self._closed:
+            return False
+        self._items.append((frame, pkt_credit))
+        self._queued_bytes += flen
+        self._not_empty.set()
+        if len(self._items) >= self.max_frames or self._queued_bytes >= self.max_bytes:
+            self._not_full.clear()
+        return True
+
+    def put_disconnect_nowait(self) -> None:
+        self._closed = True
+        self._items.append((None, 0))
+        self._not_empty.set()
+        self._not_full.set()
+
+    async def get(self) -> tuple[tuple[int, bytes] | None, int]:
+        while not self._items:
+            self._not_empty.clear()
+            await self._not_empty.wait()
+        frame, pkt_credit = self._items.popleft()
+        if frame is not None:
+            self._queued_bytes = max(0, self._queued_bytes - len(frame[1]))
+        if not self._items:
+            self._not_empty.clear()
+        if len(self._items) < self.max_frames and self._queued_bytes < self.max_bytes:
+            self._not_full.set()
+        return frame, pkt_credit
+
+    def close(self) -> None:
+        self._closed = True
+        self._not_empty.set()
+        self._not_full.set()
 
 ALLOWED_EXEC_SIGNALS: dict[int, int] = {
     int(signal.SIGHUP): int(signal.SIGHUP),
@@ -494,6 +606,7 @@ async def _run_exec_pipe(
 
     async def _pump_stdin() -> None:
         nonlocal disconnected
+        stdin_closed = False
         try:
             while True:
                 frame = await recv_frame()
@@ -506,20 +619,33 @@ async def _run_exec_pipe(
                     break
                 mtype, data = frame
                 if mtype == EXEC_STDIN:
-                    if proc.stdin is not None and not proc.stdin.is_closing() and data:
-                        proc.stdin.write(data)
-                        await proc.stdin.drain()
+                    if not stdin_closed and proc.stdin is not None and not proc.stdin.is_closing() and data:
+                        try:
+                            proc.stdin.write(data)
+                            await proc.stdin.drain()
+                        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                            # R3-M2: Child closed stdin early (e.g. `head -1`, `grep -q`). Close pipe and keep
+                            # discarding remaining EXEC_STDIN frames so child flushes output and returns EXEC_EXIT!
+                            stdin_closed = True
+                            try:
+                                proc.stdin.close()
+                            except Exception:  # noqa: BLE001
+                                pass
                 elif mtype == EXEC_STDIN_EOF:
+                    stdin_closed = True
                     if proc.stdin is not None and not proc.stdin.is_closing():
-                        proc.stdin.write_eof()
-                        proc.stdin.close()
+                        try:
+                            proc.stdin.write_eof()
+                        except (OSError, RuntimeError):
+                            pass
+                        try:
+                            proc.stdin.close()
+                        except Exception:  # noqa: BLE001
+                            pass
                 elif mtype == EXEC_SIGNAL and len(data) == 1:
                     sig_num = ALLOWED_EXEC_SIGNALS.get(data[0])
                     if sig_num is not None and proc.returncode is None:
                         _kill_process_group(proc.pid, sig_num)
-        except (ConnectionError, BrokenPipeError, OSError):
-            disconnected = True
-            _kill_process_group(proc.pid, int(signal.SIGKILL))
         finally:
             if proc.stdin is not None and not proc.stdin.is_closing():
                 try:
@@ -658,6 +784,7 @@ async def _run_exec_pty(
 
     async def _pump_pty_in() -> None:
         nonlocal disconnected
+        pty_in_closed = False
         while True:
             frame = await recv_frame()
             if frame is None:
@@ -668,7 +795,7 @@ async def _run_exec_pty(
                 _kill_process_group(proc.pid, int(signal.SIGKILL))
                 break
             mtype, data = frame
-            if mtype == EXEC_STDIN and data:
+            if mtype == EXEC_STDIN and data and not pty_in_closed:
                 view = memoryview(data)
                 offset = 0
                 while offset < len(view):
@@ -680,7 +807,9 @@ async def _run_exec_pty(
                     except BlockingIOError:
                         await asyncio.sleep(0.002)
                     except OSError:
-                        return
+                        # R3-M2: Slave PTY closed early; discard remaining stdin without killing child.
+                        pty_in_closed = True
+                        break
             elif mtype == EXEC_RESIZE and len(data) == 4:
                 new_cols, new_rows = struct.unpack("!HH", data)
                 try:
@@ -1318,11 +1447,15 @@ class NineP2000LServer:
             if p9_flags & P9_DOTL_DIRECTORY:
                 return self._error(tag, LINUX_ENOTDIR)
             os_flags = self._translate_open_flags(p9_flags)
+            # L-d: Open with O_NONBLOCK so a racing FIFO/device can never block before fstat verification.
+            if hasattr(os, "O_NONBLOCK"):
+                os_flags |= os.O_NONBLOCK
             fd = os.open(target_path, os_flags)
-            st_fd = os.fstat(fd)
             try:
+                st_fd = os.fstat(fd)
                 self._reject_special_mode(st_fd.st_mode)
-            except PermissionError:
+                os.set_blocking(fd, True)
+            except BaseException:
                 os.close(fd)
                 raise
             state.path = target_path
@@ -1367,8 +1500,15 @@ class NineP2000LServer:
             os_flags |= os.O_EXCL
         safe_mode = (mode & 0o777) or 0o644
         fd = os.open(target, os_flags, safe_mode)
-        st = os.fstat(fd)
-        target_real = _realpath_strict(target)
+        try:
+            st = os.fstat(fd)
+            # L-d: Verify opened FD is not a special file (closes TOCTOU window after lstat) and clear O_NONBLOCK.
+            self._reject_special_mode(st.st_mode)
+            os.set_blocking(fd, True)
+            target_real = _realpath_strict(target)
+        except BaseException:
+            os.close(fd)
+            raise
         if not _is_within_root(target_real, self.work_root):
             os.close(fd)
             return self._error(tag, LINUX_EPERM)

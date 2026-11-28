@@ -47,6 +47,8 @@ from backends import (  # noqa: E402
     SlotHandle,
 )
 from desktop.exec_9p import (  # noqa: E402
+    BoundedExecInputQueue,
+    EXEC_STDIN_STALL_TIMEOUT_SECONDS,
     ExecFrameDecoder,
     NineP2000LServer,
     NinePFrameDecoder,
@@ -442,8 +444,19 @@ class SessionAgentServer:
     async def _serve_exec_ws(self, ws: AsyncWebSocketServerConn, slot: SlotHandle) -> None:
         self._active_clients += 1
         decoder = ExecFrameDecoder()
-        in_queue: asyncio.Queue[tuple[int, bytes] | None] = asyncio.Queue(maxsize=256)
+        in_queue = BoundedExecInputQueue()
         stdin_overflow = False
+        consumed_pkts = 0
+
+        async def _send_consumed(count: int) -> None:
+            if count > 0 and not ws.closed:
+                try:
+                    await ws.send_text(json.dumps({"type": "stream_consumed", "packets": count}))
+                except Exception:  # noqa: BLE001
+                    pass
+
+        def _is_ws_dead() -> bool:
+            return ws.closed or ws._reader.at_eof()
 
         async def _ws_reader() -> None:
             nonlocal stdin_overflow
@@ -456,10 +469,24 @@ class SessionAgentServer:
                         frames = decoder.feed(msg.payload)
                     except ValueError:
                         break
-                    for frame in frames:
+                    if not frames:
+                        await _send_consumed(1)
+                        continue
+                    last_idx = len(frames) - 1
+                    for idx, frame in enumerate(frames):
+                        pkt_credit = 1 if idx == last_idx else 0
                         try:
-                            # R2-M7: Never block WS reader on stalled child stdin; overflow fails closed (1008).
-                            in_queue.put_nowait(frame)
+                            # R3-M1 / R2-M7: Apply disconnect-aware bounded backpressure on 256-frame / 4 MiB queue;
+                            # compliant Wisp clients stay <= 128 packets via CONTINUE credits, while misbehaving
+                            # senders stalling past cap fail closed with 1008 and immediate PGID teardown.
+                            ok = await in_queue.put(
+                                frame,
+                                pkt_credit=pkt_credit,
+                                timeout=EXEC_STDIN_STALL_TIMEOUT_SECONDS,
+                                is_closed_fn=_is_ws_dead,
+                            )
+                            if not ok:
+                                return
                         except asyncio.QueueFull:
                             stdin_overflow = True
                             await ws.close(1008, "exec stdin buffer overflow")
@@ -468,17 +495,18 @@ class SessionAgentServer:
                 pass
             finally:
                 # Signal immediate EOF/disconnect to run_exec_channel so child process group is killed (R1-M2).
-                try:
-                    in_queue.put_nowait(None)
-                except asyncio.QueueFull:
-                    try:
-                        in_queue.get_nowait()
-                        in_queue.put_nowait(None)
-                    except Exception:  # noqa: BLE001
-                        pass
+                in_queue.put_disconnect_nowait()
 
         async def _recv_frame() -> tuple[int, bytes] | None:
-            return await in_queue.get()
+            nonlocal consumed_pkts
+            frame, pkt_credit = await in_queue.get()
+            if pkt_credit > 0:
+                consumed_pkts += pkt_credit
+                if consumed_pkts >= 32 or in_queue.empty():
+                    to_send = consumed_pkts
+                    consumed_pkts = 0
+                    await _send_consumed(to_send)
+            return frame
 
         async def _send_frame(msg_type: int, payload: bytes) -> None:
             if not ws.closed:
@@ -540,6 +568,7 @@ class SessionAgentServer:
         self._active_clients += 1
         server = NineP2000LServer(self._resolve_work_root(slot))
         decoder = NinePFrameDecoder()
+        consumed_pkts = 0
         try:
             while not ws.closed:
                 msg = await ws.recv()
@@ -553,6 +582,10 @@ class SessionAgentServer:
                 for pkt in packets:
                     resp = await asyncio.to_thread(server.handle_packet, pkt)
                     await ws.send_binary(resp)
+                consumed_pkts += 1
+                if consumed_pkts >= 32:
+                    await ws.send_text(json.dumps({"type": "stream_consumed", "packets": consumed_pkts}))
+                    consumed_pkts = 0
         except (WebSocketClosed, WebSocketError):
             pass
         finally:
