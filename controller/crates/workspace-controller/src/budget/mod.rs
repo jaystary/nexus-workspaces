@@ -1986,33 +1986,17 @@ where
         let current_epic_key = format!("{}#{}", eval.board_repo, eval.board_item);
         let existing_quota = self.cluster.get_suspend_quota(&stream.name).await?;
 
-        // Q-WS1 / R4: Stale (`mtd.json` absent, invalid/malformed, older than 48h, or >1 UTC
-        // month behind). Never auto-stop healthy Streams on publisher outage, never lift existing
-        // stops, hold existing gateway policies, display `stale` (or `suspended`) on Connect Page,
-        // and post one best-effort idempotent alert comment when stale or invalid telemetry is
-        // observed.
-        if !fresh_for_month_turn {
-            if eval.state == BudgetState::Suspended {
-                if stream.lifecycle != Lifecycle::Sleeping {
-                    // Current-month snapshot ALREADY exceeded 100% -> keep fail-closed suspension
-                    // and stamp refreshed metadata while preserving budget-owned quiesce ownership.
-                    next_cache.insert(stream.name.clone(), card);
-                    let rec = SuspendQuotaRecord {
-                        month: now_utc_month.to_owned(),
-                        epic: current_epic_key,
-                        epic_cap_cents: eval.monthly_budget_cents,
-                        allocation_cap_cents: eval.allocation_cap_cents,
-                        budget_quiesced: existing_quota.as_ref().is_some_and(|q| q.budget_quiesced),
-                    };
-                    self.suspend_stream(stream, &rec, summary).await?;
-                    return Ok(());
-                }
-                next_cache.insert(stream.name.clone(), card);
-                let _ = self
-                    .apply_stream_gateway_policies(stream, GatewayBudgetMode::Suspended429)
-                    .await?;
-                return Ok(());
-            }
+        // Q-WS1 / R4 / #160: Stale (`mtd.json` absent, invalid/malformed, older than the
+        // configured max-age, future-dated >300s, or >1 UTC month behind). Never auto-stop healthy
+        // Streams on publisher outage, never lift existing stops, hold existing gateway policies,
+        // display `stale` (or `suspended`) on Connect Page, and post one best-effort idempotent
+        // alert comment when stale or invalid telemetry is observed — with one explicit fail-closed
+        // exception (`SPEC.md` §9.8): when a stale current-month snapshot ALREADY records spend
+        // `>= suspendPercent` (`eval.state == BudgetState::Suspended`), fall through to the
+        // `BudgetState::Suspended` arm below so both leader and standby resolve `Suspended`,
+        // enforce fail-closed suspension even without a prior quota, and post the idempotent
+        // `<!-- workspace-budget-suspended:... -->` epic comment.
+        if !fresh_for_month_turn && eval.state != BudgetState::Suspended {
             let was_suspended = existing_quota.is_some();
             card.state = if was_suspended {
                 BudgetState::Suspended
@@ -2116,19 +2100,23 @@ where
                 // (`429`), keep non-model workload pods running, and still allow clean-invariant
                 // lifting of a prior 100%-spend pod suspension if a budget raise cleared it.
                 // If a prior pod suspension cannot be lifted yet, finish any pending pod drain.
+                // For a `Sleeping` Stream whose prior suspension is lift-eligible, keep the Stream
+                // asleep (`W33`, `W63`, preserving the quota without resuming K5) while resolving
+                // `ModelBlocked` and updating internal gateway enforcement to `IncompleteSpend429`
+                // so leader and standby `refresh_status_cache_readonly` agree (`#160`).
                 let still_pod_suspended = if let Some(ref quota) = existing_quota {
-                    if stream.lifecycle != Lifecycle::Sleeping
-                        && can_lift_suspension(
-                            quota,
-                            now_utc_month,
-                            &current_epic_key,
-                            eval.monthly_budget_cents,
-                            eval.allocation_cap_cents,
-                            fresh_for_month_turn,
-                            fresh_current_month,
-                        )
-                    {
-                        self.lift_suspension(stream, quota, summary).await?;
+                    if can_lift_suspension(
+                        quota,
+                        now_utc_month,
+                        &current_epic_key,
+                        eval.monthly_budget_cents,
+                        eval.allocation_cap_cents,
+                        fresh_for_month_turn,
+                        fresh_current_month,
+                    ) {
+                        if stream.lifecycle != Lifecycle::Sleeping {
+                            self.lift_suspension(stream, quota, summary).await?;
+                        }
                         false
                     } else {
                         if stream.lifecycle == Lifecycle::Sleeping {

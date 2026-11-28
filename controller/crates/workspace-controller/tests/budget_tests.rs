@@ -834,6 +834,7 @@ struct MockClusterState {
     spend_cm_json: Option<String>,
     suspend_quotas: BTreeMap<String, SuspendQuotaRecord>,
     gateway_policies: BTreeMap<String, (bool, GatewayBudgetMode)>,
+    internal_gateway_policies: BTreeMap<String, (bool, GatewayBudgetMode)>,
     synced_pods: BTreeMap<String, usize>,
     deleted_pod_calls: Vec<(String, i64)>,
     fail_stream: Option<String>,
@@ -925,6 +926,33 @@ impl BudgetClusterOps for MockCluster {
             .lock()
             .unwrap()
             .gateway_policies
+            .remove(stream.as_str())
+            .is_some())
+    }
+
+    async fn apply_internal_gateway_budget_policy(
+        &self,
+        stream: &StreamName,
+        hosted_models_allowed: bool,
+        mode: GatewayBudgetMode,
+    ) -> Result<(), BudgetError> {
+        self.state
+            .lock()
+            .unwrap()
+            .internal_gateway_policies
+            .insert(stream.as_str().to_owned(), (hosted_models_allowed, mode));
+        Ok(())
+    }
+
+    async fn delete_internal_gateway_budget_policy(
+        &self,
+        stream: &StreamName,
+    ) -> Result<bool, BudgetError> {
+        Ok(self
+            .state
+            .lock()
+            .unwrap()
+            .internal_gateway_policies
             .remove(stream.as_str())
             .is_some())
     }
@@ -3604,4 +3632,440 @@ async fn budgets_absent_cleanup_propagates_quota_delete_failure_and_recovers_on_
     assert_eq!(standby_cleared, 0);
     assert!(cluster.lock().unwrap().gateway_policies.is_empty());
     assert!(cache.get(&alpha).is_none());
+}
+
+/// Regression proof (`#160` Item 1, `SPEC.md` §9.8 fail-closed exception):
+/// When a stale (>48h old) valid `mtd.json` for the **current** UTC month already records
+/// `>= suspendPercent` spend and no prior `workspace-budget-suspend` quota exists:
+/// - Both leader and standby resolve `BudgetState::Suspended`;
+/// - Leader suspends active Streams fail-closed (creates quota, enforces external + internal
+///   `Suspended429`, quiesces K5, deletes synced pods) and enforces internal `Suspended429` on
+///   sleeping `usesKernel` Streams without waking them;
+/// - In the exact same stale snapshot, a sibling epic below `suspendPercent` (`85%`) stays in
+///   `BudgetState::Stale` with zero pod stops, zero quota creation, and zero new gateway policies;
+/// - A stale prior-month snapshot (`2026-10` evaluated in `2026-11`) resets spend to `0` and
+///   stays in `BudgetState::Stale` without creating any new suspension.
+#[tokio::test]
+async fn stale_current_month_exceeded_snapshot_suspends_fail_closed_without_prior_quota() {
+    let now_nov26 = parse_rfc3339_utc_epoch_secs("2026-11-26T09:00:00Z").unwrap();
+    let stale_nov23 = "2026-11-23T08:00:00Z"; // > 48h old, still current month `2026-11`
+
+    let mut cfg = test_budget_config();
+    cfg.gateway.as_mut().unwrap().internal_kernel_spiffe_id =
+        Some("spiffe://nordwerk.example.org/core/kernel".to_owned());
+
+    let alpha = StreamName::parse("alpha").unwrap();
+    let zzz = StreamName::parse("zzz").unwrap();
+    let beta = StreamName::parse("beta").unwrap();
+
+    let cluster_state = Arc::new(Mutex::new(MockClusterState {
+        streams: vec![
+            BudgetStreamInfo {
+                name: alpha.clone(),
+                namespace: "stream-alpha".to_owned(),
+                lifecycle: Lifecycle::Active,
+                uses_kernel: true,
+                board_item: Some(17),
+                model_tokens_per_day: Some(10_000_000),
+                hosted_models_allowed: true,
+                is_push_broker: false,
+            },
+            BudgetStreamInfo {
+                name: zzz.clone(),
+                namespace: "stream-zzz".to_owned(),
+                lifecycle: Lifecycle::Sleeping,
+                uses_kernel: true,
+                board_item: Some(17),
+                model_tokens_per_day: Some(10_000_000),
+                hosted_models_allowed: true,
+                is_push_broker: false,
+            },
+            BudgetStreamInfo {
+                name: beta.clone(),
+                namespace: "stream-beta".to_owned(),
+                lifecycle: Lifecycle::Active,
+                uses_kernel: false,
+                board_item: Some(18),
+                model_tokens_per_day: Some(10_000_000),
+                hosted_models_allowed: true,
+                is_push_broker: false,
+            },
+        ],
+        // Epic 17 is at 100% (100_000/100_000); Epic 18 is at 85% (85_000/100_000).
+        // Zero prior `suspend_quotas` exist!
+        spend_cm_json: Some(spend_json_at(
+            "nordwerk-eu",
+            "2026-11",
+            stale_nov23,
+            100_000,
+            85_000,
+        )),
+        synced_pods: BTreeMap::from([("alpha".to_owned(), 2), ("beta".to_owned(), 1)]),
+        ..Default::default()
+    }));
+    let git_state = Arc::new(Mutex::new(MockGitState {
+        budgets_yaml: Some(sample_budgets_yaml("enterprise", 100_000, None, None)),
+        comments: BTreeMap::new(),
+    }));
+    let quiesce_state = Arc::new(Mutex::new(MockQuiesceState {
+        drained: true,
+        ..Default::default()
+    }));
+
+    // Check standby FIRST while `suspend_quotas` is completely empty!
+    let standby_cache = BudgetStatusCache::new();
+    let standby_rec = BudgetReconciler::new(
+        cfg.clone(),
+        MockCluster {
+            state: Arc::clone(&cluster_state),
+        },
+        MockGit {
+            state: Arc::clone(&git_state),
+        },
+        MockQuiesce {
+            state: Arc::clone(&quiesce_state),
+        },
+        standby_cache.clone(),
+    );
+    let refreshed_before = standby_rec
+        .refresh_status_cache_readonly(now_nov26)
+        .await
+        .unwrap();
+    assert_eq!(refreshed_before, 3);
+    assert_eq!(
+        standby_cache.get(&alpha).unwrap().state,
+        BudgetState::Suspended
+    );
+    assert_eq!(
+        standby_cache.get(&zzz).unwrap().state,
+        BudgetState::Suspended
+    );
+    assert_eq!(standby_cache.get(&beta).unwrap().state, BudgetState::Stale);
+    assert!(cluster_state.lock().unwrap().suspend_quotas.is_empty());
+
+    // Now run leader reconcile: `alpha` MUST suspend fail-closed, `zzz` stays asleep with
+    // internal `Suspended429`, and `beta` (< 100%) stays `Stale` with zero pod stops.
+    let leader_cache = BudgetStatusCache::new();
+    let leader_rec = BudgetReconciler::new(
+        cfg.clone(),
+        MockCluster {
+            state: Arc::clone(&cluster_state),
+        },
+        MockGit {
+            state: Arc::clone(&git_state),
+        },
+        MockQuiesce {
+            state: Arc::clone(&quiesce_state),
+        },
+        leader_cache.clone(),
+    );
+    let summary = leader_rec.reconcile_once(now_nov26).await.unwrap();
+    assert_eq!(summary.streams_suspended, 1);
+    assert_eq!(summary.pods_deleted, 2);
+    assert_eq!(summary.warnings_posted, 2);
+    {
+        let gs = git_state.lock().unwrap();
+        let epic17_comments = gs
+            .comments
+            .get(&("nordwerk/board".to_owned(), 17))
+            .expect("epic 17 suspended comment");
+        assert_eq!(epic17_comments.len(), 1);
+        assert!(
+            epic17_comments[0].contains(&suspended_comment_marker("nordwerk-eu", "2026-11", 17)),
+            "epic 17 must receive idempotent suspended marker comment: {:?}",
+            epic17_comments
+        );
+        let epic18_comments = gs
+            .comments
+            .get(&("nordwerk/board".to_owned(), 18))
+            .expect("epic 18 stale comment");
+        assert_eq!(epic18_comments.len(), 1);
+        assert!(
+            epic18_comments[0].contains(&stale_comment_marker("nordwerk-eu", "2026-11", 18)),
+            "epic 18 must receive idempotent stale marker comment: {:?}",
+            epic18_comments
+        );
+    }
+    assert_eq!(
+        leader_cache.get(&alpha).unwrap().state,
+        BudgetState::Suspended
+    );
+    assert_eq!(
+        leader_cache.get(&zzz).unwrap().state,
+        BudgetState::Suspended
+    );
+    assert_eq!(leader_cache.get(&beta).unwrap().state, BudgetState::Stale);
+    {
+        let st = cluster_state.lock().unwrap();
+        assert!(st.suspend_quotas.contains_key("alpha"));
+        assert!(!st.suspend_quotas.contains_key("zzz"));
+        assert!(!st.suspend_quotas.contains_key("beta"));
+        assert_eq!(
+            st.gateway_policies.get("alpha"),
+            Some(&(true, GatewayBudgetMode::Suspended429))
+        );
+        assert_eq!(
+            st.internal_gateway_policies.get("alpha"),
+            Some(&(true, GatewayBudgetMode::Suspended429))
+        );
+        assert!(!st.gateway_policies.contains_key("zzz"));
+        assert_eq!(
+            st.internal_gateway_policies.get("zzz"),
+            Some(&(true, GatewayBudgetMode::Suspended429))
+        );
+        assert!(!st.gateway_policies.contains_key("beta"));
+        assert_eq!(st.synced_pods.get("beta"), Some(&1));
+    }
+    assert_eq!(
+        quiesce_state.lock().unwrap().quiesced_streams,
+        vec!["alpha"]
+    );
+
+    // Contrast: stale prior-month snapshot (`2026-10` evaluated in `2026-11`) with `100%` spend
+    // and NO existing suspension quota resets spend to `0` -> BOTH leader and standby resolve
+    // `Stale` with zero new suspension.
+    {
+        let mut st = cluster_state.lock().unwrap();
+        st.suspend_quotas.clear();
+        st.gateway_policies.clear();
+        st.internal_gateway_policies.clear();
+        st.synced_pods.insert("alpha".to_owned(), 2);
+        st.spend_cm_json = Some(spend_json_at(
+            "nordwerk-eu",
+            "2026-10",
+            "2026-10-31T23:00:00Z",
+            100_000,
+            100_000,
+        ));
+    }
+    quiesce_state.lock().unwrap().quiesced_streams.clear();
+    let prior_summary = leader_rec.reconcile_once(now_nov26).await.unwrap();
+    assert_eq!(prior_summary.streams_suspended, 0);
+    assert_eq!(prior_summary.pods_deleted, 0);
+    assert!(cluster_state.lock().unwrap().suspend_quotas.is_empty());
+    assert_eq!(leader_cache.get(&alpha).unwrap().state, BudgetState::Stale);
+    standby_rec
+        .refresh_status_cache_readonly(now_nov26)
+        .await
+        .unwrap();
+    assert_eq!(standby_cache.get(&alpha).unwrap().state, BudgetState::Stale);
+}
+
+/// Regression proof (`#160` Item 3):
+/// When a `Sleeping` Stream has an existing `workspace-budget-suspend` quota and fresh evaluation
+/// yields `BudgetState::ModelBlocked`:
+/// 1. While `can_lift_suspension == false`, BOTH leader and standby resolve `BudgetState::Suspended`
+///    and internal gateway stays `Suspended429`;
+/// 2. Once `can_lift_suspension == true` (e.g. epic cap raised in `budgets.yaml`), BOTH leader and
+///    standby resolve `BudgetState::ModelBlocked`; leader keeps the `Sleeping` Stream asleep
+///    (quota preserved, zero K5 `stream_resume`, external gateway policy untouched) while switching
+///    internal gateway enforcement to `IncompleteSpend429`;
+/// 3. Once the Stream later wakes to `Lifecycle::Active`, leader lifts the prior suspend quota,
+///    resumes K5, and enforces `IncompleteSpend429` on both external and internal gateways.
+#[tokio::test]
+async fn sleeping_stream_with_lift_eligible_quota_and_fresh_model_blocked_aligns_leader_and_standby()
+ {
+    let now_nov26 = parse_rfc3339_utc_epoch_secs("2026-11-26T09:00:00Z").unwrap();
+    let zzz = StreamName::parse("zzz").unwrap();
+
+    let mut cfg = test_budget_config();
+    cfg.gateway.as_mut().unwrap().internal_kernel_spiffe_id =
+        Some("spiffe://nordwerk.example.org/core/kernel".to_owned());
+
+    let incomplete_mtd = serde_json::json!({
+        "schema": "workspace-epic-spend/v1",
+        "installation": "nordwerk-eu",
+        "month": "2026-11",
+        "asOf": "2026-11-26T08:30:00Z",
+        "checkedAt": "2026-11-26T08:30:00Z",
+        "throughDate": "2026-11-25",
+        "currency": "EUR",
+        "provisional": true,
+        "complete": false,
+        "refusedCalls": 1,
+        "epics": [
+            {
+                "boardRepo": "nordwerk/board",
+                "boardItem": 17,
+                "totalCents": 50_000,
+                "computeCents": 50_000,
+                "volumesCents": 0,
+                "snapshotsCents": 0,
+                "modelCents": 0,
+                "inputTokens": 0,
+                "cachedInputTokens": 0,
+                "outputTokens": 0,
+                "complete": false,
+                "refusedCalls": 1
+            }
+        ]
+    })
+    .to_string();
+
+    let cluster_state = Arc::new(Mutex::new(MockClusterState {
+        streams: vec![BudgetStreamInfo {
+            name: zzz.clone(),
+            namespace: "stream-zzz".to_owned(),
+            lifecycle: Lifecycle::Sleeping,
+            uses_kernel: true,
+            board_item: Some(17),
+            model_tokens_per_day: Some(10_000_000),
+            hosted_models_allowed: true,
+            is_push_broker: false,
+        }],
+        spend_cm_json: Some(incomplete_mtd),
+        suspend_quotas: BTreeMap::from([(
+            "zzz".to_owned(),
+            SuspendQuotaRecord {
+                month: "2026-11".to_owned(),
+                epic: "nordwerk/board#17".to_owned(),
+                epic_cap_cents: 100_000,
+                allocation_cap_cents: None,
+                budget_quiesced: true,
+            },
+        )]),
+        gateway_policies: BTreeMap::from([(
+            "zzz".to_owned(),
+            (true, GatewayBudgetMode::Suspended429),
+        )]),
+        internal_gateway_policies: BTreeMap::from([(
+            "zzz".to_owned(),
+            (true, GatewayBudgetMode::Suspended429),
+        )]),
+        ..Default::default()
+    }));
+    // Step 1: cap unchanged (`100_000`) -> `can_lift_suspension == false`.
+    let git_state = Arc::new(Mutex::new(MockGitState {
+        budgets_yaml: Some(sample_budgets_yaml("enterprise", 100_000, None, None)),
+        comments: BTreeMap::new(),
+    }));
+    let quiesce_state = Arc::new(Mutex::new(MockQuiesceState {
+        drained: true,
+        ..Default::default()
+    }));
+
+    let leader_cache = BudgetStatusCache::new();
+    let standby_cache = BudgetStatusCache::new();
+    let leader_rec = BudgetReconciler::new(
+        cfg.clone(),
+        MockCluster {
+            state: Arc::clone(&cluster_state),
+        },
+        MockGit {
+            state: Arc::clone(&git_state),
+        },
+        MockQuiesce {
+            state: Arc::clone(&quiesce_state),
+        },
+        leader_cache.clone(),
+    );
+    let standby_rec = BudgetReconciler::new(
+        cfg,
+        MockCluster {
+            state: Arc::clone(&cluster_state),
+        },
+        MockGit {
+            state: Arc::clone(&git_state),
+        },
+        MockQuiesce {
+            state: Arc::clone(&quiesce_state),
+        },
+        standby_cache.clone(),
+    );
+
+    let s_unliftable = leader_rec.reconcile_once(now_nov26).await.unwrap();
+    assert_eq!(s_unliftable.streams_lifted, 0);
+    assert_eq!(s_unliftable.model_blocked_streams, 0);
+    standby_rec
+        .refresh_status_cache_readonly(now_nov26)
+        .await
+        .unwrap();
+    assert_eq!(
+        leader_cache.get(&zzz).unwrap().state,
+        BudgetState::Suspended
+    );
+    assert_eq!(
+        standby_cache.get(&zzz).unwrap().state,
+        BudgetState::Suspended
+    );
+    assert_eq!(
+        cluster_state
+            .lock()
+            .unwrap()
+            .internal_gateway_policies
+            .get("zzz"),
+        Some(&(true, GatewayBudgetMode::Suspended429))
+    );
+
+    // Step 2: cap raised (`100_000 -> 200_000`) -> `can_lift_suspension == true` while `Sleeping`.
+    git_state.lock().unwrap().budgets_yaml =
+        Some(sample_budgets_yaml("enterprise", 200_000, None, None));
+    let s_liftable_sleep = leader_rec.reconcile_once(now_nov26).await.unwrap();
+    assert_eq!(s_liftable_sleep.streams_lifted, 0);
+    assert_eq!(s_liftable_sleep.streams_suspended, 0);
+    assert_eq!(s_liftable_sleep.model_blocked_streams, 1);
+    standby_rec
+        .refresh_status_cache_readonly(now_nov26)
+        .await
+        .unwrap();
+    assert_eq!(
+        leader_cache.get(&zzz).unwrap().state,
+        BudgetState::ModelBlocked,
+        "leader must align with standby on Sleeping + lift-eligible quota + fresh ModelBlocked"
+    );
+    assert_eq!(
+        standby_cache.get(&zzz).unwrap().state,
+        BudgetState::ModelBlocked
+    );
+    {
+        let st = cluster_state.lock().unwrap();
+        assert!(
+            st.suspend_quotas.contains_key("zzz"),
+            "Sleeping Stream must keep suspend quota untouched until wake"
+        );
+        assert_eq!(
+            st.gateway_policies.get("zzz"),
+            Some(&(true, GatewayBudgetMode::Suspended429)),
+            "Sleeping Stream external gateway policy must remain untouched"
+        );
+        assert_eq!(
+            st.internal_gateway_policies.get("zzz"),
+            Some(&(true, GatewayBudgetMode::IncompleteSpend429)),
+            "Sleeping usesKernel Stream internal gateway policy must switch to IncompleteSpend429"
+        );
+    }
+    assert!(quiesce_state.lock().unwrap().quiesced_streams.is_empty());
+    assert!(quiesce_state.lock().unwrap().resumed_streams.is_empty());
+
+    // Step 3: Stream wakes (`Active`) while still `ModelBlocked` -> quota lifts, K5 resumes,
+    // and both external & internal gateways enforce `IncompleteSpend429`.
+    cluster_state.lock().unwrap().streams[0].lifecycle = Lifecycle::Active;
+    let s_awake = leader_rec.reconcile_once(now_nov26).await.unwrap();
+    assert_eq!(s_awake.streams_lifted, 1);
+    assert_eq!(s_awake.model_blocked_streams, 1);
+    standby_rec
+        .refresh_status_cache_readonly(now_nov26)
+        .await
+        .unwrap();
+    assert_eq!(
+        leader_cache.get(&zzz).unwrap().state,
+        BudgetState::ModelBlocked
+    );
+    assert_eq!(
+        standby_cache.get(&zzz).unwrap().state,
+        BudgetState::ModelBlocked
+    );
+    {
+        let st = cluster_state.lock().unwrap();
+        assert!(!st.suspend_quotas.contains_key("zzz"));
+        assert_eq!(
+            st.gateway_policies.get("zzz"),
+            Some(&(true, GatewayBudgetMode::IncompleteSpend429))
+        );
+        assert_eq!(
+            st.internal_gateway_policies.get("zzz"),
+            Some(&(true, GatewayBudgetMode::IncompleteSpend429))
+        );
+    }
+    assert_eq!(quiesce_state.lock().unwrap().resumed_streams, vec!["zzz"]);
 }

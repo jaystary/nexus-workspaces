@@ -1602,9 +1602,10 @@ pub fn evaluate_epic_budget(
 /// Projects remaining monthly budget into a conservative intra-month gateway token cap override
 /// (`SPEC.md` §9.8, `W64`).
 ///
-/// Returns `Some(cap)` only when the projected cap (`floor(remainingCents * 10^7 / maxNanoPerToken)`)
-/// is strictly lower than `min(stream_tokens_per_day, u32::MAX)`. Returns `None` when the declared
-/// Stream daily cap already fits within remaining budget or when `price_table` has no non-zero rates.
+/// Uses `maxNanoPerToken = max(inputNano, cachedInputNano, outputNano)` across all declared models
+/// and returns `Some(cap)` only when `floor(remainingCents * 10^7 / maxNanoPerToken)` is strictly
+/// lower than `min(stream_tokens_per_day, u32::MAX)`. Returns `None` when the declared Stream daily
+/// cap already fits within remaining budget or when `price_table` has no non-zero rates.
 #[must_use]
 pub fn compute_projected_token_cap(
     remaining_cents: u64,
@@ -1614,7 +1615,7 @@ pub fn compute_projected_token_cap(
     let max_nano = price_table
         .models
         .values()
-        .map(|m| u128::from(m.output_nano.max(m.input_nano)))
+        .map(|m| u128::from(m.output_nano.max(m.input_nano).max(m.cached_input_nano)))
         .max()
         .unwrap_or(0);
     if max_nano == 0 {
@@ -1844,6 +1845,43 @@ budgets:
         assert_eq!(
             compute_projected_token_cap(100, 100_000, &sample_price_table()),
             None
+        );
+
+        // Regression (#160): `cached_input_nano` MUST be included in `maxNanoPerToken` so the
+        // conservative token cap holds even if a price table lists `cachedInputNano` above both
+        // `inputNano` and `outputNano` (including when `inputNano == outputNano == 0`).
+        let mut cached_heavy = sample_price_table();
+        cached_heavy.models.insert(
+            "cached-dominant".to_owned(),
+            ModelPriceEntry {
+                input_nano: 500,
+                cached_input_nano: 10_000,
+                output_nano: 1_500,
+                source: "fixture-table".to_owned(),
+                date: "2026-11-28".to_owned(),
+            },
+        );
+        // 100 cents ($1.00) at 10_000 nano/tok => floor(1_000_000_000 / 10_000) = 100_000 tokens.
+        assert_eq!(
+            compute_projected_token_cap(100, 2_000_000, &cached_heavy),
+            Some(100_000)
+        );
+        let cached_only = ModelPriceTable {
+            currency: BudgetCurrency::Usd,
+            models: BTreeMap::from([(
+                "cached-only".to_owned(),
+                ModelPriceEntry {
+                    input_nano: 0,
+                    cached_input_nano: 5_000,
+                    output_nano: 0,
+                    source: "fixture-table".to_owned(),
+                    date: "2026-11-28".to_owned(),
+                },
+            )]),
+        };
+        assert_eq!(
+            compute_projected_token_cap(100, 2_000_000, &cached_only),
+            Some(200_000)
         );
     }
 
