@@ -1,0 +1,27 @@
+schema: workspaces/v1
+stream:
+  name: ocr-worker
+  lifecycle: active
+  size: medium
+  pool: own
+  runtime: sandboxed
+  access: gitops
+  usesKernel: false
+  dataClass: vertraulich
+  modelTokensPerDay: 0
+  delivery:
+    repo: https://git.eichenwerk.example.org/eichenwerk/ocr-worker.git
+    path: deploy
+    revision: main
+  offers: []
+  reaches: []
+  pushBroker:
+    zeroEgress: true
+    ingressPort: 8443
+    allowedCallerNamespace: adapter-doc-intake
+    allowedCallerPodSelector:
+      app.kubernetes.io/name: doc-intake
+    allowedCallerSpiffeIds:
+      - spiffe://trust.eichenwerk.example.org/adapter/doc-intake
+  ring: 0
+  boardItem: 43

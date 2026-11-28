@@ -1,0 +1,64 @@
+{
+  "schema": "workspace-ocr-models/v1",
+  "zeroEgress": true,
+  "verifyDigestsOnBoot": true,
+  "tier0": {
+    "poppler": {
+      "license": "GPL-2.0-only",
+      "executionMode": "isolated-cli-kata-seccomp",
+      "spdxSbomPath": "/opt/ocr-models/sbom/poppler.spdx.json",
+      "writtenSourceOfferPath": "/opt/ocr-models/notices/POPPLER-GPL-2.0-SOURCE-OFFER.txt",
+      "binaries": [
+        "/usr/bin/pdftotext",
+        "/usr/bin/pdftoppm"
+      ]
+    }
+  },
+  "models": [
+    {
+      "modelId": "docling",
+      "tier": 1,
+      "role": "layout-pipeline",
+      "license": "MIT",
+      "sha256": "969a4c9a1c77d6bbe713f64a7c46eec4b664fb4349f39f9097ba69545b2777f1",
+      "localOciPath": "/opt/ocr-models/docling/weights.bin",
+      "autoCommitNumeric": false
+    },
+    {
+      "modelId": "tableformer-v2",
+      "tier": 1,
+      "role": "table-structure",
+      "license": "Apache-2.0",
+      "sha256": "596019a0fb1c37dd10de727a0bc5d875f2e72e163384fff01366d682cc900a2e",
+      "localOciPath": "/opt/ocr-models/tableformer-v2/weights.onnx",
+      "autoCommitNumeric": false
+    },
+    {
+      "modelId": "pp-ocrv5-onnx",
+      "tier": 1,
+      "role": "ocr-onnx",
+      "license": "Apache-2.0",
+      "sha256": "892ee485d9c2129e30f6ee0358ada39f8a96d10eaec0820d1b9df15aa01c0440",
+      "localOciPath": "/opt/ocr-models/pp-ocrv5-onnx/model.onnx",
+      "autoCommitNumeric": false
+    },
+    {
+      "modelId": "pp-structure-v3",
+      "tier": 1,
+      "role": "gpu-table-fallback",
+      "license": "Apache-2.0",
+      "sha256": "a748c2779df3c053ae32701d9fa4b887bcec9bed3566a40b626ca1dde1a77512",
+      "localOciPath": "/opt/ocr-models/pp-structure-v3/model.onnx",
+      "autoCommitNumeric": false
+    },
+    {
+      "modelId": "olmocr-2-7b-1025",
+      "tier": 2,
+      "role": "human-held-degraded-scan-hint",
+      "license": "Apache-2.0",
+      "sha256": "dc1673fb7cb49d3190858bb73d767c07cc0a679d819a23e78079af5ccc16af7d",
+      "localOciPath": "/opt/ocr-models/olmocr-2-7b-1025/weights.safetensors",
+      "autoCommitNumeric": false
+    }
+  ]
+}
