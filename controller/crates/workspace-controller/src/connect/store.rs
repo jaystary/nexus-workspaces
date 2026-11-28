@@ -1,7 +1,7 @@
 //! Read-only Kubernetes Stream discovery and public-CA-only extractor for the connect page
-//! (`SPEC.md` §§4.4, 5.6, 5.8, `W31`, `WS-UX-1`).
+//! (`SPEC.md` §§4.4, 5.6, 5.8, 5.10, `W31`, `WS-UX-1`, `WS-UX-3a`).
 //!
-//! Feature: WS-UX-1
+//! Feature: WS-UX-1, WS-UX-3a
 //!
 //! Security boundary:
 //! - Uses exclusively read-only targeted Kubernetes `get` operations (zero cluster-wide
@@ -47,6 +47,17 @@ pub struct ConnectStreamApplication {
     pub path: String,
 }
 
+/// Validated interactive terminal workbench metadata read from a Stream's host `Namespace`
+/// annotations (`SPEC.md` §§5.8, 5.10, `WS-UX-3a`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectStreamTerminal {
+    pub service: String,
+    pub path: String,
+    pub roles: Vec<String>,
+    pub allow_native_attach: bool,
+    pub cockpit_split_pane: bool,
+}
+
 /// Read-only metadata snapshot of a non-detached Stream belonging to this installation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectStreamRecord {
@@ -57,6 +68,7 @@ pub struct ConnectStreamRecord {
     pub uses_kernel: bool,
     pub applications: Vec<ConnectStreamApplication>,
     pub application_roles: Vec<String>,
+    pub terminal: Option<ConnectStreamTerminal>,
 }
 
 /// Strictly read-only storage boundary for the Stream connect page (`SPEC.md` §5.8).
@@ -216,6 +228,7 @@ pub fn parse_connect_stream_namespace(
 
     let (applications, application_roles) =
         parse_namespace_applications(stream_key, labels, ns.metadata.annotations.as_ref());
+    let terminal = parse_namespace_terminal(stream_key, labels, ns.metadata.annotations.as_ref());
 
     Some(ConnectStreamRecord {
         name: stream,
@@ -225,6 +238,7 @@ pub fn parse_connect_stream_namespace(
         uses_kernel,
         applications,
         application_roles,
+        terminal,
     })
 }
 
@@ -312,6 +326,75 @@ fn parse_namespace_applications(
     }
 
     (parsed_apps, parsed_roles)
+}
+
+fn parse_namespace_terminal(
+    stream_key: &str,
+    labels: &std::collections::BTreeMap<String, String>,
+    annotations: Option<&std::collections::BTreeMap<String, String>>,
+) -> Option<ConnectStreamTerminal> {
+    let prefix = stream_key.strip_suffix("/stream")?;
+    let term_label_key = format!("{prefix}/terminal");
+    if labels.get(&term_label_key).map(String::as_str) != Some("true") {
+        return None;
+    }
+    let anns = annotations?;
+    let term_ann_key = format!("{prefix}/terminal-json");
+    let raw_term = anns.get(&term_ann_key)?;
+    if raw_term.len() > MAX_PORTAL_ANNOTATION_BYTES {
+        return None;
+    }
+    let val = serde_json::from_str::<Value>(raw_term).ok()?;
+    let obj = val.as_object()?;
+    if obj.len() != 9 {
+        return None;
+    }
+    let service = obj.get("service").and_then(Value::as_str)?;
+    let path = obj.get("path").and_then(Value::as_str)?;
+    if !is_valid_app_service_name(service)
+        || service == "mcp-ingress"
+        || !is_safe_application_path(path)
+    {
+        return None;
+    }
+    let roles_arr = obj.get("roles").and_then(Value::as_array)?;
+    if roles_arr.is_empty() || roles_arr.len() > MAX_PORTAL_ENTRIES {
+        return None;
+    }
+    let mut seen_roles = BTreeSet::new();
+    let mut roles = Vec::with_capacity(roles_arr.len());
+    for item in roles_arr {
+        let role = item.as_str()?;
+        if !is_dns_label(role) || !seen_roles.insert(role.to_owned()) {
+            return None;
+        }
+        roles.push(role.to_owned());
+    }
+    let max_per_user = obj.get("maxSessionsPerUser").and_then(Value::as_u64)?;
+    let max_total = obj.get("maxTotalSessions").and_then(Value::as_u64)?;
+    let warm_pool = obj.get("warmPoolSize").and_then(Value::as_u64)?;
+    let idle_minutes = obj.get("idleTimeoutMinutes").and_then(Value::as_u64)?;
+    if !(1..=workspace_model::MAX_TERMINAL_SESSIONS_PER_USER).contains(&max_per_user)
+        || !(1..=workspace_model::MAX_TERMINAL_TOTAL_SESSIONS).contains(&max_total)
+        || warm_pool > workspace_model::MAX_TERMINAL_WARM_POOL_SIZE
+        || !(workspace_model::MIN_TERMINAL_IDLE_TIMEOUT_MINUTES
+            ..=workspace_model::MAX_TERMINAL_IDLE_TIMEOUT_MINUTES)
+            .contains(&idle_minutes)
+        || max_total < max_per_user
+        || warm_pool > max_total
+    {
+        return None;
+    }
+    let allow_native_attach = obj.get("allowNativeAttach").and_then(Value::as_bool)?;
+    let cockpit_split_pane = obj.get("cockpitSplitPane").and_then(Value::as_bool)?;
+
+    Some(ConnectStreamTerminal {
+        service: service.to_owned(),
+        path: path.to_owned(),
+        roles,
+        allow_native_attach,
+        cockpit_split_pane,
+    })
 }
 
 /// Validates RFC 1035 label of 1..=59 chars matching `stream.applications[].service` (`SPEC.md` §5.9).

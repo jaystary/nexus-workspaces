@@ -1,7 +1,8 @@
-{{- /* Feature: WS1c */ -}}
+{{- /* Feature: WS1c, WS-UX-3a */ -}}
 {{- /* SPEC.md section 5.1 and W23: three ResourceQuotas isolating control plane, workloads, and storage/objects. */ -}}
 {{- include "boundary.requireInputs" . -}}
 {{- if eq (include "boundary.includeStream" .) "true" }}
+{{- $hasTerminal := eq (include "boundary.validateTerminal" .) "true" -}}
 {{- $ns := include "boundary.namespace" . -}}
 {{- $sizeName := required "stream.size is required" .Values.stream.size -}}
 {{- $size := index .Values.installation.sizes $sizeName -}}
@@ -12,11 +13,11 @@
 {{- $wl := $size.workloads -}}
 {{- $totalStorage := include "boundary.sumByteQuantities" (dict "a" $cp.storage "b" $wl.storage) -}}
 {{- $totalClaims := add (int $wl.claims) 1 -}}
-{{- /* The login proxy of declared applications adds one pod and exactly its 25m / 64Mi (SPEC.md sections 5.1, 5.9). */ -}}
+{{- /* The login proxy of declared applications or interactive terminal adds one pod and exactly its 25m / 64Mi (SPEC.md sections 5.1, 5.9, 5.10). */ -}}
 {{- $cpPods := 4 -}}
 {{- $cpCpu := $cp.cpu | toString -}}
 {{- $cpMemory := $cp.memory | toString -}}
-{{- if and (gt (len (index .Values.stream "applications" | default list)) 0) (ne .Values.stream.lifecycle "detached") -}}
+{{- if and (or (gt (len (index .Values.stream "applications" | default list)) 0) $hasTerminal) (ne .Values.stream.lifecycle "detached") -}}
 {{- $cpPods = 5 -}}
 {{- $cpCpu = include "boundary.sumCpuQuantities" (dict "a" $cp.cpu "b" "25m") -}}
 {{- $cpMemory = include "boundary.sumByteQuantities" (dict "a" $cp.memory "b" "64Mi") -}}

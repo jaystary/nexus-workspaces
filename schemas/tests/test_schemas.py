@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Feature: WS1b, WS-ENT-1, WS-ENT-3, WS-ENT-4
+# Feature: WS1b, WS-ENT-1, WS-ENT-3, WS-ENT-4, WS-UX-3a
 """Schema meta-validation, fixture verification, W7/W18/W21 proofs, and weakening tests."""
 
 from __future__ import annotations
@@ -3317,6 +3317,153 @@ class SchemaSuiteTest(unittest.TestCase):
                 bad = copy.deepcopy(mcp_ok)
                 mutate(bad)
                 self.assertTrue(list(stream_validator.iter_errors(bad)), f"accepted invalid stream.mcp case {label}")
+
+    def test_ws_ux3a_stream_terminal_schema_contract_and_exclusions(self) -> None:
+        stream_validator = self.validators["stream.schema.json"]
+        base_doc = load_yaml(FIXTURES_DIR / "nordwerk" / "streams" / "lagerplanung.yaml")
+
+        # 1. Valid minimal stream.terminal without stream.applications / stream.applicationRoles.
+        term_min = copy.deepcopy(base_doc)
+        term_min["stream"]["terminal"] = {
+            "namespace": "terminal-wb",
+            "service": "terminal-broker",
+            "port": 7681,
+            "roles": ["dev"],
+        }
+        self.assertEqual(list(stream_validator.iter_errors(term_min)), [])
+
+        # 2. Valid full stream.terminal alongside applications + explicit edge bounds (warmPoolSize: 0, false flags,
+        #    200-char path within 256-char cap, and 32 roles at maxItems boundary).
+        term_full = copy.deepcopy(base_doc)
+        term_full["stream"].update(
+            {
+                "applicationRoles": ["planung", "dev", "ops"],
+                "applications": [
+                    {
+                        "namespace": "lager",
+                        "service": "lager-ui",
+                        "port": 8081,
+                        "path": "/",
+                    }
+                ],
+                "terminal": {
+                    "namespace": "terminal-wb",
+                    "service": "terminal-broker",
+                    "port": 7681,
+                    "path": "/workbench/",
+                    "roles": ["dev", "ops"],
+                    "maxSessionsPerUser": 8,
+                    "maxTotalSessions": 64,
+                    "warmPoolSize": 0,
+                    "idleTimeoutMinutes": 1440,
+                    "allowNativeAttach": False,
+                    "cockpitSplitPane": False,
+                },
+            }
+        )
+        self.assertEqual(list(stream_validator.iter_errors(term_full)), [])
+
+        term_edge_caps = copy.deepcopy(term_min)
+        term_edge_caps["stream"]["terminal"]["path"] = "/" + ("a" * 198) + "/"
+        term_edge_caps["stream"]["terminal"]["roles"] = [f"r{i:02d}" for i in range(32)]
+        self.assertEqual(len(term_edge_caps["stream"]["terminal"]["path"]), 200)
+        self.assertEqual(list(stream_validator.iter_errors(term_edge_caps)), [])
+
+        # 3. Valid tight equal bounds (1 / 1 / 1 / 5).
+        term_tight = copy.deepcopy(term_min)
+        term_tight["stream"]["terminal"].update(
+            {
+                "maxSessionsPerUser": 1,
+                "maxTotalSessions": 1,
+                "warmPoolSize": 1,
+                "idleTimeoutMinutes": 5,
+            }
+        )
+        self.assertEqual(list(stream_validator.iter_errors(term_tight)), [])
+
+        # 4. Fail-closed negative matrix (exclusions, bounds, defaults-aware cross-bounds, reserved names, unknown keys).
+        for label, base, mutate in (
+            (
+                "forbidden-with-isolated-origin",
+                term_full,
+                lambda d: d["stream"].__setitem__("isolatedConfirmationOrigin", True),
+            ),
+            (
+                "forbidden-with-push-broker",
+                term_min,
+                lambda d: d["stream"].update(
+                    {
+                        "runtime": "sandboxed",
+                        "usesKernel": False,
+                        "modelTokensPerDay": 0,
+                        "offers": [],
+                        "reaches": [],
+                        "pushBroker": {
+                            "zeroEgress": True,
+                            "ingressPort": 8443,
+                            "allowedCallerNamespace": "adapter-doc",
+                            "allowedCallerPodSelector": {"app": "a"},
+                            "allowedCallerSpiffeIds": ["spiffe://nordwerk.example.org/adapter/doc"],
+                        },
+                    }
+                ),
+            ),
+            ("missing-namespace", term_min, lambda d: d["stream"]["terminal"].pop("namespace")),
+            ("missing-service", term_min, lambda d: d["stream"]["terminal"].pop("service")),
+            ("missing-port", term_min, lambda d: d["stream"]["terminal"].pop("port")),
+            ("missing-roles", term_min, lambda d: d["stream"]["terminal"].pop("roles")),
+            ("kube-system-ns", term_min, lambda d: d["stream"]["terminal"].__setitem__("namespace", "kube-system")),
+            ("mcp-ingress-svc", term_min, lambda d: d["stream"]["terminal"].__setitem__("service", "mcp-ingress")),
+            ("svc-too-long", term_min, lambda d: d["stream"]["terminal"].__setitem__("service", "a" * 60)),
+            ("port-zero", term_min, lambda d: d["stream"]["terminal"].__setitem__("port", 0)),
+            ("port-overflow", term_min, lambda d: d["stream"]["terminal"].__setitem__("port", 65536)),
+            ("path-oauth2", term_min, lambda d: d["stream"]["terminal"].__setitem__("path", "/oauth2/term/")),
+            ("path-no-trailing-slash", term_min, lambda d: d["stream"]["terminal"].__setitem__("path", "/terminal")),
+            ("path-dot-segment", term_min, lambda d: d["stream"]["terminal"].__setitem__("path", "/../")),
+            ("path-over-256", term_min, lambda d: d["stream"]["terminal"].__setitem__("path", "/" + ("a" * 255) + "/")),
+            ("empty-roles", term_min, lambda d: d["stream"]["terminal"].__setitem__("roles", [])),
+            ("roles-over-32", term_min, lambda d: d["stream"]["terminal"].__setitem__("roles", [f"r{i:02d}" for i in range(33)])),
+            ("duplicate-roles", term_min, lambda d: d["stream"]["terminal"].__setitem__("roles", ["dev", "dev"])),
+            ("invalid-role-label", term_min, lambda d: d["stream"]["terminal"].__setitem__("roles", ["Dev_1"])),
+            ("per-user-zero", term_min, lambda d: d["stream"]["terminal"].__setitem__("maxSessionsPerUser", 0)),
+            ("per-user-nine", term_min, lambda d: d["stream"]["terminal"].__setitem__("maxSessionsPerUser", 9)),
+            ("total-zero", term_min, lambda d: d["stream"]["terminal"].__setitem__("maxTotalSessions", 0)),
+            ("total-65", term_min, lambda d: d["stream"]["terminal"].__setitem__("maxTotalSessions", 65)),
+            ("warm-neg", term_min, lambda d: d["stream"]["terminal"].__setitem__("warmPoolSize", -1)),
+            ("warm-9", term_min, lambda d: d["stream"]["terminal"].__setitem__("warmPoolSize", 9)),
+            ("idle-4", term_min, lambda d: d["stream"]["terminal"].__setitem__("idleTimeoutMinutes", 4)),
+            ("idle-1441", term_min, lambda d: d["stream"]["terminal"].__setitem__("idleTimeoutMinutes", 1441)),
+            (
+                "total-below-per-user-explicit",
+                term_min,
+                lambda d: d["stream"]["terminal"].update({"maxSessionsPerUser": 6, "maxTotalSessions": 4}),
+            ),
+            (
+                "total-below-default-per-user",
+                term_min,
+                lambda d: d["stream"]["terminal"].update({"maxTotalSessions": 2, "warmPoolSize": 1}),
+            ),
+            (
+                "warm-exceeds-total-explicit",
+                term_min,
+                lambda d: d["stream"]["terminal"].update({"maxSessionsPerUser": 2, "maxTotalSessions": 3, "warmPoolSize": 5}),
+            ),
+            (
+                "default-warm-exceeds-total",
+                term_min,
+                lambda d: d["stream"]["terminal"].update({"maxSessionsPerUser": 2, "maxTotalSessions": 2}),
+            ),
+            ("non-bool-native-attach", term_min, lambda d: d["stream"]["terminal"].__setitem__("allowNativeAttach", "yes")),
+            ("non-bool-split-pane", term_min, lambda d: d["stream"]["terminal"].__setitem__("cockpitSplitPane", 1)),
+            ("unknown-key", term_min, lambda d: d["stream"]["terminal"].__setitem__("extra", True)),
+        ):
+            with self.subTest(bad_stream_terminal=label):
+                bad = copy.deepcopy(base)
+                mutate(bad)
+                self.assertTrue(
+                    list(stream_validator.iter_errors(bad)),
+                    f"accepted invalid stream.terminal case {label}",
+                )
 
 
 if __name__ == "__main__":

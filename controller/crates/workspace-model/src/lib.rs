@@ -1,6 +1,6 @@
 //! Pure declaration and runtime configuration model for the workspace controller.
 //!
-//! Feature: WS4a, WS4b, WS-ENT-2, WS-ENT-1, WS-ENT-3, WS-ENT-4, WS-COST-6
+//! Feature: WS4a, WS4b, WS-ENT-2, WS-ENT-1, WS-ENT-3, WS-ENT-4, WS-COST-6, WS-UX-3a
 //!
 //! This crate is intentionally free of Kubernetes client, async runtime, and network I/O
 //! dependencies so declaration parsing and validation remain deterministic and offline-testable.
@@ -86,6 +86,43 @@ pub const MAX_MCP_CLOUD_CONNECTORS: usize = 8;
 
 /// Maximum number of entries in `stream.mcp.cloudConnectors[].redirectUris` (`stream.schema.json`).
 pub const MAX_MCP_CLOUD_REDIRECT_URIS: usize = 8;
+
+/// Default URL path prefix for `stream.terminal.path` (`SPEC.md` §§4.3, 5.10, `WS-UX-3a`).
+pub const DEFAULT_TERMINAL_PATH: &str = "/terminal/";
+
+/// Maximum number of roles in `stream.terminal.roles` (`stream.schema.json`, `WS-UX-3a`).
+pub const MAX_TERMINAL_ROLES: usize = 32;
+
+/// Default `stream.terminal.maxSessionsPerUser` (`SPEC.md` §5.10, `WS-UX-3a`).
+pub const DEFAULT_TERMINAL_MAX_SESSIONS_PER_USER: u64 = 4;
+
+/// Maximum `stream.terminal.maxSessionsPerUser` (`SPEC.md` §5.10, `WS-UX-3a`).
+pub const MAX_TERMINAL_SESSIONS_PER_USER: u64 = 8;
+
+/// Default `stream.terminal.maxTotalSessions` (`SPEC.md` §5.10, `WS-UX-3a`).
+pub const DEFAULT_TERMINAL_MAX_TOTAL_SESSIONS: u64 = 16;
+
+/// Maximum `stream.terminal.maxTotalSessions` (`SPEC.md` §5.10, `WS-UX-3a`).
+pub const MAX_TERMINAL_TOTAL_SESSIONS: u64 = 64;
+
+/// Default `stream.terminal.warmPoolSize` (`SPEC.md` §5.10, `WS-UX-3a`).
+pub const DEFAULT_TERMINAL_WARM_POOL_SIZE: u64 = 3;
+
+/// Maximum `stream.terminal.warmPoolSize` (`SPEC.md` §5.10, `WS-UX-3a`).
+pub const MAX_TERMINAL_WARM_POOL_SIZE: u64 = 8;
+
+/// Minimum `stream.terminal.idleTimeoutMinutes` (`SPEC.md` §5.10, `WS-UX-3a`).
+pub const MIN_TERMINAL_IDLE_TIMEOUT_MINUTES: u64 = 5;
+
+/// Default `stream.terminal.idleTimeoutMinutes` (`SPEC.md` §5.10, `WS-UX-3a`).
+pub const DEFAULT_TERMINAL_IDLE_TIMEOUT_MINUTES: u64 = 60;
+
+/// Maximum `stream.terminal.idleTimeoutMinutes` (`SPEC.md` §5.10, `WS-UX-3a`).
+pub const MAX_TERMINAL_IDLE_TIMEOUT_MINUTES: u64 = 1440;
+
+/// Fixed TCP PTY port admitted strictly from `component: terminal-broker` to
+/// `component: terminal-session` pods (`SPEC.md` §5.10, `WS-UX-3a`).
+pub const TERMINAL_SESSION_PTY_PORT: u16 = 7682;
 
 /// Maximum length of a Factory name (`SPEC.md` section 4.2).
 pub const MAX_FACTORY_NAME_LEN: usize = 30;

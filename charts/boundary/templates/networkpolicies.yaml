@@ -1,5 +1,5 @@
-{{- /* Feature: WS1c, WS-ENT-4 */ -}}
-{{- /* SPEC.md sections 5.2, 8.7 and W7/W20/W32/U8/U9/U19: default deny-all and explicit allow-list NetworkPolicies + CiliumNetworkPolicy (including optional zero-egress sandboxed push-broker isolation profile). */ -}}
+{{- /* Feature: WS1c, WS-ENT-4, WS-UX-3a */ -}}
+{{- /* SPEC.md sections 5.2, 5.10, 8.7 and W7/W20/W32/U8/U9/U19: default deny-all and explicit allow-list NetworkPolicies + CiliumNetworkPolicy (including optional zero-egress sandboxed push-broker and per-Stream terminal isolation). */ -}}
 {{- include "boundary.requireInputs" . -}}
 {{- if eq (include "boundary.includeStream" .) "true" }}
 {{- $inst := .Values.installation -}}
@@ -53,6 +53,13 @@
 {{- end -}}
 {{- $isZeroEgressPushBroker := false -}}
 {{- $isZeroEgressPushBroker := eq (include "boundary.validatePushBroker" .) "true" -}}
+{{- $lifecycle := include "boundary.lifecycle" . -}}
+{{- $hasTerminal := eq (include "boundary.validateTerminal" .) "true" -}}
+{{- $hasTerminalActive := and $hasTerminal (ne $lifecycle "detached") -}}
+{{- $termNs := "" -}}
+{{- if $hasTerminalActive -}}
+  {{- $termNs = toString (index (index $stream "terminal") "namespace") -}}
+{{- end -}}
 {{- $pbCallerNs := "" -}}
 {{- $pbCallerSel := dict -}}
 {{- $pbIngressPort := int64 0 -}}
@@ -184,6 +191,9 @@ data:
   {{- $hasMcpNp = true -}}
   {{- $excludedIntraNs = append $excludedIntraNs $mcpNs -}}
 {{- end }}
+{{- if and (not $isZeroEgressPushBroker) $hasTerminalActive -}}
+  {{- $excludedIntraNs = append $excludedIntraNs $termNs -}}
+{{- end }}
 {{- $excludedIntraNs = uniq $excludedIntraNs -}}
 {{- range $offer := ($stream.offers | default list) -}}
   {{- if and $isolatedConfirmationOrigin (eq (toString $offer.namespace) $isolatedAppNs) -}}
@@ -263,6 +273,13 @@ spec:
   podSelector:
     matchLabels:
       vcluster.loft.sh/managed-by: {{ $release | quote }}
+    {{- if $hasTerminalActive }}
+    matchExpressions:
+      - key: vcluster.loft.sh/namespace
+        operator: NotIn
+        values:
+          - {{ $termNs | quote }}
+    {{- end }}
   policyTypes:
     - Egress
   egress:
@@ -750,6 +767,13 @@ spec:
         - podSelector:
             matchLabels:
               vcluster.loft.sh/managed-by: {{ $release | quote }}
+            {{- if $hasTerminalActive }}
+            matchExpressions:
+              - key: vcluster.loft.sh/namespace
+                operator: NotIn
+                values:
+                  - {{ $termNs | quote }}
+            {{- end }}
         {{- end }}
         - podSelector:
             matchLabels:

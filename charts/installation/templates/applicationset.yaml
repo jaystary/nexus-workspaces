@@ -1,5 +1,5 @@
 {{- /*
-Feature: WS1d
+Feature: WS1d, WS-UX-3a
 Argo CD ApplicationSet joining installation.yaml and streams/*.yaml via a
 Matrix of two Git files generators with distinct pathParamPrefix values,
 goTemplate + missingkey=error, templatePatch multi-source rendering, and
@@ -511,6 +511,9 @@ spec:
                   {{- if $hasMcp }}
                     {{- fail "stream.pushBroker zero-egress profile forbids stream.mcp (SPEC.md section 8.7)" }}
                   {{- end }}
+                  {{- if hasKey .stream "terminal" }}
+                    {{- fail "stream.pushBroker zero-egress profile forbids stream.terminal (SPEC.md sections 5.10, 8.7)" }}
+                  {{- end }}
                   {{- if not (hasKey $pb "ingressPort") }}
                     {{- fail "stream.pushBroker.ingressPort is required (SPEC.md section 8.7)" }}
                   {{- end }}
@@ -640,7 +643,50 @@ spec:
                     {{- end }}
                     {{- end }}
                   {{- $replicateMcp := and $hasMcp (not $detached) }}
-                  {{- if or $isPushBroker (and (eq (len .stream.offers) 0) (eq (len $apps) 0) (not $replicateMcp)) }}
+                  {{- $hasTerminal := hasKey .stream "terminal" }}
+                  {{- $termMap := dict }}
+                  {{- if $hasTerminal }}
+                    {{- $termVal := index .stream "terminal" }}
+                    {{- if or (eq $termVal nil) (ne (printf "%T" $termVal) "map[string]interface {}") (eq (len $termVal) 0) }}
+                      {{- fail "stream.terminal must be a non-empty mapping when present (SPEC.md section 5.10)" }}
+                    {{- end }}
+                    {{- if and (hasKey .stream "isolatedConfirmationOrigin") (eq (index .stream "isolatedConfirmationOrigin") true) }}
+                      {{- fail "stream.terminal is forbidden when stream.isolatedConfirmationOrigin is true (W5, SPEC.md section 5.10)" }}
+                    {{- end }}
+                    {{- if or (not (hasKey $termVal "namespace")) (not (hasKey $termVal "service")) (ne (printf "%T" (index $termVal "namespace")) "string") (ne (printf "%T" (index $termVal "service")) "string") (eq (index $termVal "namespace") "") (eq (index $termVal "service") "") }}
+                      {{- fail "stream.terminal requires non-empty string namespace and service (SPEC.md section 5.10)" }}
+                    {{- end }}
+                    {{- if eq (index $termVal "namespace") "kube-system" }}
+                      {{- fail "stream.terminal.namespace must not be \"kube-system\" (SPEC.md section 5.10)" }}
+                    {{- end }}
+                    {{- if eq (index $termVal "service") "mcp-ingress" }}
+                      {{- fail "stream.terminal.service must not be \"mcp-ingress\" (SPEC.md section 5.10)" }}
+                    {{- end }}
+                    {{- range $app := $apps }}
+                      {{- if eq $app.service (index $termVal "service") }}
+                        {{- fail (printf "stream.terminal.service %q collides with stream.applications[].service" (index $termVal "service")) }}
+                      {{- end }}
+                      {{- if eq $app.namespace (index $termVal "namespace") }}
+                        {{- fail (printf "stream.terminal.namespace %q must be distinct from stream.applications[].namespace" (index $termVal "namespace")) }}
+                      {{- end }}
+                    {{- end }}
+                    {{- if $hasMcp }}
+                      {{- if eq (index $mcpMap "service") (index $termVal "service") }}
+                        {{- fail (printf "stream.terminal.service %q collides with stream.mcp.service" (index $termVal "service")) }}
+                      {{- end }}
+                      {{- if eq (index $mcpMap "namespace") (index $termVal "namespace") }}
+                        {{- fail (printf "stream.terminal.namespace %q must be distinct from stream.mcp.namespace" (index $termVal "namespace")) }}
+                      {{- end }}
+                    {{- end }}
+                    {{- range .stream.offers }}
+                      {{- if eq .namespace (index $termVal "namespace") }}
+                        {{- fail (printf "stream.terminal.namespace %q must be distinct from stream.offers[].namespace" (index $termVal "namespace")) }}
+                      {{- end }}
+                    {{- end }}
+                    {{- $termMap = $termVal }}
+                  {{- end }}
+                  {{- $replicateTerminal := and $hasTerminal (not $detached) }}
+                  {{- if or $isPushBroker (and (eq (len .stream.offers) 0) (eq (len $apps) 0) (not $replicateMcp) (not $replicateTerminal)) }}
                   toHost: []
                   {{- else }}
                   toHost:
@@ -655,6 +701,10 @@ spec:
                     {{- if $replicateMcp }}
                     - from: {{ printf "%s/%s" (index $mcpMap "namespace") (index $mcpMap "service") | quote }}
                       to: {{ printf "app-%s" (index $mcpMap "service") | quote }}
+                    {{- end }}
+                    {{- if $replicateTerminal }}
+                    - from: {{ printf "%s/%s" (index $termMap "namespace") (index $termMap "service") | quote }}
+                      to: {{ printf "app-%s" (index $termMap "service") | quote }}
                     {{- end }}
                   {{- end }}
               policies:

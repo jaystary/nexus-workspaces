@@ -202,6 +202,10 @@
           "$ref": "#/$defs/streamMcp",
           "description": "Optional MCP/CLI Stream endpoint exposed behind entry.gateway at https://<name>-mcp.<installation.entry.appDomain> with distinct OAuth 2.1 trust-tier clients, optional operation scopes, Stream-scoped applicationRoles admission, and distinct channel RFC 8693 provenance (SPEC.md sections 5.7, 5.9, UX-1a)."
         },
+        "terminal": {
+          "$ref": "#/$defs/streamTerminal",
+          "description": "Optional opt-in per-Stream per-person isolated interactive TUI / coding-agent workbench exposed behind apps-login at https://<name>.<installation.entry.appDomain><path> (SPEC.md sections 4.3, 5.10, WS-UX-3a)."
+        },
         "ring": {
           "type": "integer",
           "minimum": 0
@@ -249,6 +253,13 @@
               "pushBroker"
             ]
           }
+        },
+        "terminal": {
+          "not": {
+            "required": [
+              "pushBroker"
+            ]
+          }
         }
       },
       "allOf": [
@@ -267,6 +278,11 @@
             "required": [
               "applications"
             ],
+            "not": {
+              "required": [
+                "terminal"
+              ]
+            },
             "properties": {
               "applications": {
                 "maxItems": 1,
@@ -571,6 +587,386 @@
           "description": "Optional opt-in hosted cloud AI connectors (disabled/omitted by default, OD-UX-4). Each entry gets a distinct HTTPS-only client capped at installation.hostedModelClearance."
         }
       }
+    },
+    "streamTerminal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "namespace",
+        "service",
+        "port",
+        "roles"
+      ],
+      "properties": {
+        "namespace": {
+          "$ref": "#/$defs/dnsLabel",
+          "not": {
+            "const": "kube-system"
+          },
+          "description": "Dedicated virtual namespace inside the Stream hosting terminal-broker and per-user terminal-session pods (must not be kube-system, and must differ from applications[].namespace, mcp.namespace, and offers[].namespace)."
+        },
+        "service": {
+          "$ref": "#/$defs/applicationServiceName",
+          "description": "Virtual Service name for terminal-broker replicated to host Service app-<service> (1..=59 RFC 1035 label, not mcp-ingress, distinct from applications[].service and mcp.service)."
+        },
+        "port": {
+          "$ref": "#/$defs/portNumber",
+          "description": "Target TCP container port on terminal-broker pods (must equal the virtual Service port)."
+        },
+        "path": {
+          "$ref": "#/$defs/applicationPath",
+          "default": "/terminal/",
+          "description": "URL path prefix under https://<stream>.<entry.appDomain> (default /terminal/, never under /oauth2/, non-overlapping with applications[].path)."
+        },
+        "roles": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/dnsLabel"
+          },
+          "description": "Stream roles (under identity.groupScheme) permitted to open interactive terminal sessions (1..=32 unique DNS labels; must be a subset of stream.applicationRoles whenever stream.applications is non-empty)."
+        },
+        "maxSessionsPerUser": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8,
+          "default": 4,
+          "description": "Maximum concurrent isolated terminal sessions per verified user subject (1..=8, default 4)."
+        },
+        "maxTotalSessions": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64,
+          "default": 16,
+          "description": "Maximum total concurrent terminal sessions across the Stream (1..=64, default 16, must be >= maxSessionsPerUser)."
+        },
+        "warmPoolSize": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 8,
+          "default": 3,
+          "description": "Standing zero-credential idle warm-pool session pod count (0..=8, default 3, must be <= maxTotalSessions)."
+        },
+        "idleTimeoutMinutes": {
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 1440,
+          "default": 60,
+          "description": "Idle terminal session timeout in minutes before reclamation (5..=1440, default 60)."
+        },
+        "allowNativeAttach": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enables short-lived single-use authenticated WSS native terminal attach (nexus-attach; default true)."
+        },
+        "cockpitSplitPane": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enables the Split Cockpit UI surface alongside Pure TUI mode (default true)."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "not": {
+              "required": [
+                "maxSessionsPerUser"
+              ]
+            }
+          },
+          "then": {
+            "properties": {
+              "maxTotalSessions": {
+                "minimum": 4
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "maxSessionsPerUser"
+            ],
+            "properties": {
+              "maxSessionsPerUser": {
+                "minimum": 2
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "maxTotalSessions": {
+                "minimum": 2
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "maxSessionsPerUser"
+            ],
+            "properties": {
+              "maxSessionsPerUser": {
+                "minimum": 3
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "maxTotalSessions": {
+                "minimum": 3
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "maxSessionsPerUser"
+            ],
+            "properties": {
+              "maxSessionsPerUser": {
+                "minimum": 4
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "maxTotalSessions": {
+                "minimum": 4
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "maxSessionsPerUser"
+            ],
+            "properties": {
+              "maxSessionsPerUser": {
+                "minimum": 5
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "maxTotalSessions": {
+                "minimum": 5
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "maxSessionsPerUser"
+            ],
+            "properties": {
+              "maxSessionsPerUser": {
+                "minimum": 6
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "maxTotalSessions": {
+                "minimum": 6
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "maxSessionsPerUser"
+            ],
+            "properties": {
+              "maxSessionsPerUser": {
+                "minimum": 7
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "maxTotalSessions": {
+                "minimum": 7
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "maxSessionsPerUser"
+            ],
+            "properties": {
+              "maxSessionsPerUser": {
+                "minimum": 8
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "maxTotalSessions": {
+                "minimum": 8
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "not": {
+              "required": [
+                "warmPoolSize"
+              ]
+            }
+          },
+          "then": {
+            "properties": {
+              "maxTotalSessions": {
+                "minimum": 3
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "warmPoolSize"
+            ],
+            "properties": {
+              "warmPoolSize": {
+                "minimum": 2
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "maxTotalSessions": {
+                "minimum": 2
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "warmPoolSize"
+            ],
+            "properties": {
+              "warmPoolSize": {
+                "minimum": 3
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "maxTotalSessions": {
+                "minimum": 3
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "warmPoolSize"
+            ],
+            "properties": {
+              "warmPoolSize": {
+                "minimum": 4
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "maxTotalSessions": {
+                "minimum": 4
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "warmPoolSize"
+            ],
+            "properties": {
+              "warmPoolSize": {
+                "minimum": 5
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "maxTotalSessions": {
+                "minimum": 5
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "warmPoolSize"
+            ],
+            "properties": {
+              "warmPoolSize": {
+                "minimum": 6
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "maxTotalSessions": {
+                "minimum": 6
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "warmPoolSize"
+            ],
+            "properties": {
+              "warmPoolSize": {
+                "minimum": 7
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "maxTotalSessions": {
+                "minimum": 7
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "warmPoolSize"
+            ],
+            "properties": {
+              "warmPoolSize": {
+                "minimum": 8
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "maxTotalSessions": {
+                "minimum": 8
+              }
+            }
+          }
+        }
+      ]
     }
   }
 }

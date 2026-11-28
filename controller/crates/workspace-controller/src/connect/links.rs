@@ -1,7 +1,7 @@
 //! Safe per-Stream identity-group and declaration-repository rights link builders
-//! (`SPEC.md` §5.8, owner decision 2026-11-25, `WS-UX-1`).
+//! (`SPEC.md` §§5.8, 5.10, owner decision 2026-11-25, `WS-UX-1`, `WS-UX-3a`).
 //!
-//! Feature: WS-UX-1
+//! Feature: WS-UX-1, WS-UX-3a
 //!
 //! Builds strictly validated `https://` links pointing to:
 //! 1. The Stream's group console in the identity service (Keycloak 26 realm admin console
@@ -44,6 +44,22 @@ pub struct AppLaunchLink {
     pub path: String,
     /// Verified `https://<stream>.<entry.appDomain>[:<entryPort>]<path>` launch URL.
     pub url: String,
+}
+
+/// Validated read-only portal launch link to a Stream's interactive terminal workbench
+/// (`SPEC.md` §§5.8, 5.10, `WS-UX-3a`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalLaunchLink {
+    /// Declared Kubernetes Service name (RFC 1035 label, 1..=59 chars).
+    pub service: String,
+    /// Declared URL path prefix (starts and ends with `/`, never under `/oauth2/`).
+    pub path: String,
+    /// Verified `https://<stream>.<entry.appDomain>[:<entryPort>]<path>` launch URL.
+    pub url: String,
+    /// Whether native authenticated WSS terminal attach is enabled on this Stream.
+    pub allow_native_attach: bool,
+    /// Whether multi-pane Split Cockpit layout is enabled on this Stream.
+    pub cockpit_split_pane: bool,
 }
 
 /// Validates `stream.applications[].path` against `SPEC.md` §5.9 rules:

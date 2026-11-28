@@ -1,7 +1,7 @@
 //! Strictly escaped, zero-JavaScript, zero-external-CDN HTML5 renderer for the read-only Stream
-//! connect page (`SPEC.md` §5.8, `WS-UX-1`).
+//! connect page (`SPEC.md` §§5.8, 5.10, `WS-UX-1`, `WS-UX-3a`).
 //!
-//! Feature: WS-UX-1, WS-COST-6
+//! Feature: WS-UX-1, WS-COST-6, WS-UX-3a
 //!
 //! Renders ONLY the Streams authorized by the caller's verified groups, with:
 //! - Stream name, lifecycle state, access tier, entry host, and access group path,
@@ -18,7 +18,9 @@ use workspace_model::budgets::BudgetState;
 use workspace_model::domain::{AccessMode, Lifecycle};
 
 use crate::budget::StreamBudgetCard;
-use crate::connect::links::{AppLaunchLink, RightsFileLink, validate_safe_https_link};
+use crate::connect::links::{
+    AppLaunchLink, RightsFileLink, TerminalLaunchLink, validate_safe_https_link,
+};
 
 /// View model for one authorized Stream row rendered on the connect page.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +41,7 @@ pub struct StreamConnectCard {
     pub identity_group_url: Option<String>,
     pub rights_file_link: Option<RightsFileLink>,
     pub applications: Vec<AppLaunchLink>,
+    pub terminal: Option<TerminalLaunchLink>,
     pub budget: Option<StreamBudgetCard>,
 }
 
@@ -265,6 +268,10 @@ fn render_stream_card(html: &mut String, card: &StreamConnectCard) {
         html.push_str("\">");
         html.push_str(access_text);
         html.push_str("</span>\n");
+    } else if !card.applications.is_empty() && card.terminal.is_some() {
+        html.push_str("<span class=\"fx-chip\">apps &amp; terminal</span>\n");
+    } else if card.terminal.is_some() {
+        html.push_str("<span class=\"fx-chip\">terminal</span>\n");
     } else {
         html.push_str("<span class=\"fx-chip\">apps</span>\n");
     }
@@ -406,6 +413,41 @@ fn render_stream_card(html: &mut String, card: &StreamConnectCard) {
                 html.push_str(&path);
                 html.push_str("</code> &nearr;</a>\n");
             }
+        }
+        html.push_str("</div>\n</div>\n");
+    }
+
+    if let Some(ref term) = card.terminal {
+        let budget_suspended = card
+            .budget
+            .as_ref()
+            .is_some_and(|b| b.state == BudgetState::Suspended);
+        let sleeping = card.lifecycle == Lifecycle::Sleeping;
+        let path = escape_html(&term.path);
+        html.push_str("<div class=\"apps-block\" aria-label=\"Stream interactive terminal\">\n");
+        html.push_str(
+            "<div class=\"apps-label\">Interactive Terminal</div>\n<div class=\"apps-list\">\n",
+        );
+        if sleeping {
+            html.push_str(
+                "<span class=\"app-pill-paused\"><span>Terminal</span> <code class=\"fx-code\">",
+            );
+            html.push_str(&path);
+            html.push_str("</code> <span class=\"fx-chip\">paused (sleeping)</span></span>\n");
+        } else if budget_suspended {
+            html.push_str(
+                "<span class=\"app-pill-paused\"><span>Terminal</span> <code class=\"fx-code\">",
+            );
+            html.push_str(&path);
+            html.push_str(
+                "</code> <span class=\"fx-chip\" data-tone=\"critical\">suspended (budget)</span></span>\n",
+            );
+        } else if let Some(safe_url) = validate_safe_https_link(&term.url) {
+            html.push_str("<a class=\"fx-btn app-launch terminal-launch\" href=\"");
+            html.push_str(&escape_html(&safe_url));
+            html.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\">Open Terminal <code class=\"fx-code\">");
+            html.push_str(&path);
+            html.push_str("</code> &nearr;</a>\n");
         }
         html.push_str("</div>\n</div>\n");
     }
@@ -1034,6 +1076,7 @@ mod tests {
                     url: "https://git.kestrel.example.org/kestrel/declarations/src/branch/main/streams/orchard.yaml".to_owned(),
                 }),
                 applications: Vec::new(),
+                terminal: None,
                 budget: None,
             }],
         };
@@ -1087,6 +1130,7 @@ mod tests {
             identity_group_url: None,
             rights_file_link: None,
             applications: Vec::new(),
+            terminal: None,
             budget: Some(budget),
         };
 

@@ -1,6 +1,6 @@
-//! Self-service read-only Stream connect page subsystem (`SPEC.md` §5.8, `WS-UX-1`).
+//! Self-service read-only Stream connect page subsystem (`SPEC.md` §§5.8, 5.10, `WS-UX-1`, `WS-UX-3a`).
 //!
-//! Feature: WS-UX-1
+//! Feature: WS-UX-1, WS-UX-3a
 //!
 //! Runs behind a co-located `oauth2-proxy` (`v7.15.6`) sidecar container on a loopback-only
 //! internal read-only HTTP port (`127.0.0.1:<connect.controllerPort>`, default `8082`). Lists
@@ -47,8 +47,8 @@ pub use authz::{
     CallerAuthError, CallerIdentity, HEADER_FORWARDED_EMAIL, HEADER_FORWARDED_GROUPS,
     HEADER_FORWARDED_PREFERRED_USERNAME, HEADER_FORWARDED_USER, MAX_GROUPS_HEADER_LEN,
     extract_caller_identity, is_stream_app_authorized, is_stream_authorized,
-    match_stream_and_role_from_group_token, match_stream_from_group_token,
-    parse_groups_header_value, render_stream_group,
+    is_stream_terminal_authorized, match_stream_and_role_from_group_token,
+    match_stream_from_group_token, parse_groups_header_value, render_stream_group,
 };
 pub use html::{
     CONNECT_HTML_CSP, ConnectPageView, StreamConnectCard, escape_html, render_connect_page_html,
@@ -58,12 +58,12 @@ pub use kubeconfig::{
     stream_entry_host, stream_kubeconfig_filename, stream_login_client_id, stream_server_url,
 };
 pub use links::{
-    AppLaunchLink, RightsFileLink, build_account_console_url, build_app_launch_url,
-    build_identity_group_url, build_rights_file_link, build_sign_out_url, is_safe_application_path,
-    validate_safe_https_link,
+    AppLaunchLink, RightsFileLink, TerminalLaunchLink, build_account_console_url,
+    build_app_launch_url, build_identity_group_url, build_rights_file_link, build_sign_out_url,
+    is_safe_application_path, validate_safe_https_link,
 };
 pub use store::{
-    ConnectStreamApplication, ConnectStreamRecord, ConnectStreamStore,
+    ConnectStreamApplication, ConnectStreamRecord, ConnectStreamStore, ConnectStreamTerminal,
     extract_public_ca_b64_from_access_secret, extract_public_ca_b64_from_kubeconfig_yaml,
     parse_connect_stream_namespace, validate_and_canonicalize_public_ca_b64,
 };

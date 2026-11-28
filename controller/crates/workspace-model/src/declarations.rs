@@ -1,6 +1,6 @@
-//! Typed declaration models and Draft 2020-12 schema-equivalent validators (`SPEC.md` §§4.1–4.3, 8.5–8.7).
+//! Typed declaration models and Draft 2020-12 schema-equivalent validators (`SPEC.md` §§4.1–4.3, 5.10, 8.5–8.7).
 //!
-//! Feature: WS4b, WS-ENT-1, WS-ENT-3, WS-ENT-4
+//! Feature: WS4b, WS-ENT-1, WS-ENT-3, WS-ENT-4, WS-UX-3a
 //!
 //! Enforces 1-to-1 parity with `schemas/{installation,stream,tombstones}.schema.json` using pure
 //! Rust validation with zero external schema-engine crates, attaching exact 1-based `(line, col)`
@@ -32,8 +32,12 @@ use crate::scheduler::{
 };
 use crate::strict_yaml::{SpanMap, join_index, join_pointer};
 use crate::{
+    DEFAULT_TERMINAL_IDLE_TIMEOUT_MINUTES, DEFAULT_TERMINAL_MAX_SESSIONS_PER_USER,
+    DEFAULT_TERMINAL_MAX_TOTAL_SESSIONS, DEFAULT_TERMINAL_PATH, DEFAULT_TERMINAL_WARM_POOL_SIZE,
     MAX_APPLICATION_SERVICE_NAME_LEN, MAX_INTERNAL_GATEWAY_REQUEST_BYTES, MAX_MCP_CLOUD_CONNECTORS,
     MAX_MCP_CLOUD_REDIRECT_URIS, MAX_MCP_MANAGED_REDIRECT_URIS, MAX_SCHEDULER_NAME_LEN,
+    MAX_TERMINAL_IDLE_TIMEOUT_MINUTES, MAX_TERMINAL_ROLES, MAX_TERMINAL_SESSIONS_PER_USER,
+    MAX_TERMINAL_TOTAL_SESSIONS, MAX_TERMINAL_WARM_POOL_SIZE, MIN_TERMINAL_IDLE_TIMEOUT_MINUTES,
     WORKSPACE_SCHEMA_VERSION,
 };
 
@@ -118,12 +122,31 @@ pub struct StreamSpec {
     pub isolated_confirmation_origin: bool,
     /// Optional MCP/CLI Stream endpoint and OAuth 2.1 trust-tier declaration (`SPEC.md` §§4.3, 5.7, 5.9, `UX-1a`).
     pub mcp: Option<StreamMcpSpec>,
+    /// Optional per-Stream interactive TUI & warm-pool terminal workbench contract (`SPEC.md` §§4.3, 5.8, 5.9, 5.10, `WS-UX-3a`).
+    pub terminal: Option<StreamTerminalSpec>,
     pub ring: u64,
     /// Issue number of the one epic or task on the board (`SPEC.md` §4.3, D24); required on head
     /// by `check`, admitted absent on base.
     pub board_item: Option<u64>,
     /// Optional zero-egress, ingress-only sandboxed push-broker isolation profile (`SPEC.md` §8.7).
     pub push_broker: Option<PushBrokerSpec>,
+}
+
+/// Validated `stream.terminal` block (`SPEC.md` §§4.3, 5.8, 5.9, 5.10, `WS-UX-3a`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamTerminalSpec {
+    pub namespace: String,
+    pub service: String,
+    pub port: u16,
+    pub path: String,
+    pub roles: Vec<String>,
+    pub max_sessions_per_user: u64,
+    pub max_total_sessions: u64,
+    pub warm_pool_size: u64,
+    pub idle_timeout_minutes: u64,
+    pub allow_native_attach: bool,
+    pub cockpit_split_pane: bool,
 }
 
 /// Validated `stream.mcp` block (`SPEC.md` §§4.3, 5.7, 5.9, `UX-1a`).
@@ -1176,7 +1199,7 @@ fn validate_stream_spec(
     ctx: &mut ValidatorCtx<'_>,
     obj: &Map<String, Value>,
 ) -> Option<StreamSpec> {
-    const STREAM_KEYS: [&str; 19] = [
+    const STREAM_KEYS: [&str; 20] = [
         "name",
         "lifecycle",
         "size",
@@ -1193,6 +1216,7 @@ fn validate_stream_spec(
         "applicationRoles",
         "isolatedConfirmationOrigin",
         "mcp",
+        "terminal",
         "ring",
         "boardItem",
         "pushBroker",
@@ -1342,6 +1366,11 @@ fn validate_stream_spec(
         None => Some(None),
     };
 
+    let terminal = match obj.get("terminal") {
+        Some(v) => validate_stream_terminal(ctx, v).map(Some),
+        None => Some(None),
+    };
+
     let ring = ctx.require_u64_range(obj, "/stream", "ring", 0, u64::MAX);
 
     let board_item = match obj.get("boardItem") {
@@ -1374,6 +1403,7 @@ fn validate_stream_spec(
         application_roles,
         isolated_confirmation_origin: isolated_confirmation_origin?,
         mcp: mcp?,
+        terminal: terminal?,
         ring: ring?,
         board_item: board_item?,
         push_broker: push_broker?,
@@ -1885,6 +1915,212 @@ fn validate_mcp_cloud_connectors(
         }
     }
     if ok { Some(out) } else { None }
+}
+
+/// Returns `true` when `terminal_path` collides or overlaps with `app_path` (`SPEC.md` §5.10).
+///
+/// A root browser application (`"/"`) may coexist with a dedicated non-root terminal mount
+/// (e.g. `"/terminal/"`) when `isolatedConfirmationOrigin` is false; exact matches,
+/// `terminal_path == "/"` beside any application, and non-root prefix nesting are rejected.
+#[must_use]
+pub fn is_terminal_path_overlapping_app(app_path: &str, terminal_path: &str) -> bool {
+    app_path == terminal_path
+        || terminal_path == "/"
+        || (app_path != "/"
+            && (terminal_path.starts_with(app_path) || app_path.starts_with(terminal_path)))
+}
+
+fn validate_stream_terminal(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<StreamTerminalSpec> {
+    let p = "/stream/terminal";
+    let obj = ctx.require_object(val, p)?;
+    ctx.check_closed_keys(
+        obj,
+        p,
+        &[
+            "namespace",
+            "service",
+            "port",
+            "path",
+            "roles",
+            "maxSessionsPerUser",
+            "maxTotalSessions",
+            "warmPoolSize",
+            "idleTimeoutMinutes",
+            "allowNativeAttach",
+            "cockpitSplitPane",
+        ],
+    );
+    let namespace = ctx.require_formatted_string(
+        obj,
+        p,
+        "namespace",
+        |s| is_dns_label(s) && s != "kube-system",
+        "schema",
+        "must be a valid DNS label (1..=63) other than `kube-system`",
+    );
+    let service = ctx.require_formatted_string(
+        obj,
+        p,
+        "service",
+        |s| {
+            validate_rfc1035_label(s, MAX_APPLICATION_SERVICE_NAME_LEN).is_ok()
+                && s != "mcp-ingress"
+        },
+        "schema",
+        "must be a 1..=59 character RFC 1035 label starting with [a-z] and not equal to reserved `mcp-ingress`",
+    );
+    let port = ctx.require_port(obj, p, "port");
+    let path = match obj.get("path") {
+        Some(v) => {
+            let pp = join_pointer(p, "path");
+            ctx.as_string(v, &pp).and_then(|s| {
+                if is_application_path(&s) {
+                    Some(s)
+                } else {
+                    ctx.err_val(
+                        &pp,
+                        "schema-invalid-format",
+                        "schema",
+                        "`/stream/terminal/path` must start and end with `/`, hold only URL-safe segments without `.`/`..`, and not start with `/oauth2/`",
+                    );
+                    None
+                }
+            })
+        }
+        None => Some(DEFAULT_TERMINAL_PATH.to_owned()),
+    };
+    let roles = ctx.require_field(obj, p, "roles").and_then(|v| {
+        let rp = join_pointer(p, "roles");
+        let items = ctx.validate_unique_string_array(
+            v,
+            &rp,
+            1,
+            is_dns_label,
+            "schema",
+            "must be a valid DNS label (1..=63)",
+        )?;
+        if items.len() > MAX_TERMINAL_ROLES {
+            ctx.err_val(
+                &rp,
+                "schema-out-of-range",
+                "schema",
+                format!("`{rp}` may contain at most {MAX_TERMINAL_ROLES} roles"),
+            );
+            return None;
+        }
+        Some(items)
+    });
+    let max_sessions_per_user = match obj.get("maxSessionsPerUser") {
+        Some(v) => ctx.as_u64_range(
+            v,
+            &join_pointer(p, "maxSessionsPerUser"),
+            1,
+            MAX_TERMINAL_SESSIONS_PER_USER,
+        ),
+        None => Some(DEFAULT_TERMINAL_MAX_SESSIONS_PER_USER),
+    };
+    let max_total_sessions = match obj.get("maxTotalSessions") {
+        Some(v) => ctx.as_u64_range(
+            v,
+            &join_pointer(p, "maxTotalSessions"),
+            1,
+            MAX_TERMINAL_TOTAL_SESSIONS,
+        ),
+        None => Some(DEFAULT_TERMINAL_MAX_TOTAL_SESSIONS),
+    };
+    let warm_pool_size = match obj.get("warmPoolSize") {
+        Some(v) => ctx.as_u64_range(
+            v,
+            &join_pointer(p, "warmPoolSize"),
+            0,
+            MAX_TERMINAL_WARM_POOL_SIZE,
+        ),
+        None => Some(DEFAULT_TERMINAL_WARM_POOL_SIZE),
+    };
+    let idle_timeout_minutes = match obj.get("idleTimeoutMinutes") {
+        Some(v) => ctx.as_u64_range(
+            v,
+            &join_pointer(p, "idleTimeoutMinutes"),
+            MIN_TERMINAL_IDLE_TIMEOUT_MINUTES,
+            MAX_TERMINAL_IDLE_TIMEOUT_MINUTES,
+        ),
+        None => Some(DEFAULT_TERMINAL_IDLE_TIMEOUT_MINUTES),
+    };
+    let allow_native_attach = match obj.get("allowNativeAttach") {
+        Some(v) => match v.as_bool() {
+            Some(b) => Some(b),
+            None => {
+                ctx.err_val(
+                    &join_pointer(p, "allowNativeAttach"),
+                    "schema-invalid-type",
+                    "schema",
+                    "`/stream/terminal/allowNativeAttach` must be a boolean",
+                );
+                None
+            }
+        },
+        None => Some(true),
+    };
+    let cockpit_split_pane = match obj.get("cockpitSplitPane") {
+        Some(v) => match v.as_bool() {
+            Some(b) => Some(b),
+            None => {
+                ctx.err_val(
+                    &join_pointer(p, "cockpitSplitPane"),
+                    "schema-invalid-type",
+                    "schema",
+                    "`/stream/terminal/cockpitSplitPane` must be a boolean",
+                );
+                None
+            }
+        },
+        None => Some(true),
+    };
+
+    let mut bounds_ok = true;
+    if let (Some(per_user), Some(total)) = (max_sessions_per_user, max_total_sessions)
+        && total < per_user
+    {
+        ctx.err_val(
+            &join_pointer(p, "maxTotalSessions"),
+            "terminal-max-total-below-per-user",
+            "schema",
+            format!(
+                "`/stream/terminal/maxTotalSessions` ({total}) must be >= `maxSessionsPerUser` ({per_user}) (`SPEC.md` §5.10)"
+            ),
+        );
+        bounds_ok = false;
+    }
+    if let (Some(warm), Some(total)) = (warm_pool_size, max_total_sessions)
+        && warm > total
+    {
+        ctx.err_val(
+            &join_pointer(p, "warmPoolSize"),
+            "terminal-warm-pool-exceeds-max-total",
+            "schema",
+            format!(
+                "`/stream/terminal/warmPoolSize` ({warm}) must be <= `maxTotalSessions` ({total}) (`SPEC.md` §5.10)"
+            ),
+        );
+        bounds_ok = false;
+    }
+    if !bounds_ok {
+        return None;
+    }
+
+    Some(StreamTerminalSpec {
+        namespace: namespace?,
+        service: service?,
+        port: port?,
+        path: path?,
+        roles: roles?,
+        max_sessions_per_user: max_sessions_per_user?,
+        max_total_sessions: max_total_sessions?,
+        warm_pool_size: warm_pool_size?,
+        idle_timeout_minutes: idle_timeout_minutes?,
+        allow_native_attach: allow_native_attach?,
+        cockpit_split_pane: cockpit_split_pane?,
+    })
 }
 
 /// `stream.applications[].path`: `/`-delimited URL-safe segments, never `.` or `..`, never under `/oauth2/`.
