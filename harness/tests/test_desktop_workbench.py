@@ -2037,12 +2037,12 @@ printf 'DEC_SLEEP_AFTER=%s\\n' "$(nexus_route_decide sleep)"
                                     if mt == EXEC_STDOUT:
                                         buf.extend(pl)
                         child_pid = int(pid_file.read_text(encoding="utf-8").strip())
-                        # Send > 260 stdin frames packed into a few WS binary frames so in_queue (256) overflows!
-                        blob = b"".join(encode_exec_frame(EXEC_STDIN, b"A" * 4096) for _ in range(300))
+                        # Send > 256 individual WS binary packets ignoring credits so 256-packet queue overflows!
+                        pkt_frame = encode_exec_frame(EXEC_STDIN, b"A" * 4096)
                         close_code: int | None = None
                         try:
-                            for off in range(0, len(blob), 65536):
-                                ws_c.send_binary(blob[off : off + 65536])
+                            for _ in range(280):
+                                ws_c.send_binary(pkt_frame)
                             while True:
                                 ws_c.recv(timeout=3.0)
                         except WebSocketClosed as exc:
@@ -2491,12 +2491,128 @@ printf 'DEC_SLEEP_AFTER=%s\\n' "$(nexus_route_decide sleep)"
                     f"R3-M1 k8s/session_agent bulk upload failed: rc={res_k8s.returncode}, stderr={res_k8s.stderr!r}",
                 )
                 self.assertEqual(res_k8s.stdout.decode("utf-8").strip(), f"{len(bulk_payload)}:{expected_sha}")
-                self.assertEqual(EXEC_STDIN_MAX_BYTES, 4 * 1024 * 1024)
+                self.assertEqual(EXEC_STDIN_MAX_BYTES, 8 * 1024 * 1024)
             finally:
                 await broker.shutdown()
                 await transport.shutdown_agents()
 
         asyncio.run(_k8s_bulk_upload())
+
+    def test_r4_m1_multi_frame_64k_wisp_packets_and_r4_m2_agent_ws_bulk_upload_sleep(self) -> None:
+        """Regression suite for R4-M1 (64 KiB multi-frame Wisp packets + >1.5s sleep) & R4-M2 (--agent-ws bulk upload)."""
+        import hashlib
+
+        # 1. R4-M1: Compliant Wisp sender sends 60 x 64 KiB Wisp DATA packets, each packing 4 x 16 KiB exec frames
+        #    (240 sub-frames / 3.75 MiB <= 64 initial packet credits!) while child sleeps 1.8 s (> 1.5 s stall timeout),
+        #    waits for CONTINUE refill, then finishes upload with ZERO THROTTLED / 1008 drops!
+        base, port, _ = self._start_desktop_broker(extra_args=["--max-ws-lifetime-seconds", "30"])
+        alice_hdrs = _alice_headers(port)
+        sid = self._create_session(base, port, alice_hdrs, "R4 Multi-Frame 64K")
+
+        ws = SyncWebSocketClient.connect("127.0.0.1", port, f"/desktop/ws/wisp/{sid}?epoch=1", headers=alice_hdrs)
+        try:
+            mux = _SyncWispClientHelper(ws)
+            self.assertEqual(mux.connect_stream(1, "pod", 7682), "open")
+
+            sleep_cat = (
+                "import hashlib, sys, time; "
+                "time.sleep(1.8); "
+                "data = sys.stdin.buffer.read(); "
+                "sys.stdout.write(f'{len(data)}:{hashlib.sha256(data).hexdigest()}\\n')"
+            )
+            exec_dec = ExecFrameDecoder()
+            mux.send_stream_data(
+                1,
+                encode_exec_frame(
+                    EXEC_START,
+                    json.dumps({"argv": [sys.executable, "-c", sleep_cat], "tty": False}).encode("utf-8"),
+                ),
+            )
+            # Pack 4 x 16 KiB EXEC_STDIN frames into each 64 KiB Wisp DATA packet (60 packets = 240 frames = 3.75 MiB).
+            unit = (b"M" * 16384)
+            packed_64k = b"".join(encode_exec_frame(EXEC_STDIN, unit) for _ in range(4))
+            for _ in range(60):
+                mux.send_stream_data(1, packed_64k)
+            mux.send_stream_data(1, encode_exec_frame(EXEC_STDIN_EOF, b""))
+
+            expected_len = 60 * 4 * 16384
+            expected_sha = hashlib.sha256(unit * (60 * 4)).hexdigest()
+            out_buf = bytearray()
+            got_rc: int | None = None
+            while got_rc is None:
+                for mt, pl in mux.recv_exec_frames(1, exec_dec, timeout=10.0):
+                    if mt == EXEC_STDOUT:
+                        out_buf.extend(pl)
+                    elif mt == EXEC_EXIT:
+                        (got_rc,) = struct.unpack("!i", pl)
+            self.assertEqual(got_rc, 0)
+            self.assertNotIn(1, mux.stream_closed)
+            self.assertEqual(out_buf.decode("utf-8").strip(), f"{expected_len}:{expected_sha}")
+        finally:
+            ws.close()
+
+        # 2. R4-M2: `nexus-exec --agent-ws` uploading 5.5 MiB directly to SessionAgentServer `/exec` while child sleeps 1.8 s!
+        async def _agent_ws_bulk() -> None:
+            secret = secrets.token_hex(32)
+            work_ag = self.tmp_dir / "work-r4-agent-ws"
+            work_ag.mkdir(parents=True, exist_ok=True)
+            agent = SessionAgentServer(
+                host="127.0.0.1",
+                port=0,
+                secret=secret,
+                work_dir=work_ag,
+                backend_mode="local-pty",
+            )
+            await agent.start()
+            try:
+                owner_hash = compute_owner_sub_hash("alice-sub-001")
+                ag_sid = "tui-r4agws01"
+                ts_str = str(int(time.time()))
+                nonce = secrets.token_hex(16)
+                sig = compute_agent_signature(secret, ts_str, nonce, ag_sid, owner_hash, channel="exec")
+
+                bulk_data = (b"fedcba9876543210" * 1024) * 352  # 5.5 MiB
+                bulk_sha = hashlib.sha256(bulk_data).hexdigest()
+
+                def _run_agent_cli() -> subprocess.CompletedProcess[bytes]:
+                    return subprocess.run(
+                        [
+                            sys.executable,
+                            str(DESKTOP_DIR / "nexus-exec"),
+                            "--agent-ws",
+                            f"ws://127.0.0.1:{agent.bound_port}/exec",
+                            "--header",
+                            f"X-Nexus-Agent-Timestamp:{ts_str}",
+                            "--header",
+                            f"X-Nexus-Agent-Nonce:{nonce}",
+                            "--header",
+                            f"X-Nexus-Agent-Signature:{sig}",
+                            "--header",
+                            f"X-Nexus-Session-Id:{ag_sid}",
+                            "--header",
+                            f"X-Nexus-Owner-Hash:{owner_hash}",
+                            "--stdio",
+                            "--",
+                            sys.executable,
+                            "-c",
+                            sleep_cat,
+                        ],
+                        input=bulk_data,
+                        capture_output=True,
+                        timeout=25.0,
+                    )
+
+                res = await asyncio.to_thread(_run_agent_cli)
+                self.assertEqual(
+                    res.returncode,
+                    0,
+                    f"R4-M2 --agent-ws bulk upload with >1.5s sleep failed: rc={res.returncode}, stderr={res.stderr!r}",
+                )
+                self.assertEqual(res.stdout.decode("utf-8").strip(), f"{len(bulk_data)}:{bulk_sha}")
+            finally:
+                await agent.shutdown()
+
+        asyncio.run(_agent_ws_bulk())
 
 
 if __name__ == "__main__":

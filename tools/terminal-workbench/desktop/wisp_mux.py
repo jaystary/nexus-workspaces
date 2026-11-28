@@ -97,8 +97,9 @@ WISP_CLOSE_REFUSED = 0x44
 WISP_CLOSE_BLOCKED = 0x47
 WISP_CLOSE_THROTTLED = 0x48
 
-WISP_INITIAL_BUFFER = 128
+WISP_INITIAL_BUFFER = 64  # Aligned to 8 MiB stdin queue (64 x 64 KiB = 4 MiB, 2x byte headroom — R4-M1)
 WISP_CONTINUE_REFILL_THRESHOLD = WISP_INITIAL_BUFFER // 2
+WISP_EXPECTED_PACKET_BYTES = 64 * 1024  # Used to bound CONTINUE credits against free queue bytes (R4-M1)
 MAX_WISP_STREAMS_PER_SESSION = 32
 MAX_WISP_OUTBOUND_BYTES = 8 * 1024 * 1024  # 8 MiB per-mux outbound memory cap (R1-H2)
 MAX_WISP_STREAM_QUEUED_BYTES = 4 * 1024 * 1024  # 4 MiB per-stream outbound cap
@@ -241,7 +242,7 @@ def validate_wisp_destination(
 
 OnStreamDataAsync = Callable[[int, bytes], Awaitable[bool]]
 OnStreamCloseAsync = Callable[[int, int], Awaitable[None]]
-OnStreamConsumedAsync = Callable[[int, int], Awaitable[None]]
+OnStreamConsumedAsync = Callable[[int, int, "WispUpstreamStream | None"], Awaitable[None]]
 
 
 class WispUpstreamStream:
@@ -253,6 +254,9 @@ class WispUpstreamStream:
     def set_on_consumed(self, callback: OnStreamConsumedAsync | None) -> None:
         self._on_consumed = callback
 
+    def free_input_bytes(self) -> int | None:
+        return None
+
     async def write(self, data: bytes) -> None:
         raise NotImplementedError
 
@@ -261,7 +265,7 @@ class WispUpstreamStream:
 
 
 class _LocalExecWispStream(WispUpstreamStream):
-    """In-process non-root `exec` stream with byte/frame-bounded stdin & consumption-based CONTINUE credits."""
+    """In-process non-root `exec` stream with packet/byte-bounded stdin & consumption-based CONTINUE credits."""
 
     self_reports_consumption: bool = True
 
@@ -286,6 +290,9 @@ class _LocalExecWispStream(WispUpstreamStream):
             self._run(work_root, slot_id, home_dir, tmp_dir)
         )
 
+    def free_input_bytes(self) -> int | None:
+        return self._in_queue.free_bytes()
+
     async def _run(
         self,
         work_root: Path,
@@ -296,7 +303,7 @@ class _LocalExecWispStream(WispUpstreamStream):
         async def _recv_frame() -> tuple[int, bytes] | None:
             frame, pkt_credit = await self._in_queue.get()
             if pkt_credit > 0 and self._on_consumed is not None and not self._closed:
-                await self._on_consumed(self._stream_id, pkt_credit)
+                await self._on_consumed(self._stream_id, pkt_credit, self)
             return frame
 
         async def _send_frame(msg_type: int, payload: bytes) -> None:
@@ -341,14 +348,14 @@ class _LocalExecWispStream(WispUpstreamStream):
             return
         if not frames:
             if self._on_consumed is not None:
-                await self._on_consumed(self._stream_id, 1)
+                await self._on_consumed(self._stream_id, 1, self)
             return
         last_idx = len(frames) - 1
         for idx, frame in enumerate(frames):
             pkt_credit = 1 if idx == last_idx else 0
             try:
-                # R2-M3 / R3-M1: Enforce 256-frame + 4 MiB byte cap without blocking inbound_lock;
-                # compliant clients honoring CONTINUE credits stay strictly within 128 packets (~2 MiB).
+                # R2-M3 / R4-M1: Enforce 128-packet + 8 MiB byte cap without blocking inbound_lock;
+                # compliant clients honoring 64-packet CONTINUE credits stay strictly within budget.
                 self._in_queue.put_nowait(frame, pkt_credit=pkt_credit)
             except asyncio.QueueFull:
                 await self.close()
@@ -436,8 +443,12 @@ class _AgentWsWispStream(WispUpstreamStream):
         self._on_data = on_data
         self._on_close = on_close
         self._on_consumed: OnStreamConsumedAsync | None = None
+        self._remote_free_bytes: int | None = None
         self._closed = False
         self._reader_task = asyncio.get_running_loop().create_task(self._pump())
+
+    def free_input_bytes(self) -> int | None:
+        return self._remote_free_bytes
 
     async def _pump(self) -> None:
         reason = WISP_CLOSE_VOLUNTARY
@@ -451,7 +462,7 @@ class _AgentWsWispStream(WispUpstreamStream):
                         reason = WISP_CLOSE_THROTTLED
                         return
                 elif msg.opcode == OP_TEXT and self._on_consumed is not None:
-                    # R3-M1: Grant Wisp CONTINUE credits strictly as session_agent consumes inbound packets.
+                    # R3-M1 / L5: Grant Wisp CONTINUE credits strictly as session_agent consumes inbound packets.
                     try:
                         ctrl = json.loads(msg.text)
                     except json.JSONDecodeError:
@@ -459,10 +470,16 @@ class _AgentWsWispStream(WispUpstreamStream):
                     if isinstance(ctrl, dict) and ctrl.get("type") == "stream_consumed":
                         try:
                             pkts = int(ctrl.get("packets", 0))
-                        except (TypeError, ValueError):
+                        except (TypeError, ValueError, OverflowError):
                             pkts = 0
+                        raw_free = ctrl.get("free_bytes")
+                        if raw_free is not None:
+                            try:
+                                self._remote_free_bytes = max(0, int(raw_free))
+                            except (TypeError, ValueError, OverflowError):
+                                pass
                         if pkts > 0:
-                            await self._on_consumed(self._stream_id, pkts)
+                            await self._on_consumed(self._stream_id, pkts, self)
         except (WebSocketClosed, WebSocketError):
             pass
         except asyncio.CancelledError:
@@ -771,21 +788,43 @@ class WispMuxSession:
                 is_control=True,
             )
 
-    async def _on_stream_consumed(self, stream_id: int, count: int) -> None:
-        """R3-M1: Refills Wisp CONTINUE credits strictly after inbound packets are actually consumed."""
-        if self.closed or count <= 0 or stream_id not in self.streams:
+    def _compute_continue_window(self, stream_id: int, upstream: WispUpstreamStream | None) -> int:
+        """R4-M1 / L1: Bounds advertised CONTINUE credits to BOTH packet window and free queue bytes."""
+        in_flight = self._stream_in_flight.get(stream_id, 0)
+        pkt_room = max(0, WISP_INITIAL_BUFFER - in_flight)
+        free_b = upstream.free_input_bytes() if upstream is not None else None
+        if free_b is not None:
+            pkt_room = min(pkt_room, free_b // WISP_EXPECTED_PACKET_BYTES)
+        if in_flight == 0:
+            return max(1, pkt_room)
+        return pkt_room
+
+    async def _on_stream_consumed(
+        self,
+        stream_id: int,
+        count: int,
+        upstream: WispUpstreamStream | None = None,
+    ) -> None:
+        """R3-M1 / R4-M1 / L3: Refills Wisp CONTINUE credits strictly after inbound packets are consumed."""
+        if self.closed or count <= 0:
+            return
+        active = self.streams.get(stream_id)
+        if active is None or (upstream is not None and active is not upstream):
             return
         in_flight = max(0, self._stream_in_flight.get(stream_id, 0) - count)
         self._stream_in_flight[stream_id] = in_flight
         rx_count = self._stream_rx_count.get(stream_id, 0) + count
         if rx_count >= WISP_CONTINUE_REFILL_THRESHOLD:
-            self._stream_rx_count[stream_id] = 0
-            remaining = max(1, WISP_INITIAL_BUFFER - in_flight)
-            await self.enqueue_outbound_async(
-                encode_wisp_continue(stream_id, remaining),
-                stream_id=stream_id,
-                is_control=True,
-            )
+            remaining = self._compute_continue_window(stream_id, active)
+            if remaining > 0:
+                self._stream_rx_count[stream_id] = 0
+                await self.enqueue_outbound_async(
+                    encode_wisp_continue(stream_id, remaining),
+                    stream_id=stream_id,
+                    is_control=True,
+                )
+            else:
+                self._stream_rx_count[stream_id] = rx_count
         else:
             self._stream_rx_count[stream_id] = rx_count
 
@@ -902,7 +941,7 @@ class WispMuxSession:
                 # R3-M1: Streams with async stdin queues report consumption via _on_stream_consumed;
                 # synchronous streams (e.g. local 9p) consume immediately during write().
                 if not upstream.self_reports_consumption:
-                    await self._on_stream_consumed(stream_id, 1)
+                    await self._on_stream_consumed(stream_id, 1, upstream)
                 return
 
             if pkt_type == WISP_PKT_CLOSE:
@@ -1165,7 +1204,9 @@ class WispMuxManager:
                             )
                         )
                         for sid in migrated_ids:
-                            await new_ws.send_binary(encode_wisp_continue(sid, WISP_INITIAL_BUFFER))
+                            # L1: Advertise remaining window on handover rather than blindly resetting to WISP_INITIAL_BUFFER.
+                            rem_win = max(1, mux._compute_continue_window(sid, mux.streams.get(sid)))
+                            await new_ws.send_binary(encode_wisp_continue(sid, rem_win))
 
                         # 6. R2-M1: Ensure outbound writer is running on new_ws and wake old_ws reader.
                         mux.signal_ws_retired(old_ws)

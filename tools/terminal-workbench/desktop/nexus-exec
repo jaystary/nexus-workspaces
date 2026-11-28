@@ -56,6 +56,7 @@ from desktop.wisp_mux import (  # noqa: E402
 )
 from ws_protocol import (  # noqa: E402
     OP_BINARY,
+    OP_TEXT,
     SyncWebSocketClient,
     WebSocketClosed,
     WebSocketError,
@@ -181,11 +182,13 @@ class _TcpExecTransport(_ExecTransport):
 
 
 class _AgentWsExecTransport(_ExecTransport):
-    """Direct WebSocket transport to `session_agent` `/exec`."""
+    """Direct WebSocket transport to `session_agent` `/exec` honoring `stream_consumed` flow control (R4-M2)."""
 
-    def __init__(self, ws: SyncWebSocketClient) -> None:
+    def __init__(self, ws: SyncWebSocketClient, max_in_flight: int = 64) -> None:
         self._ws = ws
         self._decoder = ExecFrameDecoder()
+        self._in_flight = 0
+        self._max_in_flight = max(1, int(max_in_flight))
 
     def fileno(self) -> int:
         return self._ws.fileno()
@@ -193,7 +196,11 @@ class _AgentWsExecTransport(_ExecTransport):
     def has_buffered(self) -> bool:
         return self._ws.has_buffered_data()
 
+    def can_send(self) -> bool:
+        return self._in_flight < self._max_in_flight
+
     def send_exec(self, msg_type: int, payload: bytes = b"") -> None:
+        self._in_flight += 1
         self._ws.send_binary(encode_exec_frame(msg_type, payload))
 
     def recv_exec_frames(self) -> list[tuple[int, bytes]] | None:
@@ -201,6 +208,19 @@ class _AgentWsExecTransport(_ExecTransport):
             msg = self._ws.recv()
         except WebSocketClosed:
             return None
+        if msg.opcode == OP_TEXT:
+            try:
+                ctrl = json.loads(msg.text)
+            except json.JSONDecodeError:
+                return []
+            if isinstance(ctrl, dict) and ctrl.get("type") == "stream_consumed":
+                try:
+                    pkts = int(ctrl.get("packets", 0))
+                except (TypeError, ValueError, OverflowError):
+                    pkts = 0
+                if pkts > 0:
+                    self._in_flight = max(0, self._in_flight - pkts)
+            return []
         if msg.opcode != OP_BINARY:
             return []
         return self._decoder.feed(msg.payload)
@@ -262,7 +282,8 @@ class _WispWsExecTransport(_ExecTransport):
         if ptype == WISP_PKT_CONTINUE:
             if len(payload) >= 4:
                 (buf_rem,) = struct.unpack_from("<I", payload, 0)
-                self._send_credits = max(self._send_credits, int(buf_rem))
+                # L2: Wisp CONTINUE carries exact remaining buffer capacity, not an additive floor.
+                self._send_credits = int(buf_rem)
             return []
         if ptype == WISP_PKT_CLOSE:
             return None

@@ -187,51 +187,70 @@ EXEC_ERROR = 0x09
 MAX_EXEC_FRAME_BYTES = 512 * 1024  # 512 KiB cap (strictly below 1 MiB WS frame limit)
 MAX_EXEC_ARGV = 256
 MAX_EXEC_ENV_VARS = 128
-EXEC_STDIN_MAX_FRAMES = 256
-EXEC_STDIN_MAX_BYTES = 4 * 1024 * 1024  # 4 MiB byte cap alongside 256 frames (R3-M1)
+EXEC_STDIN_MAX_PACKETS = 256  # Generous packet slack above 64-packet Wisp window while strictly bounding queue (R4-M1)
+EXEC_STDIN_MAX_FRAMES = 8192  # Generous sub-frame cap for multi-frame Wisp packets while blocking 1-byte bombs
+EXEC_STDIN_MAX_BYTES = 8 * 1024 * 1024  # 8 MiB byte cap covering 64 x 64 KiB with 2x headroom (R4-M1)
 EXEC_STDIN_STALL_TIMEOUT_SECONDS = 1.5  # Bounded stall timeout when a sender ignores flow-control credits
 
 
 class BoundedExecInputQueue:
-    """Frame- and byte-bounded exec stdin queue with optional disconnect-aware backpressure (R3-M1)."""
+    """Packet-, frame-, and byte-bounded exec stdin queue with disconnect-aware backpressure (R3-M1 / R4-M1)."""
 
     def __init__(
         self,
         *,
+        max_packets: int = EXEC_STDIN_MAX_PACKETS,
         max_frames: int = EXEC_STDIN_MAX_FRAMES,
         max_bytes: int = EXEC_STDIN_MAX_BYTES,
     ) -> None:
+        self.max_packets = max(1, int(max_packets))
         self.max_frames = max(1, int(max_frames))
         self.max_bytes = max(MAX_EXEC_FRAME_BYTES, int(max_bytes))
         self._items: deque[tuple[tuple[int, bytes] | None, int]] = deque()
+        self._queued_packets = 0
         self._queued_bytes = 0
         self._closed = False
         self._not_empty = asyncio.Event()
         self._not_full = asyncio.Event()
         self._not_full.set()
 
-    def _can_fit(self, payload_len: int) -> bool:
+    def _can_fit(self, payload_len: int, pkt_credit: int) -> bool:
         if len(self._items) >= self.max_frames:
+            return False
+        if pkt_credit > 0 and self._queued_packets + pkt_credit > self.max_packets:
             return False
         if self._items and self._queued_bytes + payload_len > self.max_bytes:
             return False
         return True
 
+    def _update_not_full(self) -> None:
+        if (
+            len(self._items) < self.max_frames
+            and self._queued_packets < self.max_packets
+            and self._queued_bytes < self.max_bytes
+        ):
+            self._not_full.set()
+        else:
+            self._not_full.clear()
+
     def empty(self) -> bool:
         return not self._items
+
+    def free_bytes(self) -> int:
+        return max(0, self.max_bytes - self._queued_bytes)
 
     def put_nowait(self, frame: tuple[int, bytes], pkt_credit: int = 0) -> None:
         if self._closed:
             return
         flen = len(frame[1])
-        if not self._can_fit(flen):
+        if not self._can_fit(flen, pkt_credit):
             self._not_full.clear()
             raise asyncio.QueueFull
         self._items.append((frame, pkt_credit))
+        self._queued_packets += max(0, pkt_credit)
         self._queued_bytes += flen
         self._not_empty.set()
-        if len(self._items) >= self.max_frames or self._queued_bytes >= self.max_bytes:
-            self._not_full.clear()
+        self._update_not_full()
 
     async def put(
         self,
@@ -243,7 +262,7 @@ class BoundedExecInputQueue:
     ) -> bool:
         flen = len(frame[1])
         deadline = time.monotonic() + timeout
-        while not self._closed and not self._can_fit(flen):
+        while not self._closed and not self._can_fit(flen, pkt_credit):
             if is_closed_fn is not None and is_closed_fn():
                 return False
             rem = deadline - time.monotonic()
@@ -257,10 +276,10 @@ class BoundedExecInputQueue:
         if self._closed:
             return False
         self._items.append((frame, pkt_credit))
+        self._queued_packets += max(0, pkt_credit)
         self._queued_bytes += flen
         self._not_empty.set()
-        if len(self._items) >= self.max_frames or self._queued_bytes >= self.max_bytes:
-            self._not_full.clear()
+        self._update_not_full()
         return True
 
     def put_disconnect_nowait(self) -> None:
@@ -274,12 +293,13 @@ class BoundedExecInputQueue:
             self._not_empty.clear()
             await self._not_empty.wait()
         frame, pkt_credit = self._items.popleft()
+        if pkt_credit > 0:
+            self._queued_packets = max(0, self._queued_packets - pkt_credit)
         if frame is not None:
             self._queued_bytes = max(0, self._queued_bytes - len(frame[1]))
         if not self._items:
             self._not_empty.clear()
-        if len(self._items) < self.max_frames and self._queued_bytes < self.max_bytes:
-            self._not_full.set()
+        self._update_not_full()
         return frame, pkt_credit
 
     def close(self) -> None:

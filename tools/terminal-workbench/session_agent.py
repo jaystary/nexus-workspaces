@@ -451,7 +451,15 @@ class SessionAgentServer:
         async def _send_consumed(count: int) -> None:
             if count > 0 and not ws.closed:
                 try:
-                    await ws.send_text(json.dumps({"type": "stream_consumed", "packets": count}))
+                    await ws.send_text(
+                        json.dumps(
+                            {
+                                "type": "stream_consumed",
+                                "packets": count,
+                                "free_bytes": in_queue.free_bytes(),
+                            }
+                        )
+                    )
                 except Exception:  # noqa: BLE001
                     pass
 
@@ -476,9 +484,9 @@ class SessionAgentServer:
                     for idx, frame in enumerate(frames):
                         pkt_credit = 1 if idx == last_idx else 0
                         try:
-                            # R3-M1 / R2-M7: Apply disconnect-aware bounded backpressure on 256-frame / 4 MiB queue;
-                            # compliant Wisp clients stay <= 128 packets via CONTINUE credits, while misbehaving
-                            # senders stalling past cap fail closed with 1008 and immediate PGID teardown.
+                            # R3-M1 / R4-M1 / R2-M7: Disconnect-aware bounded backpressure on 128-packet / 8 MiB queue;
+                            # compliant Wisp and --agent-ws clients stay <= 64 packets via flow-control credits, while
+                            # non-compliant senders stalling past cap fail closed with 1008 and immediate PGID teardown.
                             ok = await in_queue.put(
                                 frame,
                                 pkt_credit=pkt_credit,
@@ -502,7 +510,7 @@ class SessionAgentServer:
             frame, pkt_credit = await in_queue.get()
             if pkt_credit > 0:
                 consumed_pkts += pkt_credit
-                if consumed_pkts >= 32 or in_queue.empty():
+                if consumed_pkts >= 16 or in_queue.empty():
                     to_send = consumed_pkts
                     consumed_pkts = 0
                     await _send_consumed(to_send)
