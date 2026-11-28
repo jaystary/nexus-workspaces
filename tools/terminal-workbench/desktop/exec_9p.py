@@ -184,7 +184,8 @@ EXEC_SIGNAL = 0x07
 EXEC_EXIT = 0x08
 EXEC_ERROR = 0x09
 
-MAX_EXEC_FRAME_BYTES = 512 * 1024  # 512 KiB cap (strictly below 1 MiB WS frame limit)
+MAX_EXEC_FRAME_BYTES = 512 * 1024  # 512 KiB max generic exec frame size (strictly below 1 MiB WS frame limit)
+MAX_EXEC_INBOUND_BYTES = 64 * 1024  # 64 KiB cap per inbound exec packet/frame (matches 64-credit Wisp window — R5-M1)
 MAX_EXEC_ARGV = 256
 MAX_EXEC_ENV_VARS = 128
 EXEC_STDIN_MAX_PACKETS = 256  # Generous packet slack above 64-packet Wisp window while strictly bounding queue (R4-M1)

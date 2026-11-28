@@ -2499,15 +2499,16 @@ printf 'DEC_SLEEP_AFTER=%s\\n' "$(nexus_route_decide sleep)"
         asyncio.run(_k8s_bulk_upload())
 
     def test_r4_m1_multi_frame_64k_wisp_packets_and_r4_m2_agent_ws_bulk_upload_sleep(self) -> None:
-        """Regression suite for R4-M1 (64 KiB multi-frame Wisp packets + >1.5s sleep) & R4-M2 (--agent-ws bulk upload)."""
+        """Regression suite for R4-M1 + R5-M1 (96 x ~64 KiB multi-frame Wisp packets + refill + >64 KiB refusal) & R4-M2."""
         import hashlib
+        from desktop.wisp_mux import WISP_CLOSE_INVALID_INFO
 
-        # 1. R4-M1: Compliant Wisp sender sends 60 x 64 KiB Wisp DATA packets, each packing 4 x 16 KiB exec frames
-        #    (240 sub-frames / 3.75 MiB <= 64 initial packet credits!) while child sleeps 1.8 s (> 1.5 s stall timeout),
-        #    waits for CONTINUE refill, then finishes upload with ZERO THROTTLED / 1008 drops!
+        # 1. R4-M1 + R5-M1: Compliant Wisp sender sends 96 x ~64 KiB Wisp DATA packets (> 64 initial credits!),
+        #    each packing 4 x 16300 B exec frames (384 sub-frames / ~6.0 MiB total), honoring CONTINUE credits
+        #    across a 1.8 s child sleep (> 1.5 s stall cap) -> exercises real CONTINUE refills with ZERO drops!
         base, port, _ = self._start_desktop_broker(extra_args=["--max-ws-lifetime-seconds", "30"])
         alice_hdrs = _alice_headers(port)
-        sid = self._create_session(base, port, alice_hdrs, "R4 Multi-Frame 64K")
+        sid = self._create_session(base, port, alice_hdrs, "R4/R5 Multi-Frame 64K")
 
         ws = SyncWebSocketClient.connect("127.0.0.1", port, f"/desktop/ws/wisp/{sid}?epoch=1", headers=alice_hdrs)
         try:
@@ -2521,6 +2522,7 @@ printf 'DEC_SLEEP_AFTER=%s\\n' "$(nexus_route_decide sleep)"
                 "sys.stdout.write(f'{len(data)}:{hashlib.sha256(data).hexdigest()}\\n')"
             )
             exec_dec = ExecFrameDecoder()
+            credits = WISP_INITIAL_BUFFER
             mux.send_stream_data(
                 1,
                 encode_exec_frame(
@@ -2528,15 +2530,37 @@ printf 'DEC_SLEEP_AFTER=%s\\n' "$(nexus_route_decide sleep)"
                     json.dumps({"argv": [sys.executable, "-c", sleep_cat], "tty": False}).encode("utf-8"),
                 ),
             )
-            # Pack 4 x 16 KiB EXEC_STDIN frames into each 64 KiB Wisp DATA packet (60 packets = 240 frames = 3.75 MiB).
-            unit = (b"M" * 16384)
+            credits -= 1
+            # Pack 4 x 16300 B EXEC_STDIN frames into each 65220 B (<= 64 KiB) Wisp DATA packet (96 packets = 384 frames).
+            unit = b"M" * 16300
             packed_64k = b"".join(encode_exec_frame(EXEC_STDIN, unit) for _ in range(4))
-            for _ in range(60):
-                mux.send_stream_data(1, packed_64k)
+            self.assertLessEqual(len(packed_64k), 65536)
+
+            sent_pkts = 0
+            total_pkts = 96
+            while sent_pkts < total_pkts:
+                if credits > 0:
+                    mux.send_stream_data(1, packed_64k)
+                    credits -= 1
+                    sent_pkts += 1
+                else:
+                    # Wait for consumption-based CONTINUE refill on stream 1!
+                    prev_cnt = mux.continue_counts.get(1, 0)
+                    deadline_c = time.monotonic() + 8.0
+                    while mux.continue_counts.get(1, 0) == prev_cnt and time.monotonic() < deadline_c:
+                        mux._pump_once(timeout=max(0.1, deadline_c - time.monotonic()))
+                    self.assertGreater(mux.continue_counts.get(1, 0), prev_cnt, "expected CONTINUE refill after sleep")
+                    credits = WISP_INITIAL_BUFFER // 2
+
+            while credits <= 0:
+                prev_cnt = mux.continue_counts.get(1, 0)
+                mux._pump_once(timeout=5.0)
+                if mux.continue_counts.get(1, 0) > prev_cnt:
+                    credits = 1
             mux.send_stream_data(1, encode_exec_frame(EXEC_STDIN_EOF, b""))
 
-            expected_len = 60 * 4 * 16384
-            expected_sha = hashlib.sha256(unit * (60 * 4)).hexdigest()
+            expected_len = total_pkts * 4 * len(unit)
+            expected_sha = hashlib.sha256(unit * (total_pkts * 4)).hexdigest()
             out_buf = bytearray()
             got_rc: int | None = None
             while got_rc is None:
@@ -2546,12 +2570,21 @@ printf 'DEC_SLEEP_AFTER=%s\\n' "$(nexus_route_decide sleep)"
                     elif mt == EXEC_EXIT:
                         (got_rc,) = struct.unpack("!i", pl)
             self.assertEqual(got_rc, 0)
-            self.assertNotIn(1, mux.stream_closed)
+            self.assertGreaterEqual(mux.continue_counts.get(1, 0), 2)
             self.assertEqual(out_buf.decode("utf-8").strip(), f"{expected_len}:{expected_sha}")
+
+            # R5-M1 negative control: inbound exec Wisp DATA packet > 64 KiB MUST be refused with WISP_CLOSE_INVALID_INFO!
+            self.assertEqual(mux.connect_stream(2, "pod", 7682), "open")
+            mux.send_stream_data(2, b"X" * 65537)
+            deadline_ov = time.monotonic() + 5.0
+            while 2 not in mux.stream_closed and time.monotonic() < deadline_ov:
+                mux._pump_once(timeout=max(0.1, deadline_ov - time.monotonic()))
+            self.assertEqual(mux.stream_closed.get(2), WISP_CLOSE_INVALID_INFO)
         finally:
             ws.close()
 
-        # 2. R4-M2: `nexus-exec --agent-ws` uploading 5.5 MiB directly to SessionAgentServer `/exec` while child sleeps 1.8 s!
+        # 2. R4-M2 + R5-M1: `nexus-exec --agent-ws` uploading 5.5 MiB directly to SessionAgentServer `/exec`
+        #    while child sleeps 1.8 s, PLUS direct >64 KiB inbound `/exec` WS message refused with 1009!
         async def _agent_ws_bulk() -> None:
             secret = secrets.token_hex(32)
             work_ag = self.tmp_dir / "work-r4-agent-ws"
@@ -2609,6 +2642,36 @@ printf 'DEC_SLEEP_AFTER=%s\\n' "$(nexus_route_decide sleep)"
                     f"R4-M2 --agent-ws bulk upload with >1.5s sleep failed: rc={res.returncode}, stderr={res.stderr!r}",
                 )
                 self.assertEqual(res.stdout.decode("utf-8").strip(), f"{len(bulk_data)}:{bulk_sha}")
+
+                # R5-M1 negative control: direct > 64 KiB inbound message on session_agent /exec closes with 1009!
+                ts2 = str(int(time.time()))
+                nonce2 = secrets.token_hex(16)
+                sig2 = compute_agent_signature(secret, ts2, nonce2, ag_sid, owner_hash, channel="exec")
+
+                def _send_oversize_agent_msg() -> int | None:
+                    ws_ov = SyncWebSocketClient.connect(
+                        "127.0.0.1",
+                        agent.bound_port,
+                        "/exec",
+                        headers={
+                            "X-Nexus-Agent-Timestamp": ts2,
+                            "X-Nexus-Agent-Nonce": nonce2,
+                            "X-Nexus-Agent-Signature": sig2,
+                            "X-Nexus-Session-Id": ag_sid,
+                            "X-Nexus-Owner-Hash": owner_hash,
+                        },
+                    )
+                    try:
+                        ws_ov.send_binary(b"O" * 65537)
+                        while True:
+                            ws_ov.recv(timeout=3.0)
+                    except WebSocketClosed as exc:
+                        return exc.code
+                    finally:
+                        ws_ov.close()
+
+                ov_code = await asyncio.to_thread(_send_oversize_agent_msg)
+                self.assertEqual(ov_code, 1009, "R5-M1: >64 KiB inbound /exec WS message must close with 1009")
             finally:
                 await agent.shutdown()
 

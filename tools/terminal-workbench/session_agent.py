@@ -50,6 +50,7 @@ from desktop.exec_9p import (  # noqa: E402
     BoundedExecInputQueue,
     EXEC_STDIN_STALL_TIMEOUT_SECONDS,
     ExecFrameDecoder,
+    MAX_EXEC_INBOUND_BYTES,
     NineP2000LServer,
     NinePFrameDecoder,
     encode_exec_frame,
@@ -443,10 +444,11 @@ class SessionAgentServer:
 
     async def _serve_exec_ws(self, ws: AsyncWebSocketServerConn, slot: SlotHandle) -> None:
         self._active_clients += 1
-        decoder = ExecFrameDecoder()
+        decoder = ExecFrameDecoder(max_frame_bytes=MAX_EXEC_INBOUND_BYTES)
         in_queue = BoundedExecInputQueue()
         stdin_overflow = False
         consumed_pkts = 0
+        pending_packets = 0
 
         async def _send_consumed(count: int) -> None:
             if count > 0 and not ws.closed:
@@ -467,24 +469,32 @@ class SessionAgentServer:
             return ws.closed or ws._reader.at_eof()
 
         async def _ws_reader() -> None:
-            nonlocal stdin_overflow
+            nonlocal stdin_overflow, pending_packets
             try:
                 while not ws.closed:
                     msg = await ws.recv()
                     if msg.opcode != OP_BINARY:
                         continue
+                    # R5-M1: Enforce <= 64 KiB per inbound /exec WS message and decoded frame (1009 on oversize).
+                    if len(msg.payload) > MAX_EXEC_INBOUND_BYTES:
+                        await ws.close(1009, "exec message exceeds 64 KiB limit")
+                        return
                     try:
                         frames = decoder.feed(msg.payload)
                     except ValueError:
-                        break
+                        await ws.close(1009, "exec frame exceeds 64 KiB limit")
+                        return
+                    # R5-M1: Carry partial-frame packet credit until a decoded frame is actually consumed!
+                    pending_packets += 1
                     if not frames:
-                        await _send_consumed(1)
                         continue
+                    pkt_credit_batch = pending_packets
+                    pending_packets = 0
                     last_idx = len(frames) - 1
                     for idx, frame in enumerate(frames):
-                        pkt_credit = 1 if idx == last_idx else 0
+                        pkt_credit = pkt_credit_batch if idx == last_idx else 0
                         try:
-                            # R3-M1 / R4-M1 / R2-M7: Disconnect-aware bounded backpressure on 128-packet / 8 MiB queue;
+                            # R3-M1 / R4-M1 / R2-M7: Disconnect-aware bounded backpressure on 256-packet / 8 MiB queue;
                             # compliant Wisp and --agent-ws clients stay <= 64 packets via flow-control credits, while
                             # non-compliant senders stalling past cap fail closed with 1008 and immediate PGID teardown.
                             ok = await in_queue.put(

@@ -246,7 +246,7 @@ class _WispWsExecTransport(_ExecTransport):
                 continue
             ptype, sid, payload = decode_wisp_packet(msg.payload)
             if ptype == WISP_PKT_CONTINUE and sid == self._stream_id:
-                self._send_credits = struct.unpack_from("<I", payload, 0)[0] if len(payload) >= 4 else 128
+                self._send_credits = struct.unpack_from("<I", payload, 0)[0] if len(payload) >= 4 else 64
                 return
             if ptype == WISP_PKT_CLOSE and sid == self._stream_id:
                 reason = payload[0] if payload else 0

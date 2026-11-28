@@ -42,6 +42,7 @@ try:
     from desktop.exec_9p import (
         BoundedExecInputQueue,
         ExecFrameDecoder,
+        MAX_EXEC_INBOUND_BYTES,
         NineP2000LServer,
         NinePFrameDecoder,
         encode_exec_frame,
@@ -60,6 +61,7 @@ except ImportError:
     from .exec_9p import (
         BoundedExecInputQueue,
         ExecFrameDecoder,
+        MAX_EXEC_INBOUND_BYTES,
         NineP2000LServer,
         NinePFrameDecoder,
         encode_exec_frame,
@@ -283,8 +285,9 @@ class _LocalExecWispStream(WispUpstreamStream):
         self._on_data = on_data
         self._on_close = on_close
         self._on_consumed: OnStreamConsumedAsync | None = None
-        self._decoder = ExecFrameDecoder()
+        self._decoder = ExecFrameDecoder(max_frame_bytes=MAX_EXEC_INBOUND_BYTES)
         self._in_queue = BoundedExecInputQueue()
+        self._pending_packets = 0
         self._closed = False
         self._task = asyncio.get_running_loop().create_task(
             self._run(work_root, slot_id, home_dir, tmp_dir)
@@ -340,21 +343,28 @@ class _LocalExecWispStream(WispUpstreamStream):
     async def write(self, data: bytes) -> None:
         if self._closed or not data:
             return
+        # R5-M1: Enforce <= 64 KiB per inbound exec Wisp packet so 64 packet credits never exceed 8 MiB queue cap.
+        if len(data) > WISP_EXPECTED_PACKET_BYTES:
+            await self.close()
+            await self._on_close(self._stream_id, WISP_CLOSE_INVALID_INFO)
+            return
         try:
             frames = self._decoder.feed(data)
         except ValueError:
             await self.close()
             await self._on_close(self._stream_id, WISP_CLOSE_INVALID_INFO)
             return
+        # R5-M1: Hold credit across partial-frame packets until a decoded frame is actually consumed!
+        self._pending_packets += 1
         if not frames:
-            if self._on_consumed is not None:
-                await self._on_consumed(self._stream_id, 1, self)
             return
+        pkt_credit_batch = self._pending_packets
+        self._pending_packets = 0
         last_idx = len(frames) - 1
         for idx, frame in enumerate(frames):
-            pkt_credit = 1 if idx == last_idx else 0
+            pkt_credit = pkt_credit_batch if idx == last_idx else 0
             try:
-                # R2-M3 / R4-M1: Enforce 128-packet + 8 MiB byte cap without blocking inbound_lock;
+                # R2-M3 / R4-M1: Enforce 256-packet + 8 MiB byte cap without blocking inbound_lock;
                 # compliant clients honoring 64-packet CONTINUE credits stay strictly within budget.
                 self._in_queue.put_nowait(frame, pkt_credit=pkt_credit)
             except asyncio.QueueFull:
@@ -437,9 +447,12 @@ class _AgentWsWispStream(WispUpstreamStream):
         ws_client: AsyncWebSocketClient,
         on_data: OnStreamDataAsync,
         on_close: OnStreamCloseAsync,
+        *,
+        channel: str = "exec",
     ) -> None:
         self._stream_id = stream_id
         self._ws = ws_client
+        self._channel = channel
         self._on_data = on_data
         self._on_close = on_close
         self._on_consumed: OnStreamConsumedAsync | None = None
@@ -500,6 +513,11 @@ class _AgentWsWispStream(WispUpstreamStream):
 
     async def write(self, data: bytes) -> None:
         if self._closed or self._ws.closed or not data:
+            return
+        # R5-M1: Enforce <= 64 KiB per inbound exec Wisp packet (leaving 9p 512 KiB P9_MAX_MSIZE untouched!).
+        if self._channel == "exec" and len(data) > WISP_EXPECTED_PACKET_BYTES:
+            await self.close()
+            await self._on_close(self._stream_id, WISP_CLOSE_INVALID_INFO)
             return
         await self._ws.send_binary(data)
 
@@ -814,7 +832,8 @@ class WispMuxSession:
         in_flight = max(0, self._stream_in_flight.get(stream_id, 0) - count)
         self._stream_in_flight[stream_id] = in_flight
         rx_count = self._stream_rx_count.get(stream_id, 0) + count
-        if rx_count >= WISP_CONTINUE_REFILL_THRESHOLD:
+        # R5-M1: Also flush CONTINUE when in_flight reaches 0 so byte-bound small refills (< 32) never stall.
+        if rx_count >= WISP_CONTINUE_REFILL_THRESHOLD or (rx_count > 0 and in_flight == 0):
             remaining = self._compute_continue_window(stream_id, active)
             if remaining > 0:
                 self._stream_rx_count[stream_id] = 0
@@ -1313,7 +1332,7 @@ def build_agent_ws_stream_factory(
         if channel not in ("exec", "9p"):
             raise WispDestinationBlockedError(f"unsupported agent Wisp channel {channel!r}")
         ws_client = await open_agent_ws(channel)
-        return _AgentWsWispStream(stream_id, ws_client, on_data, on_close)
+        return _AgentWsWispStream(stream_id, ws_client, on_data, on_close, channel=channel)
 
     return _factory
 
