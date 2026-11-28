@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+# Feature: WS-UX-3 — Terminal Workbench Runtime (WS-UX-3b, #173)
+"""Offline Helm lint/template, restricted PSS, A4/A5/A7/A8 admission parity, narrow RBAC,
+NetworkPolicy isolation, Containerfile pin, and W7 universality tests for charts/terminal-workbench.
+"""
+
+from __future__ import annotations
+
+import copy
+import importlib.util
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+from typing import Any
+import unittest
+
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+CHART_DIR = REPO_ROOT / "charts" / "terminal-workbench"
+CONTAINERFILE = REPO_ROOT / "tools" / "terminal-workbench" / "Containerfile"
+DEPS_PATH = REPO_ROOT / "deps.txt"
+CHECK_RULES_PATH = REPO_ROOT / "tools" / "check-rules" / "check_rules.py"
+
+
+def _load_check_rules() -> Any:
+    spec = importlib.util.spec_from_file_location("nexus_twb_check_rules", CHECK_RULES_PATH)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {CHECK_RULES_PATH}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+CHECK_RULES = _load_check_rules()
+
+
+def _helm_lint(values_file: Path | None = None) -> tuple[int, str, str]:
+    cmd = ["helm", "lint", str(CHART_DIR)]
+    if values_file is not None:
+        cmd.extend(["-f", str(values_file)])
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def _helm_template(
+    values: dict[str, Any] | Path | None = None,
+    *,
+    release: str = "twb-test",
+) -> tuple[int, list[dict[str, Any]], str]:
+    cmd = ["helm", "template", release, str(CHART_DIR)]
+    tmp_path: Path | None = None
+    try:
+        if isinstance(values, dict):
+            with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8") as tmp:
+                yaml.safe_dump(values, tmp, sort_keys=False)
+                tmp_path = Path(tmp.name)
+            cmd.extend(["-f", str(tmp_path)])
+        elif isinstance(values, Path):
+            cmd.extend(["-f", str(values)])
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0:
+            return proc.returncode, [], proc.stderr
+        docs = [d for d in yaml.safe_load_all(proc.stdout) if isinstance(d, dict)]
+        return 0, docs, proc.stderr
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+def _by_kind_name(docs: list[dict[str, Any]]) -> dict[tuple[str, str], dict[str, Any]]:
+    return {(str(d["kind"]), str(d["metadata"]["name"])): d for d in docs}
+
+
+def _assert_restricted_pod_spec(test: unittest.TestCase, pod_spec: dict[str, Any], label: str) -> None:
+    test.assertFalse(pod_spec.get("hostNetwork", False), f"{label}: hostNetwork must be false")
+    test.assertFalse(pod_spec.get("hostPID", False), f"{label}: hostPID must be false")
+    test.assertFalse(pod_spec.get("hostIPC", False), f"{label}: hostIPC must be false")
+    test.assertFalse(pod_spec.get("enableServiceLinks", True), f"{label}: enableServiceLinks must be false")
+    grace = pod_spec.get("terminationGracePeriodSeconds")
+    test.assertIsInstance(grace, int, f"{label}: terminationGracePeriodSeconds required (A7)")
+    test.assertTrue(0 <= grace <= 30, f"{label}: terminationGracePeriodSeconds must be 0..30 (A7), got {grace}")
+
+    psc = pod_spec.get("securityContext") or {}
+    test.assertIs(psc.get("runAsNonRoot"), True, f"{label}: runAsNonRoot must be true")
+    test.assertGreater(int(psc.get("runAsUser", 0)), 0, f"{label}: runAsUser must be non-zero")
+    test.assertEqual((psc.get("seccompProfile") or {}).get("type"), "RuntimeDefault", f"{label}: seccompProfile required")
+
+    containers = pod_spec.get("containers") or []
+    test.assertGreater(len(containers), 0, f"{label}: must define at least one container")
+    for c in containers:
+        img = str(c.get("image", ""))
+        test.assertRegex(img, r"@sha256:[0-9a-f]{64}$", f"{label}/{c['name']}: image must be digest-pinned")
+        csc = c.get("securityContext") or {}
+        test.assertIs(csc.get("runAsNonRoot"), True)
+        test.assertIs(csc.get("allowPrivilegeEscalation"), False)
+        test.assertIs(csc.get("readOnlyRootFilesystem"), True)
+        test.assertEqual((csc.get("capabilities") or {}).get("drop"), ["ALL"])
+        test.assertEqual((csc.get("seccompProfile") or {}).get("type"), "RuntimeDefault")
+
+
+class TestTerminalWorkbenchChart(unittest.TestCase):
+    """Verifies charts/terminal-workbench and tools/terminal-workbench/Containerfile."""
+
+    def test_helm_lint_default_and_ci_overlays(self) -> None:
+        for vf in (None, CHART_DIR / "ci" / "default-values.yaml", CHART_DIR / "ci" / "kata-values.yaml"):
+            rc, out, err = _helm_lint(vf)
+            self.assertEqual(rc, 0, f"helm lint failed for {vf}: {out}\n{err}")
+
+    def test_default_render_restricted_pss_narrow_rbac_and_networkpolicies(self) -> None:
+        rc, docs, err = _helm_template(CHART_DIR / "ci" / "default-values.yaml")
+        self.assertEqual(rc, 0, f"helm template failed: {err}")
+        objs = _by_kind_name(docs)
+
+        # 1. ServiceAccounts: broker mounts token for narrow pod-claim RBAC; session holds zero K8s credentials.
+        sa_broker = objs[("ServiceAccount", "terminal-broker")]
+        sa_session = objs[("ServiceAccount", "terminal-session")]
+        self.assertIs(sa_broker["automountServiceAccountToken"], True)
+        self.assertIs(sa_session["automountServiceAccountToken"], False)
+
+        # 2. Strictly namespace-scoped Role + RoleBinding ONLY (zero ClusterRole, zero secrets access).
+        cluster_rbac = [d for d in docs if d["kind"] in ("ClusterRole", "ClusterRoleBinding")]
+        self.assertEqual(cluster_rbac, [], "chart must never emit ClusterRole or ClusterRoleBinding")
+        role = objs[("Role", "terminal-broker-warm-pool")]
+        self.assertEqual(role["metadata"]["namespace"], "terminal-workbench")
+        self.assertEqual(len(role["rules"]), 1)
+        self.assertEqual(role["rules"][0]["resources"], ["pods"])
+        self.assertEqual(set(role["rules"][0]["verbs"]), {"get", "list", "watch", "create", "patch", "delete"})
+
+        # 3. Broker Deployment: restricted PSS, A5/A7/A8 labels, Cluster Mode enforced, spiegel/ mirror image.
+        dep = objs[("Deployment", "terminal-broker")]
+        dep_labels = dep["spec"]["template"]["metadata"]["labels"]
+        self.assertEqual(dep_labels["component"], "terminal-broker")
+        self.assertEqual(dep_labels["workspace.example.invalid/task"], "terminal")
+        self.assertNotIn("workspace.example.invalid/component", dep_labels)
+        _assert_restricted_pod_spec(self, dep["spec"]["template"]["spec"], "terminal-broker")
+        broker_container = dep["spec"]["template"]["spec"]["containers"][0]
+        self.assertIn("/spiegel/nexus-workspaces/terminal-workbench:", broker_container["image"])
+        env_map = {e["name"]: e["value"] for e in broker_container["env"]}
+        self.assertEqual(env_map["NEXUS_CLUSTER_MODE"], "1")
+        self.assertNotIn("--dev-login", broker_container["args"])
+
+        # 4. ClusterIP Service on port 7681 (A4 compliant).
+        svc = objs[("Service", "terminal-broker")]
+        self.assertEqual(svc["spec"]["type"], "ClusterIP")
+        self.assertEqual(svc["spec"]["ports"][0]["port"], 7681)
+
+        # 5. Warm-pool PodTemplate: restricted PSS, automountServiceAccountToken=false, zero secrets, warm-pool=ready.
+        pt = objs[("PodTemplate", "terminal-session-warm-template")]
+        pt_labels = pt["template"]["metadata"]["labels"]
+        self.assertEqual(pt_labels["component"], "terminal-session")
+        self.assertEqual(pt_labels["workspace.example.invalid/warm-pool"], "ready")
+        self.assertEqual(pt_labels["workspace.example.invalid/task"], "terminal")
+        self.assertNotIn("workspace.example.invalid/component", pt_labels)
+        pt_spec = pt["template"]["spec"]
+        self.assertIs(pt_spec["automountServiceAccountToken"], False)
+        _assert_restricted_pod_spec(self, pt_spec, "terminal-session-warm-template")
+        for vol in pt_spec["volumes"]:
+            self.assertIn("emptyDir", vol, "warm session pods must mount only ephemeral emptyDir scratch")
+            self.assertNotIn("secret", vol)
+
+        # 6. NetworkPolicies: default-deny-all + apps-login -> broker + broker -> session (zero lateral session ingress).
+        np_deny = objs[("NetworkPolicy", "default-deny-all")]
+        self.assertEqual(np_deny["spec"]["podSelector"], {})
+        self.assertEqual(set(np_deny["spec"]["policyTypes"]), {"Ingress", "Egress"})
+
+        np_broker_in = objs[("NetworkPolicy", "allow-terminal-broker-ingress")]
+        self.assertEqual(np_broker_in["spec"]["podSelector"]["matchLabels"], {"component": "terminal-broker"})
+        self.assertEqual(np_broker_in["spec"]["ingress"][0]["ports"][0]["port"], 7681)
+
+        np_sess_iso = objs[("NetworkPolicy", "allow-terminal-session-isolation")]
+        self.assertEqual(np_sess_iso["spec"]["podSelector"]["matchLabels"], {"component": "terminal-session"})
+        self.assertEqual(
+            np_sess_iso["spec"]["ingress"][0]["from"],
+            [{"podSelector": {"matchLabels": {"component": "terminal-broker"}}}],
+        )
+        self.assertEqual(np_sess_iso["spec"]["ingress"][0]["ports"][0]["port"], 7682)
+
+        # 7. ConfigMap JSON valid.
+        cm = objs[("ConfigMap", "terminal-broker-config")]
+        cfg = json.loads(cm["data"]["config.json"])
+        self.assertEqual(cfg["port"], 7681)
+        self.assertEqual(cfg["agentPort"], 7682)
+        self.assertEqual(cfg["warmPoolSize"], 3)
+
+    def test_kata_multiarch_overlay_renders_replicaset_and_runtimeclass(self) -> None:
+        rc, docs, err = _helm_template(CHART_DIR / "ci" / "kata-values.yaml")
+        self.assertEqual(rc, 0, f"kata overlay failed: {err}")
+        objs = _by_kind_name(docs)
+
+        dep = objs[("Deployment", "terminal-broker")]
+        self.assertEqual(dep["spec"]["template"]["spec"]["nodeSelector"], {"kubernetes.io/arch": "arm64"})
+
+        rs = objs[("ReplicaSet", "terminal-warm-pool")]
+        self.assertEqual(rs["spec"]["replicas"], 3)
+        rs_spec = rs["spec"]["template"]["spec"]
+        self.assertEqual(rs_spec["runtimeClassName"], "kata-clh-runtime-rs")
+        self.assertEqual(rs_spec["nodeSelector"], {"kubernetes.io/arch": "amd64"})
+        self.assertIs(rs_spec["automountServiceAccountToken"], False)
+        _assert_restricted_pod_spec(self, rs_spec, "terminal-warm-pool")
+
+    def test_fail_closed_invalid_configurations_rejected(self) -> None:
+        base = yaml.safe_load((CHART_DIR / "values.yaml").read_text(encoding="utf-8"))
+        bad_cases: list[tuple[str, dict[str, Any]]] = []
+
+        def _mut(name: str, fn: Any) -> None:
+            v = copy.deepcopy(base)
+            fn(v)
+            bad_cases.append((name, v))
+
+        _mut("devLogin-enabled", lambda v: v.__setitem__("devLogin", True))
+        _mut("kube-system-ns", lambda v: v["terminal"].__setitem__("namespace", "kube-system"))
+        _mut("reserved-mcp-ingress-svc", lambda v: v["terminal"].__setitem__("service", "mcp-ingress"))
+        _mut("oauth2-path", lambda v: v["terminal"].__setitem__("path", "/oauth2/terminal/"))
+        _mut("empty-roles", lambda v: v["terminal"].__setitem__("roles", []))
+        _mut("total-lt-per-user", lambda v: (v["terminal"].__setitem__("maxSessionsPerUser", 6), v["terminal"].__setitem__("maxTotalSessions", 4)))
+        _mut("warm-gt-total", lambda v: (v["terminal"].__setitem__("maxSessionsPerUser", 2), v["terminal"].__setitem__("maxTotalSessions", 2), v["terminal"].__setitem__("warmPoolSize", 3)))
+        _mut("betrieb-task-label", lambda v: v.__setitem__("taskLabel", "betrieb"))
+        _mut("grace-gt-30", lambda v: v["sessionPod"].__setitem__("terminationGracePeriodSeconds", 45))
+        _mut("zero-digest", lambda v: v["image"].__setitem__("digest", "sha256:" + ("0" * 64)))
+        _mut("unpinned-digest", lambda v: v["image"].__setitem__("digest", "latest"))
+        _mut("agent-port-equals-broker-port", lambda v: v["terminal"].__setitem__("agentPort", 7681))
+
+        for name, values in bad_cases:
+            rc, _docs, _err = _helm_template(values)
+            self.assertNotEqual(rc, 0, f"charts/terminal-workbench unexpectedly admitted invalid case {name}")
+
+    def test_containerfile_matches_deps_txt_pin_and_nonroot(self) -> None:
+        text = CONTAINERFILE.read_text(encoding="utf-8")
+        deps_text = DEPS_PATH.read_text(encoding="utf-8")
+        from_matches = re.findall(r"^FROM\s+(\S+)", text, flags=re.MULTILINE)
+        self.assertEqual(len(from_matches), 1)
+        base_img = from_matches[0]
+        self.assertRegex(base_img, r"@sha256:[0-9a-f]{64}$")
+        repo, pin = base_img.split(":", 1)
+        self.assertIn(f"image | {repo} | {pin}", deps_text)
+        self.assertIn("USER 65532:65532", text)
+        self.assertIn("PYTHONDONTWRITEBYTECODE=1", text)
+        self.assertNotIn("apk add", text)
+
+    def test_w7_universality_and_check_rules_clean(self) -> None:
+        findings = [
+            f
+            for f in CHECK_RULES.check_w7_universality(REPO_ROOT)
+            if f.path.startswith("charts/terminal-workbench/")
+        ]
+        self.assertEqual(findings, [], f"W7 violations in charts/terminal-workbench: {findings}")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,647 @@
+# Feature: WS-UX-3 — Terminal Workbench Runtime (WS-UX-3b, #173)
+"""Minimal, strict RFC 6455 WebSocket server (asyncio) and client (blocking socket) in stdlib."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+from dataclasses import dataclass
+import hashlib
+import os
+import socket
+import ssl
+import struct
+from typing import Mapping
+
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+OP_CONT = 0x0
+OP_TEXT = 0x1
+OP_BINARY = 0x2
+OP_CLOSE = 0x8
+OP_PING = 0x9
+OP_PONG = 0xA
+
+MAX_FRAME_BYTES = 1024 * 1024  # 1 MiB DoS cap per frame/message
+MAX_CONTROL_BYTES = 125
+
+
+class WebSocketError(Exception):
+    """Raised on RFC 6455 framing or protocol violations."""
+
+    def __init__(self, message: str, close_code: int = 1002) -> None:
+        super().__init__(message)
+        self.close_code = close_code
+
+
+class WebSocketClosed(Exception):
+    """Raised when a WebSocket connection closes cleanly or abruptly."""
+
+    def __init__(self, code: int = 1000, reason: str = "") -> None:
+        super().__init__(f"WebSocket closed ({code}): {reason}")
+        self.code = code
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class WSMessage:
+    opcode: int
+    payload: bytes
+
+    @property
+    def text(self) -> str:
+        return self.payload.decode("utf-8", errors="replace")
+
+
+def compute_accept_key(sec_websocket_key: str) -> str:
+    """Computes RFC 6455 Sec-WebSocket-Accept header value."""
+    digest = hashlib.sha1((sec_websocket_key.strip() + WS_GUID).encode("ascii")).digest()
+    return base64.b64encode(digest).decode("ascii")
+
+
+def validate_ws_upgrade_headers(headers: Mapping[str, str]) -> str:
+    """Validates incoming RFC 6455 upgrade headers and returns Sec-WebSocket-Key."""
+    lower = {k.lower(): v for k, v in headers.items()}
+    if lower.get("upgrade", "").strip().lower() != "websocket":
+        raise WebSocketError("missing or invalid Upgrade: websocket header")
+    conn_tokens = {tok.strip().lower() for tok in lower.get("connection", "").split(",")}
+    if "upgrade" not in conn_tokens:
+        raise WebSocketError("missing Connection: Upgrade token")
+    if lower.get("sec-websocket-version", "").strip() != "13":
+        raise WebSocketError("unsupported Sec-WebSocket-Version (expected 13)")
+    ws_key = lower.get("sec-websocket-key", "").strip()
+    if not ws_key:
+        raise WebSocketError("missing Sec-WebSocket-Key")
+    try:
+        decoded = base64.b64decode(ws_key, validate=True)
+    except Exception as exc:  # noqa: BLE001
+        raise WebSocketError("invalid base64 Sec-WebSocket-Key") from exc
+    if len(decoded) != 16:
+        raise WebSocketError("Sec-WebSocket-Key must decode to 16 bytes")
+    return ws_key
+
+
+def apply_mask(data: bytes, mask_key: bytes) -> bytes:
+    """Applies RFC 6455 4-byte XOR mask efficiently using big-integer XOR for bulk chunks."""
+    n = len(data)
+    if n == 0:
+        return b""
+    if n <= 32:
+        return bytes(b ^ mask_key[i & 3] for i, b in enumerate(data))
+    full_reps, rem = divmod(n, 4)
+    repeated = mask_key * full_reps + mask_key[:rem]
+    xored = int.from_bytes(data, "big") ^ int.from_bytes(repeated, "big")
+    return xored.to_bytes(n, "big")
+
+
+def encode_frame(opcode: int, payload: bytes, *, masked: bool = False) -> bytes:
+    """Encodes a single RFC 6455 WebSocket frame."""
+    if opcode >= 0x8 and len(payload) > MAX_CONTROL_BYTES:
+        raise WebSocketError("control frame payload exceeds 125 bytes")
+    if len(payload) > MAX_FRAME_BYTES:
+        raise WebSocketError("frame payload exceeds max limit", close_code=1009)
+    header = bytearray()
+    header.append(0x80 | (opcode & 0x0F))
+    length = len(payload)
+    mask_bit = 0x80 if masked else 0x00
+    if length < 126:
+        header.append(mask_bit | length)
+    elif length < 65536:
+        header.append(mask_bit | 126)
+        header.extend(struct.pack("!H", length))
+    else:
+        header.append(mask_bit | 127)
+        header.extend(struct.pack("!Q", length))
+    if masked:
+        mask_key = os.urandom(4)
+        header.extend(mask_key)
+        header.extend(apply_mask(payload, mask_key))
+    else:
+        header.extend(payload)
+    return bytes(header)
+
+
+class AsyncWebSocketServerConn:
+    """Server-side RFC 6455 WebSocket connection over asyncio StreamReader/StreamWriter."""
+
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self._reader = reader
+        self._writer = writer
+        self._write_lock = asyncio.Lock()
+        self.closed = False
+
+    async def send_frame(self, opcode: int, payload: bytes) -> None:
+        if self.closed:
+            return
+        raw = encode_frame(opcode, payload, masked=False)
+        async with self._write_lock:
+            if self.closed:
+                return
+            try:
+                self._writer.write(raw)
+                await self._writer.drain()
+            except (ConnectionError, OSError):
+                self.closed = True
+
+    async def send_text(self, text: str) -> None:
+        await self.send_frame(OP_TEXT, text.encode("utf-8"))
+
+    async def send_binary(self, data: bytes) -> None:
+        await self.send_frame(OP_BINARY, data)
+
+    async def send_pong(self, payload: bytes = b"") -> None:
+        await self.send_frame(OP_PONG, payload[:MAX_CONTROL_BYTES])
+
+    async def close(self, code: int = 1000, reason: str = "") -> None:
+        if self.closed:
+            return
+        body = struct.pack("!H", code) + reason.encode("utf-8")[:120]
+        try:
+            await self.send_frame(OP_CLOSE, body)
+        finally:
+            self.closed = True
+            try:
+                self._writer.close()
+                await self._writer.wait_closed()
+            except Exception:  # noqa: BLE001
+                pass
+
+    async def _read_single_frame(self) -> tuple[bool, int, bytes]:
+        try:
+            hdr = await self._reader.readexactly(2)
+        except (asyncio.IncompleteReadError, ConnectionError, OSError) as exc:
+            self.closed = True
+            raise WebSocketClosed(1006, "EOF") from exc
+
+        b0, b1 = hdr[0], hdr[1]
+        fin = bool(b0 & 0x80)
+        rsv = b0 & 0x70
+        opcode = b0 & 0x0F
+        masked = bool(b1 & 0x80)
+        length = b1 & 0x7F
+
+        if rsv != 0:
+            raise WebSocketError("non-zero RSV bits without negotiated extension")
+        if not masked:
+            raise WebSocketError("RFC 6455 requires client-to-server frames to be masked")
+        if opcode >= 0x8 and not fin:
+            raise WebSocketError("control frames MUST NOT be fragmented")
+
+        try:
+            if length == 126:
+                (length,) = struct.unpack("!H", await self._reader.readexactly(2))
+            elif length == 127:
+                (length,) = struct.unpack("!Q", await self._reader.readexactly(8))
+        except (asyncio.IncompleteReadError, ConnectionError, OSError) as exc:
+            self.closed = True
+            raise WebSocketClosed(1006, "EOF in length") from exc
+
+        if opcode >= 0x8 and length > MAX_CONTROL_BYTES:
+            raise WebSocketError("control frame exceeds 125 bytes")
+        if length > MAX_FRAME_BYTES:
+            raise WebSocketError("frame payload exceeds 1 MiB limit", close_code=1009)
+
+        try:
+            mask_key = await self._reader.readexactly(4)
+            payload = await self._reader.readexactly(length) if length else b""
+        except (asyncio.IncompleteReadError, ConnectionError, OSError) as exc:
+            self.closed = True
+            raise WebSocketClosed(1006, "EOF in payload") from exc
+
+        return fin, opcode, apply_mask(payload, mask_key)
+
+    async def recv(self) -> WSMessage:
+        """Receives the next complete data message (text or binary), auto-handling Ping/Pong/Close."""
+        frag_opcode: int | None = None
+        frag_chunks: list[bytes] = []
+        frag_total = 0
+
+        while True:
+            fin, opcode, payload = await self._read_single_frame()
+
+            if opcode == OP_PING:
+                await self.send_pong(payload)
+                continue
+            if opcode == OP_PONG:
+                continue
+            if opcode == OP_CLOSE:
+                code = 1000
+                reason = ""
+                if len(payload) >= 2:
+                    (code,) = struct.unpack("!H", payload[:2])
+                    reason = payload[2:].decode("utf-8", errors="replace")
+                await self.close(code, "")
+                raise WebSocketClosed(code, reason)
+
+            if opcode in (OP_TEXT, OP_BINARY):
+                if frag_opcode is not None:
+                    raise WebSocketError("interleaved data frame while fragmented message open")
+                if fin:
+                    if opcode == OP_TEXT:
+                        try:
+                            payload.decode("utf-8")
+                        except UnicodeDecodeError as exc:
+                            raise WebSocketError("invalid UTF-8 in text frame", close_code=1007) from exc
+                    return WSMessage(opcode=opcode, payload=payload)
+                frag_opcode = opcode
+                frag_chunks = [payload]
+                frag_total = len(payload)
+                continue
+
+            if opcode == OP_CONT:
+                if frag_opcode is None:
+                    raise WebSocketError("unexpected continuation frame")
+                frag_total += len(payload)
+                if frag_total > MAX_FRAME_BYTES:
+                    raise WebSocketError("fragmented message exceeds 1 MiB limit", close_code=1009)
+                frag_chunks.append(payload)
+                if fin:
+                    combined = b"".join(frag_chunks)
+                    op = frag_opcode
+                    if op == OP_TEXT:
+                        try:
+                            combined.decode("utf-8")
+                        except UnicodeDecodeError as exc:
+                            raise WebSocketError("invalid UTF-8 in text message", close_code=1007) from exc
+                    return WSMessage(opcode=op, payload=combined)
+                continue
+
+            raise WebSocketError(f"unsupported opcode 0x{opcode:x}")
+
+
+class AsyncWebSocketClient:
+    """Asyncio RFC 6455 WebSocket client (masked outgoing frames) for broker -> session_agent proxying."""
+
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self._reader = reader
+        self._writer = writer
+        self._write_lock = asyncio.Lock()
+        self.closed = False
+
+    @classmethod
+    async def connect(
+        cls,
+        host: str,
+        port: int,
+        path: str,
+        *,
+        use_tls: bool = False,
+        headers: Mapping[str, str] | None = None,
+        timeout: float = 10.0,
+        ca_file: str | None = None,
+    ) -> "AsyncWebSocketClient":
+        ssl_ctx: ssl.SSLContext | None = None
+        if use_tls:
+            ssl_ctx = ssl.create_default_context(cafile=ca_file)
+            ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(host, port, ssl=ssl_ctx),
+            timeout=timeout,
+        )
+        try:
+            ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+            expected_accept = compute_accept_key(ws_key)
+            default_port = 443 if use_tls else 80
+            host_fmt = f"[{host}]" if ":" in host and not host.startswith("[") else host
+            host_header = host_fmt if port == default_port else f"{host_fmt}:{port}"
+
+            req_headers: dict[str, str] = {
+                "Host": host_header,
+                "Upgrade": "websocket",
+                "Connection": "Upgrade",
+                "Sec-WebSocket-Key": ws_key,
+                "Sec-WebSocket-Version": "13",
+            }
+            if headers:
+                for k, v in headers.items():
+                    if "\r" in k or "\n" in k or "\r" in v or "\n" in v:
+                        raise WebSocketError("invalid CR/LF in client header")
+                    req_headers[k] = v
+
+            lines = [f"GET {path} HTTP/1.1"]
+            for k, v in req_headers.items():
+                lines.append(f"{k}: {v}")
+            writer.write(("\r\n".join(lines) + "\r\n\r\n").encode("utf-8"))
+            await asyncio.wait_for(writer.drain(), timeout=timeout)
+
+            raw_head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=timeout)
+            head_lines = raw_head[:-4].decode("iso-8859-1").split("\r\n")
+            if not head_lines or " 101 " not in head_lines[0]:
+                status_line = head_lines[0] if head_lines else "<empty>"
+                raise WebSocketError(f"upstream WebSocket upgrade refused: {status_line}")
+
+            resp_headers: dict[str, str] = {}
+            for line in head_lines[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    resp_headers[k.strip().lower()] = v.strip()
+            if resp_headers.get("sec-websocket-accept", "") != expected_accept:
+                raise WebSocketError("invalid upstream Sec-WebSocket-Accept")
+            return cls(reader, writer)
+        except Exception:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+
+    async def send_frame(self, opcode: int, payload: bytes) -> None:
+        if self.closed:
+            return
+        raw = encode_frame(opcode, payload, masked=True)
+        async with self._write_lock:
+            if self.closed:
+                return
+            try:
+                self._writer.write(raw)
+                await self._writer.drain()
+            except (ConnectionError, OSError):
+                self.closed = True
+
+    async def send_text(self, text: str) -> None:
+        await self.send_frame(OP_TEXT, text.encode("utf-8"))
+
+    async def send_binary(self, data: bytes) -> None:
+        await self.send_frame(OP_BINARY, data)
+
+    async def send_pong(self, payload: bytes = b"") -> None:
+        await self.send_frame(OP_PONG, payload[:MAX_CONTROL_BYTES])
+
+    async def close(self, code: int = 1000, reason: str = "") -> None:
+        if self.closed:
+            return
+        body = struct.pack("!H", code) + reason.encode("utf-8")[:120]
+        try:
+            await self.send_frame(OP_CLOSE, body)
+        finally:
+            self.closed = True
+            try:
+                self._writer.close()
+                await self._writer.wait_closed()
+            except Exception:  # noqa: BLE001
+                pass
+
+    async def _read_single_frame(self) -> tuple[bool, int, bytes]:
+        try:
+            hdr = await self._reader.readexactly(2)
+        except (asyncio.IncompleteReadError, ConnectionError, OSError) as exc:
+            self.closed = True
+            raise WebSocketClosed(1006, "EOF") from exc
+        b0, b1 = hdr[0], hdr[1]
+        fin = bool(b0 & 0x80)
+        opcode = b0 & 0x0F
+        masked = bool(b1 & 0x80)
+        length = b1 & 0x7F
+        try:
+            if length == 126:
+                (length,) = struct.unpack("!H", await self._reader.readexactly(2))
+            elif length == 127:
+                (length,) = struct.unpack("!Q", await self._reader.readexactly(8))
+        except (asyncio.IncompleteReadError, ConnectionError, OSError) as exc:
+            self.closed = True
+            raise WebSocketClosed(1006, "EOF in length") from exc
+        if length > MAX_FRAME_BYTES:
+            raise WebSocketError("upstream frame exceeds 1 MiB limit", close_code=1009)
+        try:
+            mask_key = await self._reader.readexactly(4) if masked else None
+            payload = await self._reader.readexactly(length) if length else b""
+        except (asyncio.IncompleteReadError, ConnectionError, OSError) as exc:
+            self.closed = True
+            raise WebSocketClosed(1006, "EOF in payload") from exc
+        if mask_key is not None:
+            payload = apply_mask(payload, mask_key)
+        return fin, opcode, payload
+
+    async def recv(self) -> WSMessage:
+        frag_opcode: int | None = None
+        frag_chunks: list[bytes] = []
+        frag_total = 0
+        while True:
+            fin, opcode, payload = await self._read_single_frame()
+            if opcode == OP_PING:
+                await self.send_pong(payload)
+                continue
+            if opcode == OP_PONG:
+                continue
+            if opcode == OP_CLOSE:
+                code = 1000
+                reason = ""
+                if len(payload) >= 2:
+                    (code,) = struct.unpack("!H", payload[:2])
+                    reason = payload[2:].decode("utf-8", errors="replace")
+                await self.close(code, "")
+                raise WebSocketClosed(code, reason)
+            if opcode in (OP_TEXT, OP_BINARY):
+                if fin:
+                    return WSMessage(opcode=opcode, payload=payload)
+                frag_opcode = opcode
+                frag_chunks = [payload]
+                frag_total = len(payload)
+                continue
+            if opcode == OP_CONT:
+                if frag_opcode is None:
+                    raise WebSocketError("unexpected continuation frame")
+                frag_total += len(payload)
+                if frag_total > MAX_FRAME_BYTES:
+                    raise WebSocketError("fragmented upstream message exceeds limit", close_code=1009)
+                frag_chunks.append(payload)
+                if fin:
+                    return WSMessage(opcode=frag_opcode, payload=b"".join(frag_chunks))
+                continue
+            raise WebSocketError(f"unsupported upstream opcode 0x{opcode:x}")
+
+
+class SyncWebSocketClient:
+    """Blocking RFC 6455 WebSocket client over stdlib socket/ssl for native CLI & tests."""
+
+    def __init__(self, sock: socket.socket, initial_buffer: bytes = b"") -> None:
+        self.sock = sock
+        self._buf = bytearray(initial_buffer)
+        self.closed = False
+
+    @classmethod
+    def connect(
+        cls,
+        host: str,
+        port: int,
+        path: str,
+        *,
+        use_tls: bool = False,
+        headers: Mapping[str, str] | None = None,
+        timeout: float = 10.0,
+        ca_file: str | None = None,
+    ) -> "SyncWebSocketClient":
+        raw_sock = socket.create_connection((host, port), timeout=timeout)
+        sock: socket.socket = raw_sock
+        if use_tls:
+            ctx = ssl.create_default_context(cafile=ca_file)
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            sock = ctx.wrap_socket(raw_sock, server_hostname=host)
+        sock.settimeout(timeout)
+
+        ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+        expected_accept = compute_accept_key(ws_key)
+        default_port = 443 if use_tls else 80
+        host_header = host if port == default_port else f"{host}:{port}"
+
+        req_headers: dict[str, str] = {
+            "Host": host_header,
+            "Upgrade": "websocket",
+            "Connection": "Upgrade",
+            "Sec-WebSocket-Key": ws_key,
+            "Sec-WebSocket-Version": "13",
+        }
+        if headers:
+            for k, v in headers.items():
+                if "\r" in k or "\n" in k or "\r" in v or "\n" in v:
+                    raise WebSocketError("invalid CR/LF in request header")
+                req_headers[k] = v
+
+        lines = [f"GET {path} HTTP/1.1"]
+        for k, v in req_headers.items():
+            lines.append(f"{k}: {v}")
+        raw_req = ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8")
+        sock.sendall(raw_req)
+
+        buf = bytearray()
+        while b"\r\n\r\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                sock.close()
+                raise WebSocketError("connection closed during WebSocket handshake")
+            buf.extend(chunk)
+            if len(buf) > 32768:
+                sock.close()
+                raise WebSocketError("HTTP handshake response headers too large")
+
+        sep = buf.index(b"\r\n\r\n")
+        head_bytes = bytes(buf[:sep])
+        leftover = bytes(buf[sep + 4 :])
+        head_lines = head_bytes.decode("iso-8859-1").split("\r\n")
+        if not head_lines or " 101 " not in head_lines[0]:
+            sock.close()
+            status_line = head_lines[0] if head_lines else "<empty>"
+            raise WebSocketError(f"WebSocket upgrade refused: {status_line}")
+
+        resp_headers: dict[str, str] = {}
+        for line in head_lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                resp_headers[k.strip().lower()] = v.strip()
+
+        if resp_headers.get("sec-websocket-accept", "") != expected_accept:
+            sock.close()
+            raise WebSocketError("invalid Sec-WebSocket-Accept from server")
+
+        sock.settimeout(None)
+        return cls(sock, initial_buffer=leftover)
+
+    def fileno(self) -> int:
+        return self.sock.fileno()
+
+    def has_buffered_data(self) -> bool:
+        return len(self._buf) > 0
+
+    def _read_exact(self, n: int) -> bytes:
+        while len(self._buf) < n:
+            chunk = self.sock.recv(max(4096, n - len(self._buf)))
+            if not chunk:
+                self.closed = True
+                raise WebSocketClosed(1006, "EOF")
+            self._buf.extend(chunk)
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def send_text(self, text: str) -> None:
+        self.sock.sendall(encode_frame(OP_TEXT, text.encode("utf-8"), masked=True))
+
+    def send_binary(self, data: bytes) -> None:
+        self.sock.sendall(encode_frame(OP_BINARY, data, masked=True))
+
+    def send_pong(self, payload: bytes = b"") -> None:
+        self.sock.sendall(encode_frame(OP_PONG, payload[:MAX_CONTROL_BYTES], masked=True))
+
+    def close(self, code: int = 1000, reason: str = "") -> None:
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            body = struct.pack("!H", code) + reason.encode("utf-8")[:120]
+            self.sock.sendall(encode_frame(OP_CLOSE, body, masked=True))
+        except OSError:
+            pass
+        finally:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+
+    def _read_single_frame(self) -> tuple[bool, int, bytes]:
+        hdr = self._read_exact(2)
+        b0, b1 = hdr[0], hdr[1]
+        fin = bool(b0 & 0x80)
+        opcode = b0 & 0x0F
+        masked = bool(b1 & 0x80)
+        length = b1 & 0x7F
+        if length == 126:
+            (length,) = struct.unpack("!H", self._read_exact(2))
+        elif length == 127:
+            (length,) = struct.unpack("!Q", self._read_exact(8))
+        if length > MAX_FRAME_BYTES:
+            raise WebSocketError("server frame exceeds 1 MiB limit", close_code=1009)
+        mask_key = self._read_exact(4) if masked else None
+        payload = self._read_exact(length) if length else b""
+        if mask_key is not None:
+            payload = apply_mask(payload, mask_key)
+        return fin, opcode, payload
+
+    def recv(self, timeout: float | None = None) -> WSMessage:
+        """Receives next complete message; handles Ping/Pong/Close automatically."""
+        prev_timeout = self.sock.gettimeout()
+        if timeout is not None:
+            self.sock.settimeout(timeout)
+        try:
+            frag_opcode: int | None = None
+            frag_chunks: list[bytes] = []
+            frag_total = 0
+            while True:
+                fin, opcode, payload = self._read_single_frame()
+                if opcode == OP_PING:
+                    self.send_pong(payload)
+                    continue
+                if opcode == OP_PONG:
+                    continue
+                if opcode == OP_CLOSE:
+                    code = 1000
+                    reason = ""
+                    if len(payload) >= 2:
+                        (code,) = struct.unpack("!H", payload[:2])
+                        reason = payload[2:].decode("utf-8", errors="replace")
+                    self.close(code, "")
+                    raise WebSocketClosed(code, reason)
+                if opcode in (OP_TEXT, OP_BINARY):
+                    if fin:
+                        return WSMessage(opcode=opcode, payload=payload)
+                    frag_opcode = opcode
+                    frag_chunks = [payload]
+                    frag_total = len(payload)
+                    continue
+                if opcode == OP_CONT:
+                    if frag_opcode is None:
+                        raise WebSocketError("unexpected continuation frame")
+                    frag_total += len(payload)
+                    if frag_total > MAX_FRAME_BYTES:
+                        raise WebSocketError("fragmented message exceeds limit", close_code=1009)
+                    frag_chunks.append(payload)
+                    if fin:
+                        return WSMessage(opcode=frag_opcode, payload=b"".join(frag_chunks))
+                    continue
+                raise WebSocketError(f"unsupported opcode 0x{opcode:x}")
+        finally:
+            if timeout is not None and not self.closed:
+                try:
+                    self.sock.settimeout(prev_timeout)
+                except OSError:
+                    pass

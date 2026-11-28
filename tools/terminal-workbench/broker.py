@@ -1,0 +1,1181 @@
+#!/usr/bin/env python3
+# Feature: WS-UX-3 — Terminal Workbench Runtime (WS-UX-3b, #173)
+"""Per-Stream multi-person isolated Terminal Broker HTTP + RFC 6455 WebSocket server."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+from dataclasses import dataclass, field
+import html
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shlex
+import shutil
+import signal
+import sys
+import time
+from typing import Any
+from urllib.parse import parse_qs
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from auth import (  # noqa: E402
+    AuthError,
+    Authenticator,
+    DEV_DEMO_PERSONAS,
+    VerifiedIdentity,
+    reject_client_owner_override,
+    validate_dev_login_bind,
+    validate_same_origin,
+)
+from backends import (  # noqa: E402
+    ClientAttachment,
+    DEFAULT_COLS,
+    DEFAULT_ROWS,
+    LocalPtyBackend,
+    LocalTmuxBackend,
+    RuntimeBackend,
+    SlotHandle,
+)
+from k8s_backend import KubernetesWarmPoolBackend  # noqa: E402
+from session_agent import AGENT_DEFAULT_PORT  # noqa: E402
+from ws_protocol import (  # noqa: E402
+    AsyncWebSocketServerConn,
+    OP_BINARY,
+    OP_TEXT,
+    WebSocketClosed,
+    WebSocketError,
+    compute_accept_key,
+    validate_ws_upgrade_headers,
+)
+
+UI_DIR = Path(__file__).resolve().parent / "ui"
+SESSION_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{2,63}$")
+SAFE_HOST_HEADER_RE = re.compile(
+    r"^(?:[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?|\[[0-9A-Fa-f:]+\])(?::[0-9]{1,5})?$"
+)
+SINGLETON_HEADERS: frozenset[str] = frozenset(
+    {
+        "host",
+        "content-length",
+        "authorization",
+        "origin",
+        "x-forwarded-user",
+        "x-forwarded-preferred-username",
+        "x-forwarded-groups",
+        "x-nexus-attach-token",
+    }
+)
+MAX_HTTP_BODY_BYTES = 65536
+
+STATIC_ASSETS: dict[str, tuple[str, str]] = {
+    "/assets/app.js": ("app.js", "application/javascript; charset=utf-8"),
+    "/assets/terminal.js": ("terminal.js", "application/javascript; charset=utf-8"),
+    "/assets/styles.css": ("styles.css", "text/css; charset=utf-8"),
+}
+
+STRICT_CSP = (
+    "default-src 'none'; "
+    "script-src 'self'; "
+    "style-src 'self'; "
+    "connect-src 'self' ws: wss:; "
+    "img-src 'self' data:; "
+    "font-src 'self'; "
+    "base-uri 'none'; "
+    "form-action 'self'; "
+    "frame-ancestors 'none'"
+)
+
+
+@dataclass
+class ConnectedClient:
+    client_id: str
+    kind: str  # "browser" | "cli"
+    ws: AsyncWebSocketServerConn
+    attachment: ClientAttachment | None = None
+    cols: int = DEFAULT_COLS
+    rows: int = DEFAULT_ROWS
+    connected_at: float = field(default_factory=time.time)
+    out_queue: asyncio.Queue[bytes | None] = field(default_factory=lambda: asyncio.Queue(maxsize=256))
+
+
+@dataclass
+class ManagedSession:
+    session_id: str
+    title: str
+    owner_sub_hash: str
+    owner_username: str
+    slot: SlotHandle
+    created_at: float
+    last_activity_at: float
+    claim_latency_ms: float
+    warm_hit: bool
+    reset_count: int = 0
+    last_reset_ms: float | None = None
+    clients: dict[str, ConnectedClient] = field(default_factory=dict)
+    op_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    def to_public_dict(self, label_prefix: str = "nexus.workspace") -> dict[str, object]:
+        return {
+            "session_id": self.session_id,
+            "title": self.title,
+            "owner_sub_hash": self.owner_sub_hash,
+            "owner_username": self.owner_username,
+            "slot_id": self.slot.slot_id,
+            "backend": self.slot.backend,
+            "created_at": self.created_at,
+            "last_activity_at": self.last_activity_at,
+            "claim_latency_ms": self.claim_latency_ms,
+            "warm_hit": self.warm_hit,
+            "reset_count": self.reset_count,
+            "last_reset_ms": self.last_reset_ms,
+            "attached_clients": [
+                {"client_id": c.client_id, "kind": c.kind, "cols": c.cols, "rows": c.rows}
+                for c in self.clients.values()
+            ],
+            "isolation": self.slot.isolation_metadata(label_prefix=label_prefix),
+        }
+
+
+def _render_dev_login_html(base_path: str, error_msg: str = "") -> bytes:
+    """Renders a strict-CSP zero-inline-JS dark-mode persona picker for loopback `--dev-login`."""
+    prefix = base_path.rstrip("/")
+    err_html = f'<div class="login-error">{html.escape(error_msg)}</div>' if error_msg else ""
+    cards: list[str] = []
+    for p in DEV_DEMO_PERSONAS.values():
+        groups_text = ", ".join(p.groups)
+        cards.append(
+            '<form method="POST" action="'
+            + html.escape(f"{prefix}/login")
+            + '" class="persona-form">'
+            + '<input type="hidden" name="persona" value="'
+            + html.escape(p.persona_id)
+            + '">'
+            + '<button type="submit" class="persona-card">'
+            + '<div class="persona-head">'
+            + f'<span class="persona-name">{html.escape(p.display_name)}</span>'
+            + f'<span class="persona-role">{html.escape(p.role)}</span>'
+            + "</div>"
+            + f'<div class="persona-meta">username: {html.escape(p.username)} · groups: {html.escape(groups_text)}</div>'
+            + "</button></form>"
+        )
+    page = (
+        "<!DOCTYPE html>\n"
+        '<html lang="en" data-theme="dark">\n<head>\n'
+        '<meta charset="utf-8">\n'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        "<title>Nexus Terminal Workbench — Local Dev Sign-In</title>\n"
+        f'<link rel="stylesheet" href="{html.escape(prefix)}/assets/styles.css">\n'
+        "</head>\n<body class=\"login-body\">\n"
+        '<main class="login-shell">\n'
+        '  <div class="login-badge">LOOPBACK DEV SSO MODE · 127.0.0.1 ONLY</div>\n'
+        "  <h1>Nexus Terminal Workbench</h1>\n"
+        "  <p class=\"login-sub\">Select an invented demo persona to test per-person multi-user isolation "
+        "(separate tmux servers, 0700 scratch dirs, and owner_sub_hash boundaries) in the same broker.</p>\n"
+        f"  {err_html}\n"
+        '  <div class="persona-grid">\n'
+        + "\n".join(cards)
+        + "\n  </div>\n"
+        '  <p class="login-foot">Production cluster mode authenticates strictly via apps-login '
+        "<code>X-Forwarded-User</code> headers and disables this page.</p>\n"
+        "</main>\n</body>\n</html>\n"
+    )
+    return page.encode("utf-8")
+
+
+class TerminalBroker:
+    """Asyncio HTTP/1.1 + RFC 6455 WebSocket broker enforcing strict per-person terminal isolation."""
+
+    def __init__(
+        self,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 7681,
+        backend: RuntimeBackend,
+        authenticator: Authenticator,
+        max_sessions_per_user: int = 4,
+        max_total_sessions: int = 16,
+        idle_timeout_minutes: int = 60,
+        allow_native_attach: bool = True,
+        cockpit_split_pane: bool = True,
+        base_path: str = "",
+        label_prefix: str = "nexus.workspace",
+        stream_name: str = "workbench",
+    ) -> None:
+        validate_dev_login_bind(host, authenticator.dev_login)
+        if not (1 <= max_sessions_per_user <= 8):
+            raise ValueError("max_sessions_per_user must be in 1..8")
+        if not (1 <= max_total_sessions <= 64) or max_total_sessions < max_sessions_per_user:
+            raise ValueError("max_total_sessions must be in max_sessions_per_user..64")
+        if not (5 <= idle_timeout_minutes <= 1440):
+            raise ValueError("idle_timeout_minutes must be in 5..1440")
+
+        self.host = host
+        self.port = port
+        self.backend = backend
+        self.auth = authenticator
+        self.max_sessions_per_user = max_sessions_per_user
+        self.max_total_sessions = max_total_sessions
+        self.idle_timeout_minutes = idle_timeout_minutes
+        self.allow_native_attach = allow_native_attach
+        self.cockpit_split_pane = cockpit_split_pane
+        self.base_path = base_path.rstrip("/") if base_path and base_path != "/" else ""
+        self.label_prefix = label_prefix
+        self.stream_name = stream_name
+
+        self._sessions: dict[str, ManagedSession] = {}
+        self._pending_claims_by_owner: dict[str, int] = {}
+        self._pending_claims_total: int = 0
+        self._lock = asyncio.Lock()
+        self._server: asyncio.AbstractServer | None = None
+        self._reaper_task: asyncio.Task[None] | None = None
+        self.bound_port: int = port
+
+    async def start(self) -> None:
+        await self.backend.start()
+        self._server = await asyncio.start_server(self._handle_connection, self.host, self.port)
+        sockets = self._server.sockets or []
+        if sockets:
+            self.bound_port = int(sockets[0].getsockname()[1])
+        self._reaper_task = asyncio.create_task(self._idle_reaper_loop())
+
+    async def shutdown(self) -> None:
+        if self._reaper_task is not None:
+            self._reaper_task.cancel()
+            try:
+                await self._reaper_task
+            except BaseException:
+                pass
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+        async with self._lock:
+            all_sessions = list(self._sessions.values())
+            self._sessions.clear()
+        for sess in all_sessions:
+            await self._teardown_session(sess)
+        await self.backend.shutdown()
+
+    async def _idle_reaper_loop(self) -> None:
+        timeout_sec = float(self.idle_timeout_minutes * 60)
+        while True:
+            await asyncio.sleep(30.0)
+            now = time.time()
+            stale: list[ManagedSession] = []
+            async with self._lock:
+                for sid, sess in list(self._sessions.items()):
+                    if not sess.clients and (now - sess.last_activity_at) > timeout_sec:
+                        stale.append(self._sessions.pop(sid))
+            for sess in stale:
+                await self._teardown_session(sess)
+
+    async def _teardown_session(self, sess: ManagedSession) -> None:
+        clients = list(sess.clients.values())
+        sess.clients.clear()
+        for client in clients:
+            try:
+                await client.ws.send_text(json.dumps({"type": "session_closed", "session_id": sess.session_id}))
+            except Exception:  # noqa: BLE001
+                pass
+            if client.attachment is not None:
+                await client.attachment.detach()
+            await client.ws.close(1000, "session closed")
+        await self.backend.destroy_slot(sess.slot)
+
+    def _strip_base_path(self, raw_path: str) -> str:
+        path = raw_path.split("?", 1)[0]
+        if self.base_path and (path == self.base_path or path.startswith(self.base_path + "/")):
+            stripped = path[len(self.base_path) :]
+            return stripped if stripped else "/"
+        return path
+
+    def _security_headers(self) -> list[str]:
+        return [
+            f"Content-Security-Policy: {STRICT_CSP}",
+            "X-Frame-Options: DENY",
+            "X-Content-Type-Options: nosniff",
+            "Referrer-Policy: no-referrer",
+            "Cache-Control: no-store",
+            "Permissions-Policy: camera=(), microphone=(), geolocation=()",
+        ]
+
+    async def _send_response(
+        self,
+        writer: asyncio.StreamWriter,
+        status: int,
+        reason: str,
+        body: bytes,
+        *,
+        content_type: str = "application/json; charset=utf-8",
+        extra_headers: list[str] | None = None,
+    ) -> None:
+        hdrs = [
+            f"HTTP/1.1 {status} {reason}",
+            f"Content-Type: {content_type}",
+            f"Content-Length: {len(body)}",
+            *self._security_headers(),
+            "Connection: close",
+        ]
+        if extra_headers:
+            hdrs.extend(extra_headers)
+        writer.write(("\r\n".join(hdrs) + "\r\n\r\n").encode("ascii") + body)
+        await writer.drain()
+
+    async def _send_json(
+        self,
+        writer: asyncio.StreamWriter,
+        status: int,
+        payload: dict[str, object],
+        *,
+        extra_headers: list[str] | None = None,
+    ) -> None:
+        reason = {
+            200: "OK",
+            201: "Created",
+            400: "Bad Request",
+            401: "Unauthorized",
+            403: "Forbidden",
+            404: "Not Found",
+            405: "Method Not Allowed",
+            429: "Too Many Requests",
+            500: "Internal Server Error",
+            503: "Service Unavailable",
+        }.get(status, "OK")
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        await self._send_response(writer, status, reason, body, extra_headers=extra_headers)
+
+    async def _send_redirect(
+        self,
+        writer: asyncio.StreamWriter,
+        location: str,
+        *,
+        extra_headers: list[str] | None = None,
+    ) -> None:
+        hdrs = [f"Location: {location}"]
+        if extra_headers:
+            hdrs.extend(extra_headers)
+        await self._send_response(
+            writer,
+            302,
+            "Found",
+            b"",
+            content_type="text/plain; charset=utf-8",
+            extra_headers=hdrs,
+        )
+
+    async def _read_http_request(
+        self, reader: asyncio.StreamReader
+    ) -> tuple[str, str, dict[str, str], bytes] | None:
+        try:
+            raw_head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=15.0)
+        except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, asyncio.TimeoutError, ConnectionError):
+            return None
+        lines = raw_head[:-4].decode("iso-8859-1").split("\r\n")
+        if not lines:
+            return None
+        parts = lines[0].split(" ")
+        if len(parts) < 2:
+            return None
+        method = parts[0].upper()
+        raw_target = parts[1]
+        headers: dict[str, str] = {}
+        seen_lower: set[str] = set()
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                ks = k.strip()
+                kl = ks.lower()
+                if kl in SINGLETON_HEADERS and kl in seen_lower:
+                    return None
+                seen_lower.add(kl)
+                headers[ks] = v.strip()
+
+        content_length = 0
+        for k, v in headers.items():
+            if k.lower() == "content-length":
+                try:
+                    content_length = int(v)
+                except ValueError:
+                    return None
+        if content_length < 0 or content_length > MAX_HTTP_BODY_BYTES:
+            return None
+        body = b""
+        if content_length > 0:
+            try:
+                body = await asyncio.wait_for(reader.readexactly(content_length), timeout=10.0)
+            except (asyncio.IncompleteReadError, asyncio.TimeoutError, ConnectionError):
+                return None
+        return method, raw_target, headers, body
+
+    def _get_owned_session_or_none(self, session_id: str, owner_sub_hash: str) -> ManagedSession | None:
+        if not SESSION_ID_RE.fullmatch(session_id):
+            return None
+        sess = self._sessions.get(session_id)
+        if sess is None or sess.owner_sub_hash != owner_sub_hash:
+            return None
+        return sess
+
+    async def _broadcast_clients(self, sess: ManagedSession) -> None:
+        payload = json.dumps(
+            {
+                "type": "clients",
+                "session_id": sess.session_id,
+                "count": len(sess.clients),
+                "clients": [
+                    {"client_id": c.client_id, "kind": c.kind, "cols": c.cols, "rows": c.rows}
+                    for c in sess.clients.values()
+                ],
+            }
+        )
+        for client in list(sess.clients.values()):
+            try:
+                await client.ws.send_text(payload)
+            except Exception:  # noqa: BLE001
+                pass
+
+    async def _handle_connection(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        keep_open = False
+        try:
+            req = await self._read_http_request(reader)
+            if req is None:
+                return
+            method, raw_target, headers, body = req
+            path = self._strip_base_path(raw_target)
+
+            # 1. Health endpoints (unauthenticated minimal status; zero user data).
+            if method == "GET" and path in ("/healthz", "/readyz"):
+                telem = self.backend.pool_telemetry()
+                await self._send_json(
+                    writer,
+                    200,
+                    {
+                        "status": "ok",
+                        "backend": telem.get("backend"),
+                        "warm_ready": telem.get("warm_ready"),
+                        "warm_pool_size": telem.get("warm_pool_size"),
+                    },
+                )
+                return
+
+            # 2. Static UI assets (strict hardcoded allowlist, zero CDN, zero path traversal).
+            if method == "GET" and path in STATIC_ASSETS:
+                filename, ctype = STATIC_ASSETS[path]
+                asset_path = UI_DIR / filename
+                await self._send_response(
+                    writer,
+                    200,
+                    "OK",
+                    asset_path.read_bytes(),
+                    content_type=ctype,
+                )
+                return
+
+            # 3. Local dev SSO endpoints (strictly disabled / 404 in cluster mode).
+            if path == "/login":
+                if not self.auth.dev_login:
+                    await self._send_json(writer, 404, {"error": "not found"})
+                    return
+                if method == "GET":
+                    await self._send_response(
+                        writer,
+                        200,
+                        "OK",
+                        _render_dev_login_html(self.base_path),
+                        content_type="text/html; charset=utf-8",
+                    )
+                    return
+                if method == "POST":
+                    try:
+                        validate_same_origin(headers, require_origin_or_xhr=False)
+                    except AuthError as exc:
+                        await self._send_json(writer, exc.status, {"error": exc.message})
+                        return
+                    ctype = next((v.lower() for k, v in headers.items() if k.lower() == "content-type"), "")
+                    persona_id = ""
+                    is_json = "application/json" in ctype
+                    if is_json:
+                        try:
+                            data = json.loads(body.decode("utf-8")) if body else {}
+                            persona_id = str(data.get("persona", "")) if isinstance(data, dict) else ""
+                        except Exception:  # noqa: BLE001
+                            persona_id = ""
+                    else:
+                        form = parse_qs(body.decode("utf-8", errors="replace"))
+                        persona_id = (form.get("persona") or [""])[0]
+                    try:
+                        cookie_val, ident = self.auth.issue_dev_cookie_value(persona_id)
+                    except AuthError as exc:
+                        if is_json:
+                            await self._send_json(writer, exc.status, {"error": exc.message})
+                        else:
+                            await self._send_response(
+                                writer,
+                                exc.status,
+                                "Bad Request",
+                                _render_dev_login_html(self.base_path, exc.message),
+                                content_type="text/html; charset=utf-8",
+                            )
+                        return
+                    set_cookie = self.auth.format_set_cookie(cookie_val)
+                    if is_json:
+                        await self._send_json(
+                            writer,
+                            200,
+                            {"ok": True, "identity": ident.to_public_dict()},
+                            extra_headers=[f"Set-Cookie: {set_cookie}"],
+                        )
+                    else:
+                        await self._send_redirect(
+                            writer,
+                            f"{self.base_path}/" if self.base_path else "/",
+                            extra_headers=[f"Set-Cookie: {set_cookie}"],
+                        )
+                    return
+
+            if path == "/logout":
+                if not self.auth.dev_login:
+                    await self._send_json(writer, 404, {"error": "not found"})
+                    return
+                if method in ("GET", "POST"):
+                    if method == "POST":
+                        try:
+                            validate_same_origin(headers, require_origin_or_xhr=False)
+                        except AuthError as exc:
+                            await self._send_json(writer, exc.status, {"error": exc.message})
+                            return
+                    clear_cookie = self.auth.format_clear_cookie()
+                    await self._send_redirect(
+                        writer,
+                        f"{self.base_path}/login",
+                        extra_headers=[f"Set-Cookie: {clear_cookie}"],
+                    )
+                    return
+
+            # 4. WebSocket PTY endpoint: `/ws/sessions/<session_id>`
+            if method == "GET" and path.startswith("/ws/sessions/"):
+                session_id = path[len("/ws/sessions/") :]
+                keep_open = await self._handle_ws_upgrade(reader, writer, headers, session_id)
+                return
+
+            # 5. Authenticated UI root `/`
+            if method == "GET" and path in ("/", ""):
+                try:
+                    self.auth.authenticate_http(headers)
+                except AuthError as exc:
+                    if self.auth.dev_login and exc.status == 401:
+                        await self._send_redirect(writer, f"{self.base_path}/login")
+                        return
+                    await self._send_json(writer, exc.status, {"error": exc.message})
+                    return
+                index_html = (UI_DIR / "index.html").read_text(encoding="utf-8")
+                rendered = index_html.replace("__BASE_PATH__", html.escape(self.base_path, quote=True))
+                await self._send_response(
+                    writer,
+                    200,
+                    "OK",
+                    rendered.encode("utf-8"),
+                    content_type="text/html; charset=utf-8",
+                )
+                return
+
+            # 6. Authenticated REST API endpoints
+            try:
+                identity = self.auth.authenticate_http(headers)
+            except AuthError as exc:
+                await self._send_json(writer, exc.status, {"error": exc.message})
+                return
+
+            if method in ("POST", "DELETE", "PUT", "PATCH"):
+                try:
+                    validate_same_origin(
+                        headers,
+                        require_origin_or_xhr=(identity.auth_source == "dev-cookie"),
+                    )
+                except AuthError as exc:
+                    await self._send_json(writer, exc.status, {"error": exc.message})
+                    return
+
+            await self._handle_api(writer, method, path, headers, body, identity)
+        finally:
+            if not keep_open:
+                try:
+                    writer.close()
+                    await writer.wait_closed()
+                except Exception:  # noqa: BLE001
+                    pass
+
+    async def _handle_api(
+        self,
+        writer: asyncio.StreamWriter,
+        method: str,
+        path: str,
+        headers: dict[str, str],
+        body: bytes,
+        identity: VerifiedIdentity,
+    ) -> None:
+        if method == "GET" and path == "/api/me":
+            await self._send_json(
+                writer,
+                200,
+                {
+                    **identity.to_public_dict(),
+                    "auth_mode": "dev-login" if self.auth.dev_login else "apps-login",
+                    "stream_name": self.stream_name,
+                    "backend": self.backend.backend_name,
+                    "base_path": self.base_path,
+                    "capabilities": {
+                        "allow_native_attach": self.allow_native_attach,
+                        "cockpit_split_pane": self.cockpit_split_pane,
+                    },
+                    "limits": {
+                        "max_sessions_per_user": self.max_sessions_per_user,
+                        "max_total_sessions": self.max_total_sessions,
+                        "idle_timeout_minutes": self.idle_timeout_minutes,
+                    },
+                },
+            )
+            return
+
+        if method == "GET" and path == "/api/pool":
+            telem = self.backend.pool_telemetry()
+            caller_count = sum(1 for s in self._sessions.values() if s.owner_sub_hash == identity.owner_sub_hash)
+            await self._send_json(
+                writer,
+                200,
+                {
+                    **telem,
+                    "caller_active_sessions": caller_count,
+                    "total_active_sessions": len(self._sessions),
+                    "max_sessions_per_user": self.max_sessions_per_user,
+                    "max_total_sessions": self.max_total_sessions,
+                },
+            )
+            return
+
+        if method == "GET" and path == "/api/sessions":
+            owned = [
+                s.to_public_dict(self.label_prefix)
+                for s in self._sessions.values()
+                if s.owner_sub_hash == identity.owner_sub_hash
+            ]
+            owned.sort(key=lambda item: float(item["created_at"]))  # type: ignore[arg-type]
+            await self._send_json(writer, 200, {"sessions": owned})
+            return
+
+        if method == "POST" and path == "/api/sessions":
+            req_data: dict[str, Any] = {}
+            if body:
+                try:
+                    parsed = json.loads(body.decode("utf-8"))
+                except Exception:  # noqa: BLE001
+                    await self._send_json(writer, 400, {"error": "invalid JSON body"})
+                    return
+                if not isinstance(parsed, dict):
+                    await self._send_json(writer, 400, {"error": "JSON body must be an object"})
+                    return
+                try:
+                    reject_client_owner_override(parsed)
+                except AuthError as exc:
+                    await self._send_json(writer, exc.status, {"error": exc.message})
+                    return
+                req_data = parsed
+
+            raw_title = str(req_data.get("title", "")).strip()
+            title = raw_title[:48] if raw_title else ""
+
+            async with self._lock:
+                user_sessions = [s for s in self._sessions.values() if s.owner_sub_hash == identity.owner_sub_hash]
+                pending_user = self._pending_claims_by_owner.get(identity.owner_sub_hash, 0)
+                if len(user_sessions) + pending_user >= self.max_sessions_per_user:
+                    await self._send_json(
+                        writer,
+                        429,
+                        {"error": f"max sessions per user ({self.max_sessions_per_user}) reached"},
+                    )
+                    return
+                if len(self._sessions) + self._pending_claims_total >= self.max_total_sessions:
+                    await self._send_json(
+                        writer,
+                        429,
+                        {"error": f"max total sessions ({self.max_total_sessions}) reached"},
+                    )
+                    return
+                self._pending_claims_by_owner[identity.owner_sub_hash] = pending_user + 1
+                self._pending_claims_total += 1
+                session_id = f"tui-{secrets.token_hex(6)}"
+                if not title:
+                    title = f"TUI #{len(user_sessions) + pending_user + 1}"
+
+            try:
+                slot, warm_hit, latency_ms = await self.backend.claim_slot(identity.owner_sub_hash, session_id)
+            except Exception as exc:  # noqa: BLE001
+                async with self._lock:
+                    cur_p = self._pending_claims_by_owner.get(identity.owner_sub_hash, 1) - 1
+                    if cur_p <= 0:
+                        self._pending_claims_by_owner.pop(identity.owner_sub_hash, None)
+                    else:
+                        self._pending_claims_by_owner[identity.owner_sub_hash] = cur_p
+                    self._pending_claims_total = max(0, self._pending_claims_total - 1)
+                await self._send_json(writer, 503, {"error": f"failed to claim sandbox slot: {exc}"})
+                return
+
+            now = time.time()
+            sess = ManagedSession(
+                session_id=session_id,
+                title=title,
+                owner_sub_hash=identity.owner_sub_hash,
+                owner_username=identity.username,
+                slot=slot,
+                created_at=now,
+                last_activity_at=now,
+                claim_latency_ms=latency_ms,
+                warm_hit=warm_hit,
+            )
+            async with self._lock:
+                cur_p = self._pending_claims_by_owner.get(identity.owner_sub_hash, 1) - 1
+                if cur_p <= 0:
+                    self._pending_claims_by_owner.pop(identity.owner_sub_hash, None)
+                else:
+                    self._pending_claims_by_owner[identity.owner_sub_hash] = cur_p
+                self._pending_claims_total = max(0, self._pending_claims_total - 1)
+                self._sessions[session_id] = sess
+            await self._send_json(writer, 201, sess.to_public_dict(self.label_prefix))
+            return
+
+        # Session-specific routes: `/api/sessions/<id>[/reset|/attach-token]`
+        if path.startswith("/api/sessions/"):
+            rest = path[len("/api/sessions/") :]
+            parts = rest.split("/")
+            session_id = parts[0]
+            action = parts[1] if len(parts) == 2 else None
+            if len(parts) > 2 or not SESSION_ID_RE.fullmatch(session_id):
+                await self._send_json(writer, 404, {"error": "session not found"})
+                return
+
+            sess = self._get_owned_session_or_none(session_id, identity.owner_sub_hash)
+            if sess is None:
+                # Uniform 404 for unknown AND foreign-owned sessions (zero existence oracle).
+                await self._send_json(writer, 404, {"error": "session not found"})
+                return
+
+            if action is None and method == "GET":
+                await self._send_json(writer, 200, sess.to_public_dict(self.label_prefix))
+                return
+
+            if action is None and method == "DELETE":
+                async with sess.op_lock:
+                    async with self._lock:
+                        removed = self._sessions.pop(session_id, None)
+                    if removed is not None:
+                        await self._teardown_session(removed)
+                await self._send_json(writer, 200, {"deleted": True, "session_id": session_id})
+                return
+
+            if action == "reset" and method == "POST":
+                async with sess.op_lock:
+                    if self._sessions.get(session_id) is not sess:
+                        await self._send_json(writer, 404, {"error": "session not found"})
+                        return
+                    prev_slot = sess.slot
+                    prev_slot_id = prev_slot.slot_id
+                    # Detach existing clients from old slot before swapping.
+                    old_clients = list(sess.clients.values())
+                    for c in old_clients:
+                        if c.attachment is not None:
+                            await c.attachment.detach()
+                            c.attachment = None
+                    try:
+                        new_slot, warm_hit, reset_ms = await self.backend.reset_slot(
+                            prev_slot, identity.owner_sub_hash, sess.session_id
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        await self._send_json(writer, 503, {"error": f"throwaway reset failed: {exc}"})
+                        return
+
+                    sess.slot = new_slot
+                    sess.reset_count += 1
+                    sess.last_reset_ms = reset_ms
+                    sess.warm_hit = warm_hit
+                    sess.last_activity_at = time.time()
+
+                    # Rebind live connected clients seamlessly to the fresh warm slot!
+                    reset_event = json.dumps(
+                        {
+                            "type": "session_reset",
+                            "session_id": sess.session_id,
+                            "slot_id": new_slot.slot_id,
+                            "previous_slot_id": prev_slot_id,
+                            "latency_ms": reset_ms,
+                            "warm_hit": warm_hit,
+                            "reset_count": sess.reset_count,
+                        }
+                    )
+                    for c in list(sess.clients.values()):
+                        try:
+                            await c.ws.send_text(reset_event)
+                            await self._attach_client_to_slot(c, sess.slot)
+                        except Exception:  # noqa: BLE001
+                            pass
+
+                    await self._send_json(
+                        writer,
+                        200,
+                        {
+                            **sess.to_public_dict(self.label_prefix),
+                            "previous_slot_id": prev_slot_id,
+                            "reset_latency_ms": reset_ms,
+                        },
+                    )
+                return
+
+            if action == "attach-token" and method == "POST":
+                if not self.allow_native_attach:
+                    await self._send_json(writer, 403, {"error": "native terminal attach is disabled"})
+                    return
+                token, ttl = self.auth.mint_attach_token(identity, sess.session_id)
+                fallback_host = f"{self.host}:{self.bound_port}"
+                raw_host = next((v for k, v in headers.items() if k.lower() == "host"), fallback_host)
+                host_hdr = raw_host if SAFE_HOST_HEADER_RE.fullmatch(raw_host) else fallback_host
+                proto = next(
+                    (v.split(",")[0].strip().lower() for k, v in headers.items() if k.lower() == "x-forwarded-proto"),
+                    "http",
+                )
+                scheme = "https" if proto == "https" else "http"
+                base_url = f"{scheme}://{host_hdr}{self.base_path}"
+                ws_path = f"{self.base_path}/ws/sessions/{sess.session_id}"
+                cli_cmd = (
+                    f"./tools/terminal-workbench/nexus-attach "
+                    f"--url {shlex.quote(base_url)} --session {shlex.quote(sess.session_id)} "
+                    f"--token {shlex.quote(token)}"
+                )
+                cli_env_cmd = (
+                    f"NEXUS_ATTACH_TOKEN={shlex.quote(token)} ./tools/terminal-workbench/nexus-attach "
+                    f"--url {shlex.quote(base_url)} --session {shlex.quote(sess.session_id)} "
+                    f"--token-env NEXUS_ATTACH_TOKEN"
+                )
+                await self._send_json(
+                    writer,
+                    200,
+                    {
+                        "session_id": sess.session_id,
+                        "token": token,
+                        "expires_in": ttl,
+                        "ws_path": ws_path,
+                        "cli_command": cli_cmd,
+                        "cli_env_command": cli_env_cmd,
+                    },
+                )
+                return
+
+        await self._send_json(writer, 404, {"error": "not found"})
+
+    async def _attach_client_to_slot(self, client: ConnectedClient, slot: SlotHandle) -> None:
+        def _on_output(chunk: bytes) -> None:
+            if not client.out_queue.full():
+                client.out_queue.put_nowait(chunk)
+
+        def _on_exit() -> None:
+            # If the underlying PTY exited unexpectedly (not during reset), notify gracefully.
+            pass
+
+        client.attachment = await self.backend.attach_client(
+            slot,
+            on_output=_on_output,
+            on_exit=_on_exit,
+            cols=client.cols,
+            rows=client.rows,
+        )
+
+    async def _handle_ws_upgrade(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        headers: dict[str, str],
+        session_id: str,
+    ) -> bool:
+        try:
+            ws_key = validate_ws_upgrade_headers(headers)
+        except WebSocketError as exc:
+            await self._send_json(writer, 400, {"error": str(exc)})
+            return False
+
+        if not SESSION_ID_RE.fullmatch(session_id):
+            await self._send_json(writer, 404, {"error": "session not found"})
+            return False
+
+        lower = {k.lower(): v.strip() for k, v in headers.items()}
+        raw_auth = lower.get("authorization", "")
+        bearer_token = raw_auth[7:].strip() if raw_auth.lower().startswith("bearer ") else ""
+        attach_token = bearer_token or lower.get("x-nexus-attach-token", "")
+
+        try:
+            if attach_token:
+                if not self.allow_native_attach:
+                    raise AuthError(403, "native terminal attach is disabled")
+                identity = self.auth.consume_attach_token(attach_token, session_id)
+                client_kind = "cli"
+            else:
+                validate_same_origin(headers, require_origin_or_xhr=False)
+                identity = self.auth.authenticate_http(headers)
+                client_kind = "cli" if lower.get("x-nexus-client-kind") == "cli" else "browser"
+        except AuthError as exc:
+            await self._send_json(writer, exc.status, {"error": exc.message})
+            return False
+
+        sess = self._get_owned_session_or_none(session_id, identity.owner_sub_hash)
+        if sess is None:
+            await self._send_json(writer, 404, {"error": "session not found"})
+            return False
+
+        accept = compute_accept_key(ws_key)
+        resp = (
+            "HTTP/1.1 101 Switching Protocols\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Accept: {accept}\r\n"
+            "Cache-Control: no-store\r\n\r\n"
+        )
+        writer.write(resp.encode("ascii"))
+        await writer.drain()
+
+        ws = AsyncWebSocketServerConn(reader, writer)
+        client = ConnectedClient(client_id=f"c-{secrets.token_hex(4)}", kind=client_kind, ws=ws)
+        sess.clients[client.client_id] = client
+        sess.last_activity_at = time.time()
+
+        loop = asyncio.get_running_loop()
+        pump_task: asyncio.Task[None] | None = None
+
+        async def _pump_output() -> None:
+            while not ws.closed:
+                chunk = await client.out_queue.get()
+                if chunk is None:
+                    return
+                await ws.send_binary(chunk)
+
+        try:
+            await self._attach_client_to_slot(client, sess.slot)
+            await ws.send_text(
+                json.dumps(
+                    {
+                        "type": "ready",
+                        "session_id": sess.session_id,
+                        "slot_id": sess.slot.slot_id,
+                        "backend": sess.slot.backend,
+                        "cols": client.cols,
+                        "rows": client.rows,
+                        "clients": [
+                            {"client_id": c.client_id, "kind": c.kind, "cols": c.cols, "rows": c.rows}
+                            for c in sess.clients.values()
+                        ],
+                    }
+                )
+            )
+            await self._broadcast_clients(sess)
+            pump_task = loop.create_task(_pump_output())
+
+            while not ws.closed:
+                msg = await ws.recv()
+                sess.last_activity_at = time.time()
+                if msg.opcode == OP_BINARY:
+                    if client.attachment is not None:
+                        await client.attachment.write(msg.payload)
+                elif msg.opcode == OP_TEXT:
+                    try:
+                        ctrl = json.loads(msg.text)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(ctrl, dict):
+                        continue
+                    ctype = ctrl.get("type")
+                    if ctype == "resize":
+                        cols = max(20, min(500, int(ctrl.get("cols", DEFAULT_COLS))))
+                        rows = max(5, min(200, int(ctrl.get("rows", DEFAULT_ROWS))))
+                        client.cols = cols
+                        client.rows = rows
+                        if client.attachment is not None:
+                            await client.attachment.resize(cols, rows)
+                    elif ctype == "input" and isinstance(ctrl.get("data"), str):
+                        if client.attachment is not None:
+                            await client.attachment.write(ctrl["data"].encode("utf-8"))
+                    elif ctype == "ping":
+                        await ws.send_text(json.dumps({"type": "pong"}))
+        except (WebSocketClosed, WebSocketError):
+            pass
+        finally:
+            sess.clients.pop(client.client_id, None)
+            if pump_task is not None:
+                pump_task.cancel()
+                try:
+                    await pump_task
+                except BaseException:
+                    pass
+            if client.attachment is not None:
+                await client.attachment.detach()
+                client.attachment = None
+            await ws.close(1000, "")
+            await self._broadcast_clients(sess)
+        return True
+
+
+def build_backend_from_args(args: argparse.Namespace) -> RuntimeBackend:
+    if args.backend == "k8s":
+        node_sel: dict[str, str] | None = None
+        if args.k8s_node_selector:
+            node_sel = json.loads(args.k8s_node_selector)
+        return KubernetesWarmPoolBackend(
+            namespace=args.k8s_namespace,
+            label_prefix=args.label_prefix,
+            warm_pool_size=args.warm_pool_size,
+            agent_port=args.k8s_agent_port,
+            session_image=args.k8s_session_image or None,
+            runtime_class_name=args.k8s_runtime_class or None,
+            task_label=args.k8s_task_label or None,
+            node_selector=node_sel,
+            manage_warm_pods=args.k8s_manage_warm_pods,
+        )
+    tpl = Path(args.workspace_template) if args.workspace_template else None
+    state = Path(args.state_dir) if args.state_dir else None
+    if args.backend == "local-tmux":
+        return LocalTmuxBackend(
+            warm_pool_size=args.warm_pool_size,
+            state_dir=state,
+            workspace_template=tpl,
+        )
+    if args.backend == "local-pty":
+        return LocalPtyBackend(
+            warm_pool_size=args.warm_pool_size,
+            state_dir=state,
+            workspace_template=tpl,
+        )
+    # auto: prefer real tmux when installed, fall back cleanly to persistent local-pty.
+    if shutil.which("tmux"):
+        return LocalTmuxBackend(
+            warm_pool_size=args.warm_pool_size,
+            state_dir=state,
+            workspace_template=tpl,
+        )
+    return LocalPtyBackend(
+        warm_pool_size=args.warm_pool_size,
+        state_dir=state,
+        workspace_template=tpl,
+    )
+
+
+async def _run_broker(args: argparse.Namespace) -> int:
+    # Enforce hard fail-closed guard BEFORE allocating any socket or backend!
+    if os.environ.get("NEXUS_CLUSTER_MODE") == "1" and args.dev_login:
+        print("error: --dev-login is strictly forbidden when NEXUS_CLUSTER_MODE=1", file=sys.stderr)
+        return 2
+    try:
+        validate_dev_login_bind(args.host, args.dev_login)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    allowed_roles = tuple(r.strip() for r in (args.allowed_roles or "").split(",") if r.strip())
+    auth = Authenticator(dev_login=args.dev_login, allowed_roles=allowed_roles)
+    backend = build_backend_from_args(args)
+    broker = TerminalBroker(
+        host=args.host,
+        port=args.port,
+        backend=backend,
+        authenticator=auth,
+        max_sessions_per_user=args.max_sessions_per_user,
+        max_total_sessions=args.max_total_sessions,
+        idle_timeout_minutes=args.idle_timeout_minutes,
+        allow_native_attach=not args.no_native_attach,
+        cockpit_split_pane=not args.no_cockpit_split_pane,
+        base_path=args.base_path,
+        label_prefix=args.label_prefix,
+        stream_name=args.stream_name,
+    )
+    await broker.start()
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except NotImplementedError:
+            pass
+    print(
+        json.dumps(
+            {
+                "event": "broker_ready",
+                "host": broker.host,
+                "port": broker.bound_port,
+                "backend": broker.backend.backend_name,
+                "dev_login": broker.auth.dev_login,
+                "warm_pool_size": args.warm_pool_size,
+                "base_path": broker.base_path or "/",
+            }
+        ),
+        flush=True,
+    )
+    try:
+        await stop_event.wait()
+    finally:
+        await broker.shutdown()
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Nexus Per-Stream Multi-Person Terminal Broker.")
+    parser.add_argument("--host", default=os.environ.get("NEXUS_BROKER_HOST", "127.0.0.1"))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("NEXUS_BROKER_PORT", "7681")))
+    parser.add_argument(
+        "--backend",
+        choices=("auto", "local-tmux", "local-pty", "k8s"),
+        default=os.environ.get("NEXUS_BROKER_BACKEND", "auto"),
+    )
+    parser.add_argument("--warm-pool-size", type=int, default=int(os.environ.get("NEXUS_WARM_POOL_SIZE", "3")))
+    parser.add_argument(
+        "--max-sessions-per-user",
+        type=int,
+        default=int(os.environ.get("NEXUS_MAX_SESSIONS_PER_USER", "4")),
+    )
+    parser.add_argument(
+        "--max-total-sessions",
+        type=int,
+        default=int(os.environ.get("NEXUS_MAX_TOTAL_SESSIONS", "16")),
+    )
+    parser.add_argument(
+        "--idle-timeout-minutes",
+        type=int,
+        default=int(os.environ.get("NEXUS_IDLE_TIMEOUT_MINUTES", "60")),
+    )
+    parser.add_argument("--no-native-attach", action="store_true")
+    parser.add_argument("--no-cockpit-split-pane", action="store_true")
+    parser.add_argument("--allowed-roles", default=os.environ.get("NEXUS_ALLOWED_ROLES", ""))
+    parser.add_argument("--workspace-template", default=os.environ.get("NEXUS_WORKSPACE_TEMPLATE") or None)
+    parser.add_argument("--state-dir", default=os.environ.get("NEXUS_STATE_DIR") or None)
+    parser.add_argument("--dev-login", action="store_true", help="Loopback-only local demo persona login.")
+    parser.add_argument("--base-path", default=os.environ.get("NEXUS_BASE_PATH", ""))
+    parser.add_argument("--label-prefix", default=os.environ.get("NEXUS_LABEL_PREFIX", "nexus.workspace"))
+    parser.add_argument("--stream-name", default=os.environ.get("NEXUS_STREAM_NAME", "workbench"))
+    # Kubernetes backend options
+    parser.add_argument("--k8s-namespace", default=os.environ.get("NEXUS_TERMINAL_NAMESPACE", "terminal-workbench"))
+    parser.add_argument("--k8s-agent-port", type=int, default=int(os.environ.get("NEXUS_AGENT_PORT", str(AGENT_DEFAULT_PORT))))
+    parser.add_argument("--k8s-session-image", default=os.environ.get("NEXUS_SESSION_IMAGE", ""))
+    parser.add_argument("--k8s-runtime-class", default=os.environ.get("NEXUS_RUNTIME_CLASS", ""))
+    parser.add_argument("--k8s-task-label", default=os.environ.get("NEXUS_TASK_LABEL", ""))
+    parser.add_argument("--k8s-node-selector", default=os.environ.get("NEXUS_SESSION_NODE_SELECTOR", ""))
+    parser.add_argument(
+        "--k8s-manage-warm-pods",
+        action="store_true",
+        default=os.environ.get("NEXUS_K8S_MANAGE_WARM_PODS", "0") == "1",
+    )
+    args = parser.parse_args(argv)
+    return asyncio.run(_run_broker(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,234 @@
+{{- /* Feature: WS-UX-3 — Terminal Workbench Runtime (WS-UX-3b, #173) */ -}}
+{{- /* Standing warm-pool PodTemplate (and optional ReplicaSet) enforcing restricted PSS, Kata runtimeClass, and zero credentials. */ -}}
+{{- include "terminal-workbench.validate" . -}}
+{{- $ns := include "terminal-workbench.namespace" . -}}
+{{- $t := .Values.terminal -}}
+{{- $warm := int $t.warmPoolSize -}}
+{{- $agentPort := int ($t.agentPort | default 7682) -}}
+{{- $img := include "terminal-workbench.imageRef" . -}}
+{{- $prefix := .Values.labelPrefix -}}
+{{- $task := toString (.Values.taskLabel | default "") -}}
+{{- $nodeSel := .Values.sessionPod.nodeSelector | default dict -}}
+{{- $tols := .Values.sessionPod.tolerations | default list -}}
+{{- $scratchLimit := .Values.sessionPod.scratchSizeLimit | default "512Mi" -}}
+{{- if gt $warm 0 }}
+apiVersion: v1
+kind: PodTemplate
+metadata:
+  name: terminal-session-warm-template
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "terminal-workbench.commonLabels" . | nindent 4 }}
+    component: terminal-session
+template:
+  metadata:
+    labels:
+      {{- include "terminal-workbench.commonLabels" . | nindent 6 }}
+      app.kubernetes.io/name: terminal-session
+      app.kubernetes.io/component: terminal-session
+      component: terminal-session
+      {{ printf "%s/warm-pool" $prefix | quote }}: "ready"
+      {{- if ne $task "" }}
+      {{ printf "%s/task" $prefix | quote }}: {{ $task | quote }}
+      {{- end }}
+  spec:
+    serviceAccountName: terminal-session
+    automountServiceAccountToken: false
+    enableServiceLinks: false
+    terminationGracePeriodSeconds: {{ int (.Values.sessionPod.terminationGracePeriodSeconds | default 15) }}
+    hostNetwork: false
+    hostPID: false
+    hostIPC: false
+    shareProcessNamespace: false
+    {{- if .Values.sessionPod.runtimeClassName }}
+    runtimeClassName: {{ .Values.sessionPod.runtimeClassName | quote }}
+    {{- end }}
+    {{- if gt (len $nodeSel) 0 }}
+    nodeSelector:
+      {{- range $k := keys $nodeSel | sortAlpha }}
+      {{ $k | quote }}: {{ index $nodeSel $k | quote }}
+      {{- end }}
+    {{- end }}
+    {{- if gt (len $tols) 0 }}
+    tolerations:
+      {{- toYaml $tols | nindent 6 }}
+    {{- end }}
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 65532
+      runAsGroup: 65532
+      fsGroup: 65532
+      seccompProfile:
+        type: RuntimeDefault
+    containers:
+      - name: session-agent
+        image: {{ $img | quote }}
+        imagePullPolicy: {{ .Values.image.pullPolicy | default "IfNotPresent" | quote }}
+        command:
+          - python3
+          - /opt/terminal-workbench/session_agent.py
+        args:
+          - --host
+          - "0.0.0.0"
+          - --port
+          - {{ $agentPort | quote }}
+          - --scratch-dir
+          - /tmp/sandbox
+        env:
+          - name: HOME
+            value: /home/nonroot
+          - name: TMPDIR
+            value: /tmp
+          - name: PYTHONDONTWRITEBYTECODE
+            value: "1"
+        ports:
+          - name: pty
+            containerPort: {{ $agentPort }}
+            protocol: TCP
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 65532
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+              - ALL
+          seccompProfile:
+            type: RuntimeDefault
+        resources:
+          {{- toYaml .Values.sessionPod.resources | nindent 10 }}
+        readinessProbe:
+          httpGet:
+            path: /healthz
+            port: pty
+          initialDelaySeconds: 1
+          periodSeconds: 3
+        volumeMounts:
+          - name: home-scratch
+            mountPath: /home/nonroot
+          - name: tmp-scratch
+            mountPath: /tmp
+    volumes:
+      - name: home-scratch
+        emptyDir:
+          medium: Memory
+          sizeLimit: {{ $scratchLimit | quote }}
+      - name: tmp-scratch
+        emptyDir:
+          medium: Memory
+          sizeLimit: {{ $scratchLimit | quote }}
+{{- if eq (.Values.warmPool.mode | default "broker-managed") "replicaset" }}
+---
+apiVersion: apps/v1
+kind: ReplicaSet
+metadata:
+  name: terminal-warm-pool
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "terminal-workbench.commonLabels" . | nindent 4 }}
+    component: terminal-session
+spec:
+  replicas: {{ $warm }}
+  selector:
+    matchLabels:
+      component: terminal-session
+      {{ printf "%s/warm-pool" $prefix | quote }}: "ready"
+  template:
+    metadata:
+      labels:
+        {{- include "terminal-workbench.commonLabels" . | nindent 8 }}
+        app.kubernetes.io/name: terminal-session
+        app.kubernetes.io/component: terminal-session
+        component: terminal-session
+        {{ printf "%s/warm-pool" $prefix | quote }}: "ready"
+        {{- if ne $task "" }}
+        {{ printf "%s/task" $prefix | quote }}: {{ $task | quote }}
+        {{- end }}
+    spec:
+      serviceAccountName: terminal-session
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: {{ int (.Values.sessionPod.terminationGracePeriodSeconds | default 15) }}
+      hostNetwork: false
+      hostPID: false
+      hostIPC: false
+      shareProcessNamespace: false
+      {{- if .Values.sessionPod.runtimeClassName }}
+      runtimeClassName: {{ .Values.sessionPod.runtimeClassName | quote }}
+      {{- end }}
+      {{- if gt (len $nodeSel) 0 }}
+      nodeSelector:
+        {{- range $k := keys $nodeSel | sortAlpha }}
+        {{ $k | quote }}: {{ index $nodeSel $k | quote }}
+        {{- end }}
+      {{- end }}
+      {{- if gt (len $tols) 0 }}
+      tolerations:
+        {{- toYaml $tols | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: session-agent
+          image: {{ $img | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy | default "IfNotPresent" | quote }}
+          command:
+            - python3
+            - /opt/terminal-workbench/session_agent.py
+          args:
+            - --host
+            - "0.0.0.0"
+            - --port
+            - {{ $agentPort | quote }}
+            - --scratch-dir
+            - /tmp/sandbox
+          env:
+            - name: HOME
+              value: /home/nonroot
+            - name: TMPDIR
+              value: /tmp
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+          ports:
+            - name: pty
+              containerPort: {{ $agentPort }}
+              protocol: TCP
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            {{- toYaml .Values.sessionPod.resources | nindent 12 }}
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: pty
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          volumeMounts:
+            - name: home-scratch
+              mountPath: /home/nonroot
+            - name: tmp-scratch
+              mountPath: /tmp
+      volumes:
+        - name: home-scratch
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ $scratchLimit | quote }}
+        - name: tmp-scratch
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ $scratchLimit | quote }}
+{{- end }}
+{{- end }}

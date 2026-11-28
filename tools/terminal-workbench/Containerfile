@@ -1,0 +1,31 @@
+# Feature: WS-UX-3 — Terminal Workbench Runtime (WS-UX-3b, #173)
+#
+# Multi-arch (linux/amd64 + linux/arm64) hardened non-root OCI image for the per-Stream
+# Terminal Workbench runtime (`broker.py` on TCP 7681 and `session_agent.py` on TCP 7682).
+#
+# Base image is the exact multi-arch digest pin already recorded in ../../deps.txt
+# (docker.io/library/python:3.14.10-alpine3.24, MIT, zero unpinned package installs,
+# UID/GID 65532:65532, readOnlyRootFilesystem: true compatible).
+
+FROM docker.io/library/python:3.14.10-alpine3.24@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67
+
+ARG SOURCE_DATE_EPOCH=0
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    HOME=/home/nonroot \
+    TMPDIR=/tmp
+
+WORKDIR /opt/terminal-workbench
+
+COPY --chmod=0555 __init__.py ws_protocol.py auth.py backends.py k8s_backend.py session_agent.py broker.py nexus-attach ./
+COPY --chmod=0444 ui/ ./ui/
+
+RUN mkdir -p /home/nonroot && chmod 0755 /opt/terminal-workbench /opt/terminal-workbench/ui /home/nonroot
+
+USER 65532:65532
+
+EXPOSE 7681 7682
+
+ENTRYPOINT ["python3", "/opt/terminal-workbench/broker.py"]
+CMD ["--host", "0.0.0.0", "--port", "7681", "--backend", "k8s"]

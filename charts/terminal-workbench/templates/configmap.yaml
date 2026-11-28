@@ -1,0 +1,32 @@
+{{- /* Feature: WS-UX-3 — Terminal Workbench Runtime (WS-UX-3b, #173) */ -}}
+{{- /* Non-secret declarative runtime configuration for terminal-broker. */ -}}
+{{- include "terminal-workbench.validate" . -}}
+{{- $ns := include "terminal-workbench.namespace" . -}}
+{{- $t := .Values.terminal -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: terminal-broker-config
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "terminal-workbench.commonLabels" . | nindent 4 }}
+    component: terminal-broker
+data:
+  config.json: {{ dict
+    "namespace" $ns
+    "service" $t.service
+    "port" (int $t.port)
+    "agentPort" (int ($t.agentPort | default 7682))
+    "path" $t.path
+    "roles" $t.roles
+    "maxSessionsPerUser" (int $t.maxSessionsPerUser)
+    "maxTotalSessions" (int $t.maxTotalSessions)
+    "warmPoolSize" (int $t.warmPoolSize)
+    "idleTimeoutMinutes" (int $t.idleTimeoutMinutes)
+    "allowNativeAttach" (eq $t.allowNativeAttach true)
+    "cockpitSplitPane" (eq $t.cockpitSplitPane true)
+    "labelPrefix" .Values.labelPrefix
+    "streamName" .Values.streamName
+    "runtimeClassName" (.Values.sessionPod.runtimeClassName | default "")
+    "taskLabel" (.Values.taskLabel | default "")
+    | toJson | quote }}

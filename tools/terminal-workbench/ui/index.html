@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Nexus Terminal Workbench</title>
+  <link rel="stylesheet" href="__BASE_PATH__/assets/styles.css">
+</head>
+<body data-base-path="__BASE_PATH__" data-view="cockpit">
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <span class="brand-glyph" aria-hidden="true">&gt;_</span>
+          <span class="brand-title">Nexus Terminal Workbench</span>
+        </div>
+        <span class="pill pill-stream" id="stream-badge">stream: workbench</span>
+        <span class="pill pill-backend" id="backend-badge">backend: —</span>
+      </div>
+
+      <nav class="view-switcher" role="tablist" aria-label="Workbench surface">
+        <button type="button" class="view-btn active" data-view-target="cockpit" role="tab" aria-selected="true" id="btn-view-cockpit">Split Cockpit</button>
+        <button type="button" class="view-btn" data-view-target="tui" role="tab" aria-selected="false" id="btn-view-tui">Pure TUI</button>
+        <button type="button" class="view-btn" data-view-target="cli" role="tab" aria-selected="false" id="btn-view-cli">Native Attach CLI</button>
+      </nav>
+
+      <div class="topbar-right">
+        <div class="pill pill-pool" id="pool-pill" title="Standing pre-booted warm-pool readiness">
+          <span class="dot dot-ok" id="pool-dot"></span>
+          <span id="pool-pill-text">Warm Pool: —</span>
+        </div>
+        <div class="pill pill-clients" id="clients-pill" title="Clients attached to active session">
+          <span id="clients-pill-text">0 attached</span>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-theme" title="Toggle Dark / Light theme">Light</button>
+        <div class="user-chip" id="user-chip">
+          <span class="user-name" id="user-name">—</span>
+          <span class="user-hash" id="user-hash">—</span>
+        </div>
+        <a class="btn btn-ghost btn-sm hidden" id="btn-logout" href="__BASE_PATH__/logout">Switch User</a>
+      </div>
+    </header>
+
+    <div class="tabbar">
+      <div class="tabs-scroll" id="session-tabs" role="tablist" aria-label="Terminal sessions"></div>
+      <div class="tabbar-actions">
+        <button type="button" class="btn btn-primary btn-sm" id="btn-new-session">+ New TUI</button>
+        <span class="quota-pill" id="quota-pill">0/4</span>
+        <div class="divider-v"></div>
+        <button type="button" class="btn btn-warn btn-sm" id="btn-reset-session" disabled title="Swap to a fresh clean warm-pool sandbox in <200ms">Throwaway Reset</button>
+        <span class="latency-pill hidden" id="latency-pill">—</span>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-reconnect" disabled title="Disconnect or reconnect WebSocket without killing tmux">Disconnect</button>
+      </div>
+    </div>
+
+    <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
+
+    <main class="workspace-main">
+      <section class="terminal-pane" id="terminal-pane" aria-label="Interactive terminal">
+        <div class="pane-header">
+          <div class="pane-meta">
+            <span class="status-dot" id="ws-dot"></span>
+            <span class="pane-title" id="active-session-title">No session selected</span>
+            <code class="meta-code" id="active-slot-id">—</code>
+            <span class="meta-dims" id="term-dims">120×36</span>
+          </div>
+          <div class="pane-tools">
+            <button type="button" class="btn btn-ghost btn-xs" id="btn-copy" title="Copy selected terminal text">Copy</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="btn-paste" title="Paste clipboard into terminal">Paste</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="btn-clear" title="Clear local scrollback">Clear</button>
+          </div>
+        </div>
+        <div class="terminal-viewport" id="terminal-viewport" tabindex="0" role="application" aria-label="VT100 interactive terminal"></div>
+        <footer class="pane-footer">
+          <span id="ws-status-text">Idle</span>
+          <span class="footer-hint">VT100 / ANSI / 256-color / TrueColor · Alt-Screen (?1049h) · tmux persistent across disconnect</span>
+        </footer>
+      </section>
+
+      <aside class="inspector-pane" id="inspector-pane" aria-label="Security and runtime inspector">
+        <div class="card">
+          <div class="card-title">Session &amp; Persistence</div>
+          <dl class="kv-list" id="kv-session">
+            <dt>Session ID</dt><dd id="insp-session-id">—</dd>
+            <dt>Sandbox Slot</dt><dd id="insp-slot-id">—</dd>
+            <dt>Runtime Backend</dt><dd id="insp-backend">—</dd>
+            <dt>Claim Latency</dt><dd id="insp-claim-ms">—</dd>
+            <dt>Last Throwaway Reset</dt><dd id="insp-reset-ms">—</dd>
+            <dt>Reset Count</dt><dd id="insp-reset-count">0</dd>
+            <dt>Attached Clients</dt><dd id="insp-clients">—</dd>
+          </dl>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Per-Person Isolation Boundary</div>
+          <dl class="kv-list">
+            <dt>Verified Identity</dt><dd id="insp-user">—</dd>
+            <dt>Groups / Roles</dt><dd id="insp-groups">—</dd>
+            <dt>Owner Sub Hash</dt><dd><code id="insp-owner-hash">—</code></dd>
+            <dt>Isolation Socket / Pod</dt><dd><code class="wrap-code" id="insp-socket">—</code></dd>
+            <dt>Scratch Mode</dt><dd id="insp-scratch">0700 isolated HOME &amp; TMPDIR</dd>
+            <dt>Signing Keys Mounted</dt><dd class="val-ok">0 (zero credentials in warm slots)</dd>
+            <dt>Pod Security Standard</dt><dd class="val-ok">restricted · readOnlyRootFilesystem · drop ALL</dd>
+            <dt>Cross-User Access</dt><dd class="val-ok">404 fail-closed · zero existence oracle</dd>
+          </dl>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Standing Warm Pool</div>
+          <div class="pool-bar-track">
+            <div class="pool-bar-fill" id="pool-bar-fill"></div>
+          </div>
+          <dl class="kv-list">
+            <dt>Warm Slots Ready</dt><dd id="insp-pool-ready">—</dd>
+            <dt>Replenishing</dt><dd id="insp-pool-prov">—</dd>
+            <dt>Your Active TUIs</dt><dd id="insp-pool-user">—</dd>
+            <dt>Stream Total Active</dt><dd id="insp-pool-total">—</dd>
+            <dt>Avg Claim Latency</dt><dd id="insp-pool-avg">—</dd>
+          </dl>
+        </div>
+
+        <div class="card card-cta">
+          <div class="card-title">Native Local Terminal</div>
+          <p class="card-copy">Attach Ghostty, iTerm2, Alacritty, or Terminal.app over authenticated WebSocket directly into this live session.</p>
+          <button type="button" class="btn btn-secondary btn-sm btn-full" id="btn-open-cli-surface">Open Native Attach CLI &rarr;</button>
+        </div>
+      </aside>
+
+      <section class="cli-pane hidden" id="cli-pane" aria-label="Native local terminal attach">
+        <div class="cli-container">
+          <div class="cli-header">
+            <div>
+              <h2>Native Local Terminal Attach (<code>nexus-attach</code>)</h2>
+              <p class="cli-sub">Attach your native macOS or Linux terminal (Ghostty, iTerm2, Alacritty, Terminal.app) directly into the exact same live persistent PTY with bidirectional I/O and <code>SIGWINCH</code> resize synchronization.</p>
+            </div>
+            <button type="button" class="btn btn-primary" id="btn-mint-token">Mint 60s Single-Use Token</button>
+          </div>
+
+          <div class="cli-status-row">
+            <div class="pill" id="cli-session-pill">Target Session: —</div>
+            <div class="pill" id="cli-coattach-pill">Live Clients: —</div>
+            <div class="pill pill-warn hidden" id="cli-ttl-pill">Expires in 60s · single-use HMAC-SHA256</div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">Recommended: Environment Variable Token (keeps token off process argv)</div>
+            <div class="cmd-box">
+              <pre class="cmd-pre" id="cli-cmd-env">Click "Mint 60s Single-Use Token" to generate an authenticated attach command.</pre>
+              <button type="button" class="btn btn-ghost btn-xs" id="btn-copy-cmd-env" disabled>Copy</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">Direct Command</div>
+            <div class="cmd-box">
+              <pre class="cmd-pre" id="cli-cmd-direct">Click "Mint 60s Single-Use Token" to generate an authenticated attach command.</pre>
+              <button type="button" class="btn btn-ghost btn-xs" id="btn-copy-cmd-direct" disabled>Copy</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">Security Properties</div>
+            <ul class="bullet-list">
+              <li>Token is HMAC-SHA256 signed, bound strictly to your verified <code>owner_sub_hash</code> and the selected <code>session_id</code>, expires in 60 seconds, and is atomically consumed on first WebSocket upgrade.</li>
+              <li>Transmitted via <code>Authorization: Bearer</code> header on the WebSocket upgrade — never placed in URL query strings.</li>
+              <li>Press <code>Ctrl+]</code> in your native terminal to detach cleanly without terminating the remote <code>tmux</code> session.</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="__BASE_PATH__/assets/terminal.js" defer></script>
+  <script src="__BASE_PATH__/assets/app.js" defer></script>
+</body>
+</html>
