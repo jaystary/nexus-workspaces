@@ -1494,6 +1494,20 @@ class TestTerminalWorkbenchRuntime(unittest.TestCase):
                 self.assertIn(aged_pod, deleted_pods, "aged idle warm pod must be recycled by reconcile()")
                 self.assertIn(leaked_pod, deleted_pods, "leaked claimed pod must be reaped by reconcile()")
                 self.assertIn(rec_sid, broker._sessions)
+
+                # R3-M1: Stale snapshot taken BEFORE a live session was claimed (even if now - claimed_at > grace)
+                # MUST NOT delete the live claimed pod!
+                rec_pod = broker._sessions[rec_sid].slot.slot_id
+                snap_before_claim = time.time() - 600.0
+                backend._pod_claimed_at[rec_pod] = time.time() - 300.0  # > grace before now, but AFTER snap_before_claim!
+                stale_active_without_rec = active_slots - {rec_pod}
+                await backend.reconcile(stale_active_without_rec, snapshot_at=snap_before_claim)
+                self.assertNotIn(
+                    rec_pod,
+                    deleted_pods,
+                    "reconcile() with a stale snapshot_at before claim must never delete a live session pod (R3-M1)",
+                )
+                self.assertIn(rec_pod, pods_store)
             finally:
                 # H4: Broker shutdown deletes all remaining owned warm & claimed pods + Secrets!
                 await broker.shutdown()

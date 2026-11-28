@@ -145,9 +145,9 @@ class RuntimeBackend(ABC):
         """Returns True when the backend is ready to serve session requests."""
         return True
 
-    async def reconcile(self, active_slot_ids: set[str]) -> None:
+    async def reconcile(self, active_slot_ids: set[str], snapshot_at: float | None = None) -> None:
         """Periodic maintenance hook (reaps failed/orphaned warm or claimed slots and replenishes pool)."""
-        del active_slot_ids
+        del active_slot_ids, snapshot_at
         return None
 
 

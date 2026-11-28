@@ -56,7 +56,7 @@ broker:
       ephemeral-storage: 256Mi
 
 warmPool:
-  # Broker is the sole warm-pool manager (creates per-pod 0400 Secrets + restricted-PSS Pods via K8s API).
+  # Broker is the sole warm-pool manager (creates per-pod 0440 Secrets + restricted-PSS Pods via K8s API).
   # Any other mode (e.g. legacy ReplicaSet) fails closed (C2).
   mode: broker-managed
 

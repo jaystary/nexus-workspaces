@@ -194,6 +194,7 @@ class AsyncWebSocketServerConn:
 
     async def close(self, code: int = 1000, reason: str = "") -> None:
         if self.closed:
+            _abort_transport(self._writer)
             return
         self.closed = True
         safe_code = sanitize_close_code(code)
@@ -432,6 +433,7 @@ class AsyncWebSocketClient:
 
     async def close(self, code: int = 1000, reason: str = "") -> None:
         if self.closed:
+            _abort_transport(self._writer)
             return
         self.closed = True
         safe_code = sanitize_close_code(code)

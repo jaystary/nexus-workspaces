@@ -312,11 +312,13 @@ class TerminalBroker:
                     except Exception:  # noqa: BLE001
                         # M3: Never let one transient backend error kill the idle reaper loop.
                         pass
-                # R2-H1: Periodically reconcile backend warm pool & reap failed/aged/leaked pods.
+                # R2-H1 + R3-M1: Snapshot active_slot_ids and snapshot_at atomically under self._lock
+                # so reconcile() waiting on backend locks can never reap a pod claimed after snapshot_at.
                 async with self._lock:
                     active_slot_ids = {s.slot.slot_id for s in self._sessions.values()}
+                    snapshot_at = time.time()
                 try:
-                    await self.backend.reconcile(active_slot_ids)
+                    await self.backend.reconcile(active_slot_ids, snapshot_at=snapshot_at)
                 except Exception:  # noqa: BLE001
                     pass
             except asyncio.CancelledError:
@@ -333,7 +335,7 @@ class TerminalBroker:
             try:
                 await asyncio.wait_for(
                     client.ws.send_text(json.dumps({"type": "session_closed", "session_id": sess.session_id})),
-                    timeout=2.0,
+                    timeout=self.ws_close_timeout,
                 )
             except Exception:  # noqa: BLE001
                 pass
@@ -1192,7 +1194,7 @@ class TerminalBroker:
                                 }
                             )
                         ),
-                        timeout=2.0,
+                        timeout=self.ws_close_timeout,
                     )
                 except Exception:  # noqa: BLE001
                     pass

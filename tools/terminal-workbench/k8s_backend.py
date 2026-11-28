@@ -426,7 +426,7 @@ def build_pod_secret_manifest(
     pod_uid: str,
     agent_secret: str,
 ) -> dict[str, Any]:
-    """Builds a per-pod 0400 Secret owned by its Pod for automatic Kubernetes garbage collection."""
+    """Builds a per-pod 0440 (root:65532) Secret owned by its Pod for automatic Kubernetes garbage collection."""
     return {
         "apiVersion": "v1",
         "kind": "Secret",
@@ -723,11 +723,10 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
         self._last_ready_count = ready_owned_warm
         return created
 
-    def _reconcile_sync(self, active_slot_ids: set[str]) -> int:
-        """Reaps leaked claimed pods absent from active broker sessions + reconciles warm pool (R2-H1)."""
+    def _reconcile_sync(self, active_slot_ids: set[str], snapshot_at: float) -> int:
+        """Reaps leaked claimed pods absent from active broker sessions + reconciles warm pool (R2-H1/R3-M1)."""
         if self._shutting_down:
             return 0
-        now = time.time()
         all_pods = self._list_session_pods_sync()
         protected = active_slot_ids | self._in_flight_claims
         for pod in all_pods:
@@ -741,7 +740,10 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
                 continue
             if labels.get(f"{self.label_prefix}/warm-pool") == "claimed":
                 claimed_at = self._pod_claimed_at.get(pod_name, 0.0)
-                if (now - claimed_at) < self.claimed_orphan_grace_seconds:
+                # R3-M1: Compare against snapshot_at (captured before waiting on _replenish_lock)
+                # so any pod claimed after active_slot_ids was snapshotted has negative elapsed time
+                # and can never be deleted by a stale snapshot.
+                if (snapshot_at - claimed_at) < self.claimed_orphan_grace_seconds:
                     continue
                 try:
                     self._delete_pod_and_secret_sync(pod_name, owned[1])
@@ -806,21 +808,33 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
                 }
             }
             path = f"/api/v1/namespaces/{quote(self.namespace)}/pods/{quote(pod_name)}"
-            status, resp = self._transport.request(
-                "PATCH",
-                path,
-                body=patch_body,
-                content_type="application/merge-patch+json",
-            )
+            # R3-M1: Mark in-flight & timestamp BEFORE sending PATCH so a concurrent reconcile
+            # seeing the PATCHed label before HTTP response returns cannot treat the pod as an orphan.
+            self._in_flight_claims.add(pod_name)
+            self._pod_claimed_at[pod_name] = time.time()
+            try:
+                status, resp = self._transport.request(
+                    "PATCH",
+                    path,
+                    body=patch_body,
+                    content_type="application/merge-patch+json",
+                )
+            except Exception:
+                self._in_flight_claims.discard(pod_name)
+                raise
             if status == 409:
+                self._in_flight_claims.discard(pod_name)
                 continue
             if status != 200:
+                self._in_flight_claims.discard(pod_name)
                 raise K8sApiError(status, str(resp.get("message", f"failed to claim pod {pod_name}")))
 
             claimed_pod = resp if isinstance(resp, dict) and resp.get("spec") else pod
-            pod_ip, port = self._extract_pod_endpoint(claimed_pod, pod_name)
-            self._in_flight_claims.add(pod_name)
-            self._pod_claimed_at[pod_name] = time.time()
+            try:
+                pod_ip, port = self._extract_pod_endpoint(claimed_pod, pod_name)
+            except Exception:
+                self._in_flight_claims.discard(pod_name)
+                raise
             self._pod_endpoints[pod_name] = (pod_ip, port, pod_secret)
 
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -904,12 +918,13 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
             except asyncio.TimeoutError:
                 pass
 
-    async def reconcile(self, active_slot_ids: set[str]) -> None:
-        """Periodic reconciliation reaping failed/aged warm pods and leaked claimed pods (R2-H1)."""
+    async def reconcile(self, active_slot_ids: set[str], snapshot_at: float | None = None) -> None:
+        """Periodic reconciliation reaping failed/aged warm pods and leaked claimed pods (R2-H1/R3-M1)."""
+        snap_ts = time.time() if snapshot_at is None else float(snapshot_at)
         async with self._replenish_lock:
             if self._shutting_down:
                 return
-            await asyncio.to_thread(self._reconcile_sync, active_slot_ids)
+            await asyncio.to_thread(self._reconcile_sync, active_slot_ids, snap_ts)
 
     async def claim_slot(self, owner_sub_hash: str, session_id: str) -> tuple[SlotHandle, bool, float]:
         slot: SlotHandle | None = None
