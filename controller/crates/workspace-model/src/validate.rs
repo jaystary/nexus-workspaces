@@ -374,6 +374,25 @@ fn check_applications(head: &DeclarationSet, findings: &mut Vec<ValidationFindin
                     ),
                 );
             }
+            if !s.applications.is_empty() {
+                let app_role_set: BTreeSet<&str> =
+                    s.application_roles.iter().map(String::as_str).collect();
+                for role in &terminal.roles {
+                    if !app_role_set.contains(role.as_str()) {
+                        push_head(
+                            findings,
+                            &entry.loaded,
+                            "/stream/terminal/roles",
+                            "terminal-roles-widen-application-access",
+                            "W15",
+                            format!(
+                                "Stream `{}` `terminal.roles` entry `{role}` must be included in `applicationRoles` when `applications` is non-empty so `apps-login` never widens application access (`SPEC.md` §§4.3, 5.10)",
+                                s.name
+                            ),
+                        );
+                    }
+                }
+            }
             for (idx, offer) in s.offers.iter().enumerate() {
                 if offer.namespace == terminal.namespace {
                     let ptr = join_pointer(&join_index("/stream/offers", idx), "namespace");
@@ -6724,7 +6743,49 @@ stream:
             );
         }
 
-        // 3. Cross-file PR validation: valid terminal-only & root-app+terminal pass cleanly.
+        // 2b. 200-char terminal.path (<= 256) passes; 257-char path and 33 roles fail closed.
+        let long_path_200 = format!("/{}/", "a".repeat(198));
+        assert_eq!(long_path_200.len(), 200);
+        let long_yaml = minimal_yaml.replace(
+            "    roles: [dev, ops]\n",
+            &format!("    path: {long_path_200}\n    roles: [dev, ops]\n"),
+        );
+        let (lp_val, lp_spans) = parse_strict_yaml_with_spans(&long_yaml).unwrap();
+        let (lp_doc, lp_findings) =
+            validate_stream_value(&lp_val, &lp_spans, "streams/alpha.yaml", TreeSide::Head);
+        assert!(
+            lp_doc.is_some() && lp_findings.is_empty(),
+            "200-char terminal.path must pass: {lp_findings:?}"
+        );
+
+        let too_long_path = format!("/{}/", "a".repeat(255));
+        let too_long_yaml = minimal_yaml.replace(
+            "    roles: [dev, ops]\n",
+            &format!("    path: {too_long_path}\n    roles: [dev, ops]\n"),
+        );
+        let (tl_val, tl_spans) = parse_strict_yaml_with_spans(&too_long_yaml).unwrap();
+        let (tl_doc, tl_findings) =
+            validate_stream_value(&tl_val, &tl_spans, "streams/alpha.yaml", TreeSide::Head);
+        assert!(
+            tl_doc.is_none() && !tl_findings.is_empty(),
+            "257-char terminal.path must fail closed"
+        );
+
+        let roles_33 = (0..33)
+            .map(|i| format!("r{i:02}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let roles_33_yaml =
+            minimal_yaml.replace("roles: [dev, ops]", &format!("roles: [{roles_33}]"));
+        let (r33_val, r33_spans) = parse_strict_yaml_with_spans(&roles_33_yaml).unwrap();
+        let (r33_doc, r33_findings) =
+            validate_stream_value(&r33_val, &r33_spans, "streams/alpha.yaml", TreeSide::Head);
+        assert!(
+            r33_doc.is_none() && !r33_findings.is_empty(),
+            "33 terminal.roles entries must fail closed"
+        );
+
+        // 3. Cross-file PR validation: valid terminal-only & root-app+terminal (with terminal.roles ⊆ applicationRoles) pass cleanly.
         let opts = ValidationOptions::default();
         let base = make_set(&[], &[]);
         let mk_term = || StreamTerminalSpec {
@@ -6760,7 +6821,8 @@ stream:
             .installation
             .entry
             .app_domain = Some("apps.example.org".to_owned());
-        valid_head.streams[0].loaded.doc.stream.application_roles = vec!["operator".to_owned()];
+        valid_head.streams[0].loaded.doc.stream.application_roles =
+            vec!["operator".to_owned(), "dev".to_owned()];
         valid_head.streams[0].loaded.doc.stream.applications = vec![ApplicationSpec {
             namespace: "ui-app".to_owned(),
             service: "ui-http".to_owned(),
@@ -6771,7 +6833,42 @@ stream:
         let ok_findings = validate_declaration_pr(&base, &valid_head, &opts);
         assert!(
             ok_findings.is_empty(),
-            "root app + non-root terminal should pass cleanly: {ok_findings:?}"
+            "root app + non-root terminal with subset roles should pass cleanly: {ok_findings:?}"
+        );
+
+        // 3b. Terminal-only Stream (no applications, no applicationRoles) passes cleanly.
+        let mut term_only_head = valid_head.clone();
+        term_only_head.streams[0]
+            .loaded
+            .doc
+            .stream
+            .applications
+            .clear();
+        term_only_head.streams[0]
+            .loaded
+            .doc
+            .stream
+            .application_roles
+            .clear();
+        let term_only_findings = validate_declaration_pr(&base, &term_only_head, &opts);
+        assert!(
+            term_only_findings.is_empty(),
+            "terminal-only Stream without applicationRoles should pass cleanly: {term_only_findings:?}"
+        );
+
+        // 3c. H1: terminal.roles NOT subset of applicationRoles when applications is non-empty -> W15 refusal.
+        let mut widen_roles_head = valid_head.clone();
+        widen_roles_head.streams[0]
+            .loaded
+            .doc
+            .stream
+            .application_roles = vec!["operator".to_owned()];
+        let widen_findings = validate_declaration_pr(&base, &widen_roles_head, &opts);
+        assert!(
+            widen_findings
+                .iter()
+                .any(|f| f.code == "terminal-roles-widen-application-access" && f.rule_ref == "W15"),
+            "expected W15 terminal-roles-widen-application-access, got {widen_findings:?}"
         );
 
         // 4. Missing appDomain -> terminal-without-app-domain.

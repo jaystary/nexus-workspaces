@@ -618,8 +618,8 @@ false
   {{- $termPath := "/terminal/" -}}
   {{- if hasKey $rawTerm "path" -}}
     {{- $rawPath := index $rawTerm "path" -}}
-    {{- if or (not (kindIs "string" $rawPath)) (lt (len $rawPath) 1) (gt (len $rawPath) 128) (not (regexMatch "^/([A-Za-z0-9_~-][A-Za-z0-9._~-]*/)*$" $rawPath)) -}}
-      {{- fail (printf "stream.terminal.path %v must start and end with / and hold only URL-safe segments (1..=128 chars)" $rawPath) -}}
+    {{- if or (not (kindIs "string" $rawPath)) (lt (len $rawPath) 1) (gt (len $rawPath) 256) (not (regexMatch "^/([A-Za-z0-9_~-][A-Za-z0-9._~-]*/)*$" $rawPath)) -}}
+      {{- fail (printf "stream.terminal.path %v must start and end with / and hold only URL-safe segments (1..=256 chars)" $rawPath) -}}
     {{- end -}}
     {{- if hasPrefix "/oauth2/" $rawPath -}}
       {{- fail (printf "stream.terminal.path %q must not be under /oauth2/, which the login proxy serves" $rawPath) -}}
@@ -702,6 +702,14 @@ false
     {{- end -}}
   {{- end -}}
   {{- $apps := index $stream "applications" | default list -}}
+  {{- if gt (len $apps) 0 -}}
+    {{- $appRoles := index $stream "applicationRoles" | default list -}}
+    {{- range $tr := $rawRoles -}}
+      {{- if not (has $tr $appRoles) -}}
+        {{- fail (printf "stream.terminal.roles entry %q must be included in stream.applicationRoles when stream.applications is non-empty (W15, SPEC.md section 5.10)" $tr) -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
   {{- range $app := $apps -}}
     {{- if eq (toString $app.service) $termSvc -}}
       {{- fail (printf "stream.terminal.service %q collides with stream.applications[].service (host Service app-%s)" $termSvc $termSvc) -}}

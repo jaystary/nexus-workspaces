@@ -13,6 +13,7 @@
 {{- $termPort := int64 0 -}}
 {{- $termPath := "/terminal/" -}}
 {{- $termRoles := list -}}
+{{- $termAllowNativeAttach := true -}}
 {{- if $hasTerminal -}}
   {{- $term = index $stream "terminal" -}}
   {{- $termNs = toString (index $term "namespace") -}}
@@ -22,6 +23,9 @@
     {{- $termPath = toString (index $term "path") -}}
   {{- end -}}
   {{- $termRoles = index $term "roles" -}}
+  {{- if hasKey $term "allowNativeAttach" -}}
+    {{- $termAllowNativeAttach = index $term "allowNativeAttach" -}}
+  {{- end -}}
 {{- end -}}
 {{- $isolatedOrigin := and (hasKey $stream "isolatedConfirmationOrigin") (eq (index $stream "isolatedConfirmationOrigin") true) -}}
 {{- if and $isolatedOrigin (ne (len $apps) 1) -}}
@@ -60,22 +64,8 @@
 {{- fail "stream.applicationRoles must be non-empty when stream.applications is declared" -}}
 {{- end -}}
 {{- $roles := $appRoles -}}
-{{- if $hasTerminal -}}
-  {{- $seenAllowedRoles := dict -}}
-  {{- $mergedRoles := list -}}
-  {{- range $r := $appRoles -}}
-    {{- if not (hasKey $seenAllowedRoles $r) -}}
-      {{- $_ := set $seenAllowedRoles $r true -}}
-      {{- $mergedRoles = append $mergedRoles $r -}}
-    {{- end -}}
-  {{- end -}}
-  {{- range $r := $termRoles -}}
-    {{- if not (hasKey $seenAllowedRoles $r) -}}
-      {{- $_ := set $seenAllowedRoles $r true -}}
-      {{- $mergedRoles = append $mergedRoles $r -}}
-    {{- end -}}
-  {{- end -}}
-  {{- $roles = $mergedRoles -}}
+{{- if and $hasTerminal (eq (len $apps) 0) -}}
+  {{- $roles = $termRoles -}}
 {{- end -}}
 {{- $ringKey := toString (required "stream.ring is required" $stream.ring) -}}
 {{- $ring := index $inst.rings $ringKey -}}
@@ -272,6 +262,9 @@ spec:
             - --proxy-websockets=true
             - --flush-interval=100ms
             - --upstream-timeout=60s
+            {{- if $termAllowNativeAttach }}
+            - {{ printf "--skip-auth-route=GET=^%sws/attach/[a-z0-9][a-z0-9-]{2,63}$" (regexQuoteMeta $termPath) | quote }}
+            {{- end }}
             - {{ printf "--upstream=http://app-%s.%s.svc.cluster.local.:%d%s" $termSvc $ns $termPort $termPath | quote }}
             {{- end }}
             {{- if $hasCa }}
@@ -642,6 +635,66 @@ spec:
       ports:
         - protocol: TCP
           port: 7682
+---
+# Terminal broker -> own control plane (API port 8443 TCP only, SPEC.md sections 5.2, 5.10).
+# Paired with vcluster.loft.sh/namespace NotIn [<terminal.namespace>] on allow-workload-to-control-plane
+# so session pods and any unlabelled pod in terminal.namespace fail closed on virtual K8s API access.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-terminal-broker-to-control-plane
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" $ | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      vcluster.loft.sh/managed-by: {{ $release | quote }}
+      vcluster.loft.sh/namespace: {{ $termNs | quote }}
+      component: terminal-broker
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: vcluster
+              release: {{ $release | quote }}
+            matchExpressions:
+              - key: vcluster.loft.sh/managed-by
+                operator: DoesNotExist
+      ports:
+        - protocol: TCP
+          port: 8443
+---
+# Control plane ingress from terminal-broker only (API port 8443 TCP, SPEC.md sections 5.2, 5.10).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-control-plane-ingress-from-terminal-broker
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" $ | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: vcluster
+      release: {{ $release | quote }}
+    matchExpressions:
+      - key: vcluster.loft.sh/managed-by
+        operator: DoesNotExist
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              vcluster.loft.sh/managed-by: {{ $release | quote }}
+              vcluster.loft.sh/namespace: {{ $termNs | quote }}
+              component: terminal-broker
+      ports:
+        - protocol: TCP
+          port: 8443
 {{- end }}
 {{- end }}
 {{- /* Feature: WS-UX-4 (UX-1a, #161): receiving-side MCP/CLI ingress NetworkPolicy and ReferenceGrant. */ -}}

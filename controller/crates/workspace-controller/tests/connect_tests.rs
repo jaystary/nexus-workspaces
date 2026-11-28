@@ -1323,8 +1323,16 @@ async fn connect_server_ws_ux3a_terminal_portal_launch_links_badges_and_isolatio
     let mut birch = sample_record("birch", Lifecycle::Active, AccessMode::Gitops, true);
     birch.terminal = Some(mk_terminal("/workbench/"));
 
+    let mut maple = sample_record("maple", Lifecycle::Active, AccessMode::Gitops, false);
+    maple.applications = vec![workspace_controller::connect::ConnectStreamApplication {
+        service: "ui-http".to_owned(),
+        path: "/ui/".to_owned(),
+    }];
+    maple.application_roles = vec!["app-user".to_owned(), "dev".to_owned()];
+    maple.terminal = Some(mk_terminal("/terminal/"));
+
     let store = Arc::new(MockConnectStore {
-        streams: vec![orchard, cedar, birch],
+        streams: vec![orchard, cedar, birch, maple],
         secrets: BTreeMap::new(),
         fail_get: false,
         get_stream_calls: AtomicU64::new(0),
@@ -1427,6 +1435,30 @@ async fn connect_server_ws_ux3a_terminal_portal_launch_links_badges_and_isolatio
     )
     .await;
     assert_eq!(resp_kube_404.status, 404);
+
+    // 3b. App-only caller on a Stream (`maple`) declaring BOTH applications (applicationRoles: [app-user, dev])
+    //     and terminal (roles: [dev]) sees the application link ONLY, ZERO Open Terminal link, and 404 on /kubeconfig/.
+    let resp_app_only = send_raw_http(
+        addr,
+        "GET / HTTP/1.1\r\nHost: connect.streams.kestrel.example.org\r\nX-Forwarded-User: app-only-5\r\nX-Forwarded-Groups: /kestrel/maple/app-user\r\n\r\n",
+    )
+    .await;
+    assert_eq!(resp_app_only.status, 200);
+    assert_security_headers(&resp_app_only);
+    assert!(
+        resp_app_only
+            .body
+            .contains("href=\"https://maple.apps.kestrel.example.org/ui/\"")
+    );
+    assert!(!resp_app_only.body.contains("Open Terminal"));
+    assert!(!resp_app_only.body.contains("Interactive Terminal"));
+    assert!(!resp_app_only.body.contains("Download kubeconfig"));
+    let resp_app_only_kube = send_raw_http(
+        addr,
+        "GET /kubeconfig/maple HTTP/1.1\r\nHost: connect.streams.kestrel.example.org\r\nX-Forwarded-User: app-only-5\r\nX-Forwarded-Groups: /kestrel/maple/app-user\r\n\r\n",
+    )
+    .await;
+    assert_eq!(resp_app_only_kube.status, 404);
 
     let _ = stop_tx.send(true);
     server.join(Duration::from_secs(2)).await;

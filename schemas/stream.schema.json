@@ -621,11 +621,12 @@
         "roles": {
           "type": "array",
           "minItems": 1,
+          "maxItems": 32,
           "uniqueItems": true,
           "items": {
             "$ref": "#/$defs/dnsLabel"
           },
-          "description": "Stream roles (under identity.groupScheme) permitted to open interactive terminal sessions."
+          "description": "Stream roles (under identity.groupScheme) permitted to open interactive terminal sessions (1..=32 unique DNS labels; must be a subset of stream.applicationRoles whenever stream.applications is non-empty)."
         },
         "maxSessionsPerUser": {
           "type": "integer",

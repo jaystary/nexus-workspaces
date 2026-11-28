@@ -66,6 +66,7 @@
 {{- end -}}
 {{- $usesKernel := index $stream "usesKernel" -}}
 {{- $isZeroEgressPushBroker := eq (include "boundary.validatePushBroker" .) "true" -}}
+{{- $_ := include "boundary.validateTerminal" . -}}
 {{- $hostedModelsAllowed := le $streamIdx $clearanceIdx -}}
 {{- if and $hasCore (not $isZeroEgressPushBroker) -}}
 {{- if gt $streamTokens 4294967295 -}}

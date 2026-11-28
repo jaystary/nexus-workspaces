@@ -477,6 +477,16 @@ fn parse_stream_namespace_target_with_keys(
             return None;
         }
     };
+    if terminal && isolated_confirmation_origin {
+        tracing::warn!(
+            event = "identity_stream_namespace_skipped",
+            task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+            reason = "terminal_conflicts_with_isolated_confirmation_origin",
+            namespace = %ns_name,
+            stream = %stream,
+        );
+        return None;
+    }
     let mcp = match labels.get(mcp_label_key).map(String::as_str) {
         Some("true") => {
             let annotations = ns.metadata.annotations.as_ref();
@@ -1918,7 +1928,7 @@ mod tests {
         assert!(target.applications);
         assert_eq!(target.stream.as_str(), "orchard");
 
-        let mut bad_labels = labels;
+        let mut bad_labels = labels.clone();
         bad_labels.insert("ws.kestrel.example/terminal".to_owned(), "bogus".to_owned());
         let bad_ns = Namespace {
             metadata: ObjectMeta {
@@ -1929,5 +1939,23 @@ mod tests {
             ..Namespace::default()
         };
         assert!(parse_stream_namespace_target_for_prefix("ws.kestrel.example", &bad_ns).is_none());
+
+        // W5 fail-closed guard: terminal: true + isolated-confirmation-origin: true must be skipped.
+        let mut conflict_labels = labels;
+        conflict_labels.insert(
+            "ws.kestrel.example/isolated-confirmation-origin".to_owned(),
+            "true".to_owned(),
+        );
+        let conflict_ns = Namespace {
+            metadata: ObjectMeta {
+                name: Some("stream-orchard".to_owned()),
+                labels: Some(conflict_labels),
+                ..ObjectMeta::default()
+            },
+            ..Namespace::default()
+        };
+        assert!(
+            parse_stream_namespace_target_for_prefix("ws.kestrel.example", &conflict_ns).is_none()
+        );
     }
 }

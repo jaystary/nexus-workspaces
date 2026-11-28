@@ -53,9 +53,11 @@
 {{- end -}}
 {{- $isZeroEgressPushBroker := false -}}
 {{- $isZeroEgressPushBroker := eq (include "boundary.validatePushBroker" .) "true" -}}
+{{- $lifecycle := include "boundary.lifecycle" . -}}
 {{- $hasTerminal := eq (include "boundary.validateTerminal" .) "true" -}}
+{{- $hasTerminalActive := and $hasTerminal (ne $lifecycle "detached") -}}
 {{- $termNs := "" -}}
-{{- if $hasTerminal -}}
+{{- if $hasTerminalActive -}}
   {{- $termNs = toString (index (index $stream "terminal") "namespace") -}}
 {{- end -}}
 {{- $pbCallerNs := "" -}}
@@ -189,7 +191,7 @@ data:
   {{- $hasMcpNp = true -}}
   {{- $excludedIntraNs = append $excludedIntraNs $mcpNs -}}
 {{- end }}
-{{- if and (not $isZeroEgressPushBroker) $hasTerminal -}}
+{{- if and (not $isZeroEgressPushBroker) $hasTerminalActive -}}
   {{- $excludedIntraNs = append $excludedIntraNs $termNs -}}
 {{- end }}
 {{- $excludedIntraNs = uniq $excludedIntraNs -}}
@@ -271,12 +273,12 @@ spec:
   podSelector:
     matchLabels:
       vcluster.loft.sh/managed-by: {{ $release | quote }}
-    {{- if $hasTerminal }}
+    {{- if $hasTerminalActive }}
     matchExpressions:
-      - key: component
+      - key: vcluster.loft.sh/namespace
         operator: NotIn
         values:
-          - terminal-session
+          - {{ $termNs | quote }}
     {{- end }}
   policyTypes:
     - Egress
@@ -765,12 +767,12 @@ spec:
         - podSelector:
             matchLabels:
               vcluster.loft.sh/managed-by: {{ $release | quote }}
-            {{- if $hasTerminal }}
+            {{- if $hasTerminalActive }}
             matchExpressions:
-              - key: component
+              - key: vcluster.loft.sh/namespace
                 operator: NotIn
                 values:
-                  - terminal-session
+                  - {{ $termNs | quote }}
             {{- end }}
         {{- end }}
         - podSelector:

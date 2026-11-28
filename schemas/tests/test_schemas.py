@@ -3332,11 +3332,12 @@ class SchemaSuiteTest(unittest.TestCase):
         }
         self.assertEqual(list(stream_validator.iter_errors(term_min)), [])
 
-        # 2. Valid full stream.terminal alongside applications + explicit edge bounds (warmPoolSize: 0, false flags).
+        # 2. Valid full stream.terminal alongside applications + explicit edge bounds (warmPoolSize: 0, false flags,
+        #    200-char path within 256-char cap, and 32 roles at maxItems boundary).
         term_full = copy.deepcopy(base_doc)
         term_full["stream"].update(
             {
-                "applicationRoles": ["planung"],
+                "applicationRoles": ["planung", "dev", "ops"],
                 "applications": [
                     {
                         "namespace": "lager",
@@ -3361,6 +3362,12 @@ class SchemaSuiteTest(unittest.TestCase):
             }
         )
         self.assertEqual(list(stream_validator.iter_errors(term_full)), [])
+
+        term_edge_caps = copy.deepcopy(term_min)
+        term_edge_caps["stream"]["terminal"]["path"] = "/" + ("a" * 198) + "/"
+        term_edge_caps["stream"]["terminal"]["roles"] = [f"r{i:02d}" for i in range(32)]
+        self.assertEqual(len(term_edge_caps["stream"]["terminal"]["path"]), 200)
+        self.assertEqual(list(stream_validator.iter_errors(term_edge_caps)), [])
 
         # 3. Valid tight equal bounds (1 / 1 / 1 / 5).
         term_tight = copy.deepcopy(term_min)
@@ -3413,7 +3420,9 @@ class SchemaSuiteTest(unittest.TestCase):
             ("path-oauth2", term_min, lambda d: d["stream"]["terminal"].__setitem__("path", "/oauth2/term/")),
             ("path-no-trailing-slash", term_min, lambda d: d["stream"]["terminal"].__setitem__("path", "/terminal")),
             ("path-dot-segment", term_min, lambda d: d["stream"]["terminal"].__setitem__("path", "/../")),
+            ("path-over-256", term_min, lambda d: d["stream"]["terminal"].__setitem__("path", "/" + ("a" * 255) + "/")),
             ("empty-roles", term_min, lambda d: d["stream"]["terminal"].__setitem__("roles", [])),
+            ("roles-over-32", term_min, lambda d: d["stream"]["terminal"].__setitem__("roles", [f"r{i:02d}" for i in range(33)])),
             ("duplicate-roles", term_min, lambda d: d["stream"]["terminal"].__setitem__("roles", ["dev", "dev"])),
             ("invalid-role-label", term_min, lambda d: d["stream"]["terminal"].__setitem__("roles", ["Dev_1"])),
             ("per-user-zero", term_min, lambda d: d["stream"]["terminal"].__setitem__("maxSessionsPerUser", 0)),

@@ -915,7 +915,7 @@ class ApplicationSetVClusterParityTests(unittest.TestCase):
         term_combo = copy.deepcopy(s_doc)
         term_combo["stream"].update(
             {
-                "applicationRoles": ["planung"],
+                "applicationRoles": ["planung", "dev"],
                 "applications": [
                     {"namespace": "ui-app", "service": "ui-http", "port": 8080, "path": "/"}
                 ],

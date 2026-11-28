@@ -2628,8 +2628,11 @@ class ApplicationsRenderTests(unittest.TestCase):
         self.assertFalse(any(a.startswith("--proxy-websockets") for a in apps_only_args))
         self.assertFalse(any(a.startswith("--flush-interval") for a in apps_only_args))
         self.assertFalse(any(a.startswith("--upstream-timeout") for a in apps_only_args))
+        self.assertFalse(any(a.startswith("--skip-auth-route") for a in apps_only_args))
         self.assertNotIn(("NetworkPolicy", "allow-terminal-session-ingress"), apps_only_k)
         self.assertNotIn(("NetworkPolicy", "allow-terminal-broker-to-sessions"), apps_only_k)
+        self.assertNotIn(("NetworkPolicy", "allow-terminal-broker-to-control-plane"), apps_only_k)
+        self.assertNotIn(("NetworkPolicy", "allow-control-plane-ingress-from-terminal-broker"), apps_only_k)
         self.assertNotIn(f"{NORDWERK_PREFIX}/terminal", apps_only_k[("Namespace", "stream-lagerplanung")]["metadata"]["labels"])
         self.assertNotIn(f"{NORDWERK_PREFIX}/terminal-json", apps_only_k[("Namespace", "stream-lagerplanung")]["metadata"]["annotations"])
         self.assertNotIn("matchExpressions", apps_only_k[("NetworkPolicy", "allow-workload-to-control-plane")]["spec"]["podSelector"])
@@ -2678,13 +2681,15 @@ class ApplicationsRenderTests(unittest.TestCase):
                 _parse_byte_quantity(base_hard[f"{kind}.memory"]) + 64 * 1024 * 1024,
             )
 
-        # Deployment/apps-login enables explicit WebSocket flags + terminal upstream + allowed groups.
+        # Deployment/apps-login enables explicit WebSocket flags + native attach skip-auth-route + terminal upstream + allowed groups.
         dep = got[("Deployment", "apps-login")]["spec"]
         self.assertEqual(dep["replicas"], 1)
         args = dep["template"]["spec"]["containers"][0]["args"]
         self.assertIn("--proxy-websockets=true", args)
         self.assertIn("--flush-interval=100ms", args)
         self.assertIn("--upstream-timeout=60s", args)
+        self.assertIn("--skip-auth-strip-headers=true", args)
+        self.assertIn("--skip-auth-route=GET=^/terminal/ws/attach/[a-z0-9][a-z0-9-]{2,63}$", args)
         self.assertIn("--allowed-group=/nordwerk/lagerplanung/dev", args)
         self.assertIn("--allowed-group=/nordwerk/lagerplanung/ops", args)
         self.assertIn(
@@ -2812,7 +2817,8 @@ class ApplicationsRenderTests(unittest.TestCase):
             },
         )
 
-        # terminal-wb excluded from intra-stream & control-plane-to-workload; terminal-session excluded from virtual K8s API.
+        # terminal-wb excluded fail-closed from intra-stream, control-plane-to-workload, AND virtual K8s API (8443),
+        # paired with explicit positive broker-only TCP 8443 ingress/egress policies.
         intra = got[("NetworkPolicy", "allow-workload-intra-stream")]["spec"]
         expected_ns_excl = [{"key": "vcluster.loft.sh/namespace", "operator": "NotIn", "values": ["terminal-wb"]}]
         self.assertEqual(intra["podSelector"]["matchExpressions"], expected_ns_excl)
@@ -2822,14 +2828,75 @@ class ApplicationsRenderTests(unittest.TestCase):
             got[("NetworkPolicy", "allow-workload-from-control-plane")]["spec"]["podSelector"]["matchExpressions"],
             expected_ns_excl,
         )
-        expected_sess_excl = [{"key": "component", "operator": "NotIn", "values": ["terminal-session"]}]
         self.assertEqual(
             got[("NetworkPolicy", "allow-workload-to-control-plane")]["spec"]["podSelector"]["matchExpressions"],
-            expected_sess_excl,
+            expected_ns_excl,
         )
         self.assertEqual(
             got[("NetworkPolicy", "allow-control-plane-ingress")]["spec"]["ingress"][0]["from"][0]["podSelector"]["matchExpressions"],
-            expected_sess_excl,
+            expected_ns_excl,
+        )
+        self.assertEqual(
+            got[("NetworkPolicy", "allow-terminal-broker-to-control-plane")]["spec"],
+            {
+                "podSelector": {
+                    "matchLabels": {
+                        "vcluster.loft.sh/managed-by": "vc-lagerplanung",
+                        "vcluster.loft.sh/namespace": "terminal-wb",
+                        "component": "terminal-broker",
+                    }
+                },
+                "policyTypes": ["Egress"],
+                "egress": [
+                    {
+                        "to": [
+                            {
+                                "podSelector": {
+                                    "matchLabels": {
+                                        "app": "vcluster",
+                                        "release": "vc-lagerplanung",
+                                    },
+                                    "matchExpressions": [
+                                        {"key": "vcluster.loft.sh/managed-by", "operator": "DoesNotExist"}
+                                    ],
+                                }
+                            }
+                        ],
+                        "ports": [{"protocol": "TCP", "port": 8443}],
+                    }
+                ],
+            },
+        )
+        self.assertEqual(
+            got[("NetworkPolicy", "allow-control-plane-ingress-from-terminal-broker")]["spec"],
+            {
+                "podSelector": {
+                    "matchLabels": {
+                        "app": "vcluster",
+                        "release": "vc-lagerplanung",
+                    },
+                    "matchExpressions": [
+                        {"key": "vcluster.loft.sh/managed-by", "operator": "DoesNotExist"}
+                    ],
+                },
+                "policyTypes": ["Ingress"],
+                "ingress": [
+                    {
+                        "from": [
+                            {
+                                "podSelector": {
+                                    "matchLabels": {
+                                        "vcluster.loft.sh/managed-by": "vc-lagerplanung",
+                                        "vcluster.loft.sh/namespace": "terminal-wb",
+                                        "component": "terminal-broker",
+                                    }
+                                }
+                            }
+                        ],
+                        "ports": [{"protocol": "TCP", "port": 8443}],
+                    }
+                ],
+            },
         )
 
         # vcluster-values toHost replication includes terminal-wb/terminal-broker -> app-terminal-broker.
@@ -2838,14 +2905,16 @@ class ApplicationsRenderTests(unittest.TestCase):
             term_vals["networking"]["replicateServices"]["toHost"],
         )
 
-        # 3. Combined applications (/) + terminal (/workbench/) unions & deduplicates roles and preserves falsy overrides.
+        # 3. Combined applications (/) + terminal (/workbench/) keeps terminal.roles ⊆ applicationRoles (never widens
+        #    apps-login --allowed-group), omits --skip-auth-route when allowNativeAttach is False, and preserves falsy overrides.
         combo_inst, combo_stream = self._docs([APP_UI])
+        combo_stream["stream"]["applicationRoles"] = ["planung", "dev"]
         combo_stream["stream"]["terminal"] = {
             "namespace": "terminal-wb",
             "service": "terminal-broker",
             "port": 7681,
             "path": "/workbench/",
-            "roles": ["planung", "dev"],
+            "roles": ["dev"],
             "warmPoolSize": 0,
             "allowNativeAttach": False,
             "cockpitSplitPane": False,
@@ -2860,6 +2929,7 @@ class ApplicationsRenderTests(unittest.TestCase):
                 "--allowed-group=/nordwerk/lagerplanung/dev",
             ],
         )
+        self.assertFalse(any(a.startswith("--skip-auth-route") for a in combo_args))
         self.assertEqual(
             [r["matches"][0]["path"]["value"] for r in combo_k[("HTTPRoute", "apps-login")]["spec"]["rules"]],
             ["/oauth2/", "/", "/workbench/"],
@@ -2873,6 +2943,31 @@ class ApplicationsRenderTests(unittest.TestCase):
         self.assertIs(combo_term_json["cockpitSplitPane"], False)
         self.assertIn({"from": "lager/lager-ui", "to": "app-lager-ui"}, combo_vals["networking"]["replicateServices"]["toHost"])
         self.assertIn({"from": "terminal-wb/terminal-broker", "to": "app-terminal-broker"}, combo_vals["networking"]["replicateServices"]["toHost"])
+
+        # 3b. 200-char terminal.path (within 256 cap) containing a dot segment escapes regex metacharacters cleanly,
+        #     and MCP + terminal (without applications) keeps --allowed-group strictly to terminal.roles.
+        long_inst, long_stream = self._docs([])
+        long_path = "/term.v1/" + ("a" * 190) + "/"
+        self.assertEqual(len(long_path), 200)
+        long_stream["stream"]["applicationRoles"] = ["mcp-only"]
+        long_stream["stream"]["mcp"] = {"namespace": "mcp-gw", "service": "mcp-srv", "port": 8443}
+        long_stream["stream"]["terminal"] = {
+            "namespace": "terminal-wb",
+            "service": "terminal-broker",
+            "port": 7681,
+            "path": long_path,
+            "roles": ["dev"],
+        }
+        long_docs, _ = self._render(long_inst, long_stream)
+        long_args = self._by_key(long_docs)[("Deployment", "apps-login")]["spec"]["template"]["spec"]["containers"][0]["args"]
+        self.assertEqual(
+            [a for a in long_args if a.startswith("--allowed-group=")],
+            ["--allowed-group=/nordwerk/lagerplanung/dev"],
+        )
+        self.assertIn(
+            f"--skip-auth-route=GET=^/term\\.v1/{'a' * 190}/ws/attach/[a-z0-9][a-z0-9-]{{2,63}}$",
+            long_args,
+        )
 
         # 4. Lifecycle: sleeping keeps metadata and scales apps-login to 0; detached removes everything cleanly.
         sleep_inst, sleep_stream = self._docs([])
@@ -2892,6 +2987,15 @@ class ApplicationsRenderTests(unittest.TestCase):
         self.assertNotIn(("NetworkPolicy", "allow-app-terminal-broker"), det_k)
         self.assertNotIn(("NetworkPolicy", "allow-terminal-session-ingress"), det_k)
         self.assertNotIn(("NetworkPolicy", "allow-terminal-broker-to-sessions"), det_k)
+        self.assertNotIn(("NetworkPolicy", "allow-terminal-broker-to-control-plane"), det_k)
+        self.assertNotIn(("NetworkPolicy", "allow-control-plane-ingress-from-terminal-broker"), det_k)
+        self.assertNotIn("matchExpressions", det_k[("NetworkPolicy", "allow-workload-intra-stream")]["spec"]["podSelector"])
+        self.assertNotIn("matchExpressions", det_k[("NetworkPolicy", "allow-workload-from-control-plane")]["spec"]["podSelector"])
+        self.assertNotIn("matchExpressions", det_k[("NetworkPolicy", "allow-workload-to-control-plane")]["spec"]["podSelector"])
+        self.assertNotIn(
+            "matchExpressions",
+            det_k[("NetworkPolicy", "allow-control-plane-ingress")]["spec"]["ingress"][0]["from"][0]["podSelector"],
+        )
         self.assertNotIn(f"{NORDWERK_PREFIX}/terminal", det_k[("Namespace", "stream-lagerplanung")]["metadata"]["labels"])
         self.assertNotIn(f"{NORDWERK_PREFIX}/terminal-json", det_k[("Namespace", "stream-lagerplanung")]["metadata"]["annotations"])
         self.assertEqual(det_k[("ResourceQuota", "control-plane-quota")]["spec"]["hard"]["pods"], "4")
@@ -2900,9 +3004,11 @@ class ApplicationsRenderTests(unittest.TestCase):
             det_vals["networking"]["replicateServices"]["toHost"],
         )
 
-        # 5. Fail-closed negative matrix.
+        # 5. Fail-closed negative matrix (including H1 role widening, 257-char path, and gateway.yaml standalone).
         def must_fail_term(mutate: Any, needle: str, apps: list[dict[str, Any]] | None = None) -> None:
             i_doc, s_doc = self._docs(apps or [])
+            if apps:
+                s_doc["stream"]["applicationRoles"] = ["planung", "dev", "ops"]
             s_doc["stream"]["terminal"] = copy.deepcopy(term_cfg)
             mutate(i_doc["installation"], s_doc["stream"])
             with self.assertRaises(AssertionError) as ctx:
@@ -2911,6 +3017,11 @@ class ApplicationsRenderTests(unittest.TestCase):
 
         must_fail_term(lambda i, s: i["entry"].pop("appDomain"), "appDomain")
         must_fail_term(lambda i, s: s.__setitem__("isolatedConfirmationOrigin", True), "isolatedConfirmationOrigin", apps=[APP_UI])
+        must_fail_term(
+            lambda i, s: s.__setitem__("applicationRoles", ["planung"]),
+            "applicationRoles",
+            apps=[APP_UI],
+        )
         must_fail_term(
             lambda i, s: s.update(
                 runtime="sandboxed",
@@ -2931,6 +3042,7 @@ class ApplicationsRenderTests(unittest.TestCase):
         must_fail_term(lambda i, s: s["terminal"].__setitem__("namespace", "kube-system"), "kube-system")
         must_fail_term(lambda i, s: s["terminal"].__setitem__("service", "mcp-ingress"), "mcp-ingress")
         must_fail_term(lambda i, s: s["terminal"].__setitem__("path", "/oauth2/t/"), "/oauth2/")
+        must_fail_term(lambda i, s: s["terminal"].__setitem__("path", "/" + ("a" * 255) + "/"), "1..=256")
         must_fail_term(lambda i, s: s["terminal"].__setitem__("service", APP_UI["service"]), "collides with stream.applications", apps=[APP_UI])
         must_fail_term(lambda i, s: s["terminal"].__setitem__("namespace", APP_UI["namespace"]), "distinct from stream.applications", apps=[APP_UI])
         must_fail_term(lambda i, s: s["terminal"].__setitem__("path", "/"), "collides or overlaps", apps=[APP_UI])
@@ -2940,6 +3052,29 @@ class ApplicationsRenderTests(unittest.TestCase):
         must_fail_term(lambda i, s: s["terminal"].update({"maxSessionsPerUser": 2, "maxTotalSessions": 2, "warmPoolSize": 3}), "warmPoolSize")
         must_fail_term(lambda i, s: s["terminal"].__setitem__("roles", ["dev", "dev"]), "duplicate role")
         must_fail_term(lambda i, s: s["terminal"].__setitem__("extra", 1), "unexpected property")
+
+        # gateway.yaml rendered in isolation also calls boundary.validateTerminal fail-closed.
+        gw_inst, gw_stream = self._docs([])
+        gw_stream["stream"]["terminal"] = {
+            "namespace": "kube-system",
+            "service": "terminal-broker",
+            "port": 7681,
+            "roles": ["dev"],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            inst_p = Path(tmp) / "installation.yaml"
+            stream_p = Path(tmp) / "stream.yaml"
+            proxy_p = Path(tmp) / "proxy.yaml"
+            inst_p.write_text(yaml.safe_dump(gw_inst, sort_keys=False), encoding="utf-8")
+            stream_p.write_text(yaml.safe_dump(gw_stream, sort_keys=False), encoding="utf-8")
+            proxy_p.write_text(yaml.safe_dump({"loginProxyImage": OAUTH2_PROXY_IMAGE}), encoding="utf-8")
+            with self.assertRaises(AssertionError) as gw_ctx:
+                render_boundary(
+                    [inst_p, stream_p, proxy_p],
+                    release_name="vc-lagerplanung",
+                    extra_args=["--show-only", "templates/gateway.yaml", "--set", "renderTarget=gateway"],
+                )
+        self.assertIn("kube-system", str(gw_ctx.exception))
 
 
 class NW1AdapterBoundaryTests(unittest.TestCase):
