@@ -520,7 +520,7 @@ class _MockAppsLoginOidcProxy:
             # 3. Gateway API RequestHeaderModifier: strip X-Forwarded-Uri & X-Original-URL on every rule!
             effective_match_path = path
             if self.plant_bypass_x_forwarded_uri and "x-forwarded-uri" in lower:
-                # Planted vulnerable proxy (CVE-2026-40575 simulation without RequestHeaderModifier):
+                # Planted vulnerable proxy (header-spoof simulation without RequestHeaderModifier):
                 effective_match_path = lower["x-forwarded-uri"]
 
             # 4. --skip-auth-route for GET ^/terminal/ws/attach/<session_id>$ with --skip-auth-strip-headers=true
@@ -1231,9 +1231,10 @@ class TestSampleTerminalEndToEndProbe(unittest.TestCase):
         self.assertEqual(report.cleanup_errors, [])
         self.assertEqual(outcome["claimed_remaining"], [], "unexpectedly created session must be cleaned up")
 
-    def test_refresh_pool_telemetry_updates_live_ready_count_after_pending_to_ready(self) -> None:
-        # Proves `GET /api/pool` via `refresh_pool_telemetry()` reports live Running+Ready warm pods
-        # rather than a stale pre-creation `_last_ready_count`.
+    def test_refresh_pool_telemetry_coalesces_concurrent_calls_and_updates_pending_to_ready(self) -> None:
+        # Proves `GET /api/pool` via `refresh_pool_telemetry()`:
+        #  1. reports live Running+Ready warm pods after Pending -> Ready transition, and
+        #  2. coalesces 20 concurrent calls under the single-flight lock + 1s TTL into strictly 1 K8s pod LIST.
         label_prefix = "workspace.example.invalid"
         pod_cfg = SessionPodConfig(
             image=BUILT_WORKBENCH_IMAGE,
@@ -1243,6 +1244,8 @@ class TestSampleTerminalEndToEndProbe(unittest.TestCase):
         )
         pods: dict[str, dict[str, Any]] = {}
         uid_seq = 0
+        list_calls = 0
+        list_lock = threading.Lock()
 
         class _PendingThenReadyTransport:
             def request(
@@ -1254,8 +1257,11 @@ class TestSampleTerminalEndToEndProbe(unittest.TestCase):
                 content_type: str = "application/json",
             ) -> tuple[int, dict[str, Any]]:
                 del content_type
-                nonlocal uid_seq
+                nonlocal uid_seq, list_calls
                 if method == "GET" and "/pods?" in path:
+                    time.sleep(0.02)
+                    with list_lock:
+                        list_calls += 1
                     return 200, {"items": [copy.deepcopy(p) for p in pods.values()]}
                 if method == "POST" and path.endswith("/pods") and body is not None:
                     uid_seq += 1
@@ -1271,7 +1277,8 @@ class TestSampleTerminalEndToEndProbe(unittest.TestCase):
                     return 200, {"status": "Success"}
                 return 404, {"message": "not found"}
 
-        async def _run() -> tuple[dict[str, object], dict[str, object]]:
+        async def _run() -> tuple[dict[str, object], list[dict[str, object]], int]:
+            nonlocal list_calls
             backend = KubernetesWarmPoolBackend(
                 namespace="workbench",
                 pod_config=pod_cfg,
@@ -1287,14 +1294,21 @@ class TestSampleTerminalEndToEndProbe(unittest.TestCase):
                     "podIP": "127.0.0.1",
                     "conditions": [{"type": "Ready", "status": "True"}],
                 }
-            after = await backend.refresh_pool_telemetry()
+            with list_lock:
+                list_calls = 0
+            results = list(await asyncio.gather(*(backend.refresh_pool_telemetry() for _ in range(20))))
+            with list_lock:
+                observed_lists = list_calls
             await backend.shutdown()
-            return before, after
+            return before, results, observed_lists
 
-        before, after = asyncio.run(_run())
+        before, results, observed_lists = asyncio.run(_run())
         self.assertEqual(before["warm_ready"], 0)
-        self.assertEqual(after["warm_ready"], 2)
-        self.assertEqual(after["warm_provisioning"], 0)
+        self.assertEqual(observed_lists, 1, f"expected strictly 1 K8s pod LIST for 20 concurrent calls, got {observed_lists}")
+        self.assertEqual(len(results), 20)
+        for snap in results:
+            self.assertEqual(snap["warm_ready"], 2)
+            self.assertEqual(snap["warm_provisioning"], 0)
 
 
 class TestProbeConfigValidation(unittest.TestCase):
@@ -1353,7 +1367,7 @@ class TestProbeConfigValidation(unittest.TestCase):
             self.assertEqual(opt_cfg.terminal_namespace, "")
             self.assertIs(opt_cfg.allow_http_only, True)
 
-    def test_oidc_https_to_http_redirect_downgrade_is_refused(self) -> None:
+    def test_oidc_https_downgrade_and_cross_host_form_action_are_refused(self) -> None:
         from unittest import mock
 
         client = _HttpClient(timeout=5.0)
@@ -1367,6 +1381,24 @@ class TestProbeConfigValidation(unittest.TestCase):
                     use_tls=True,
                 )
             with self.assertRaisesRegex(RuntimeError, "plaintext scheme downgrade"):
+                authenticate_via_oidc(
+                    client,
+                    terminal_url="https://terminal-sample.apps.example.invalid/terminal/",
+                    origin="https://terminal-sample.apps.example.invalid",
+                    user=UserCredentialSpec(username="alice", password_env="PW_A"),
+                    env={"PW_A": "synthetic-pw"},
+                )
+
+        cross_host_seq = [
+            (302, {"location": ["https://id.example.invalid/realms/sample/auth"]}, b""),
+            (
+                200,
+                {},
+                b'<form id="kc-form-login" method="POST" action="https://attacker.example.invalid/steal"></form>',
+            ),
+        ]
+        with mock.patch.object(client, "request", side_effect=cross_host_seq):
+            with self.assertRaisesRegex(RuntimeError, "cross-host OIDC login form action"):
                 authenticate_via_oidc(
                     client,
                     terminal_url="https://terminal-sample.apps.example.invalid/terminal/",

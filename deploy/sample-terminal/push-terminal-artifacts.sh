@@ -178,14 +178,14 @@ CHART_VERSION="$(awk '/^version:[[:space:]]*/ { gsub(/["'\''[:space:]]/, "", $2)
 if [ "$DRY_RUN" -eq 1 ]; then
     printf 'dry-run: registry=%s\n' "$REGISTRY"
     printf 'dry-run: image_tag=%s\n' "$IMAGE_TAG"
+    if [ "$SKIP_CHART" -eq 0 ] && [ "$FORCE_CHART" -eq 0 ]; then
+        printf 'dry-run: chart_exists_guard=helm show chart %s/terminal-workbench --version %s\n' "$CHART_OCI_PREFIX" "$CHART_VERSION"
+    fi
     if [ "$SKIP_IMAGE" -eq 0 ]; then
         printf 'dry-run: image_cmd=TERMINAL_WORKBENCH_PLATFORMS=%s TERMINAL_WORKBENCH_IMAGE_TAG=%s TERMINAL_WORKBENCH_METADATA_FILE=<tmp-dir>/image-metadata.json sh tools/terminal-workbench/build-image.sh\n' \
             "$PLATFORMS" "$IMAGE_REF"
     fi
     if [ "$SKIP_CHART" -eq 0 ]; then
-        if [ "$FORCE_CHART" -eq 0 ]; then
-            printf 'dry-run: chart_exists_guard=helm show chart %s/terminal-workbench --version %s\n' "$CHART_OCI_PREFIX" "$CHART_VERSION"
-        fi
         printf 'dry-run: chart_lint=helm lint charts/terminal-workbench -f charts/terminal-workbench/ci/default-values.yaml\n'
         printf 'dry-run: chart_package=helm package charts/terminal-workbench --destination <tmp-dir>\n'
         printf 'dry-run: chart_push=helm push <tmp-dir>/terminal-workbench-%s.tgz %s\n' "$CHART_VERSION" "$CHART_OCI_PREFIX"
@@ -198,6 +198,15 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 
 IMAGE_DIGEST=""
 CHART_DIGEST=""
+
+if [ "$SKIP_CHART" -eq 0 ]; then
+    command -v helm >/dev/null 2>&1 || die "helm CLI is required to package and push charts/terminal-workbench"
+    if [ "$FORCE_CHART" -eq 0 ]; then
+        if helm show chart "${CHART_OCI_PREFIX}/terminal-workbench" --version "$CHART_VERSION" >/dev/null 2>&1; then
+            die "chart version ${CHART_VERSION} already exists at ${CHART_OCI_PREFIX}/terminal-workbench; bump charts/terminal-workbench/Chart.yaml version or pass --force-chart to overwrite"
+        fi
+    fi
+fi
 
 if [ "$SKIP_IMAGE" -eq 0 ]; then
     command -v docker >/dev/null 2>&1 || die "docker CLI with buildx is required to build and push the multi-arch image"
@@ -218,12 +227,6 @@ if [ "$SKIP_IMAGE" -eq 0 ]; then
 fi
 
 if [ "$SKIP_CHART" -eq 0 ]; then
-    command -v helm >/dev/null 2>&1 || die "helm CLI is required to package and push charts/terminal-workbench"
-    if [ "$FORCE_CHART" -eq 0 ]; then
-        if helm show chart "${CHART_OCI_PREFIX}/terminal-workbench" --version "$CHART_VERSION" >/dev/null 2>&1; then
-            die "chart version ${CHART_VERSION} already exists at ${CHART_OCI_PREFIX}/terminal-workbench; bump charts/terminal-workbench/Chart.yaml version or pass --force-chart to overwrite"
-        fi
-    fi
     printf '==> Linting and packaging charts/terminal-workbench (%s)\n' "$CHART_VERSION"
     helm lint "$CHART_DIR" -f "${CHART_DIR}/ci/default-values.yaml"
     helm package "$CHART_DIR" --destination "$TMP_DIR"

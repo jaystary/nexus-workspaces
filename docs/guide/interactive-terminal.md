@@ -142,7 +142,7 @@ Pass `--ca-file /path/to/ca.pem` when the installation uses a private CA. `nexus
 
 On an owner-approved cluster (`AGENTS.md`), verify the complete live path end-to-end with [`harness/probes/terminal/`](../../harness/probes/terminal):
 
-1. Copy [`harness/probes/terminal/probe.example.yaml`](../../harness/probes/terminal/probe.example.yaml) to a local file (outside Git), set `terminalUrl` and two distinct test users in `stream.terminal.roles` (plus optional `terminalNamespace` and `kubeconfig` for read-only Pod label/RuntimeClass verification). Never put passwords or cookies in YAML.
+1. Copy [`harness/probes/terminal/probe.example.yaml`](../../harness/probes/terminal/probe.example.yaml) to a local file (outside Git), set `terminalUrl`, two distinct test users in `stream.terminal.roles`, and `terminalNamespace` for read-only Pod label/RuntimeClass verification (or explicitly set `allowHttpOnly: true` for HTTP/WSS-only checks), plus optional `kubeconfig`. Never put passwords or cookies in YAML.
 2. Validate the config offline:
 
 ```sh

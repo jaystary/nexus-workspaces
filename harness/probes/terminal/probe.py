@@ -9,7 +9,7 @@ the real `broker.py`, `KubernetesWarmPoolBackend`, `session_agent.py`, and `nexu
 
   1. `auth_gate_and_header_spoof`: unauthenticated access redirects to OIDC (`302`), and
      `X-Forwarded-Uri` / `X-Original-URL` / `X-Forwarded-User` spoofing fails closed
-     (`302`/`401`/`403`) across both terminal and sibling routes plus `/ws/attach/`.
+     (`302` to the exact OIDC IdP across both terminal and sibling routes; `302`/`401`/`403`/`404` on `/ws/attach/`).
   2. `multi_user_isolation`: two distinct authenticated users (`userA` and `userB`) each spawn
      multiple simultaneous TUIs in the same Stream with strictly distinct Pods (`owner-sub-hash`),
      isolated per-pod `tmpfs` (`$TMPDIR`/`$HOME`), uniform `404` on cross-user list/GET/reset/
@@ -540,7 +540,12 @@ def authenticate_via_oidc(
 
         post_url = urljoin(form_page_url, form_action)
         _require_https_if_tls(post_url, use_tls=use_tls, context="OIDC login form action")
+        form_host = (urlsplit(form_page_url).hostname or "").lower()
         post_parts = urlsplit(post_url)
+        if (post_parts.hostname or "").lower() != form_host:
+            raise RuntimeError(
+                f"refused cross-host OIDC login form action ({post_parts.hostname!r} != {form_host!r})"
+            )
         post_default_port = 443 if post_parts.scheme == "https" else 80
         post_port = post_parts.port or post_default_port
         post_host_fmt = f"[{post_parts.hostname}]" if ":" in (post_parts.hostname or "") else (post_parts.hostname or "")
@@ -955,7 +960,7 @@ def run_terminal_probe(
                         "X-Original-URL": f"{base_path}/ws/attach/tui-deadbeef0001",
                         "X-Forwarded-User": "spoofed-real-group-caller",
                         "X-Forwarded-Preferred-Username": "spoofed-real-group",
-                        "X-Forwarded-Groups": str(authz_groups[0]),
+                        "X-Forwarded-Groups": ",".join(str(g) for g in authz_groups),
                     },
                     label="unauthenticated X-Forwarded-Uri + authorized-group spoof on /api/sessions",
                 )
