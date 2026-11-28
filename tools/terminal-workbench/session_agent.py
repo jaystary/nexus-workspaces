@@ -46,6 +46,19 @@ from backends import (  # noqa: E402
     RuntimeBackend,
     SlotHandle,
 )
+from desktop.exec_9p import (  # noqa: E402
+    BoundedExecInputQueue,
+    EXEC_STDIN_STALL_TIMEOUT_SECONDS,
+    ExecFrameDecoder,
+    MAX_EXEC_INBOUND_BYTES,
+    NineP2000LServer,
+    NinePFrameDecoder,
+    encode_exec_frame,
+    reap_untracked_zombies,
+    register_tracked_child,
+    run_exec_channel,
+    unregister_tracked_child,
+)
 from ws_protocol import (  # noqa: E402
     AsyncWebSocketServerConn,
     OP_BINARY,
@@ -58,7 +71,7 @@ from ws_protocol import (  # noqa: E402
 
 AGENT_DEFAULT_PORT = 7682
 MAX_CLOCK_SKEW_SECONDS = 30.0
-MAX_AGENT_CLIENTS = 8
+MAX_AGENT_CLIENTS = 32
 PR_SET_DUMPABLE = 4
 OWNER_HASH_RE = re.compile(r"^[0-9a-f]{12}$")
 SESSION_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$")
@@ -79,17 +92,9 @@ def harden_process_dumpable() -> bool:
 
 
 def _install_sigchld_reaper() -> None:
-    """Reaps orphaned child processes when session_agent runs as container PID 1."""
+    """Reaps ONLY untracked orphaned grandchildren when session_agent runs as container PID 1 (R1-M3)."""
     def _reap(_signum: int, _frame: object) -> None:
-        while True:
-            try:
-                pid, _status = os.waitpid(-1, os.WNOHANG)
-                if pid <= 0:
-                    break
-            except ChildProcessError:
-                break
-            except OSError:
-                break
+        reap_untracked_zombies()
 
     try:
         signal.signal(signal.SIGCHLD, _reap)
@@ -103,14 +108,16 @@ def compute_agent_signature(
     nonce: str,
     session_id: str,
     owner_sub_hash: str,
+    *,
+    channel: str = "pty",
 ) -> str:
     """Computes the canonical HMAC-SHA256 proof binding broker -> session_agent request headers."""
-    payload = f"pty:{timestamp}:{nonce}:{session_id}:{owner_sub_hash}".encode("utf-8")
+    payload = f"{channel}:{timestamp}:{nonce}:{session_id}:{owner_sub_hash}".encode("utf-8")
     return hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
 
 
 class SessionAgentServer:
-    """Single-pod PTY/tmux WebSocket agent verified by per-pod HMAC-SHA256 + single-owner latch."""
+    """Single-pod PTY/tmux + exec + non-root 9p2000.L WebSocket agent verified by per-pod HMAC-SHA256 + single-owner latch."""
 
     def __init__(
         self,
@@ -120,6 +127,7 @@ class SessionAgentServer:
         secret: str = "",
         secret_file: Path | None = None,
         scratch_dir: Path | None = None,
+        work_dir: Path | None = None,
         workspace_template: Path | None = None,
         backend_mode: str = "auto",
     ) -> None:
@@ -137,6 +145,10 @@ class SessionAgentServer:
             self.scratch_dir = scratch_dir.resolve()
             self.scratch_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(self.scratch_dir, 0o700)
+        self.work_dir: Path | None = None
+        if work_dir is not None:
+            self.work_dir = work_dir.resolve()
+            self.work_dir.mkdir(parents=True, exist_ok=True)
 
         use_tmux = backend_mode == "local-tmux" or (backend_mode == "auto" and shutil.which("tmux") is not None)
         if use_tmux:
@@ -167,7 +179,12 @@ class SessionAgentServer:
         for k in expired:
             self._seen_nonces.pop(k, None)
 
-    def _verify_broker_headers(self, headers: Mapping[str, str]) -> tuple[str, str]:
+    def _verify_broker_headers(
+        self,
+        headers: Mapping[str, str],
+        *,
+        channel: str = "pty",
+    ) -> tuple[str, str]:
         lower = {k.lower(): v.strip() for k, v in headers.items()}
         ts_str = lower.get("x-nexus-agent-timestamp", "")
         nonce = lower.get("x-nexus-agent-nonce", "")
@@ -192,7 +209,9 @@ class SessionAgentServer:
         if abs(now - ts_val) > MAX_CLOCK_SKEW_SECONDS:
             raise PermissionError("401:agent request timestamp outside allowed skew window")
 
-        expected_sig = compute_agent_signature(self._secret, ts_str, nonce, session_id, owner_hash)
+        expected_sig = compute_agent_signature(
+            self._secret, ts_str, nonce, session_id, owner_hash, channel=channel
+        )
         if not hmac.compare_digest(sig.lower().encode("utf-8"), expected_sig.lower().encode("utf-8")):
             raise PermissionError("401:invalid broker HMAC-SHA256 signature")
 
@@ -222,6 +241,8 @@ class SessionAgentServer:
                     raise PermissionError("403:session pod is permanently latched to another owner/session")
             if self._slot is None:
                 slot, _warm, _ms = await self.backend.claim_slot(owner_hash, session_id)
+                if slot._pty_proc is not None and slot._pty_proc.pid:
+                    register_tracked_child(slot._pty_proc.pid)
                 self._slot = slot
                 self._latched_owner = owner_hash
                 self._latched_session_id = session_id
@@ -283,7 +304,8 @@ class SessionAgentServer:
                 await self._send_http(writer, 200, "OK", payload)
                 return
 
-            if method == "GET" and target == "/pty":
+            if method == "GET" and target in ("/pty", "/exec", "/9p"):
+                channel = target[1:]
                 if self._active_clients >= MAX_AGENT_CLIENTS:
                     await self._send_http(
                         writer, 429, "Too Many Requests", b'{"error":"max concurrent clients reached"}'
@@ -295,7 +317,7 @@ class SessionAgentServer:
                     await self._send_http(writer, 400, "Bad Request", json.dumps({"error": str(exc)}).encode("utf-8"))
                     return
                 try:
-                    session_id, owner_hash = self._verify_broker_headers(headers)
+                    session_id, owner_hash = self._verify_broker_headers(headers, channel=channel)
                     slot = await self._ensure_slot(owner_hash, session_id)
                 except PermissionError as exc:
                     raw = str(exc)
@@ -317,7 +339,12 @@ class SessionAgentServer:
                 await writer.drain()
 
                 ws = AsyncWebSocketServerConn(reader, writer)
-                await self._serve_pty_ws(ws, slot)
+                if channel == "pty":
+                    await self._serve_pty_ws(ws, slot)
+                elif channel == "exec":
+                    await self._serve_exec_ws(ws, slot)
+                elif channel == "9p":
+                    await self._serve_9p_ws(ws, slot)
                 return
 
             await self._send_http(writer, 404, "Not Found", b'{"error":"not found"}')
@@ -412,6 +439,178 @@ class SessionAgentServer:
                 await attachment.detach()
             await ws.close(1000, "")
 
+    def _resolve_work_root(self, slot: SlotHandle) -> Path:
+        return self.work_dir if self.work_dir is not None else slot.workspace_dir
+
+    async def _serve_exec_ws(self, ws: AsyncWebSocketServerConn, slot: SlotHandle) -> None:
+        self._active_clients += 1
+        decoder = ExecFrameDecoder(max_frame_bytes=MAX_EXEC_INBOUND_BYTES)
+        in_queue = BoundedExecInputQueue()
+        stdin_overflow = False
+        consumed_pkts = 0
+        pending_packets = 0
+
+        async def _send_consumed(count: int) -> None:
+            if count > 0 and not ws.closed:
+                try:
+                    await ws.send_text(
+                        json.dumps(
+                            {
+                                "type": "stream_consumed",
+                                "packets": count,
+                                "free_bytes": in_queue.free_bytes(),
+                            }
+                        )
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+
+        def _is_ws_dead() -> bool:
+            return ws.closed or ws._reader.at_eof()
+
+        async def _ws_reader() -> None:
+            nonlocal stdin_overflow, pending_packets
+            try:
+                while not ws.closed:
+                    msg = await ws.recv()
+                    if msg.opcode != OP_BINARY:
+                        continue
+                    # R5-M1: Enforce <= 64 KiB per inbound /exec WS message and decoded frame (1009 on oversize).
+                    if len(msg.payload) > MAX_EXEC_INBOUND_BYTES:
+                        await ws.close(1009, "exec message exceeds 64 KiB limit")
+                        return
+                    try:
+                        frames = decoder.feed(msg.payload)
+                    except ValueError:
+                        await ws.close(1009, "exec frame exceeds 64 KiB limit")
+                        return
+                    # R5-M1: Carry partial-frame packet credit until a decoded frame is actually consumed!
+                    pending_packets += 1
+                    if not frames:
+                        continue
+                    pkt_credit_batch = pending_packets
+                    pending_packets = 0
+                    last_idx = len(frames) - 1
+                    for idx, frame in enumerate(frames):
+                        pkt_credit = pkt_credit_batch if idx == last_idx else 0
+                        try:
+                            # R3-M1 / R4-M1 / R2-M7: Disconnect-aware bounded backpressure on 256-packet / 8 MiB queue;
+                            # compliant Wisp and --agent-ws clients stay <= 64 packets via flow-control credits, while
+                            # non-compliant senders stalling past cap fail closed with 1008 and immediate PGID teardown.
+                            ok = await in_queue.put(
+                                frame,
+                                pkt_credit=pkt_credit,
+                                timeout=EXEC_STDIN_STALL_TIMEOUT_SECONDS,
+                                is_closed_fn=_is_ws_dead,
+                            )
+                            if not ok:
+                                return
+                        except asyncio.QueueFull:
+                            stdin_overflow = True
+                            await ws.close(1008, "exec stdin buffer overflow")
+                            return
+            except (WebSocketClosed, WebSocketError):
+                pass
+            finally:
+                # Signal immediate EOF/disconnect to run_exec_channel so child process group is killed (R1-M2).
+                in_queue.put_disconnect_nowait()
+
+        async def _recv_frame() -> tuple[int, bytes] | None:
+            nonlocal consumed_pkts
+            frame, pkt_credit = await in_queue.get()
+            if pkt_credit > 0:
+                consumed_pkts += pkt_credit
+                if consumed_pkts >= 16 or in_queue.empty():
+                    to_send = consumed_pkts
+                    consumed_pkts = 0
+                    await _send_consumed(to_send)
+            return frame
+
+        async def _send_frame(msg_type: int, payload: bytes) -> None:
+            if not ws.closed:
+                await ws.send_binary(encode_exec_frame(msg_type, payload))
+
+        reader_task = asyncio.create_task(_ws_reader())
+        exec_task = asyncio.create_task(
+            run_exec_channel(
+                self._resolve_work_root(slot),
+                slot.slot_id,
+                _recv_frame,
+                _send_frame,
+                home_dir=slot.home_dir,
+                tmp_dir=slot.tmp_dir,
+            )
+        )
+        try:
+            done, pending = await asyncio.wait(
+                {reader_task, exec_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if reader_task in done and exec_task in pending:
+                if stdin_overflow:
+                    # R2-M7: Child is blocked on stdin backpressure; cancel immediately to kill PGID.
+                    exec_task.cancel()
+                    try:
+                        await exec_task
+                    except BaseException:
+                        pass
+                else:
+                    # Give exec_task brief grace to receive None EOF and kill child PGID, then cancel.
+                    try:
+                        await asyncio.wait_for(exec_task, timeout=1.5)
+                    except asyncio.TimeoutError:
+                        exec_task.cancel()
+                        try:
+                            await exec_task
+                        except BaseException:
+                            pass
+            else:
+                reader_task.cancel()
+                try:
+                    await reader_task
+                except BaseException:
+                    pass
+                if not exec_task.done():
+                    await exec_task
+        finally:
+            for t in (reader_task, exec_task):
+                if not t.done():
+                    t.cancel()
+                    try:
+                        await t
+                    except BaseException:
+                        pass
+            self._active_clients = max(0, self._active_clients - 1)
+            await ws.close(1000, "")
+
+    async def _serve_9p_ws(self, ws: AsyncWebSocketServerConn, slot: SlotHandle) -> None:
+        self._active_clients += 1
+        server = NineP2000LServer(self._resolve_work_root(slot))
+        decoder = NinePFrameDecoder()
+        consumed_pkts = 0
+        try:
+            while not ws.closed:
+                msg = await ws.recv()
+                if msg.opcode != OP_BINARY:
+                    continue
+                try:
+                    packets = decoder.feed(msg.payload)
+                except ValueError:
+                    await ws.close(1002, "malformed 9p2000.L frame")
+                    return
+                for pkt in packets:
+                    resp = await asyncio.to_thread(server.handle_packet, pkt)
+                    await ws.send_binary(resp)
+                consumed_pkts += 1
+                if consumed_pkts >= 32:
+                    await ws.send_text(json.dumps({"type": "stream_consumed", "packets": consumed_pkts}))
+                    consumed_pkts = 0
+        except (WebSocketClosed, WebSocketError):
+            pass
+        finally:
+            server.close()
+            self._active_clients = max(0, self._active_clients - 1)
+            await ws.close(1000, "")
+
     async def start(self) -> None:
         await self.backend.start()
         self._server = await asyncio.start_server(self._handle_connection, self.host, self.port)
@@ -424,7 +623,10 @@ class SessionAgentServer:
             self._server.close()
             await self._server.wait_closed()
         if self._slot is not None:
+            pty_pid = self._slot._pty_proc.pid if self._slot._pty_proc is not None else None
             await self.backend.destroy_slot(self._slot)
+            if pty_pid:
+                unregister_tracked_child(pty_pid)
             self._slot = None
         await self.backend.shutdown()
         if self._owns_scratch:
@@ -439,7 +641,12 @@ def _load_secret(args: argparse.Namespace) -> str:
 
 async def _run_cli(args: argparse.Namespace) -> int:
     harden_process_dumpable()
-    _install_sigchld_reaper()
+    loop = asyncio.get_running_loop()
+    # R2-H1: Register SIGCHLD reaper on the event loop so it never interrupts a thread holding a lock.
+    try:
+        loop.add_signal_handler(signal.SIGCHLD, reap_untracked_zombies)
+    except (NotImplementedError, RuntimeError):
+        _install_sigchld_reaper()
     secret = _load_secret(args)
     if not secret or len(secret) < 32:
         print("error: --secret-file (or NEXUS_AGENT_SECRET) with >= 32 chars is required", file=sys.stderr)
@@ -449,12 +656,12 @@ async def _run_cli(args: argparse.Namespace) -> int:
         port=args.port,
         secret=secret,
         scratch_dir=Path(args.scratch_dir) if args.scratch_dir else None,
+        work_dir=Path(args.work_dir) if args.work_dir else None,
         workspace_template=Path(args.workspace_template) if args.workspace_template else None,
         backend_mode=args.backend,
     )
     await agent.start()
     stop_event = asyncio.Event()
-    loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
             loop.add_signal_handler(sig, stop_event.set)
@@ -483,6 +690,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=AGENT_DEFAULT_PORT)
     parser.add_argument("--scratch-dir", default=os.environ.get("NEXUS_SCRATCH_DIR") or None)
+    parser.add_argument("--work-dir", default=os.environ.get("NEXUS_WORK_DIR") or None)
     parser.add_argument("--workspace-template", default=None)
     parser.add_argument("--secret-file", default=os.environ.get("NEXUS_AGENT_SECRET_FILE") or None)
     parser.add_argument("--backend", choices=("auto", "local-tmux", "local-pty"), default="auto")

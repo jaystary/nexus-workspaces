@@ -1,0 +1,45 @@
+# Feature: WS-UX-3 — Hybrid Desktop Runtime (WS-UX-4c, #184)
+#
+# Multi-arch (linux/amd64 + linux/arm64) hardened non-root OCI image bundling the
+# Terminal Workbench broker, per-pod non-root exec/9p2000.L session agent, routing shell,
+# and SHA-256-verified same-origin Hybrid Desktop static bundle.
+#
+# Zero runtime package installs (no apt/apk/npm/pnpm), zero external CDN fetches,
+# UID/GID 65532:65532, readOnlyRootFilesystem: true compatible.
+# Base image matches the exact multi-arch digest pin in ../../deps.txt.
+
+FROM docker.io/library/python:3.14.10-alpine3.24@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67
+
+ARG SOURCE_DATE_EPOCH=0
+ARG DESKTOP_STATIC_DIR=desktop/static
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    HOME=/home/nonroot \
+    TMPDIR=/tmp \
+    NEXUS_WORK_DIR=/work \
+    NEXUS_DESKTOP_STATIC_DIR=/opt/terminal-workbench/desktop/static
+
+WORKDIR /opt/terminal-workbench
+
+COPY --chmod=0555 __init__.py ws_protocol.py auth.py backends.py k8s_backend.py session_agent.py broker.py nexus-attach ./
+COPY ui/ ./ui/
+COPY --chmod=0555 desktop/__init__.py desktop/exec_9p.py desktop/wisp_mux.py desktop/nexus-exec ./desktop/
+COPY --chmod=0444 desktop/routing-zshrc ./desktop/routing-zshrc
+COPY desktop/ui/ ./desktop/ui/
+COPY ${DESKTOP_STATIC_DIR}/ ./desktop/static/
+
+# Fail-closed build-time SHA-256 verification (rejects mismatches, missing files, symlinks, `..`, and unlisted files)
+# and normalizes directory (0755) + file (0444) permissions so nested static subdirs stay traversable by UID 65532.
+RUN python3 -c 'import hashlib, json, os, pathlib, sys; root = pathlib.Path("/opt/terminal-workbench/desktop/static").resolve(); sums = json.loads((root / "sha256sums.json").read_text(encoding="utf-8")); files = sums.get("files") or {}; assert isinstance(files, dict) and files, "empty sha256sums.json"; expected_set = set(); [sys.exit(f"unsafe path {rel!r}") for rel in files if not isinstance(rel, str) or not rel or rel.startswith("/") or ".." in rel.split("/")]; [expected_set.add(rel) for rel in files]; actual_set = set(); [(sys.exit(f"symlink forbidden: {p}") if p.is_symlink() else actual_set.add(p.relative_to(root).as_posix())) for dp, dns, fns in os.walk(root, followlinks=False) for p in ([pathlib.Path(dp) / d for d in dns if (pathlib.Path(dp) / d).is_symlink()] + [pathlib.Path(dp) / f for f in fns if not (pathlib.Path(dp) == root and f == "sha256sums.json")])]; assert actual_set == expected_set, f"bundle file set mismatch: extra={sorted(actual_set - expected_set)} missing={sorted(expected_set - actual_set)}"; [sys.exit(f"sha256 mismatch for {rel}") for rel, exp in sorted(files.items()) if not (root / rel).is_file() or hashlib.sha256((root / rel).read_bytes()).hexdigest() != str(exp).lower()]' \
+    && find /opt/terminal-workbench/ui /opt/terminal-workbench/desktop/ui /opt/terminal-workbench/desktop/static -type d -exec chmod 0755 {} + \
+    && find /opt/terminal-workbench/ui /opt/terminal-workbench/desktop/ui /opt/terminal-workbench/desktop/static -type f -exec chmod 0444 {} + \
+    && mkdir -p /home/nonroot /work \
+    && chmod 0755 /opt/terminal-workbench /opt/terminal-workbench/desktop /home/nonroot /work
+
+USER 65532:65532
+
+EXPOSE 7681 7682
+
+ENTRYPOINT ["python3", "/opt/terminal-workbench/broker.py"]
+CMD ["--host", "0.0.0.0", "--port", "7681", "--backend", "k8s", "--desktop-enabled"]

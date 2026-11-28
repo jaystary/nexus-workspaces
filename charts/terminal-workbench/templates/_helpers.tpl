@@ -111,6 +111,32 @@
 {{- if hasSuffix "@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67" $img -}}
 {{- fail "image.digest must reference the built Terminal Workbench OCI image, not the vanilla python base digest (H2)" -}}
 {{- end -}}
+{{- /* Optional Hybrid Desktop runtime validation (WS-UX-4c, #184; inactive when desktop.enabled is false). */ -}}
+{{- $desktop := .Values.desktop | default dict -}}
+{{- if eq ($desktop.enabled | default false) true -}}
+{{- $dpath := toString ($desktop.path | default "/desktop/") -}}
+{{- if or (gt (len $dpath) 256) (eq $dpath "/") (not (regexMatch "^/([A-Za-z0-9_~-][A-Za-z0-9._~-]*/)+$" $dpath)) -}}
+{{- fail (printf "desktop.path %q must be a non-root URL-safe path <= 256 chars starting and ending with /" $dpath) -}}
+{{- end -}}
+{{- if hasPrefix "/oauth2/" $dpath -}}
+{{- fail (printf "desktop.path %q must not be under /oauth2/" $dpath) -}}
+{{- end -}}
+{{- if or (eq $dpath $path) (and (ne $path "/") (or (hasPrefix $path $dpath) (hasPrefix $dpath $path))) -}}
+{{- fail (printf "desktop.path %q must not equal or overlap terminal.path %q" $dpath $path) -}}
+{{- end -}}
+{{- $storageMode := toString ($desktop.storageMode | default "ephemeral") -}}
+{{- if not (or (eq $storageMode "ephemeral") (eq $storageMode "browser-cache")) -}}
+{{- fail (printf "desktop.storageMode must be \"ephemeral\" or \"browser-cache\", got %q" $storageMode) -}}
+{{- end -}}
+{{- $routingJudge := toString ($desktop.routingJudge | default "table-only") -}}
+{{- if not (or (eq $routingJudge "table-only") (eq $routingJudge "gateway-systemone")) -}}
+{{- fail (printf "desktop.routingJudge must be \"table-only\" or \"gateway-systemone\", got %q" $routingJudge) -}}
+{{- end -}}
+{{- $workDir := trimSuffix "/" (toString ($desktop.workDir | default "/work")) -}}
+{{- if or (not (regexMatch "^/work(/[a-z0-9][a-z0-9._-]*)*$" $workDir)) (contains ".." $workDir) -}}
+{{- fail (printf "desktop.workDir %q must match ^/work(/[a-z0-9][a-z0-9._-]*)*$ without '..' segments" ($desktop.workDir | default "")) -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "terminal-workbench.imageRef" -}}

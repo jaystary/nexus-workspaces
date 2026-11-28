@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Nexus Hybrid Desktop Workbench</title>
+  <link rel="stylesheet" href="__DESKTOP_PATH__/assets/desktop.css">
+</head>
+<body
+  data-desktop-path="__DESKTOP_PATH__"
+  data-terminal-path="__TERMINAL_PATH__"
+  data-stream-name="__STREAM_NAME__"
+  data-storage-mode="__STORAGE_MODE__"
+  data-routing-judge="__ROUTING_JUDGE__"
+  data-max-ws-lifetime="__MAX_WS_LIFETIME__"
+  data-handover-at="__HANDOVER_AT__"
+>
+  <div class="desktop-shell">
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <span class="brand-glyph" aria-hidden="true">[]</span>
+          <span class="brand-title">Nexus Hybrid Desktop</span>
+        </div>
+        <span class="pill" id="stream-pill">stream: __STREAM_NAME__</span>
+        <span class="pill" id="storage-pill">storage: __STORAGE_MODE__</span>
+        <span class="pill" id="judge-pill">routing: __ROUTING_JUDGE__</span>
+      </div>
+      <div class="topbar-right">
+        <span class="pill" id="wisp-state-pill">
+          <span class="dot" id="wisp-dot"></span>
+          <span id="wisp-state-text">Checking browser capabilities…</span>
+        </span>
+        <span class="pill" id="epoch-pill">epoch: 0</span>
+        <a class="btn btn-secondary btn-sm" id="btn-open-terminal" href="__TERMINAL_HREF__">Open Terminal (__TERMINAL_LABEL__)</a>
+      </div>
+    </header>
+
+    <section class="fallback-banner hidden" id="fallback-banner" role="alert">
+      <div class="fallback-copy">
+        <strong>Browser Hybrid Desktop Unavailable</strong>
+        <p id="fallback-reason">
+          This browser session does not expose WebAssembly JSPI (<code>WebAssembly.Suspending</code>) or Cross-Origin Isolation (<code>self.crossOriginIsolated</code>), which can occur on older browsers or corporate Enhanced Security Mode policies.
+        </p>
+      </div>
+      <a class="btn btn-primary" id="btn-fallback-terminal" href="__TERMINAL_HREF__">Open Terminal (__TERMINAL_LABEL__)</a>
+    </section>
+
+    <section class="auth-banner hidden" id="auth-banner" role="alert">
+      <div class="fallback-copy">
+        <strong>Session Re-Authentication Required</strong>
+        <p id="auth-reason">Your identity session could not be refreshed before the 15-minute WebSocket lifetime cap.</p>
+      </div>
+      <button type="button" class="btn btn-primary" id="btn-reauth">Sign In Again</button>
+    </section>
+
+    <main class="desktop-main">
+      <section class="vm-stage" id="vm-stage" aria-label="Same-origin Unkernel desktop runtime">
+        <div class="stage-header">
+          <div class="stage-meta">
+            <span class="stage-title" id="vm-title">Isolated Unkernel Tab + Per-Person Kata Pod</span>
+            <code class="meta-code" id="session-id-code">session: —</code>
+            <code class="meta-code" id="conn-id-code">wisp: —</code>
+          </div>
+          <div class="stage-actions">
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-handover-now" disabled>Trigger Pre-Expiry Handover</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-reconnect-wisp" disabled>Reconnect Wisp</button>
+          </div>
+        </div>
+        <div class="vm-canvas" id="vm-canvas" tabindex="0">
+          <div class="boot-log" id="boot-log" role="log" aria-live="polite"></div>
+        </div>
+      </section>
+
+      <aside class="inspector" aria-label="Hybrid Desktop Security and Handover Status">
+        <div class="card">
+          <div class="card-title">Same-Origin Runtime Bundle</div>
+          <dl class="kv-list">
+            <dt>Asset Origin</dt><dd class="val-ok">100% same-origin (<code>__DESKTOP_PATH__/static/</code>)</dd>
+            <dt>Isolation Headers</dt><dd class="val-ok">COOP same-origin · COEP require-corp</dd>
+            <dt>Wasm JSPI</dt><dd id="cap-jspi">—</dd>
+            <dt>Cross-Origin Isolated</dt><dd id="cap-coi">—</dd>
+            <dt>Bundle Manifest</dt><dd id="bundle-status">Loading…</dd>
+          </dl>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Locked Wisp Multiplexer</div>
+          <dl class="kv-list">
+            <dt>Allowed Targets</dt><dd><code>pod:7682</code> (exec) · <code>pod:5640</code> (9p /work)</dd>
+            <dt>Raw IPs / External</dt><dd class="val-ok">Refused fail-closed (Wisp CLOSE 0x47)</dd>
+            <dt>SSH / Root</dt><dd class="val-ok">Zero sshd · Zero SSH keys · UID 65532</dd>
+            <dt>Pre-Expiry Handover</dt><dd id="handover-countdown">T = __HANDOVER_AT__s / __MAX_WS_LIFETIME__s</dd>
+            <dt>Completed Handovers</dt><dd id="handover-count">0</dd>
+          </dl>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <script src="__DESKTOP_PATH__/assets/desktop.js" defer></script>
+</body>
+</html>

@@ -272,7 +272,6 @@ spec:
             - {{ printf "--skip-auth-route=GET=^%sws/attach/[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$" (regexQuoteMeta $termPath) | quote }}
             {{- end }}
             - {{ printf "--upstream=http://app-%s.%s.svc.cluster.local.:%d%s" $termSvc $ns $termPort $termPath | quote }}
-            {{- /* shortcut: desktop backend not yet served by terminal-broker (returns 404), replace when #184 lands */ -}}
             {{- if $hasDesktop }}
             - {{ printf "--upstream=http://app-%s.%s.svc.cluster.local.:%d%s" $termSvc $ns $termPort $desktopPath | quote }}
             {{- end }}
