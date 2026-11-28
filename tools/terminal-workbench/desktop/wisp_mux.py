@@ -343,8 +343,8 @@ class _LocalExecWispStream(WispUpstreamStream):
     async def write(self, data: bytes) -> None:
         if self._closed or not data:
             return
-        # R5-M1: Enforce <= 64 KiB per inbound exec Wisp packet so 64 packet credits never exceed 8 MiB queue cap.
-        if len(data) > WISP_EXPECTED_PACKET_BYTES:
+        # R5-M1 / L2: Enforce <= MAX_EXEC_INBOUND_BYTES (64 KiB) per inbound exec Wisp packet.
+        if len(data) > MAX_EXEC_INBOUND_BYTES:
             await self.close()
             await self._on_close(self._stream_id, WISP_CLOSE_INVALID_INFO)
             return
@@ -514,8 +514,8 @@ class _AgentWsWispStream(WispUpstreamStream):
     async def write(self, data: bytes) -> None:
         if self._closed or self._ws.closed or not data:
             return
-        # R5-M1: Enforce <= 64 KiB per inbound exec Wisp packet (leaving 9p 512 KiB P9_MAX_MSIZE untouched!).
-        if self._channel == "exec" and len(data) > WISP_EXPECTED_PACKET_BYTES:
+        # R5-M1 / L2: Enforce <= MAX_EXEC_INBOUND_BYTES (64 KiB) for exec (leaving 9p 512 KiB P9_MAX_MSIZE untouched!).
+        if self._channel == "exec" and len(data) > MAX_EXEC_INBOUND_BYTES:
             await self.close()
             await self._on_close(self._stream_id, WISP_CLOSE_INVALID_INFO)
             return

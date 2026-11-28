@@ -219,6 +219,7 @@ class _SyncWispClientHelper:
         self.stream_closed: dict[int, int] = {}
         self.stream_continued: set[int] = set()
         self.continue_counts: dict[int, int] = {}
+        self.last_continue_window: dict[int, int] = {}
         self.controls: list[dict[str, Any]] = []
         self._wait_initial_ready()
 
@@ -237,6 +238,8 @@ class _SyncWispClientHelper:
             elif ptype == WISP_PKT_CONTINUE:
                 self.stream_continued.add(sid)
                 self.continue_counts[sid] = self.continue_counts.get(sid, 0) + 1
+                if len(payload) >= 4:
+                    self.last_continue_window[sid] = int(struct.unpack_from("<I", payload, 0)[0])
             elif ptype == WISP_PKT_CLOSE:
                 self.stream_closed[sid] = payload[0] if payload else 0
 
@@ -2544,19 +2547,20 @@ printf 'DEC_SLEEP_AFTER=%s\\n' "$(nexus_route_decide sleep)"
                     credits -= 1
                     sent_pkts += 1
                 else:
-                    # Wait for consumption-based CONTINUE refill on stream 1!
+                    # Wait for consumption-based CONTINUE refill on stream 1 and read exact buf_rem (L1)!
                     prev_cnt = mux.continue_counts.get(1, 0)
                     deadline_c = time.monotonic() + 8.0
                     while mux.continue_counts.get(1, 0) == prev_cnt and time.monotonic() < deadline_c:
                         mux._pump_once(timeout=max(0.1, deadline_c - time.monotonic()))
                     self.assertGreater(mux.continue_counts.get(1, 0), prev_cnt, "expected CONTINUE refill after sleep")
-                    credits = WISP_INITIAL_BUFFER // 2
+                    credits = mux.last_continue_window.get(1, 0)
+                    self.assertGreater(credits, 0)
 
             while credits <= 0:
                 prev_cnt = mux.continue_counts.get(1, 0)
                 mux._pump_once(timeout=5.0)
                 if mux.continue_counts.get(1, 0) > prev_cnt:
-                    credits = 1
+                    credits = mux.last_continue_window.get(1, 0)
             mux.send_stream_data(1, encode_exec_frame(EXEC_STDIN_EOF, b""))
 
             expected_len = total_pkts * 4 * len(unit)
@@ -2573,9 +2577,12 @@ printf 'DEC_SLEEP_AFTER=%s\\n' "$(nexus_route_decide sleep)"
             self.assertGreaterEqual(mux.continue_counts.get(1, 0), 2)
             self.assertEqual(out_buf.decode("utf-8").strip(), f"{expected_len}:{expected_sha}")
 
-            # R5-M1 negative control: inbound exec Wisp DATA packet > 64 KiB MUST be refused with WISP_CLOSE_INVALID_INFO!
+            # R5-M1 / R6-M1 negative control (non-vacuous!): TWO valid 40 KiB exec frames concatenated (~80 KiB > 64 KiB)
+            # would decode cleanly in ExecFrameDecoder, so ONLY the 64 KiB packet cap rejects it with WISP_CLOSE_INVALID_INFO!
+            oversize_valid_exec = encode_exec_frame(EXEC_STDIN, b"x" * 40000) * 2
+            self.assertGreater(len(oversize_valid_exec), 65536)
             self.assertEqual(mux.connect_stream(2, "pod", 7682), "open")
-            mux.send_stream_data(2, b"X" * 65537)
+            mux.send_stream_data(2, oversize_valid_exec)
             deadline_ov = time.monotonic() + 5.0
             while 2 not in mux.stream_closed and time.monotonic() < deadline_ov:
                 mux._pump_once(timeout=max(0.1, deadline_ov - time.monotonic()))
@@ -2583,9 +2590,13 @@ printf 'DEC_SLEEP_AFTER=%s\\n' "$(nexus_route_decide sleep)"
         finally:
             ws.close()
 
-        # 2. R4-M2 + R5-M1: `nexus-exec --agent-ws` uploading 5.5 MiB directly to SessionAgentServer `/exec`
-        #    while child sleeps 1.8 s, PLUS direct >64 KiB inbound `/exec` WS message refused with 1009!
+        # 2. R4-M2 + R5-M1 + R6-M1: `nexus-exec --agent-ws` uploading 5.5 MiB directly to SessionAgentServer `/exec`
+        #    while child sleeps 1.8 s, PLUS non-vacuous ~80 KiB valid exec frames refused with 1009, PLUS
+        #    _AgentWsWispStream exec (0x41 refused) vs 9p (80 KiB admitted) parity proof!
         async def _agent_ws_bulk() -> None:
+            from desktop.wisp_mux import _AgentWsWispStream
+
+            oversize_valid_exec = encode_exec_frame(EXEC_STDIN, b"x" * 40000) * 2
             secret = secrets.token_hex(32)
             work_ag = self.tmp_dir / "work-r4-agent-ws"
             work_ag.mkdir(parents=True, exist_ok=True)
@@ -2643,7 +2654,7 @@ printf 'DEC_SLEEP_AFTER=%s\\n' "$(nexus_route_decide sleep)"
                 )
                 self.assertEqual(res.stdout.decode("utf-8").strip(), f"{len(bulk_data)}:{bulk_sha}")
 
-                # R5-M1 negative control: direct > 64 KiB inbound message on session_agent /exec closes with 1009!
+                # R5-M1 / R6-M1 negative control (non-vacuous!): valid 2x40 KiB exec frames (~80 KiB) -> 1009!
                 ts2 = str(int(time.time()))
                 nonce2 = secrets.token_hex(16)
                 sig2 = compute_agent_signature(secret, ts2, nonce2, ag_sid, owner_hash, channel="exec")
@@ -2662,7 +2673,7 @@ printf 'DEC_SLEEP_AFTER=%s\\n' "$(nexus_route_decide sleep)"
                         },
                     )
                     try:
-                        ws_ov.send_binary(b"O" * 65537)
+                        ws_ov.send_binary(oversize_valid_exec)
                         while True:
                             ws_ov.recv(timeout=3.0)
                     except WebSocketClosed as exc:
@@ -2671,7 +2682,62 @@ printf 'DEC_SLEEP_AFTER=%s\\n' "$(nexus_route_decide sleep)"
                         ws_ov.close()
 
                 ov_code = await asyncio.to_thread(_send_oversize_agent_msg)
-                self.assertEqual(ov_code, 1009, "R5-M1: >64 KiB inbound /exec WS message must close with 1009")
+                self.assertEqual(ov_code, 1009, "R5-M1: ~80 KiB valid concatenated exec frames must close with 1009")
+
+                # R6-M1: Verify _AgentWsWispStream(channel="exec") rejects ~80 KiB with 0x41 while channel="9p" permits 80 KiB!
+                class _CapAgentWS:
+                    def __init__(self) -> None:
+                        self.closed = False
+                        self.sent: list[bytes] = []
+
+                    async def recv(self) -> Any:
+                        await asyncio.sleep(30.0)
+                        raise WebSocketClosed(1000, "")
+
+                    async def send_binary(self, data: bytes) -> None:
+                        self.sent.append(data)
+
+                    async def close(self, code: int = 1000, reason: str = "") -> None:
+                        del code, reason
+                        self.closed = True
+
+                closed_reasons: dict[int, int] = {}
+
+                async def _noop_data(_sid: int, _data: bytes) -> bool:
+                    return True
+
+                async def _rec_close(stream_id: int, reason: int) -> None:
+                    closed_reasons[stream_id] = reason
+
+                ws_exec_mock = _CapAgentWS()
+                st_exec = _AgentWsWispStream(
+                    11,
+                    ws_exec_mock,  # type: ignore[arg-type]
+                    _noop_data,
+                    _rec_close,
+                    channel="exec",
+                )
+                await st_exec.write(oversize_valid_exec)
+                self.assertEqual(closed_reasons.get(11), WISP_CLOSE_INVALID_INFO)
+                self.assertTrue(ws_exec_mock.closed)
+                self.assertEqual(ws_exec_mock.sent, [])
+
+                ws_9p_mock = _CapAgentWS()
+                st_9p = _AgentWsWispStream(
+                    12,
+                    ws_9p_mock,  # type: ignore[arg-type]
+                    _noop_data,
+                    _rec_close,
+                    channel="9p",
+                )
+                try:
+                    p9_80k = b"P" * 80000
+                    await st_9p.write(p9_80k)
+                    self.assertNotIn(12, closed_reasons)
+                    self.assertFalse(ws_9p_mock.closed)
+                    self.assertEqual(ws_9p_mock.sent, [p9_80k])
+                finally:
+                    await st_9p.close()
             finally:
                 await agent.shutdown()
 
