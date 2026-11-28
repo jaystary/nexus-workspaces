@@ -1,0 +1,123 @@
+{{- /* Feature: WS-UX-3 — Terminal Workbench Runtime (WS-UX-3b, #173) */ -}}
+{{- /* Fail-closed pod-isolation NetworkPolicies inside terminal.namespace (zero cross-session lateral ingress). */ -}}
+{{- /* Note (M6 / SPEC.md §5.10): Inside Stream vClusters (`sync.toHost.networkPolicies.enabled: false`), host-CNI */ -}}
+{{- /* isolation is enforced by charts/boundary; these virtual policies provide defense-in-depth for non-vCluster clusters. */ -}}
+{{- include "terminal-workbench.validate" . -}}
+{{- if .Values.networkPolicy.enabled }}
+{{- $ns := include "terminal-workbench.namespace" . -}}
+{{- $t := .Values.terminal -}}
+{{- $port := int $t.port -}}
+{{- $agentPort := int ($t.agentPort | default 7682) -}}
+{{- $k8sApiPort := int (.Values.networkPolicy.k8sApiPort | default 8443) -}}
+{{- $dnsPort := int (.Values.networkPolicy.dnsPort | default 53) -}}
+{{- $appsLoginNs := toString (.Values.appsLogin.namespace | default "") -}}
+{{- $appsLoginSel := .Values.appsLogin.podSelector | default dict -}}
+# 0. Default deny-all ingress and egress inside terminal.namespace.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "terminal-workbench.commonLabels" . | nindent 4 }}
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+# 1. terminal-broker ingress strictly on terminal.port from apps-login.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-terminal-broker-ingress
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "terminal-workbench.commonLabels" . | nindent 4 }}
+    component: terminal-broker
+spec:
+  podSelector:
+    matchLabels:
+      component: terminal-broker
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        {{- if ne $appsLoginNs "" }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $appsLoginNs | quote }}
+          podSelector:
+            matchLabels:
+              {{- range $k := keys $appsLoginSel | sortAlpha }}
+              {{ $k | quote }}: {{ index $appsLoginSel $k | quote }}
+              {{- end }}
+        {{- else }}
+        - podSelector:
+            matchLabels:
+              {{- range $k := keys $appsLoginSel | sortAlpha }}
+              {{ $k | quote }}: {{ index $appsLoginSel $k | quote }}
+              {{- end }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ $port }}
+---
+# 2. terminal-broker egress strictly to same-namespace terminal-session PTY port + virtual K8s API + DNS.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-terminal-broker-egress
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "terminal-workbench.commonLabels" . | nindent 4 }}
+    component: terminal-broker
+spec:
+  podSelector:
+    matchLabels:
+      component: terminal-broker
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              component: terminal-session
+      ports:
+        - protocol: TCP
+          port: {{ $agentPort }}
+    - ports:
+        - protocol: TCP
+          port: {{ $k8sApiPort }}
+        - protocol: TCP
+          port: 443
+    - ports:
+        - protocol: UDP
+          port: {{ $dnsPort }}
+        - protocol: TCP
+          port: {{ $dnsPort }}
+---
+# 3. Per-person terminal-session pod isolation: ONLY terminal-broker may connect to TCP 7682 (zero cross-session lateral ingress).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-terminal-session-isolation
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "terminal-workbench.commonLabels" . | nindent 4 }}
+    component: terminal-session
+spec:
+  podSelector:
+    matchLabels:
+      component: terminal-session
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              component: terminal-broker
+      ports:
+        - protocol: TCP
+          port: {{ $agentPort }}
+{{- end }}

@@ -1,0 +1,130 @@
+{{- /* Feature: WS-UX-3 — Terminal Workbench Runtime (WS-UX-3b, #173) */ -}}
+{{- /* Hardened restricted-PSS single-replica Deployment for terminal-broker (port 7681, Recreate strategy, ConfigMap single source of truth). */ -}}
+{{- include "terminal-workbench.validate" . -}}
+{{- $ns := include "terminal-workbench.namespace" . -}}
+{{- $t := .Values.terminal -}}
+{{- $img := include "terminal-workbench.imageRef" . -}}
+{{- $prefix := .Values.labelPrefix -}}
+{{- $task := toString (.Values.taskLabel | default "") -}}
+{{- $nodeSel := .Values.broker.nodeSelector | default dict -}}
+{{- $tols := .Values.broker.tolerations | default list -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: terminal-broker
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "terminal-workbench.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/name: terminal-broker
+    app.kubernetes.io/component: terminal-broker
+    component: terminal-broker
+spec:
+  replicas: 1
+  # H4: Recreate prevents two concurrent broker replicas from competing over warm-pool pods, Secrets, or tokens.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: terminal-broker
+      component: terminal-broker
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+      labels:
+        {{- include "terminal-workbench.commonLabels" . | nindent 8 }}
+        app.kubernetes.io/name: terminal-broker
+        app.kubernetes.io/component: terminal-broker
+        component: terminal-broker
+        {{- if ne $task "" }}
+        {{ printf "%s/task" $prefix | quote }}: {{ $task | quote }}
+        {{- end }}
+    spec:
+      serviceAccountName: terminal-broker
+      automountServiceAccountToken: true
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: {{ int (ternary 30 .Values.broker.terminationGracePeriodSeconds (kindIs "invalid" .Values.broker.terminationGracePeriodSeconds)) }}
+      hostNetwork: false
+      hostPID: false
+      hostIPC: false
+      shareProcessNamespace: false
+      {{- if gt (len $nodeSel) 0 }}
+      nodeSelector:
+        {{- range $k := keys $nodeSel | sortAlpha }}
+        {{ $k | quote }}: {{ index $nodeSel $k | quote }}
+        {{- end }}
+      {{- end }}
+      {{- if gt (len $tols) 0 }}
+      tolerations:
+        {{- toYaml $tols | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: broker
+          image: {{ $img | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy | default "IfNotPresent" | quote }}
+          command:
+            - python3
+            - /opt/terminal-workbench/broker.py
+          args:
+            - --host
+            - "0.0.0.0"
+            - --port
+            - {{ int $t.port | quote }}
+            - --backend
+            - k8s
+            - --config-file
+            - /etc/terminal-workbench/config.json
+          env:
+            - name: NEXUS_CLUSTER_MODE
+              value: "1"
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+          ports:
+            - name: http
+              containerPort: {{ int $t.port }}
+              protocol: TCP
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            {{- toYaml .Values.broker.resources | nindent 12 }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: config
+              mountPath: /etc/terminal-workbench
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+        - name: config
+          configMap:
+            name: terminal-broker-config

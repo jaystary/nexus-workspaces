@@ -1,0 +1,24 @@
+{{- /* Feature: WS-UX-3 — Terminal Workbench Runtime (WS-UX-3b, #173) */ -}}
+{{- /* ClusterIP Service exposing terminal-broker on stream.terminal.port (A4 compliant: ClusterIP only). */ -}}
+{{- include "terminal-workbench.validate" . -}}
+{{- $ns := include "terminal-workbench.namespace" . -}}
+{{- $t := .Values.terminal -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $t.service | quote }}
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "terminal-workbench.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/name: terminal-broker
+    component: terminal-broker
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: terminal-broker
+    component: terminal-broker
+  ports:
+    - name: http
+      protocol: TCP
+      port: {{ int $t.port }}
+      targetPort: http

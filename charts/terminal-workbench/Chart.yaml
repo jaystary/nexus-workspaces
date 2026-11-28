@@ -1,0 +1,8 @@
+# Feature: WS-UX-3 — Terminal Workbench Runtime (WS-UX-3b, #173)
+apiVersion: v2
+name: terminal-workbench
+description: Per-Stream multi-person isolated Terminal Broker, warm-pool Kata session pods, narrow namespace RBAC, and fail-closed NetworkPolicies.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+dependencies: []

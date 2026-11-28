@@ -1,5 +1,5 @@
 # Feature: WS0b, WS-INST-1, WS-INST-3, WS-INST-4, WS-ONT-1. Offline verification entry points for local work and CI.
-.PHONY: pre-ci check-rules check-tests check-ontology ontology-deps-install check-helm check-rust deny deny-install helm-install verify-kernel-live verify-identity-live verify-git-jwt-live probe-identity-host e2e-sandbox kani-install kani-proofs controller-image-install controller-image throwaway-base-up throwaway-base-down throwaway-core-up throwaway-core-down throwaway-snapshots-up throwaway-snapshots-down throwaway-gateway-up throwaway-gateway-down throwaway-acceptance-up throwaway-acceptance-down
+.PHONY: pre-ci check-rules check-tests check-ontology ontology-deps-install check-helm check-rust deny deny-install helm-install verify-kernel-live verify-identity-live verify-git-jwt-live probe-identity-host e2e-sandbox kani-install kani-proofs controller-image-install controller-image terminal-workbench-image throwaway-base-up throwaway-base-down throwaway-core-up throwaway-core-down throwaway-snapshots-up throwaway-snapshots-down throwaway-gateway-up throwaway-gateway-down throwaway-acceptance-up throwaway-acceptance-down
 
 export DENY_VERSION = 0.20.2
 DENY_SHA256_X86_64 = 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
@@ -465,6 +465,11 @@ controller-image-install:
 # Set `CONTROLLER_IMAGE_PLANT_NONDETERMINISTIC=1` to plant a non-deterministic layer and prove refusal.
 controller-image:
 	sh controller/scripts/build-reproducible-image.sh
+
+# Feature: WS-UX-3 — Terminal Workbench Runtime (WS-UX-3b, #173). Builds the multi-arch
+# (linux/amd64, linux/arm64) non-root Terminal Workbench OCI image from `tools/terminal-workbench/Containerfile`.
+terminal-workbench-image:
+	sh tools/terminal-workbench/build-image.sh
 
 # Feature: WS-INST-3. Declarative single-node throwaway-host base composition bring-up and teardown
 # (strictly outside offline `make pre-ci`; targets the cluster configured by KUBECONFIG).

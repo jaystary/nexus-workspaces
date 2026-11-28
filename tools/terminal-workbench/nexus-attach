@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+# Feature: WS-UX-3 — Terminal Workbench Runtime (WS-UX-3b, #173)
+"""Native local terminal attach CLI (Ghostty, iTerm, Alacritty, Terminal.app) over authenticated WebSocket."""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import select
+import signal
+import struct
+import sys
+import termios
+from urllib.parse import urlparse
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from ws_protocol import (  # noqa: E402
+    OP_BINARY,
+    OP_TEXT,
+    SyncWebSocketClient,
+    WebSocketClosed,
+    WebSocketError,
+)
+
+DETACH_BYTE = b"\x1d"  # Ctrl+] detaches cleanly without killing the remote persistent session.
+
+
+def _query_tty_size(fd: int, default_cols: int, default_rows: int) -> tuple[int, int]:
+    try:
+        packed = fcntl.ioctl(fd, termios.TIOCGWINSZ, b"\x00" * 8)
+        rows, cols, _xpx, _ypx = struct.unpack("HHHH", packed)
+        if cols > 0 and rows > 0:
+            return cols, rows
+    except OSError:
+        pass
+    return default_cols, default_rows
+
+
+def _build_ws_target(base_url: str, session_id: str) -> tuple[str, int, str, bool]:
+    parsed = urlparse(base_url.strip())
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https", "ws", "wss"}:
+        raise ValueError(f"unsupported URL scheme {scheme!r} (expected http/https/ws/wss)")
+    use_tls = scheme in {"https", "wss"}
+    host = parsed.hostname
+    if not host:
+        raise ValueError(f"missing host in URL {base_url!r}")
+    port = parsed.port or (443 if use_tls else 80)
+    prefix = parsed.path.rstrip("/")
+    ws_path = f"{prefix}/ws/attach/{session_id}"
+    return host, port, ws_path, use_tls
+
+
+def attach_session(
+    *,
+    base_url: str,
+    session_id: str,
+    token: str,
+    cols: int = 120,
+    rows: int = 36,
+    ca_file: str | None = None,
+    detach_on_ctrl_bracket: bool = True,
+) -> int:
+    """Connects local stdin/stdout directly to a live remote terminal session over RFC 6455 WebSocket."""
+    host, port, ws_path, use_tls = _build_ws_target(base_url, session_id)
+    headers = {
+        "X-Nexus-Attach-Token": token.strip(),
+        "X-Nexus-Client-Kind": "cli",
+    }
+    client = SyncWebSocketClient.connect(
+        host,
+        port,
+        ws_path,
+        use_tls=use_tls,
+        headers=headers,
+        ca_file=ca_file,
+    )
+
+    stdin_fd = sys.stdin.fileno()
+    stdout_fd = sys.stdout.fileno()
+    is_tty = os.isatty(stdin_fd)
+    old_termios: list[object] | None = None
+    winch_r, winch_w = os.pipe()
+    os.set_blocking(winch_r, False)
+    os.set_blocking(winch_w, False)
+    prev_winch = None
+
+    def _on_sigwinch(_signum: int, _frame: object) -> None:
+        try:
+            os.write(winch_w, b"w")
+        except OSError:
+            pass
+
+    try:
+        if is_tty:
+            old_termios = termios.tcgetattr(stdin_fd)
+            # Switch local terminal to raw mode so Ctrl+C, arrows, vim, and ANSI keys pass straight through.
+            raw_attrs = termios.tcgetattr(stdin_fd)
+            raw_attrs[0] &= ~(
+                termios.IGNBRK
+                | termios.BRKINT
+                | termios.PARMRK
+                | termios.ISTRIP
+                | termios.INLCR
+                | termios.IGNCR
+                | termios.ICRNL
+                | termios.IXON
+            )
+            raw_attrs[1] &= ~termios.OPOST
+            raw_attrs[2] &= ~(termios.CSIZE | termios.PARENB)
+            raw_attrs[2] |= termios.CS8
+            raw_attrs[3] &= ~(termios.ECHO | termios.ECHONL | termios.ICANON | termios.ISIG | termios.IEXTEN)
+            raw_attrs[6][termios.VMIN] = 1
+            raw_attrs[6][termios.VTIME] = 0
+            termios.tcsetattr(stdin_fd, termios.TCSANOW, raw_attrs)
+
+        prev_winch = signal.signal(signal.SIGWINCH, _on_sigwinch)
+        cur_cols, cur_rows = _query_tty_size(stdin_fd, cols, rows) if is_tty else (cols, rows)
+        client.send_text(json.dumps({"type": "resize", "cols": cur_cols, "rows": cur_rows}))
+
+        stdin_eof = False
+        while not client.closed:
+            if client.has_buffered_data():
+                msg = client.recv()
+                _handle_incoming(msg.opcode, msg.payload, stdout_fd)
+                continue
+
+            watch_fds = [client.fileno(), winch_r]
+            if not stdin_eof:
+                watch_fds.append(stdin_fd)
+
+            try:
+                readable, _, _ = select.select(watch_fds, [], [], 0.25)
+            except InterruptedError:
+                continue
+
+            if winch_r in readable:
+                try:
+                    os.read(winch_r, 64)
+                except OSError:
+                    pass
+                new_cols, new_rows = _query_tty_size(stdin_fd, cur_cols, cur_rows)
+                if (new_cols, new_rows) != (cur_cols, cur_rows):
+                    cur_cols, cur_rows = new_cols, new_rows
+                    client.send_text(json.dumps({"type": "resize", "cols": cur_cols, "rows": cur_rows}))
+
+            if client.fileno() in readable:
+                msg = client.recv()
+                _handle_incoming(msg.opcode, msg.payload, stdout_fd)
+
+            if stdin_fd in readable:
+                data = os.read(stdin_fd, 4096)
+                if not data:
+                    stdin_eof = True
+                    continue
+                if is_tty and detach_on_ctrl_bracket and DETACH_BYTE in data:
+                    before = data.split(DETACH_BYTE, 1)[0]
+                    if before:
+                        client.send_binary(before)
+                    break
+                client.send_binary(data)
+
+    except WebSocketClosed as exc:
+        if exc.code == 4401:
+            print("\r\n[nexus-attach] authentication expired — mint a new attach token to reconnect.", file=sys.stderr)
+    except WebSocketError as exc:
+        print(f"\r\n[nexus-attach] connection error: {exc}", file=sys.stderr)
+    finally:
+        if prev_winch is not None:
+            try:
+                signal.signal(signal.SIGWINCH, prev_winch)
+            except Exception:  # noqa: BLE001
+                pass
+        if is_tty and old_termios is not None:
+            try:
+                termios.tcsetattr(stdin_fd, termios.TCSADRAIN, old_termios)
+            except OSError:
+                pass
+        for fd in (winch_r, winch_w):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        client.close(1000, "detached")
+    return 0
+
+
+def _handle_incoming(opcode: int, payload: bytes, stdout_fd: int) -> None:
+    if opcode == OP_BINARY:
+        view = memoryview(payload)
+        written = 0
+        while written < len(view):
+            written += os.write(stdout_fd, view[written:])
+    elif opcode == OP_TEXT:
+        try:
+            ctrl = json.loads(payload.decode("utf-8", errors="replace"))
+        except json.JSONDecodeError:
+            return
+        if isinstance(ctrl, dict) and ctrl.get("type") == "session_reset":
+            banner = f"\r\n\x1b[36m[nexus-attach] throwaway reset -> slot {ctrl.get('slot_id')} ({ctrl.get('latency_ms')} ms)\x1b[0m\r\n"
+            os.write(stdout_fd, banner.encode("utf-8"))
+        elif isinstance(ctrl, dict) and ctrl.get("type") == "auth_expired":
+            banner = "\r\n\x1b[33m[nexus-attach] authentication expired — mint a new attach token to reconnect\x1b[0m\r\n"
+            os.write(stdout_fd, banner.encode("utf-8"))
+        elif isinstance(ctrl, dict) and ctrl.get("type") == "session_closed":
+            reason = str(ctrl.get("reason") or "session closed")
+            banner = f"\r\n\x1b[33m[nexus-attach] session closed ({reason})\x1b[0m\r\n"
+            os.write(stdout_fd, banner.encode("utf-8"))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="nexus-attach",
+        description="Attach local terminal (Ghostty/iTerm/Alacritty/Terminal.app) to a live Nexus TUI session.",
+    )
+    parser.add_argument("--url", required=True, help="Broker base URL (e.g. http://127.0.0.1:7681 or https://stream.apps.example/terminal)")
+    parser.add_argument("--session", required=True, help="Target session ID (e.g. tui-abcdef123456)")
+    parser.add_argument("--token", default="", help="Single-use 60s attach token")
+    parser.add_argument("--token-env", default="", help="Environment variable holding the single-use attach token")
+    parser.add_argument("--token-stdin", action="store_true", help="Read single-use attach token from first line of stdin")
+    parser.add_argument("--cols", type=int, default=120, help="Fallback column width when stdin is not a TTY")
+    parser.add_argument("--rows", type=int, default=36, help="Fallback row height when stdin is not a TTY")
+    parser.add_argument("--ca-file", default=None, help="Optional CA certificate bundle for wss:// TLS verification")
+    args = parser.parse_args(argv)
+
+    token = args.token.strip()
+    if not token and args.token_env:
+        token = os.environ.get(args.token_env, "").strip()
+    if not token and args.token_stdin:
+        token = sys.stdin.readline().strip()
+    if not token:
+        print("error: attach token is required via --token, --token-env, or --token-stdin", file=sys.stderr)
+        return 2
+
+    try:
+        return attach_session(
+            base_url=args.url,
+            session_id=args.session,
+            token=token,
+            cols=args.cols,
+            rows=args.rows,
+            ca_file=args.ca_file,
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

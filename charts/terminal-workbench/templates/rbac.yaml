@@ -1,0 +1,38 @@
+{{- /* Feature: WS-UX-3 — Terminal Workbench Runtime (WS-UX-3b, #173) */ -}}
+{{- /* Narrow namespace-scoped Role + RoleBinding inside terminal.namespace ONLY (zero ClusterRole, write-only per-pod Secrets). */ -}}
+{{- include "terminal-workbench.validate" . -}}
+{{- $ns := include "terminal-workbench.namespace" . -}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: terminal-broker-warm-pool
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "terminal-workbench.commonLabels" . | nindent 4 }}
+    component: terminal-broker
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch", "create", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    # C1: Broker writes per-pod 0440 (root:65532) agent-secret Secrets with Pod ownerReferences and deletes them on teardown;
+    # ZERO get/list/watch/update/patch access to any Secret in the namespace.
+    verbs: ["create", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: terminal-broker-warm-pool
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "terminal-workbench.commonLabels" . | nindent 4 }}
+    component: terminal-broker
+subjects:
+  - kind: ServiceAccount
+    name: terminal-broker
+    namespace: {{ $ns | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: terminal-broker-warm-pool

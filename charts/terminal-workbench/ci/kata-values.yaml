@@ -1,0 +1,51 @@
+# Feature: WS-UX-3 — Terminal Workbench Runtime (WS-UX-3b, #173)
+# Kata microVM + multi-arch (arm64 broker / amd64 Kata session pods) CI overlay.
+registry: registry.example.invalid
+labelPrefix: workspace.example.invalid
+factoryName: sample-factory
+groupScheme: "/{factory}/{stream}/{role}"
+streamName: sample-kata-stream
+taskLabel: terminal
+
+image:
+  repository: spiegel/nexus-workspaces/terminal-workbench
+  tag: 3.14.10-alpine3.24
+  digest: "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+
+terminal:
+  namespace: terminal-workbench
+  service: terminal-broker
+  port: 7681
+  agentPort: 7682
+  path: /terminal/
+  roles:
+    - developer
+  maxSessionsPerUser: 4
+  maxTotalSessions: 16
+  warmPoolSize: 3
+  idleTimeoutMinutes: 60
+  maxWsLifetimeSeconds: 900
+  allowNativeAttach: true
+  cockpitSplitPane: true
+
+broker:
+  replicas: 1
+  terminationGracePeriodSeconds: 30
+  nodeSelector:
+    kubernetes.io/arch: arm64
+
+warmPool:
+  mode: broker-managed
+
+sessionPod:
+  runtimeClassName: kata-clh-runtime-rs
+  terminationGracePeriodSeconds: 15
+  activeDeadlineSeconds: 14400
+  scratchSizeLimit: 512Mi
+  nodeSelector:
+    kubernetes.io/arch: amd64
+  tolerations:
+    - key: workspace.example.invalid/kata-pool
+      operator: Equal
+      value: terminal
+      effect: NoSchedule

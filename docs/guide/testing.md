@@ -83,6 +83,7 @@ Live runs need more than the repository: handed-over kernel binaries pinned in `
 | Live WS2a/WS5/WS7 runner | Tested: opt-in live k3s + vCluster verification for WS2a, WS5 and WS7 | `harness/probes/live_ws2a_ws5_ws7.py` | `python3 harness/probes/live_ws2a_ws5_ws7.py` | none | throwaway host |
 | Host preflight | Tested: read-only check that a host cluster meets prerequisites | `harness/preflight.py`, `harness/preflight-checks.yaml` | `python3 harness/preflight.py` | none | any host, read-only |
 | Controller image build | Tested (reproducible by two-build OCI digest comparison): builds the distroless OCI archive twice with `--no-cache`, `SOURCE_DATE_EPOCH`, and `rewrite-timestamp=true` from `git archive HEAD controller`, and compares index, manifest, config, and layer digests fail-closed (`CONTROLLER_IMAGE_PLANT_NONDETERMINISTIC=1` proves refusal) | `controller/Containerfile`, `controller/scripts/oci_digests.py` | `make controller-image` | `controller-image` (`controller-image.yml`, path-filtered) | `nexus-workspaces-runner` (Docker + pinned BuildKit) |
+| Terminal workbench image build | Tested (multi-arch `linux/amd64,linux/arm64` non-root Alpine Python OCI build from pinned `deps.txt` base image) | `tools/terminal-workbench/Containerfile`, `tools/terminal-workbench/build-image.sh` | `make terminal-workbench-image` | none (runtime + chart tests in `pre-ci`) | offline host with Docker BuildKit |
 
 To count current tests, charts, Kani harnesses, and preflight checks from the repository root:
 

@@ -1,0 +1,7 @@
+# Feature: WS-UX-3 — Terminal Workbench Runtime (WS-UX-3b, #173)
+*.oci.tar
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.DS_Store

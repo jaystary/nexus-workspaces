@@ -1,0 +1,1748 @@
+#!/usr/bin/env python3
+# Feature: WS-UX-3 — Terminal Workbench Runtime (WS-UX-3b, #173)
+"""Comprehensive end-to-end tests for Terminal Broker, warm-pool throwaway reset,
+multi-user isolation, exact Stream group matching, HTTP/WS hardening, tmux disconnect/reattach
+persistence, nexus-attach CLI (`/ws/attach/<id>` + `X-Nexus-Attach-Token`), session_agent
+per-pod Secret & HMAC latch, and KubernetesWarmPoolBackend provenance + live WS PTY proxying.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import copy
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any
+import unittest
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+WORKBENCH_DIR = REPO_ROOT / "tools" / "terminal-workbench"
+sys.path.insert(0, str(WORKBENCH_DIR))
+
+from auth import Authenticator, compute_owner_sub_hash, validate_dev_login_bind  # noqa: E402
+from backends import LocalPtyBackend  # noqa: E402
+from broker import ConnectedClient, MAX_CLIENTS_PER_SESSION, TerminalBroker  # noqa: E402
+from k8s_backend import (  # noqa: E402
+    KubernetesWarmPoolBackend,
+    SessionPodConfig,
+    audit_warm_pod_security,
+    build_warm_pod_manifest,
+)
+from session_agent import SessionAgentServer, compute_agent_signature  # noqa: E402
+from ws_protocol import (  # noqa: E402
+    OP_BINARY,
+    OP_TEXT,
+    AsyncWebSocketClient,
+    AsyncWebSocketServerConn,
+    SyncWebSocketClient,
+    WebSocketClosed,
+    WebSocketError,
+    encode_frame,
+    sanitize_close_code,
+)
+
+BUILT_WORKBENCH_IMAGE = (
+    "registry.example.invalid/spiegel/nexus-workspaces/terminal-workbench:"
+    "3.14.10-alpine3.24@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+)
+XHR_HDR = {"X-Requested-With": "nexus-terminal-workbench"}
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        return None
+
+
+def _http_req(
+    url: str,
+    *,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    body: bytes | dict[str, Any] | None = None,
+    follow_redirects: bool = False,
+) -> tuple[int, dict[str, str], bytes]:
+    hdrs = dict(headers or {})
+    raw_body: bytes | None = None
+    if isinstance(body, dict):
+        raw_body = json.dumps(body).encode("utf-8")
+        hdrs.setdefault("Content-Type", "application/json")
+    elif isinstance(body, bytes):
+        raw_body = body
+    req = Request(url, data=raw_body, headers=hdrs, method=method)
+    opener = build_opener() if follow_redirects else build_opener(_NoRedirect())
+    try:
+        with opener.open(req, timeout=10.0) as resp:
+            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+            return resp.status, resp_headers, resp.read()
+    except HTTPError as err:
+        try:
+            resp_headers = {k.lower(): v for k, v in err.headers.items()}
+            data = err.read()
+            return err.code, resp_headers, data
+        finally:
+            err.close()
+
+
+def _raw_http_status(host: str, port: int, raw_request: bytes) -> int:
+    with socket.create_connection((host, port), timeout=5.0) as sock:
+        sock.sendall(raw_request)
+        buf = bytearray()
+        while b"\r\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            buf.extend(chunk)
+    first_line = buf.split(b"\r\n", 1)[0].decode("iso-8859-1", errors="replace")
+    parts = first_line.split(" ")
+    if len(parts) < 2 or not parts[1].isdigit():
+        raise AssertionError(f"unexpected raw HTTP status line: {first_line!r}")
+    return int(parts[1])
+
+
+def _origin_for(port: int) -> str:
+    return f"http://127.0.0.1:{port}"
+
+
+def _wait_for_output(ws: SyncWebSocketClient, needle: bytes, timeout: float = 6.0) -> bytes:
+    deadline = time.monotonic() + timeout
+    buf = bytearray()
+    while time.monotonic() < deadline:
+        rem = max(0.05, deadline - time.monotonic())
+        try:
+            msg = ws.recv(timeout=min(0.4, rem))
+        except socket.timeout:
+            continue
+        if msg.opcode == OP_BINARY:
+            buf.extend(msg.payload)
+            if needle in buf:
+                return bytes(buf)
+    raise AssertionError(f"timed out waiting for {needle!r}; captured: {bytes(buf)!r}")
+
+
+def _wait_for_control(ws: SyncWebSocketClient, expected_type: str, timeout: float = 5.0) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        rem = max(0.05, deadline - time.monotonic())
+        try:
+            msg = ws.recv(timeout=min(0.4, rem))
+        except socket.timeout:
+            continue
+        if msg.opcode == OP_TEXT:
+            data = json.loads(msg.text)
+            if isinstance(data, dict) and data.get("type") == expected_type:
+                return data
+    raise AssertionError(f"timed out waiting for WS control frame type={expected_type!r}")
+
+
+def _spawn_broker_subprocess(
+    extra_args: list[str],
+    *,
+    env_overrides: dict[str, str] | None = None,
+) -> tuple[subprocess.Popen[str], dict[str, Any]]:
+    env = dict(os.environ)
+    env["NEXUS_LEAKED_TEST_SECRET"] = "should-never-enter-sandbox"
+    if env_overrides:
+        env.update(env_overrides)
+    cmd = [
+        sys.executable,
+        str(WORKBENCH_DIR / "broker.py"),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        *extra_args,
+    ]
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    assert proc.stdout is not None
+    ready_line = ""
+    deadline = time.monotonic() + 15.0
+    while time.monotonic() < deadline:
+        line = proc.stdout.readline()
+        if line:
+            ready_line = line.strip()
+            break
+        if proc.poll() is not None:
+            err = proc.stderr.read() if proc.stderr else ""
+            raise RuntimeError(f"broker exited early ({proc.returncode}): {err}")
+        time.sleep(0.05)
+    if not ready_line:
+        proc.kill()
+        raise RuntimeError("broker did not emit ready JSON line")
+    return proc, json.loads(ready_line)
+
+
+def _stop_proc(proc: subprocess.Popen[Any]) -> None:
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=3.0)
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+class TestTerminalWorkbenchRuntime(unittest.TestCase):
+    """End-to-end runtime verification of broker, isolation, warm pool, persistence, CLI, and K8s backend."""
+
+    def setUp(self) -> None:
+        self.tmp_dir = Path(tempfile.mkdtemp(prefix="test-twb-"))
+        self.template_dir = self.tmp_dir / "template"
+        self.template_dir.mkdir(parents=True, exist_ok=True)
+        (self.template_dir / "starter.txt").write_text("CLEAN_STARTER_MARKER\n", encoding="utf-8")
+        self.procs: list[subprocess.Popen[Any]] = []
+
+    def tearDown(self) -> None:
+        for p in reversed(self.procs):
+            _stop_proc(p)
+        shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+    def _start_cluster_broker(self, extra: list[str] | None = None) -> tuple[str, int, dict[str, Any]]:
+        args = [
+            "--backend",
+            "local-tmux" if shutil.which("tmux") else "local-pty",
+            "--allow-unverified-local-headers",
+            "--warm-pool-size",
+            "3",
+            "--max-sessions-per-user",
+            "2",
+            "--max-total-sessions",
+            "8",
+            "--workspace-template",
+            str(self.template_dir),
+            "--allowed-roles",
+            "admin,developer,gitops",
+            *(extra or []),
+        ]
+        proc, info = _spawn_broker_subprocess(args)
+        self.procs.append(proc)
+        port = int(info["port"])
+        return f"http://127.0.0.1:{port}", port, info
+
+    def test_dev_login_refuses_non_loopback_cluster_env_and_unguarded_local_headers(self) -> None:
+        for bad_host in ("0.0.0.0", "::", "192.0.2.10", "example.invalid"):
+            with self.assertRaises(ValueError):
+                validate_dev_login_bind(bad_host, True)
+            res = subprocess.run(
+                [sys.executable, str(WORKBENCH_DIR / "broker.py"), "--dev-login", "--host", bad_host, "--port", "0"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertNotEqual(res.returncode, 0, f"--dev-login must refuse non-loopback host {bad_host}")
+            self.assertIn("loopback", res.stderr.lower())
+
+        env = dict(os.environ, NEXUS_CLUSTER_MODE="1")
+        res_cluster = subprocess.run(
+            [sys.executable, str(WORKBENCH_DIR / "broker.py"), "--dev-login", "--host", "127.0.0.1", "--port", "0"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=10,
+        )
+        self.assertNotEqual(res_cluster.returncode, 0)
+        self.assertIn("forbidden", res_cluster.stderr.lower())
+
+        # H5: Local backend without --dev-login, NEXUS_CLUSTER_MODE=1, or --allow-unverified-local-headers fails closed.
+        clean_env = {k: v for k, v in os.environ.items() if k != "NEXUS_CLUSTER_MODE"}
+        res_unguarded = subprocess.run(
+            [sys.executable, str(WORKBENCH_DIR / "broker.py"), "--backend", "local-pty", "--host", "127.0.0.1", "--port", "0"],
+            capture_output=True,
+            text=True,
+            env=clean_env,
+            timeout=10,
+        )
+        self.assertNotEqual(res_unguarded.returncode, 0)
+        self.assertIn("refuses unverified", res_unguarded.stderr.lower())
+
+        # Polish: --allow-unverified-local-headers refuses non-loopback host bind!
+        res_nonloop = subprocess.run(
+            [
+                sys.executable,
+                str(WORKBENCH_DIR / "broker.py"),
+                "--backend",
+                "local-pty",
+                "--allow-unverified-local-headers",
+                "--host",
+                "0.0.0.0",
+                "--port",
+                "0",
+            ],
+            capture_output=True,
+            text=True,
+            env=clean_env,
+            timeout=10,
+        )
+        self.assertNotEqual(res_nonloop.returncode, 0)
+        self.assertIn("loopback", res_nonloop.stderr.lower())
+
+    def test_dev_login_loopback_cookie_sso_dns_rebinding_and_user_switch(self) -> None:
+        proc, info = _spawn_broker_subprocess(["--dev-login", "--warm-pool-size", "1", "--backend", "auto"])
+        self.procs.append(proc)
+        port = int(info["port"])
+        base = f"http://127.0.0.1:{port}"
+
+        # H5: DNS-rebinding Host header refused with 403 in --dev-login mode.
+        st_rebind = _raw_http_status(
+            "127.0.0.1",
+            port,
+            f"GET /login HTTP/1.1\r\nHost: attacker.rebind.invalid:{port}\r\nConnection: close\r\n\r\n".encode("ascii"),
+        )
+        self.assertEqual(st_rebind, 403)
+
+        # Unauthenticated `/` redirects to `/login`.
+        st, hdrs, _ = _http_req(f"{base}/")
+        self.assertEqual(st, 302)
+        self.assertEqual(hdrs.get("location"), "/login")
+
+        # `/login` renders clean dark-mode persona picker without external CDNs.
+        st, hdrs, body = _http_req(f"{base}/login")
+        self.assertEqual(st, 200)
+        html_text = body.decode("utf-8")
+        self.assertIn("alice", html_text)
+        self.assertIn("bob", html_text)
+        self.assertIn("carol", html_text)
+
+        # Sign in as alice -> HttpOnly; SameSite=Lax HMAC-signed cookie.
+        st, hdrs, _ = _http_req(
+            f"{base}/login",
+            method="POST",
+            headers={"Content-Type": "application/x-www-form-urlencoded", "Origin": base},
+            body=urlencode({"persona": "alice"}).encode("utf-8"),
+        )
+        self.assertEqual(st, 302)
+        set_cookie = hdrs.get("set-cookie", "")
+        self.assertIn("HttpOnly", set_cookie)
+        self.assertIn("SameSite=Lax", set_cookie)
+        cookie_pair = set_cookie.split(";", 1)[0]
+
+        st, _, me_raw = _http_req(f"{base}/api/me", headers={"Cookie": cookie_pair})
+        self.assertEqual(st, 200)
+        me = json.loads(me_raw)
+        self.assertEqual(me["username"], "alice")
+        self.assertEqual(me["owner_sub_hash"], compute_owner_sub_hash("dev-sub-alice-01"))
+        self.assertEqual(me["auth_source"], "dev-cookie")
+
+        # Tampered cookie fails closed with 401.
+        st_bad, _, _ = _http_req(f"{base}/api/me", headers={"Cookie": cookie_pair + "tamper"})
+        self.assertEqual(st_bad, 401)
+
+        # Cookie mutation without Origin or X-Requested-With is blocked (CSRF guard).
+        st_csrf, _, _ = _http_req(
+            f"{base}/api/sessions",
+            method="POST",
+            headers={"Cookie": cookie_pair},
+            body={},
+        )
+        self.assertEqual(st_csrf, 403)
+
+        # Switch user to bob via JSON login.
+        st, hdrs, _ = _http_req(
+            f"{base}/login",
+            method="POST",
+            headers={"Origin": base},
+            body={"persona": "bob"},
+        )
+        self.assertEqual(st, 200)
+        bob_cookie = hdrs["set-cookie"].split(";", 1)[0]
+        st, _, bob_raw = _http_req(f"{base}/api/me", headers={"Cookie": bob_cookie})
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(bob_raw)["username"], "bob")
+
+        # Logout clears cookie.
+        st, hdrs, _ = _http_req(f"{base}/logout", headers={"Cookie": bob_cookie})
+        self.assertEqual(st, 302)
+        self.assertIn("Max-Age=0", hdrs.get("set-cookie", ""))
+
+    def test_cluster_auth_exact_stream_groups_http_smuggling_csrf_and_cswsh(self) -> None:
+        base, port, _ = self._start_cluster_broker(
+            [
+                "--group-scheme",
+                "/{factory}/{stream}/{role}",
+                "--factory-name",
+                "sample-factory",
+                "--stream-name",
+                "s1",
+            ]
+        )
+        alice_hdrs = {
+            "X-Forwarded-User": "sub-alice-cluster",
+            "X-Forwarded-Preferred-Username": "alice",
+            "X-Forwarded-Groups": "/sample-factory/s1/admin",
+        }
+        alice_mut = {**alice_hdrs, **XHR_HDR}
+        wrong_stream_hdrs = {
+            "X-Forwarded-User": "sub-cross-stream",
+            "X-Forwarded-Preferred-Username": "eve",
+            # H1: Same role suffix `/admin` in ANOTHER Stream MUST be rejected!
+            "X-Forwarded-Groups": "/sample-factory/other-stream/admin",
+        }
+        outsider_hdrs = {
+            "X-Forwarded-User": "sub-outsider",
+            "X-Forwarded-Preferred-Username": "mallory",
+            "X-Forwarded-Groups": "/sample-factory/s1/viewer",
+        }
+
+        # Fail-closed 401 when X-Forwarded-User is absent.
+        for path in ("/", "/api/me", "/api/sessions", "/api/pool"):
+            st, _, _ = _http_req(f"{base}{path}")
+            self.assertEqual(st, 401, f"cluster mode must return 401 on {path} without X-Forwarded-User")
+
+        # Dev-login routes are 404 in cluster mode.
+        for dev_path in ("/login", "/logout"):
+            st, _, _ = _http_req(f"{base}{dev_path}")
+            self.assertEqual(st, 404)
+
+        # H1: Exact Stream group enforcement rejects wrong-stream admin and wrong-role viewer.
+        st_wrong_stream, _, _ = _http_req(f"{base}/api/me", headers=wrong_stream_hdrs)
+        self.assertEqual(st_wrong_stream, 403)
+        st_outsider, _, _ = _http_req(f"{base}/api/me", headers=outsider_hdrs)
+        self.assertEqual(st_outsider, 403)
+        st_ok, _, _ = _http_req(f"{base}/api/me", headers=alice_hdrs)
+        self.assertEqual(st_ok, 200)
+
+        # H5: Cluster-mode state mutation WITHOUT Origin or X-Requested-With returns 403!
+        st_no_csrf, _, _ = _http_req(f"{base}/api/sessions", method="POST", headers=alice_hdrs, body={})
+        self.assertEqual(st_no_csrf, 403)
+
+        # H5: HTTP smuggling guards: Transfer-Encoding and duplicate singleton headers return 400.
+        st_te = _raw_http_status(
+            "127.0.0.1",
+            port,
+            (
+                f"POST /api/sessions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                "Transfer-Encoding: chunked\r\nX-Forwarded-User: a\r\n\r\n"
+            ).encode("ascii"),
+        )
+        self.assertEqual(st_te, 400)
+        # Non-ASCII Unicode digits in Content-Length (e.g. '²' = 0xb2 in latin-1) MUST return 400 cleanly!
+        st_ucl = _raw_http_status(
+            "127.0.0.1",
+            port,
+            f"POST /api/sessions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: ".encode("ascii")
+            + b"\xb2"
+            + b"\r\nX-Forwarded-User: a\r\n\r\n",
+        )
+        self.assertEqual(st_ucl, 400)
+        for dup_hdr in (
+            "X-Forwarded-User: a\r\nX-Forwarded-User: b",
+            "Origin: http://127.0.0.1:1\r\nOrigin: http://127.0.0.1:2",
+            "Cookie: a=1\r\nCookie: b=2",
+            "Sec-Fetch-Site: same-origin\r\nSec-Fetch-Site: cross-site",
+        ):
+            st_dup = _raw_http_status(
+                "127.0.0.1",
+                port,
+                f"GET /api/me HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{dup_hdr}\r\nConnection: close\r\n\r\n".encode("ascii"),
+            )
+            self.assertEqual(st_dup, 400, f"duplicate header must return 400: {dup_hdr!r}")
+
+        # Client-supplied owner override rejected with 400.
+        for bad_key in ("owner", "owner_sub_hash", "sub", "user"):
+            st, _, _ = _http_req(
+                f"{base}/api/sessions",
+                method="POST",
+                headers=alice_mut,
+                body={bad_key: "forged"},
+            )
+            self.assertEqual(st, 400, f"client override key {bad_key} must be rejected")
+
+        # Cross-origin mutation and HTTP Origin behind HTTPS X-Forwarded-Proto rejected with 403.
+        st_xo, _, _ = _http_req(
+            f"{base}/api/sessions",
+            method="POST",
+            headers={**alice_hdrs, "Origin": "https://evil.example.invalid"},
+            body={},
+        )
+        self.assertEqual(st_xo, 403)
+        st_scheme, _, _ = _http_req(
+            f"{base}/api/sessions",
+            method="POST",
+            headers={**alice_hdrs, "X-Forwarded-Proto": "https", "Origin": _origin_for(port)},
+            body={},
+        )
+        self.assertEqual(st_scheme, 403)
+
+        # Strict CSP (M5: connect-src 'self', zero ws:/wss:) & security headers on `/` and static assets.
+        for asset_path in ("/", "/assets/app.js", "/assets/terminal.js", "/assets/styles.css"):
+            st, hdrs, _ = _http_req(f"{base}{asset_path}", headers=alice_hdrs)
+            self.assertEqual(st, 200, f"expected 200 for {asset_path}")
+            csp = hdrs.get("content-security-policy", "")
+            self.assertIn("script-src 'self'", csp)
+            self.assertIn("connect-src 'self'", csp)
+            self.assertNotIn("ws:", csp)
+            self.assertNotIn("wss:", csp)
+            self.assertNotIn("unsafe-inline", csp)
+            self.assertNotIn("unsafe-eval", csp)
+            self.assertEqual(hdrs.get("x-frame-options"), "DENY")
+            self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
+            self.assertEqual(hdrs.get("cache-control"), "no-store")
+
+        # Zero external CDN URLs, zero innerHTML, zero eval( in UI files.
+        for ui_file in sorted((WORKBENCH_DIR / "ui").iterdir()):
+            content = ui_file.read_text(encoding="utf-8")
+            self.assertNotRegex(content, r"https?://", f"external URL found in {ui_file.name}")
+            self.assertNotIn("innerHTML", content, f"innerHTML forbidden in {ui_file.name}")
+            self.assertNotRegex(content, r"\beval\s*\(", f"eval forbidden in {ui_file.name}")
+
+        # CSWSH protection on `/ws/sessions/<id>`: missing Origin, cross-origin Origin, and HTTP-over-HTTPS all 403.
+        st, _, created_raw = _http_req(f"{base}/api/sessions", method="POST", headers=alice_mut, body={})
+        self.assertEqual(st, 201)
+        sid = json.loads(created_raw)["session_id"]
+
+        for label, bad_ws_hdrs in (
+            ("missing-origin", alice_hdrs),
+            ("cross-origin", {**alice_hdrs, "Origin": "https://evil.example.invalid"}),
+            ("http-origin-behind-https", {**alice_hdrs, "X-Forwarded-Proto": "https", "Origin": _origin_for(port)}),
+        ):
+            with self.assertRaises(WebSocketError, msg=f"CSWSH case {label} must fail") as ctx:
+                SyncWebSocketClient.connect("127.0.0.1", port, f"/ws/sessions/{sid}", headers=bad_ws_hdrs)
+            self.assertIn("403", str(ctx.exception))
+
+        # Matching same-origin Origin succeeds cleanly.
+        ws_ok = SyncWebSocketClient.connect(
+            "127.0.0.1", port, f"/ws/sessions/{sid}", headers={**alice_hdrs, "Origin": _origin_for(port)}
+        )
+        try:
+            ready = _wait_for_control(ws_ok, "ready")
+            self.assertEqual(ready["session_id"], sid)
+        finally:
+            ws_ok.close()
+
+    def test_multi_user_isolation_concurrent_tuis_and_cross_user_404(self) -> None:
+        base, port, _ = self._start_cluster_broker()
+        alice = {
+            "X-Forwarded-User": "sub-alice-iso",
+            "X-Forwarded-Preferred-Username": "alice",
+            "X-Forwarded-Groups": "admin",
+            "Origin": _origin_for(port),
+        }
+        bob = {
+            "X-Forwarded-User": "sub-bob-iso",
+            "X-Forwarded-Preferred-Username": "bob",
+            "X-Forwarded-Groups": "gitops",
+            "Origin": _origin_for(port),
+        }
+
+        # Alice claims 2 simultaneous sessions (reaches maxSessionsPerUser=2), Bob claims 1.
+        st1, _, r1 = _http_req(f"{base}/api/sessions", method="POST", headers=alice, body={"title": "Alice-1"})
+        st2, _, r2 = _http_req(f"{base}/api/sessions", method="POST", headers=alice, body={"title": "Alice-2"})
+        st3, _, _ = _http_req(f"{base}/api/sessions", method="POST", headers=alice, body={"title": "Alice-3"})
+        st_b, _, rb = _http_req(f"{base}/api/sessions", method="POST", headers=bob, body={"title": "Bob-1"})
+        self.assertEqual((st1, st2, st3, st_b), (201, 201, 429, 201))
+
+        a1, a2, b1 = json.loads(r1), json.loads(r2), json.loads(rb)
+        self.assertEqual(a1["owner_sub_hash"], compute_owner_sub_hash("sub-alice-iso"))
+        self.assertEqual(b1["owner_sub_hash"], compute_owner_sub_hash("sub-bob-iso"))
+        self.assertNotEqual(a1["owner_sub_hash"], b1["owner_sub_hash"])
+        self.assertEqual(len({a1["slot_id"], a2["slot_id"], b1["slot_id"]}), 3)
+        if shutil.which("tmux"):
+            self.assertEqual(a1["backend"], "local-tmux")
+            sockets = {
+                a1["isolation"]["tmux_socket"],
+                a2["isolation"]["tmux_socket"],
+                b1["isolation"]["tmux_socket"],
+            }
+            self.assertEqual(len(sockets), 3)
+
+        # Listing sessions strictly isolated per caller.
+        _, _, list_a = _http_req(f"{base}/api/sessions", headers=alice)
+        _, _, list_b = _http_req(f"{base}/api/sessions", headers=bob)
+        self.assertEqual({s["session_id"] for s in json.loads(list_a)["sessions"]}, {a1["session_id"], a2["session_id"]})
+        self.assertEqual({s["session_id"] for s in json.loads(list_b)["sessions"]}, {b1["session_id"]})
+
+        # Cross-user REST access returns uniform 404 (no existence oracle).
+        for method, path in (
+            ("GET", f"/api/sessions/{a1['session_id']}"),
+            ("POST", f"/api/sessions/{a1['session_id']}/reset"),
+            ("POST", f"/api/sessions/{a1['session_id']}/attach-token"),
+            ("DELETE", f"/api/sessions/{a1['session_id']}"),
+        ):
+            st_x, _, _ = _http_req(f"{base}{path}", method=method, headers=bob, body={} if method == "POST" else None)
+            self.assertEqual(st_x, 404, f"cross-user {method} {path} must return 404")
+
+        # Cross-user WebSocket attach refused with 404.
+        with self.assertRaises(WebSocketError) as ctx:
+            SyncWebSocketClient.connect("127.0.0.1", port, f"/ws/sessions/{a1['session_id']}", headers=bob)
+        self.assertIn("404", str(ctx.exception))
+
+        # Run real commands simultaneously in Alice's and Bob's PTYs; verify isolated HOME & zero host secrets.
+        ws_a = SyncWebSocketClient.connect("127.0.0.1", port, f"/ws/sessions/{a1['session_id']}", headers=alice)
+        ws_b = SyncWebSocketClient.connect("127.0.0.1", port, f"/ws/sessions/{b1['session_id']}", headers=bob)
+        try:
+            _wait_for_control(ws_a, "ready")
+            _wait_for_control(ws_b, "ready")
+            ws_a.send_binary(b"echo ALICE_DATA > ~/only.txt && echo HOME_A=$HOME && echo SEC=${NEXUS_LEAKED_TEST_SECRET:-CLEAN}\r")
+            ws_b.send_binary(b"echo BOB_DATA > ~/only.txt && cat ~/only.txt && echo HOME_B=$HOME\r")
+            out_a = _wait_for_output(ws_a, b"SEC=CLEAN")
+            out_b = _wait_for_output(ws_b, b"HOME_B=")
+            self.assertIn(b"HOME_A=", out_a)
+            self.assertNotIn(b"should-never-enter-sandbox", out_a)
+            self.assertIn(b"BOB_DATA", out_b)
+            self.assertNotIn(b"ALICE_DATA", out_b)
+        finally:
+            ws_a.close()
+            ws_b.close()
+
+    def test_warm_pool_throwaway_reset_wipes_dirty_state_and_replenishes(self) -> None:
+        base, port, _ = self._start_cluster_broker()
+        alice = {
+            "X-Forwarded-User": "sub-alice-reset",
+            "X-Forwarded-Preferred-Username": "alice",
+            "X-Forwarded-Groups": "developer",
+            "Origin": _origin_for(port),
+        }
+
+        _, _, pool_raw = _http_req(f"{base}/api/pool", headers=alice)
+        pool0 = json.loads(pool_raw)
+        self.assertEqual(pool0["warm_pool_size"], 3)
+        self.assertEqual(pool0["warm_ready"], 3)
+
+        # Claim warm slot (M7: deterministic warm_hit assertion + generous CI latency ceiling).
+        st, _, s_raw = _http_req(f"{base}/api/sessions", method="POST", headers=alice, body={})
+        self.assertEqual(st, 201)
+        sess = json.loads(s_raw)
+        self.assertTrue(sess["warm_hit"])
+        self.assertLess(sess["claim_latency_ms"], 2000.0)
+        sid = sess["session_id"]
+        old_slot_id = sess["slot_id"]
+
+        ws = SyncWebSocketClient.connect("127.0.0.1", port, f"/ws/sessions/{sid}", headers=alice)
+        try:
+            _wait_for_control(ws, "ready")
+            ws.send_binary(
+                b'cat ~/workspace/starter.txt && echo TAINTED_STATE > ~/dirty.tmp && '
+                b'ls -1 ~/dirty.tmp && echo STEP1"_"DONE\r'
+            )
+            out1 = _wait_for_output(ws, b"STEP1_DONE")
+            self.assertIn(b"CLEAN_STARTER_MARKER", out1)
+            self.assertIn(b"dirty.tmp", out1)
+
+            t0 = time.perf_counter()
+            st_r, _, r_raw = _http_req(f"{base}/api/sessions/{sid}/reset", method="POST", headers=alice, body={})
+            wall_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertEqual(st_r, 200)
+            reset_data = json.loads(r_raw)
+            self.assertTrue(reset_data["warm_hit"])
+            self.assertLess(reset_data["reset_latency_ms"], 2000.0)
+            self.assertLess(wall_ms, 2000.0)
+            self.assertNotEqual(reset_data["slot_id"], old_slot_id)
+            self.assertEqual(reset_data["reset_count"], 1)
+
+            ev = _wait_for_control(ws, "session_reset")
+            self.assertEqual(ev["slot_id"], reset_data["slot_id"])
+
+            ws.send_binary(
+                b'test ! -e ~/dirty.tmp && echo DIRTY_WIPED"_"OK && cat ~/workspace/starter.txt && echo STEP2"_"DONE\r'
+            )
+            out2 = _wait_for_output(ws, b"STEP2_DONE")
+            self.assertIn(b"DIRTY_WIPED_OK", out2)
+            self.assertIn(b"CLEAN_STARTER_MARKER", out2)
+        finally:
+            ws.close()
+
+        deadline = time.monotonic() + 5.0
+        replenished = False
+        while time.monotonic() < deadline:
+            _, _, pr = _http_req(f"{base}/api/pool", headers=alice)
+            if json.loads(pr)["warm_ready"] == 3:
+                replenished = True
+                break
+            time.sleep(0.1)
+        self.assertTrue(replenished, "warm pool did not replenish back to warmPoolSize=3")
+
+    def test_tmux_disconnect_reattach_persistence(self) -> None:
+        base, port, _ = self._start_cluster_broker()
+        alice = {
+            "X-Forwarded-User": "sub-alice-persist",
+            "X-Forwarded-Preferred-Username": "alice",
+            "X-Forwarded-Groups": "developer",
+            "Origin": _origin_for(port),
+        }
+        st, _, s_raw = _http_req(f"{base}/api/sessions", method="POST", headers=alice, body={})
+        self.assertEqual(st, 201)
+        sid = json.loads(s_raw)["session_id"]
+
+        ws1 = SyncWebSocketClient.connect("127.0.0.1", port, f"/ws/sessions/{sid}", headers=alice)
+        _wait_for_control(ws1, "ready")
+        ws1.send_binary(b'(sleep 0.35; echo PERSIST_BG"_"SURVIVED >> ~/bg.log) &\r')
+        ws1.send_binary(b'echo LAUNCHED"_"BG\r')
+        _wait_for_output(ws1, b"LAUNCHED_BG")
+        ws1.close()
+
+        time.sleep(0.8)
+
+        ws2 = SyncWebSocketClient.connect("127.0.0.1", port, f"/ws/sessions/{sid}", headers=alice)
+        try:
+            _wait_for_control(ws2, "ready")
+            ws2.send_binary(b'cat ~/bg.log && echo AFTER_REATTACH"_"OK\r')
+            out = _wait_for_output(ws2, b"AFTER_REATTACH_OK")
+            self.assertIn(b"PERSIST_BG_SURVIVED", out)
+        finally:
+            ws2.close()
+
+    def test_nexus_attach_cli_ws_attach_route_primary_header_and_single_use_token(self) -> None:
+        base, port, _ = self._start_cluster_broker()
+        alice = {
+            "X-Forwarded-User": "sub-alice-cli",
+            "X-Forwarded-Preferred-Username": "alice",
+            "X-Forwarded-Groups": "developer",
+            "Origin": _origin_for(port),
+        }
+        bob = {
+            "X-Forwarded-User": "sub-bob-cli",
+            "X-Forwarded-Preferred-Username": "bob",
+            "X-Forwarded-Groups": "developer",
+            "Origin": _origin_for(port),
+        }
+        _, _, ra = _http_req(f"{base}/api/sessions", method="POST", headers=alice, body={})
+        _, _, rb = _http_req(f"{base}/api/sessions", method="POST", headers=bob, body={})
+        sid_a = json.loads(ra)["session_id"]
+        sid_b = json.loads(rb)["session_id"]
+
+        st_tok, _, tok_raw = _http_req(
+            f"{base}/api/sessions/{sid_a}/attach-token",
+            method="POST",
+            headers=alice,
+            body={},
+        )
+        self.assertEqual(st_tok, 200)
+        tok_data = json.loads(tok_raw)
+        token = tok_data["token"]
+        self.assertEqual(tok_data["expires_in"], 60)
+        self.assertEqual(tok_data["ws_path"], f"/ws/attach/{sid_a}")
+
+        # M1: Attach token MUST be refused on browser route `/ws/sessions/<id>` (401)!
+        with self.assertRaises(WebSocketError) as ctx_wrong_route:
+            SyncWebSocketClient.connect(
+                "127.0.0.1",
+                port,
+                f"/ws/sessions/{sid_a}",
+                headers={"X-Nexus-Attach-Token": token, "Origin": _origin_for(port)},
+            )
+        self.assertIn("401", str(ctx_wrong_route.exception))
+
+        # M1: `/ws/attach/<id>` MUST strictly refuse X-Forwarded-* headers without an attach token (401)!
+        with self.assertRaises(WebSocketError) as ctx_hdrs_on_attach:
+            SyncWebSocketClient.connect("127.0.0.1", port, f"/ws/attach/{sid_a}", headers=alice)
+        self.assertIn("401", str(ctx_hdrs_on_attach.exception))
+
+        # R2-L3: `/ws/attach/<id>` exempts missing Origin (CLI) but rejects mismatched Origin (403) without consuming token!
+        with self.assertRaises(WebSocketError) as ctx_bad_origin_attach:
+            SyncWebSocketClient.connect(
+                "127.0.0.1",
+                port,
+                f"/ws/attach/{sid_a}",
+                headers={"X-Nexus-Attach-Token": token, "Origin": "https://evil.example.invalid"},
+            )
+        self.assertIn("403", str(ctx_bad_origin_attach.exception))
+
+        # R2-L2: Trailing-hyphen and >63-char session IDs rejected cleanly (404).
+        for bad_sid in ("tui-trailing-", "a" * 64):
+            with self.assertRaises(WebSocketError) as ctx_bad_sid:
+                SyncWebSocketClient.connect("127.0.0.1", port, f"/ws/attach/{bad_sid}", headers={"X-Nexus-Attach-Token": token})
+            self.assertIn("404", str(ctx_bad_sid.exception))
+
+        # Cross-session attach token refused with 403!
+        with self.assertRaises(WebSocketError) as ctx_cross:
+            SyncWebSocketClient.connect(
+                "127.0.0.1",
+                port,
+                f"/ws/attach/{sid_b}",
+                headers={"X-Nexus-Attach-Token": token},
+            )
+        self.assertIn("403", str(ctx_cross.exception))
+
+        # Attach Browser WS to `/ws/sessions/<sid_a>` AND real `nexus-attach` CLI to `/ws/attach/<sid_a>`!
+        ws_browser = SyncWebSocketClient.connect("127.0.0.1", port, f"/ws/sessions/{sid_a}", headers=alice)
+        cli_proc: subprocess.Popen[bytes] | None = None
+        try:
+            _wait_for_control(ws_browser, "ready")
+
+            cli_env = dict(os.environ, NEXUS_ATTACH_TOKEN=token)
+            cli_proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(WORKBENCH_DIR / "nexus-attach"),
+                    "--url",
+                    base,
+                    "--session",
+                    sid_a,
+                    "--token-env",
+                    "NEXUS_ATTACH_TOKEN",
+                    "--cols",
+                    "92",
+                    "--rows",
+                    "26",
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=cli_env,
+            )
+            self.procs.append(cli_proc)
+
+            deadline = time.monotonic() + 5.0
+            saw_two = False
+            while time.monotonic() < deadline:
+                _, _, s_now = _http_req(f"{base}/api/sessions/{sid_a}", headers=alice)
+                kinds = {c["kind"] for c in json.loads(s_now)["attached_clients"]}
+                if kinds == {"browser", "cli"}:
+                    saw_two = True
+                    break
+                time.sleep(0.05)
+            self.assertTrue(saw_two, "expected simultaneous browser + cli attachment on the same session")
+
+            # Replaying the exact same single-use attach token MUST fail with 401!
+            with self.assertRaises(WebSocketError) as ctx_replay:
+                SyncWebSocketClient.connect(
+                    "127.0.0.1",
+                    port,
+                    f"/ws/attach/{sid_a}",
+                    headers={"X-Nexus-Attach-Token": token},
+                )
+            self.assertIn("401", str(ctx_replay.exception))
+
+            assert cli_proc.stdin is not None and cli_proc.stdout is not None
+            cli_proc.stdin.write(b'echo FROM_CLI"_"COATTACH && stty size && echo CLI_STEP1"_"DONE\r')
+            cli_proc.stdin.flush()
+
+            browser_out = _wait_for_output(ws_browser, b"CLI_STEP1_DONE", timeout=6.0)
+            self.assertIn(b"FROM_CLI_COATTACH", browser_out)
+            self.assertIn(b"26 92", browser_out)
+
+            os.set_blocking(cli_proc.stdout.fileno(), False)
+            cli_buf = bytearray()
+            cli_deadline = time.monotonic() + 3.0
+            while time.monotonic() < cli_deadline and b"FROM_CLI_COATTACH" not in cli_buf:
+                try:
+                    chunk = os.read(cli_proc.stdout.fileno(), 8192)
+                    if chunk:
+                        cli_buf.extend(chunk)
+                except BlockingIOError:
+                    time.sleep(0.03)
+            self.assertIn(b"FROM_CLI_COATTACH", bytes(cli_buf))
+
+            ws_browser.send_text(json.dumps({"type": "resize", "cols": 104, "rows": 30}))
+            time.sleep(0.25)
+            ws_browser.send_binary(b'stty size && echo RESIZE_SYNC"_"OK\r')
+            browser_out2 = _wait_for_output(ws_browser, b"RESIZE_SYNC_OK", timeout=6.0)
+            self.assertIn(b"30 104", browser_out2)
+
+            # Secondary Authorization: Bearer fallback on `/ws/attach/<sid_a>` also works cleanly.
+            st_tok2, _, tok2_raw = _http_req(
+                f"{base}/api/sessions/{sid_a}/attach-token", method="POST", headers=alice, body={}
+            )
+            self.assertEqual(st_tok2, 200)
+            tok2 = json.loads(tok2_raw)["token"]
+            ws_bearer = SyncWebSocketClient.connect(
+                "127.0.0.1", port, f"/ws/attach/{sid_a}", headers={"Authorization": f"Bearer {tok2}"}
+            )
+            try:
+                _wait_for_control(ws_bearer, "ready")
+            finally:
+                ws_bearer.close()
+        finally:
+            ws_browser.close()
+            if cli_proc is not None:
+                _stop_proc(cli_proc)
+
+    def test_ws_max_lifetime_pty_exit_bad_resize_and_client_cap(self) -> None:
+        # 1. Verify --max-ws-lifetime-seconds closes idle WS cleanly with auth_expired + code 4401 (SPEC.md §5.10).
+        proc_short, info_short = _spawn_broker_subprocess(
+            [
+                "--backend",
+                "local-pty",
+                "--allow-unverified-local-headers",
+                "--warm-pool-size",
+                "1",
+                "--max-ws-lifetime-seconds",
+                "1",
+            ]
+        )
+        self.procs.append(proc_short)
+        port_s = int(info_short["port"])
+        base_s = f"http://127.0.0.1:{port_s}"
+        alice_s = {"X-Forwarded-User": "sub-life", "X-Forwarded-Preferred-Username": "alice", "Origin": _origin_for(port_s)}
+        st, _, raw_s = _http_req(f"{base_s}/api/sessions", method="POST", headers=alice_s, body={})
+        self.assertEqual(st, 201)
+        sid_s = json.loads(raw_s)["session_id"]
+
+        ws_life = SyncWebSocketClient.connect("127.0.0.1", port_s, f"/ws/sessions/{sid_s}", headers=alice_s)
+        try:
+            _wait_for_control(ws_life, "ready")
+            ev = _wait_for_control(ws_life, "auth_expired", timeout=4.0)
+            self.assertEqual(ev["session_id"], sid_s)
+            closed_code = None
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                try:
+                    ws_life.recv(timeout=0.5)
+                except WebSocketClosed as exc:
+                    closed_code = exc.code
+                    break
+                except socket.timeout:
+                    continue
+            self.assertEqual(closed_code, 4401)
+        finally:
+            ws_life.close()
+
+        # 2. Verify PTY exit propagation (`session_closed`), bad resize tolerance (M5), and MAX_CLIENTS_PER_SESSION cap (M2).
+        proc, info = _spawn_broker_subprocess(
+            ["--backend", "local-pty", "--allow-unverified-local-headers", "--warm-pool-size", "2"]
+        )
+        self.procs.append(proc)
+        port = int(info["port"])
+        base = f"http://127.0.0.1:{port}"
+        alice = {"X-Forwarded-User": "sub-cap", "X-Forwarded-Preferred-Username": "alice", "Origin": _origin_for(port)}
+        st1, _, raw1 = _http_req(f"{base}/api/sessions", method="POST", headers=alice, body={})
+        self.assertEqual(st1, 201)
+        sid1 = json.loads(raw1)["session_id"]
+
+        # Open MAX_CLIENTS_PER_SESSION clients; the next one MUST be rejected with 429!
+        clients: list[SyncWebSocketClient] = []
+        try:
+            for _ in range(MAX_CLIENTS_PER_SESSION):
+                c = SyncWebSocketClient.connect("127.0.0.1", port, f"/ws/sessions/{sid1}", headers=alice)
+                _wait_for_control(c, "ready")
+                clients.append(c)
+            with self.assertRaises(WebSocketError) as ctx_cap:
+                SyncWebSocketClient.connect("127.0.0.1", port, f"/ws/sessions/{sid1}", headers=alice)
+            self.assertIn("429", str(ctx_cap.exception))
+
+            # M5: Malformed resize JSON does not crash the WS loop; subsequent ping -> pong succeeds.
+            clients[0].send_text(json.dumps({"type": "resize", "cols": "not-an-int", "rows": None}))
+            clients[0].send_text(json.dumps({"type": "ping"}))
+            _wait_for_control(clients[0], "pong")
+        finally:
+            for c in clients:
+                c.close()
+
+        # M2: Shell exit inside local-pty sends `session_closed` and closes WS cleanly!
+        st2, _, raw2 = _http_req(f"{base}/api/sessions", method="POST", headers=alice, body={})
+        self.assertEqual(st2, 201)
+        sid2 = json.loads(raw2)["session_id"]
+        ws_exit = SyncWebSocketClient.connect("127.0.0.1", port, f"/ws/sessions/{sid2}", headers=alice)
+        try:
+            _wait_for_control(ws_exit, "ready")
+            ws_exit.send_binary(b"exit\r")
+            ev_closed = _wait_for_control(ws_exit, "session_closed", timeout=5.0)
+            self.assertEqual(ev_closed["session_id"], sid2)
+        finally:
+            ws_exit.close()
+
+    def test_ws_protocol_agent_and_terminal_js_hardening(self) -> None:
+        # M5: sanitize_close_code never echoes reserved codes 1004/1005/1006/1015.
+        for reserved in (1004, 1005, 1006, 1015, 0, 999, 5000):
+            self.assertEqual(sanitize_close_code(reserved), 1000)
+        self.assertEqual(sanitize_close_code(1000), 1000)
+        self.assertEqual(sanitize_close_code(4401), 4401)
+
+        # M5: SyncWebSocketClient and AsyncWebSocketClient both reject masked server-to-client frames!
+        s_a, s_b = socket.socketpair()
+        try:
+            s_a.sendall(encode_frame(OP_TEXT, b"bad-masked", masked=True))
+            sync_client = SyncWebSocketClient(s_b)
+            with self.assertRaises(WebSocketError) as ctx_m:
+                sync_client.recv(timeout=2.0)
+            self.assertIn("masked", str(ctx_m.exception).lower())
+        finally:
+            s_a.close()
+            s_b.close()
+
+        async def _test_async_masked_and_agent_hardening() -> None:
+            reader = asyncio.StreamReader()
+            reader.feed_data(encode_frame(OP_TEXT, b"bad-masked", masked=True))
+            reader.feed_eof()
+
+            class _DummyWriter:
+                def write(self, data: bytes) -> None:
+                    del data
+
+                async def drain(self) -> None:
+                    return None
+
+                def close(self) -> None:
+                    return None
+
+                async def wait_closed(self) -> None:
+                    return None
+
+            ac = AsyncWebSocketClient(reader, _DummyWriter())  # type: ignore[arg-type]
+            with self.assertRaises(WebSocketError):
+                await ac.recv()
+
+            # M5: SessionAgentServer rejects NaN/Inf/float timestamps and non-ASCII signatures cleanly (401).
+            sec = secrets.token_hex(32)
+            sec_file = self.tmp_dir / "agent.secret"
+            sec_file.write_text(sec, encoding="utf-8")
+            os.chmod(sec_file, 0o400)
+            agent = SessionAgentServer(host="127.0.0.1", port=0, secret_file=sec_file, backend_mode="local-pty")
+            await agent.start()
+            try:
+                for bad_ts, bad_sig in (
+                    ("NaN", "deadbeef"),
+                    ("inf", "deadbeef"),
+                    ("1700000000.5", "deadbeef"),
+                    (str(int(time.time())), "non-ascii-\u00e9"),
+                ):
+                    with self.assertRaises(WebSocketError) as ctx_a:
+                        await AsyncWebSocketClient.connect(
+                            "127.0.0.1",
+                            agent.bound_port,
+                            "/pty",
+                            headers={
+                                "X-Nexus-Agent-Timestamp": bad_ts,
+                                "X-Nexus-Agent-Nonce": secrets.token_hex(16),
+                                "X-Nexus-Agent-Signature": bad_sig,
+                                "X-Nexus-Session-Id": "tui-abcdef123456",
+                                "X-Nexus-Owner-Hash": "0123456789ab",
+                            },
+                        )
+                    self.assertIn("401", str(ctx_a.exception))
+            finally:
+                await agent.shutdown()
+
+        asyncio.run(_test_async_masked_and_agent_hardening())
+
+        # M4: Verify terminal.js clamps CSI nX/nP/n@/nL/nM and strips ESC in bracketed paste.
+        term_js = (WORKBENCH_DIR / "ui" / "terminal.js").read_text(encoding="utf-8")
+        self.assertIn("Math.min(this.cols", term_js)
+        self.assertIn("Math.min(this.rows", term_js)
+        self.assertIn("replace(/\\x1b/g", term_js)
+        if shutil.which("node"):
+            js_probe = (
+                "const fs=require('fs');"
+                "let pasteCb=null,sent=[];"
+                "global.window={addEventListener:()=>{},requestAnimationFrame:()=>{},getComputedStyle:()=>({paddingLeft:'0',paddingRight:'0',paddingTop:'0',paddingBottom:'0'})};"
+                "global.document={createTextNode:(s)=>({text:s}),createElement:()=>({className:'',style:{},textContent:'',appendChild:()=>{},removeChild:()=>{},setAttribute:()=>{},getBoundingClientRect:()=>({width:80,height:16})})};"
+                "eval(fs.readFileSync(process.argv[1],'utf8'));"
+                "const el={tabIndex:0,textContent:'',scrollTop:0,scrollHeight:0,clientWidth:800,clientHeight:400,appendChild:()=>{},removeChild:()=>{},addEventListener:(ev,fn)=>{if(ev==='paste')pasteCb=fn;},getBoundingClientRect:()=>({width:800,height:400})};"
+                "const t=new window.NexusTerminalEmulator(el,{onInput:(s)=>sent.push(s),onResize:()=>{}});"
+                "t.writeText('\\x1b[999999@\\x1b[999999P\\x1b[999999X\\x1b[999999L\\x1b[999999M\\x1b[?2004h');"
+                "if(t.state.grid.length!==t.rows||t.state.grid[0].length!==t.cols){process.exit(2);}"
+                "pasteCb({preventDefault:()=>{},clipboardData:{getData:()=>'safe\\x1b[201~injected'}});"
+                "t.pasteText('btn\\x1b[201~hack');"
+                "if(sent.length!==2||sent[0]!=='\\x1b[200~safe[201~injected\\x1b[201~'||sent[1]!=='\\x1b[200~btn[201~hack\\x1b[201~'){process.exit(3);}"
+            )
+            res = subprocess.run(
+                ["node", "-e", js_probe, str(WORKBENCH_DIR / "ui" / "terminal.js")],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(res.returncode, 0, f"terminal.js DoS clamping check failed: {res.stderr}")
+
+    def test_k8s_backend_provenance_per_pod_secrets_lifecycle_security_audit_and_readyz(self) -> None:
+        """Tests C1 (provenance + per-pod 0400 Secret), H4 (orphan cleanup + shutdown), H6 (audit + no storm),
+        M3 (reset failure cleanup/reattach), M6 (/readyz 503), and live WS PTY proxy to session_agent.py."""
+
+        async def _run_k8s_e2e() -> None:
+            label_prefix = "workspace.example.invalid"
+            pod_cfg = SessionPodConfig(
+                image=BUILT_WORKBENCH_IMAGE,
+                runtime_class_name="kata-clh-runtime-rs",
+                task_label="terminal",
+                active_deadline_seconds=14400,
+                node_selector={"kubernetes.io/arch": "amd64"},
+                tolerations=[{"key": "workspace.example.invalid/kata", "operator": "Exists", "effect": "NoSchedule"}],
+            )
+
+            # Verify A5/A7/A8 & digest guards on build_warm_pod_manifest.
+            with self.assertRaises(ValueError):
+                build_warm_pod_manifest(
+                    pod_name="bad-task",
+                    namespace="terminal-workbench",
+                    secret_name="bad-task-secret",
+                    pod_config=SessionPodConfig(image=BUILT_WORKBENCH_IMAGE, task_label="betrieb"),
+                    label_prefix=label_prefix,
+                )
+
+            pods_store: dict[str, dict[str, Any]] = {}
+            secrets_store: dict[str, dict[str, Any]] = {}
+            live_agents: dict[str, SessionAgentServer] = {}
+            deleted_pods: list[str] = []
+            deleted_secrets: list[str] = []
+            created_pods_order: list[str] = []
+            uid_counter = 100
+            fail_readyz = False
+            fail_delete_for_pod: set[str] = set()
+            race_once_pod: set[str] = set()
+
+            # Pre-seed an orphan pod from a previous broker instance -> H4: MUST be reaped on start()!
+            orphan_pod = build_warm_pod_manifest(
+                pod_name="term-orphan-prev",
+                namespace="terminal-workbench",
+                secret_name="term-orphan-prev-secret",
+                pod_config=pod_cfg,
+                label_prefix=label_prefix,
+            )
+            orphan_pod["metadata"]["uid"] = "uid-orphan-0"
+            orphan_pod["metadata"]["resourceVersion"] = "1"
+            orphan_pod["status"] = {"phase": "Running", "podIP": "127.0.0.1", "conditions": [{"type": "Ready", "status": "True"}]}
+            pods_store["term-orphan-prev"] = orphan_pod
+
+            async def _spawn_agent_for_pod(pod_name: str, secret_val: str) -> int:
+                sf = self.tmp_dir / f"{pod_name}.secret"
+                sf.write_text(secret_val, encoding="utf-8")
+                os.chmod(sf, 0o400)
+                ag = SessionAgentServer(host="127.0.0.1", port=0, secret_file=sf, backend_mode="local-pty")
+                await ag.start()
+                live_agents[pod_name] = ag
+                return ag.bound_port
+
+            loop = asyncio.get_running_loop()
+
+            class _MockK8sTransport:
+                def request(
+                    self,
+                    method: str,
+                    path: str,
+                    *,
+                    body: dict[str, Any] | None = None,
+                    content_type: str = "application/json",
+                ) -> tuple[int, dict[str, Any]]:
+                    nonlocal uid_counter
+                    del content_type
+                    if fail_readyz and "limit=1" in path:
+                        return 503, {"message": "apiserver unreachable"}
+                    if method == "GET" and "/pods?" in path:
+                        items = list(pods_store.values())
+                        if "warm-pool%3Dready" in path or "warm-pool=ready" in path:
+                            items = [
+                                p for p in items if p["metadata"]["labels"].get(f"{label_prefix}/warm-pool") == "ready"
+                            ]
+                        return 200, {"items": [copy.deepcopy(p) for p in items]}
+                    if method == "POST" and path.endswith("/pods") and body is not None:
+                        uid_counter += 1
+                        created = copy.deepcopy(body)
+                        pname = created["metadata"]["name"]
+                        created["metadata"]["uid"] = f"uid-{uid_counter}"
+                        created["metadata"]["resourceVersion"] = str(uid_counter)
+                        created["status"] = {
+                            "phase": "Running",
+                            "podIP": "127.0.0.1",
+                            "conditions": [{"type": "Ready", "status": "True"}],
+                        }
+                        pods_store[pname] = created
+                        created_pods_order.append(pname)
+                        return 201, copy.deepcopy(created)
+                    if method == "POST" and path.endswith("/secrets") and body is not None:
+                        sname = body["metadata"]["name"]
+                        secrets_store[sname] = copy.deepcopy(body)
+                        # Boot a real SessionAgentServer wired to this exact per-pod Secret!
+                        owner_pod = body["metadata"]["ownerReferences"][0]["name"]
+                        raw_sec = base64.b64decode(body["data"]["secret"]).decode("utf-8")
+                        fut = asyncio.run_coroutine_threadsafe(_spawn_agent_for_pod(owner_pod, raw_sec), loop)
+                        ag_port = fut.result(timeout=10.0)
+                        pods_store[owner_pod]["metadata"].setdefault("annotations", {})[
+                            f"{label_prefix}/agent-port"
+                        ] = str(ag_port)
+                        return 201, copy.deepcopy(body)
+                    if method == "PATCH" and "/pods/" in path and body is not None:
+                        pname = path.rsplit("/pods/", 1)[1].split("?", 1)[0]
+                        if pname in race_once_pod:
+                            race_once_pod.discard(pname)
+                            return 409, {"message": "optimistic lock conflict"}
+                        cur = pods_store.get(pname)
+                        if cur is None:
+                            return 404, {"message": "not found"}
+                        patch_meta = body.get("metadata") or {}
+                        if patch_meta.get("resourceVersion") != cur["metadata"]["resourceVersion"]:
+                            return 409, {"message": "resourceVersion mismatch"}
+                        cur["metadata"]["labels"].update(patch_meta.get("labels") or {})
+                        cur["metadata"]["resourceVersion"] = str(int(cur["metadata"]["resourceVersion"]) + 1)
+                        return 200, copy.deepcopy(cur)
+                    if method == "GET" and "/pods/" in path:
+                        pname = path.rsplit("/pods/", 1)[1].split("?", 1)[0]
+                        cur = pods_store.get(pname)
+                        return (200, copy.deepcopy(cur)) if cur else (404, {"message": "not found"})
+                    if method == "DELETE" and "/pods/" in path:
+                        pname = path.rsplit("/pods/", 1)[1].split("?", 1)[0]
+                        if pname in fail_delete_for_pod:
+                            return 500, {"message": "simulated delete error"}
+                        pods_store.pop(pname, None)
+                        deleted_pods.append(pname)
+                        return 200, {"status": "Success"}
+                    if method == "DELETE" and "/secrets/" in path:
+                        sname = path.rsplit("/secrets/", 1)[1].split("?", 1)[0]
+                        secrets_store.pop(sname, None)
+                        deleted_secrets.append(sname)
+                        return 200, {"status": "Success"}
+                    return 404, {"message": f"unexpected {method} {path}"}
+
+            backend = KubernetesWarmPoolBackend(
+                namespace="terminal-workbench",
+                pod_config=pod_cfg,
+                label_prefix=label_prefix,
+                warm_pool_size=2,
+                transport=_MockK8sTransport(),
+            )
+            broker = TerminalBroker(
+                host="127.0.0.1",
+                port=0,
+                backend=backend,
+                authenticator=Authenticator(dev_login=False),
+                label_prefix=label_prefix,
+            )
+            await broker.start()
+            base = f"http://127.0.0.1:{broker.bound_port}"
+            alice = {
+                "X-Forwarded-User": "sub-alice-k8s",
+                "X-Forwarded-Preferred-Username": "alice",
+                "X-Forwarded-Groups": "admin",
+                "Origin": _origin_for(broker.bound_port),
+            }
+            alice_hash = compute_owner_sub_hash("sub-alice-k8s")
+            bob_hash = compute_owner_sub_hash("sub-bob-k8s")
+
+            try:
+                # H4: Orphan pod from prior broker was reaped on start()!
+                self.assertIn("term-orphan-prev", deleted_pods)
+                self.assertEqual(len(created_pods_order), 2)
+                pod1_name, pod2_name = created_pods_order[0], created_pods_order[1]
+
+                # C1: Verify per-pod Secret created with Pod ownerReference and ZERO env secret in Pod spec!
+                sec1 = secrets_store[f"{pod1_name}-secret"]
+                self.assertEqual(sec1["metadata"]["ownerReferences"][0]["name"], pod1_name)
+                self.assertEqual(sec1["metadata"]["ownerReferences"][0]["uid"], pods_store[pod1_name]["metadata"]["uid"])
+                pod1_env_names = {e["name"] for e in pods_store[pod1_name]["spec"]["containers"][0]["env"]}
+                self.assertNotIn("NEXUS_AGENT_SECRET", pod1_env_names)
+                self.assertEqual(pods_store[pod1_name]["spec"]["activeDeadlineSeconds"], 14400)
+                self.assertEqual(pods_store[pod1_name]["spec"]["runtimeClassName"], "kata-clh-runtime-rs")
+                self.assertEqual(pods_store[pod1_name]["spec"]["tolerations"], pod_cfg.tolerations)
+
+                # C1 + H6: Verify audit_warm_pod_security rejects every tampered/unready pod condition!
+                base_good = copy.deepcopy(pods_store[pod1_name])
+                good_uid = base_good["metadata"]["uid"]
+                self.assertEqual(
+                    audit_warm_pod_security(base_good, label_prefix, expected_image=BUILT_WORKBENCH_IMAGE, expected_uid=good_uid),
+                    [],
+                )
+                for mutate in (
+                    lambda p: p["metadata"].__setitem__("deletionTimestamp", "2026-11-28T00:00:00Z"),
+                    lambda p: p["metadata"].__setitem__("uid", "uid-wrong"),
+                    lambda p: p["status"].__setitem__("conditions", [{"type": "Ready", "status": "False"}]),
+                    lambda p: p["spec"]["containers"][0].__setitem__("image", "evil.invalid/img@sha256:" + "9" * 64),
+                    lambda p: p["spec"]["containers"][0]["securityContext"].__setitem__("runAsUser", 0),
+                    lambda p: p["spec"]["containers"][0]["securityContext"].__setitem__("privileged", True),
+                    lambda p: p["spec"]["containers"][0]["securityContext"]["capabilities"].__setitem__("add", ["NET_RAW"]),
+                    lambda p: p["spec"].__setitem__("initContainers", [{"name": "bad-init", "image": BUILT_WORKBENCH_IMAGE, "securityContext": {"privileged": True}}]),
+                ):
+                    bad = copy.deepcopy(base_good)
+                    mutate(bad)
+                    self.assertTrue(
+                        audit_warm_pod_security(bad, label_prefix, expected_image=BUILT_WORKBENCH_IMAGE, expected_uid=good_uid)
+                    )
+
+                # C1: Plant a foreign pod labelled warm-pool=ready at the front of pods_store -> MUST BE IGNORED!
+                foreign_pod = build_warm_pod_manifest(
+                    pod_name="term-warm-foreign",
+                    namespace="terminal-workbench",
+                    secret_name="term-warm-foreign-secret",
+                    pod_config=pod_cfg,
+                    label_prefix=label_prefix,
+                )
+                foreign_pod["metadata"]["uid"] = "uid-foreign-evil"
+                foreign_pod["metadata"]["resourceVersion"] = "5"
+                foreign_pod["status"] = {"phase": "Running", "podIP": "127.0.0.1", "conditions": [{"type": "Ready", "status": "True"}]}
+                # Also plant a Failed warm pod -> H6: must be reaped during replenishment!
+                failed_pod = copy.deepcopy(foreign_pod)
+                failed_pod["metadata"]["name"] = "term-warm-failed"
+                failed_pod["status"] = {"phase": "Failed"}
+                pods_store = {"term-warm-foreign": foreign_pod, "term-warm-failed": failed_pod, **pods_store}
+
+                # Simulate 409 optimistic race on pod1_name -> broker skips foreign pod, hits 409 on pod1, claims pod2!
+                race_once_pod.add(pod1_name)
+                st, _, s_raw = await asyncio.to_thread(
+                    _http_req, f"{base}/api/sessions", method="POST", headers=alice, body={}
+                )
+                self.assertEqual(st, 201)
+                sess = json.loads(s_raw)
+                sid = sess["session_id"]
+                self.assertEqual(sess["slot_id"], pod2_name)
+                self.assertEqual(
+                    pods_store[pod2_name]["metadata"]["labels"][f"{label_prefix}/warm-pool"], "claimed"
+                )
+                self.assertEqual(
+                    pods_store[pod2_name]["metadata"]["labels"][f"{label_prefix}/owner-sub-hash"], alice_hash
+                )
+                self.assertEqual(
+                    pods_store[pod2_name]["metadata"]["labels"][f"{label_prefix}/session-id"], sid
+                )
+                # Foreign pod untouched!
+                self.assertEqual(
+                    pods_store["term-warm-foreign"]["metadata"]["labels"][f"{label_prefix}/warm-pool"], "ready"
+                )
+
+                # Poll until async replenishment finishes: Failed pod reaped + new warm pod registered in _owned_pods;
+                # H6: if an owned pod is Pending, running _ensure_warm_pods_sync again creates ZERO extra pods!
+                poll_deadline = time.monotonic() + 5.0
+                while time.monotonic() < poll_deadline and (
+                    "term-warm-failed" not in deleted_pods
+                    or len(created_pods_order) < 3
+                    or (backend._replenish_task is not None and not backend._replenish_task.done())
+                ):
+                    await asyncio.sleep(0.02)
+                self.assertIn("term-warm-failed", deleted_pods)
+                self.assertEqual(len(created_pods_order), 3)
+                pod3_name = created_pods_order[2]
+                pods_store[pod3_name]["status"] = {"phase": "Pending"}
+                extra_created = await asyncio.to_thread(backend._ensure_warm_pods_sync)
+                self.assertEqual(extra_created, 0, "Pending owned warm pod must count toward warm_pool_size (no storm)")
+                pods_store[pod3_name]["status"] = {
+                    "phase": "Running",
+                    "podIP": "127.0.0.1",
+                    "conditions": [{"type": "Ready", "status": "True"}],
+                }
+
+                # Live WS through broker -> proxies over real WS to pod2's per-pod-Secret SessionAgentServer!
+                def _exercise_ws(prefix: bytes, suffix: bytes) -> bytes:
+                    ws = SyncWebSocketClient.connect(
+                        "127.0.0.1", broker.bound_port, f"/ws/sessions/{sid}", headers=alice
+                    )
+                    try:
+                        _wait_for_control(ws, "ready")
+                        ws.send_binary(b'echo ' + prefix + b'"_"' + suffix + b"\r")
+                        return _wait_for_output(ws, prefix + b"_" + suffix, timeout=6.0)
+                    finally:
+                        ws.close()
+
+                out_k8s = await asyncio.to_thread(_exercise_ws, b"K8S_SECRET_PROXY", b"OK")
+                self.assertIn(b"K8S_SECRET_PROXY_OK", out_k8s)
+
+                # Immutable single-owner latch & nonce replay directly on pod2's session_agent!
+                ag2 = live_agents[pod2_name]
+                pod2_secret = base64.b64decode(secrets_store[f"{pod2_name}-secret"]["data"]["secret"]).decode("utf-8")
+
+                def _try_agent_connect(hdrs: dict[str, str]) -> str:
+                    try:
+                        c = SyncWebSocketClient.connect("127.0.0.1", ag2.bound_port, "/pty", headers=hdrs)
+                        c.close()
+                        return "200"
+                    except WebSocketError as exc:
+                        return str(exc)
+
+                self.assertIn("401", await asyncio.to_thread(_try_agent_connect, {}))
+                ts_now = str(int(time.time()))
+                nonce_bob = secrets.token_hex(16)
+                sig_bob = compute_agent_signature(pod2_secret, ts_now, nonce_bob, sid, bob_hash)
+                self.assertIn(
+                    "403",
+                    await asyncio.to_thread(
+                        _try_agent_connect,
+                        {
+                            "X-Nexus-Agent-Timestamp": ts_now,
+                            "X-Nexus-Agent-Nonce": nonce_bob,
+                            "X-Nexus-Agent-Signature": sig_bob,
+                            "X-Nexus-Session-Id": sid,
+                            "X-Nexus-Owner-Hash": bob_hash,
+                        },
+                    ),
+                )
+                nonce_rep = secrets.token_hex(16)
+                sig_rep = compute_agent_signature(pod2_secret, ts_now, nonce_rep, sid, alice_hash)
+                rep_hdrs = {
+                    "X-Nexus-Agent-Timestamp": ts_now,
+                    "X-Nexus-Agent-Nonce": nonce_rep,
+                    "X-Nexus-Agent-Signature": sig_rep,
+                    "X-Nexus-Session-Id": sid,
+                    "X-Nexus-Owner-Hash": alice_hash,
+                }
+                self.assertEqual(await asyncio.to_thread(_try_agent_connect, rep_hdrs), "200")
+                self.assertIn("401", await asyncio.to_thread(_try_agent_connect, rep_hdrs))
+
+                # Cross-user pod deletion refused by backend.
+                with self.assertRaises(PermissionError):
+                    await asyncio.to_thread(backend._delete_owned_pod_sync, pod2_name, bob_hash)
+
+                # M3: If deleting old pod fails during reset, newly claimed pod MUST be cleaned up (no leak!)
+                # AND existing live WS client MUST be reattached to previous pod!
+                ws_stay = await asyncio.to_thread(
+                    SyncWebSocketClient.connect, "127.0.0.1", broker.bound_port, f"/ws/sessions/{sid}", headers=alice
+                )
+                try:
+                    await asyncio.to_thread(_wait_for_control, ws_stay, "ready")
+                    fail_delete_for_pod.add(pod2_name)
+                    st_fail_r, _, _ = await asyncio.to_thread(
+                        _http_req, f"{base}/api/sessions/{sid}/reset", method="POST", headers=alice, body={}
+                    )
+                    self.assertEqual(st_fail_r, 503)
+                    # Newly claimed pod (pod1_name) was rolled back and deleted!
+                    self.assertIn(pod1_name, deleted_pods)
+                    # Client still alive and reattached to pod2!
+                    await asyncio.to_thread(ws_stay.send_binary, b'echo REATTACHED_AFTER"_"FAIL\r')
+                    out_reatt = await asyncio.to_thread(_wait_for_output, ws_stay, b"REATTACHED_AFTER_FAIL", 5.0)
+                    self.assertIn(b"REATTACHED_AFTER_FAIL", out_reatt)
+                finally:
+                    fail_delete_for_pod.discard(pod2_name)
+                    ws_stay.close()
+
+                # Normal Throwaway Reset succeeds, claims pod3_name, deletes pod2_name + its Secret!
+                st_r, _, r_raw = await asyncio.to_thread(
+                    _http_req, f"{base}/api/sessions/{sid}/reset", method="POST", headers=alice, body={}
+                )
+                self.assertEqual(st_r, 200)
+                reset_resp = json.loads(r_raw)
+                self.assertEqual(reset_resp["slot_id"], pod3_name)
+                self.assertIn(pod2_name, deleted_pods)
+                self.assertIn(f"{pod2_name}-secret", deleted_secrets)
+
+                # M6: `/readyz` returns 200 when K8s API healthy and 503 when K8s API fails!
+                st_r_ok, _, _ = await asyncio.to_thread(_http_req, f"{base}/readyz")
+                self.assertEqual(st_r_ok, 200)
+                fail_readyz = True
+                st_r_bad, _, _ = await asyncio.to_thread(_http_req, f"{base}/readyz")
+                self.assertEqual(st_r_bad, 503)
+                fail_readyz = False
+
+                # R2-H1a: All owned warm pods fail (e.g. activeDeadlineSeconds) -> claim fails 503 ->
+                # finally: _schedule_replenish() reaps Failed warm pods and restores healthy pool automatically!
+                poll_d2 = time.monotonic() + 5.0
+                while time.monotonic() < poll_d2:
+                    owned_warm_now = [
+                        pn
+                        for pn, p in pods_store.items()
+                        if pn in backend._owned_pods
+                        and p["metadata"]["labels"].get(f"{label_prefix}/warm-pool") == "ready"
+                    ]
+                    if len(owned_warm_now) >= 2:
+                        break
+                    await asyncio.sleep(0.02)
+                self.assertGreaterEqual(len(owned_warm_now), 2)
+                failed_batch = list(owned_warm_now)
+                for pn in failed_batch:
+                    pods_store[pn]["status"] = {"phase": "Failed"}
+
+                st_empty, _, _ = await asyncio.to_thread(
+                    _http_req, f"{base}/api/sessions", method="POST", headers=alice, body={}
+                )
+                self.assertEqual(st_empty, 503)
+
+                # Wait for automatic post-failure replenish to reap Failed warm pods & seed fresh healthy warm pods!
+                poll_d3 = time.monotonic() + 5.0
+                while time.monotonic() < poll_d3:
+                    fresh_ready = [
+                        pn
+                        for pn, p in pods_store.items()
+                        if pn in backend._owned_pods
+                        and pn not in failed_batch
+                        and p["metadata"]["labels"].get(f"{label_prefix}/warm-pool") == "ready"
+                        and p["status"].get("phase") == "Running"
+                    ]
+                    if len(fresh_ready) >= 2 and all(pn in deleted_pods for pn in failed_batch):
+                        break
+                    await asyncio.sleep(0.02)
+                self.assertGreaterEqual(len(fresh_ready), 2, "warm pool must recover automatically after all warm pods fail")
+                for pn in failed_batch:
+                    self.assertIn(pn, deleted_pods)
+
+                # Claiming now succeeds cleanly!
+                st_rec, _, rec_raw = await asyncio.to_thread(
+                    _http_req, f"{base}/api/sessions", method="POST", headers=alice, body={}
+                )
+                self.assertEqual(st_rec, 201)
+                rec_sid = json.loads(rec_raw)["session_id"]
+
+                # R2-H1b: Aged idle warm pod is recycled by reconcile() before activeDeadlineSeconds cliff,
+                # and leaked broker-owned claimed pod absent from active_slot_ids is reaped!
+                poll_d4 = time.monotonic() + 5.0
+                while time.monotonic() < poll_d4:
+                    idle_warm = [
+                        pn
+                        for pn, p in pods_store.items()
+                        if pn in backend._owned_pods
+                        and p["metadata"]["labels"].get(f"{label_prefix}/warm-pool") == "ready"
+                    ]
+                    if len(idle_warm) >= 2:
+                        break
+                    await asyncio.sleep(0.02)
+                aged_pod = idle_warm[0]
+                backend._pod_created_at[aged_pod] = time.time() - (backend.warm_pod_max_age_seconds + 60.0)
+
+                # Simulate a leaked claimed pod (present in K8s + _owned_pods, absent from active_slot_ids)
+                leaked_pod = idle_warm[1]
+                pods_store[leaked_pod]["metadata"]["labels"][f"{label_prefix}/warm-pool"] = "claimed"
+                backend._pod_claimed_at[leaked_pod] = time.time() - 120.0
+
+                active_slots = {s.slot.slot_id for s in broker._sessions.values()}
+                await backend.reconcile(active_slots)
+                self.assertIn(aged_pod, deleted_pods, "aged idle warm pod must be recycled by reconcile()")
+                self.assertIn(leaked_pod, deleted_pods, "leaked claimed pod must be reaped by reconcile()")
+                self.assertIn(rec_sid, broker._sessions)
+
+                # R3-M1: Stale snapshot taken BEFORE a live session was claimed (even if now - claimed_at > grace)
+                # MUST NOT delete the live claimed pod!
+                rec_pod = broker._sessions[rec_sid].slot.slot_id
+                snap_before_claim = time.time() - 600.0
+                backend._pod_claimed_at[rec_pod] = time.time() - 300.0  # > grace before now, but AFTER snap_before_claim!
+                stale_active_without_rec = active_slots - {rec_pod}
+                await backend.reconcile(stale_active_without_rec, snapshot_at=snap_before_claim)
+                self.assertNotIn(
+                    rec_pod,
+                    deleted_pods,
+                    "reconcile() with a stale snapshot_at before claim must never delete a live session pod (R3-M1)",
+                )
+                self.assertIn(rec_pod, pods_store)
+            finally:
+                # H4: Broker shutdown deletes all remaining owned warm & claimed pods + Secrets!
+                await broker.shutdown()
+                for ag in live_agents.values():
+                    await ag.shutdown()
+
+            self.assertEqual(backend._owned_pods, {}, "shutdown must clean up all owned pods")
+
+        asyncio.run(_run_k8s_e2e())
+
+    def test_stalled_ws_client_teardown_destroys_slot_and_lifetime_expiry_closes(self) -> None:
+        """R2-H2: Proves a stalled WS peer cannot hang drain()/close(), leak slots on DELETE, or bypass 15m expiry."""
+
+        class _FakeTransport:
+            def __init__(self, blocker: asyncio.Event) -> None:
+                self.aborted = False
+                self._blocker = blocker
+
+            def abort(self) -> None:
+                self.aborted = True
+                self._blocker.set()
+
+        class _StalledWriter:
+            def __init__(self) -> None:
+                self._blocker = asyncio.Event()
+                self.transport = _FakeTransport(self._blocker)
+                self.closed = False
+
+            def write(self, data: bytes) -> None:
+                del data
+
+            async def drain(self) -> None:
+                await self._blocker.wait()
+                if self.transport.aborted:
+                    raise ConnectionResetError("transport aborted")
+
+            def close(self) -> None:
+                self.closed = True
+                self._blocker.set()
+
+            async def wait_closed(self) -> None:
+                return None
+
+        async def _run_stalled_tests() -> None:
+            # 1. Server & Client WS drain timeout aborts stalled transport without hanging!
+            w_srv = _StalledWriter()
+            srv_ws = AsyncWebSocketServerConn(asyncio.StreamReader(), w_srv, drain_timeout=0.1, close_timeout=0.1)  # type: ignore[arg-type]
+            t0 = time.monotonic()
+            await srv_ws.send_binary(b"flood")
+            self.assertLess(time.monotonic() - t0, 1.0)
+            self.assertTrue(srv_ws.closed)
+            self.assertTrue(w_srv.transport.aborted)
+
+            w_cli = _StalledWriter()
+            cli_ws = AsyncWebSocketClient(asyncio.StreamReader(), w_cli, drain_timeout=0.1, close_timeout=0.1)  # type: ignore[arg-type]
+            t1 = time.monotonic()
+            await cli_ws.send_binary(b"flood")
+            self.assertLess(time.monotonic() - t1, 1.0)
+            self.assertTrue(cli_ws.closed)
+            self.assertTrue(w_cli.transport.aborted)
+
+            # 2. Stalled drain holding _write_lock is aborted promptly by close() (zero deadlock!).
+            w_lock = _StalledWriter()
+            lock_ws = AsyncWebSocketServerConn(asyncio.StreamReader(), w_lock, drain_timeout=5.0, close_timeout=0.1)  # type: ignore[arg-type]
+            stuck_task = asyncio.create_task(lock_ws.send_binary(b"stuck"))
+            await asyncio.sleep(0.03)
+            t2 = time.monotonic()
+            await lock_ws.close(1000, "teardown")
+            await asyncio.wait_for(stuck_task, timeout=1.0)
+            self.assertLess(time.monotonic() - t2, 1.0)
+            self.assertTrue(lock_ws.closed)
+            self.assertTrue(w_lock.transport.aborted)
+
+            # 3. Broker DELETE on session with actively stalled WS client completes promptly AND destroys slot!
+            destroyed_slots: list[str] = []
+
+            class _TrackingPtyBackend(LocalPtyBackend):
+                async def destroy_slot(self, slot: Any) -> None:
+                    destroyed_slots.append(slot.slot_id)
+                    await super().destroy_slot(slot)
+
+            backend = _TrackingPtyBackend(warm_pool_size=1)
+            broker = TerminalBroker(
+                host="127.0.0.1",
+                port=0,
+                backend=backend,
+                authenticator=Authenticator(dev_login=False),
+                max_ws_lifetime_seconds=1,
+                ws_drain_timeout=0.15,
+                ws_close_timeout=0.1,
+            )
+            await broker.start()
+            try:
+                base = f"http://127.0.0.1:{broker.bound_port}"
+                alice = {
+                    "X-Forwarded-User": "sub-stalled",
+                    "X-Forwarded-Preferred-Username": "alice",
+                    "Origin": _origin_for(broker.bound_port),
+                }
+                st, _, raw = await asyncio.to_thread(
+                    _http_req, f"{base}/api/sessions", method="POST", headers=alice, body={}
+                )
+                self.assertEqual(st, 201)
+                sess_json = json.loads(raw)
+                sid = sess_json["session_id"]
+                slot_id = sess_json["slot_id"]
+
+                # Attach an actively stalled WS client holding _write_lock inside drain()!
+                w_sess = _StalledWriter()
+                stalled_ws = AsyncWebSocketServerConn(asyncio.StreamReader(), w_sess, drain_timeout=5.0, close_timeout=0.1)  # type: ignore[arg-type]
+                sess_obj = broker._sessions[sid]
+                sess_obj.clients["c-stalled"] = ConnectedClient(client_id="c-stalled", kind="browser", ws=stalled_ws)
+                flood_task = asyncio.create_task(stalled_ws.send_binary(b"x" * 4096))
+                await asyncio.sleep(0.03)
+
+                t3 = time.monotonic()
+                st_del, _, _ = await asyncio.to_thread(
+                    _http_req, f"{base}/api/sessions/{sid}", method="DELETE", headers=alice
+                )
+                elapsed = time.monotonic() - t3
+                await asyncio.wait_for(flood_task, timeout=1.0)
+                self.assertEqual(st_del, 200)
+                self.assertLess(elapsed, 2.5, "DELETE must not hang on a stalled WS client")
+                self.assertTrue(w_sess.transport.aborted)
+                self.assertIn(slot_id, destroyed_slots, "destroy_slot MUST run on DELETE even with stalled WS")
+
+                # 4. Lifetime expiry (1s) on a real silent/unreading TCP peer closes & cleans up client cleanly!
+                st2, _, raw2 = await asyncio.to_thread(
+                    _http_req, f"{base}/api/sessions", method="POST", headers=alice, body={}
+                )
+                self.assertEqual(st2, 201)
+                sid2 = json.loads(raw2)["session_id"]
+                ws_silent = await asyncio.to_thread(
+                    SyncWebSocketClient.connect, "127.0.0.1", broker.bound_port, f"/ws/sessions/{sid2}", headers=alice
+                )
+                try:
+                    # Trigger heavy PTY output and STOP reading from client socket to induce backpressure!
+                    await asyncio.to_thread(ws_silent.send_binary, b"yes 0123456789abcdef0123456789abcdef | head -n 5000\r")
+                    deadline = time.monotonic() + 4.0
+                    while time.monotonic() < deadline and broker._sessions[sid2].clients:
+                        await asyncio.sleep(0.05)
+                    self.assertEqual(
+                        broker._sessions[sid2].clients,
+                        {},
+                        "1s lifetime expiry / drain timeout must close stalled client without hanging",
+                    )
+                finally:
+                    ws_silent.close()
+            finally:
+                await broker.shutdown()
+
+        asyncio.run(_run_stalled_tests())
+
+    def test_local_pty_fallback_and_base_path_routing(self) -> None:
+        """Verifies `--backend local-pty` (container fallback without tmux) and `--base-path /terminal`."""
+        proc, info = _spawn_broker_subprocess(
+            [
+                "--backend",
+                "local-pty",
+                "--allow-unverified-local-headers",
+                "--warm-pool-size",
+                "2",
+                "--base-path",
+                "/terminal",
+                "--workspace-template",
+                str(self.template_dir),
+            ]
+        )
+        self.procs.append(proc)
+        port = int(info["port"])
+        base = f"http://127.0.0.1:{port}/terminal"
+        alice = {
+            "X-Forwarded-User": "sub-alice-pty",
+            "X-Forwarded-Preferred-Username": "alice",
+            "X-Forwarded-Groups": "developer",
+            "Origin": _origin_for(port),
+        }
+
+        st_ui, _, ui_bytes = _http_req(f"{base}/", headers=alice)
+        self.assertEqual(st_ui, 200)
+        self.assertIn(b'data-base-path="/terminal"', ui_bytes)
+
+        st_c, _, raw = _http_req(f"{base}/api/sessions", method="POST", headers=alice, body={})
+        self.assertEqual(st_c, 201)
+        sess = json.loads(raw)
+        self.assertEqual(sess["backend"], "local-pty")
+        self.assertTrue(sess["warm_hit"])
+        self.assertLess(sess["claim_latency_ms"], 2000.0)
+        sid = sess["session_id"]
+
+        # Verify attach-token quotes URL safely and strips malicious Host injection.
+        st_t, _, t_raw = _http_req(
+            f"{base}/api/sessions/{sid}/attach-token",
+            method="POST",
+            headers={
+                "X-Forwarded-User": "sub-alice-pty",
+                "X-Forwarded-Preferred-Username": "alice",
+                "X-Forwarded-Groups": "developer",
+                "Host": "evil.invalid;rm -rf /",
+                **XHR_HDR,
+            },
+            body={},
+        )
+        self.assertEqual(st_t, 200)
+        t_data = json.loads(t_raw)
+        self.assertNotIn("rm -rf", t_data["cli_command"])
+        self.assertIn(f"127.0.0.1:{port}/terminal", t_data["cli_command"])
+        self.assertEqual(t_data["ws_path"], f"/terminal/ws/attach/{sid}")
+
+        # Verify PTY I/O + disconnect/reattach persistence + throwaway reset on local-pty.
+        ws1 = SyncWebSocketClient.connect("127.0.0.1", port, f"/terminal/ws/sessions/{sid}", headers=alice)
+        _wait_for_control(ws1, "ready")
+        ws1.send_binary(b'echo PTY_PERSIST"_"OK > ~/pty.txt && echo PTY_WROTE"_"1\r')
+        _wait_for_output(ws1, b"PTY_WROTE_1")
+        ws1.close()
+
+        ws2 = SyncWebSocketClient.connect("127.0.0.1", port, f"/terminal/ws/sessions/{sid}", headers=alice)
+        try:
+            _wait_for_control(ws2, "ready")
+            ws2.send_binary(b'cat ~/pty.txt && echo PTY_READ"_"2\r')
+            out = _wait_for_output(ws2, b"PTY_READ_2")
+            self.assertIn(b"PTY_PERSIST_OK", out)
+
+            st_r, _, r_raw = _http_req(f"{base}/api/sessions/{sid}/reset", method="POST", headers=alice, body={})
+            self.assertEqual(st_r, 200)
+            rdata = json.loads(r_raw)
+            self.assertTrue(rdata["warm_hit"])
+            self.assertLess(rdata["reset_latency_ms"], 2000.0)
+            _wait_for_control(ws2, "session_reset")
+            ws2.send_binary(b'test ! -e ~/pty.txt && echo PTY_WIPED"_"OK\r')
+            out_w = _wait_for_output(ws2, b"PTY_WIPED_OK")
+            self.assertIn(b"PTY_WIPED_OK", out_w)
+        finally:
+            ws2.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

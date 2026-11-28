@@ -1,0 +1,89 @@
+# Feature: WS-UX-3 — Terminal Workbench Runtime (WS-UX-3b, #173)
+# Universal Stream Terminal Workbench chart values (zero installation/Factory/Stream names, W7).
+# Image pulls strictly from `<registry>/<image.repository>@<image.digest>` matching the spiegel/ mirror convention.
+
+registry: registry.example.invalid
+labelPrefix: nexus.workspace
+# Required Factory name & Stream groupScheme matching `installation.identity.groupScheme` (exact group equality, H1).
+factoryName: ""
+groupScheme: "/{factory}/{stream}/{role}"
+streamName: workbench
+# Optional non-betrieb Task label required by A5 when deployed inside a `usesKernel: true` Stream.
+taskLabel: ""
+# Local dev-login mode is permanently forbidden in cluster Helm deployments (chart fails closed if true).
+devLogin: false
+
+image:
+  repository: spiegel/nexus-workspaces/terminal-workbench
+  tag: 3.14.10-alpine3.24
+  # Immutable OCI digest (`sha256:<64-lowercase-hex>`) of the built Terminal Workbench image.
+  # MUST be supplied on deploy via `-f` or `--set`; empty, all-zero, or vanilla base-image digests fail closed (H2).
+  digest: ""
+  pullPolicy: IfNotPresent
+
+terminal:
+  namespace: terminal-workbench
+  service: terminal-broker
+  port: 7681
+  agentPort: 7682
+  path: /terminal/
+  roles:
+    - developer
+  maxSessionsPerUser: 4
+  maxTotalSessions: 16
+  warmPoolSize: 3
+  idleTimeoutMinutes: 60
+  # Maximum WebSocket connection lifetime in seconds (<= 900s / 15m matching apps-login --cookie-expire=15m).
+  maxWsLifetimeSeconds: 900
+  allowNativeAttach: true
+  cockpitSplitPane: true
+
+broker:
+  # Single active broker replica owns in-memory session/token state and per-pod warm-pool Secrets (H4).
+  # Values other than 1 fail closed.
+  replicas: 1
+  terminationGracePeriodSeconds: 30
+  nodeSelector: {}
+  tolerations: []
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+      ephemeral-storage: 64Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+      ephemeral-storage: 256Mi
+
+warmPool:
+  # Broker is the sole warm-pool manager (creates per-pod 0440 Secrets + restricted-PSS Pods via K8s API).
+  # Any other mode (e.g. legacy ReplicaSet) fails closed (C2).
+  mode: broker-managed
+
+sessionPod:
+  runtimeClassName: ""
+  terminationGracePeriodSeconds: 15
+  # Hard pod lifetime safety net (seconds) guaranteeing automatic cleanup even if broker terminates abnormally (H4).
+  activeDeadlineSeconds: 28800
+  scratchSizeLimit: 512Mi
+  nodeSelector: {}
+  tolerations: []
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+      ephemeral-storage: 64Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+      ephemeral-storage: 256Mi
+
+appsLogin:
+  namespace: ""
+  podSelector:
+    app.kubernetes.io/name: apps-login
+
+networkPolicy:
+  enabled: true
+  k8sApiPort: 8443
+  dnsPort: 53
