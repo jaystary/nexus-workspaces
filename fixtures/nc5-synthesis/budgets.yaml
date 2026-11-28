@@ -1,0 +1,22 @@
+schema: workspaces/v1
+budgets:
+  singleWriter: declarations
+  monthReset: utc-calendar-month
+  carryOver: false
+  currency: EUR
+  thresholds:
+    warnPercent: 80
+    suspendPercent: 100
+  allocations:
+    - allocationKey: ALLOC-NC5-SYNTH
+      monthlyBudgetCents: 250000
+  epics:
+    - boardItem: 41
+      allocationKey: ALLOC-NC5-SYNTH
+      monthlyBudgetCents: 120000
+    - boardItem: 42
+      allocationKey: ALLOC-NC5-SYNTH
+      monthlyBudgetCents: 150000
+    - boardItem: 43
+      allocationKey: ALLOC-NC5-OCR
+      monthlyBudgetCents: 80000

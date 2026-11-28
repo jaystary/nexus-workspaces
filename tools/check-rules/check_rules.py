@@ -5245,6 +5245,172 @@ def _backtick_spans(cell: str) -> list[str]:
     return re.findall(r"`([^`]+)`", cell)
 
 
+# General scan across runtime/build/deploy/dependency files (avoids matching plain English "marker"
+# such as `workspace-throwaway-host-marker` or `if marker == x`, while catching hyphen/underscore/dot
+# spellings of every banned OCR model, package, and license).
+OCR_BANNED_ARTIFACT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "TableFormer v1.x (OpenRAIL-M)",
+        re.compile(
+            r"(?<![a-z0-9])tableformer(?![\-_.\s]*v?2(?![a-z0-9]))(?:[\-_.\s]*v?1(?:\.[0-9x]+)?(?![a-z0-9])|(?![a-z0-9]))",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "Marker OCR (marker-pdf / marker_pdf / datalab-to|vikparuchuri/marker)",
+        re.compile(
+            r"(?:(?<![a-z0-9])marker[\-_.]pdf(?![a-z0-9])|(?:datalab-to|vikparuchuri)/marker(?![a-z0-9])|^\s*marker\s*(?:==|>=|<=|~=|!=))",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "Surya OCR (surya-ocr / surya_ocr / datalab-to|vikparuchuri/surya)",
+        re.compile(
+            r"(?:(?<![a-z0-9])surya[\-_.]ocr(?![a-z0-9])|(?:datalab-to|vikparuchuri)/surya(?![a-z0-9])|^\s*surya\s*(?:==|>=|<=|~=|!=))",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "MinerU / magic-pdf / magic_pdf",
+        re.compile(r"(?<![a-z0-9])(?:mineru|magic[\-_.]pdf)(?![a-z0-9])", re.IGNORECASE),
+    ),
+    (
+        "OpenRAIL-M / RAIL-M license",
+        re.compile(r"(?<![a-z0-9])(?:openrail(?:[\-_.]?m)?|rail[\-_.]m)(?![a-z0-9])", re.IGNORECASE),
+    ),
+)
+OCR_SCAN_ROOTS: tuple[str, ...] = (
+    "charts",
+    "controller",
+    "deploy",
+    "fixtures",
+    "ontology",
+    ".github/workflows",
+)
+OCR_SCAN_SINGLE_FILES: tuple[str, ...] = (
+    "deps.txt",
+    "Makefile",
+)
+_OCR_VERIFY_MODULE: object | None = None
+
+
+def _load_ocr_verify_module() -> object:
+    """Loads `harness/probes/zero_egress_ocr/verify.py` as the single source of truth for manifest checks."""
+    global _OCR_VERIFY_MODULE
+    if _OCR_VERIFY_MODULE is None:
+        import importlib.util
+
+        verify_path = (
+            Path(__file__).resolve().parents[2]
+            / "harness"
+            / "probes"
+            / "zero_egress_ocr"
+            / "verify.py"
+        )
+        spec = importlib.util.spec_from_file_location("nexus_check_rules_ocr_verify", verify_path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"cannot load OCR manifest validator from {verify_path}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        _OCR_VERIFY_MODULE = mod
+    return _OCR_VERIFY_MODULE
+
+
+def _is_ocr_scan_test_path(root: Path, path: Path) -> bool:
+    rel = path.relative_to(root).parts
+    if len(rel) >= 2 and rel[0] == "charts" and rel[1] == "tests":
+        return True
+    if len(rel) >= 3 and rel[0] == "charts" and rel[2] in {"tests", "ci"}:
+        return True
+    if len(rel) >= 4 and rel[0] == "controller" and rel[1] == "crates" and rel[3] == "tests":
+        return True
+    return False
+
+
+def _validate_ocr_models_manifest(loc: str, data: object) -> list[Finding]:
+    verify_mod = _load_ocr_verify_module()
+    raw_errors: list[str] = verify_mod.validate_model_manifest(data)  # type: ignore[attr-defined]
+    findings: list[Finding] = []
+    for err in raw_errors:
+        is_banned = (
+            "permanently banned" in err
+            or "not in permissive allowlist" in err
+            or "requires license" in err
+            or "tier0.poppler.license" in err
+        )
+        code = "OCR_MODEL_LICENSE_BANNED" if is_banned else "OCR_MODEL_MANIFEST_INVALID"
+        findings.append(Finding(code, loc, err))
+    return findings
+
+
+def check_ocr_model_license_denylist(root: Path) -> list[Finding]:
+    """Permanent CI denylist for prohibited OCR models/licenses (WS-NC-5, #166)."""
+    findings: list[Finding] = []
+
+    # 1. Validate structured OCR model manifests AND line-scan every tracked artifact under scan roots.
+    for sub_rel in OCR_SCAN_ROOTS:
+        sub = root / sub_rel
+        if not sub.is_dir():
+            continue
+        for path in iter_files(sub):
+            if _is_ocr_scan_test_path(root, path):
+                continue
+            p_rel = relpath(root, path)
+            text = read_text_if_utf8(path)
+            if text is None:
+                continue
+
+            is_ocr_manifest = path.suffix == ".json" and (
+                "ocr-models-manifest" in path.name or '"workspace-ocr-models/v1"' in text
+            )
+            if is_ocr_manifest:
+                try:
+                    parsed = json.loads(text)
+                except Exception as exc:  # noqa: BLE001
+                    findings.append(
+                        Finding(
+                            "OCR_MODEL_MANIFEST_INVALID",
+                            p_rel,
+                            f"failed to parse OCR model manifest JSON: {exc}",
+                        )
+                    )
+                else:
+                    findings.extend(_validate_ocr_models_manifest(p_rel, parsed))
+
+            for line_no, line in enumerate(text.splitlines(), start=1):
+                for label, pat in OCR_BANNED_ARTIFACT_PATTERNS:
+                    if pat.search(line):
+                        findings.append(
+                            Finding(
+                                "OCR_MODEL_LICENSE_BANNED",
+                                f"{p_rel}:{line_no}",
+                                f"banned OCR model or license reference `{label}`",
+                            )
+                        )
+
+    # 2. Scan top-level dependency/build ledgers (deps.txt, Makefile).
+    for single in OCR_SCAN_SINGLE_FILES:
+        path = root / single
+        if not path.is_file() or path.is_symlink():
+            continue
+        text = read_text_if_utf8(path)
+        if text is None:
+            continue
+        for line_no, line in enumerate(text.splitlines(), start=1):
+            for label, pat in OCR_BANNED_ARTIFACT_PATTERNS:
+                if pat.search(line):
+                    findings.append(
+                        Finding(
+                            "OCR_MODEL_LICENSE_BANNED",
+                            f"{single}:{line_no}",
+                            f"banned OCR model or license reference `{label}`",
+                        )
+                    )
+
+    return findings
+
+
 def check_testing_doc(root: Path) -> list[Finding]:
     """Ensures docs/guide/testing.md covers CI jobs, Makefile targets, and harness/probes modules."""
     doc_path = root / TESTING_DOC_REL
@@ -5391,6 +5557,7 @@ def run_all_checks(root: Path, today: date | None = None) -> list[Finding]:
     findings.extend(check_workflows(root, dep_entries))
     findings.extend(check_host_service_scope(root, dep_entries))
     findings.extend(check_json_schemas(root))
+    findings.extend(check_ocr_model_license_denylist(root))
     findings.extend(check_testing_doc(root))
     findings.extend(check_hygiene(root))
     return sorted(findings, key=lambda f: (f.path, f.code, f.message))

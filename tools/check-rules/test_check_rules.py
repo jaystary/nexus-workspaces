@@ -2331,6 +2331,112 @@ class RepositoryChecksTest(unittest.TestCase):
                 findings = check_rules.run_all_checks(root, today=TEST_TODAY)
                 self.assertIn("DEP_PIN_MISMATCH", {f.code for f in findings})
 
+    def test_ocr_model_license_denylist_accepts_repo_and_rejects_planted_violations(self) -> None:
+        # 1. Real repository passes cleanly (including fixtures/nc5-synthesis/workloads/ocr-models-manifest.json
+        #    and deploy/ references containing `workspace-throwaway-host-marker`).
+        self.assertEqual(check_rules.check_ocr_model_license_denylist(REPO_ROOT), [])
+
+        valid_manifest = (
+            REPO_ROOT
+            / "fixtures"
+            / "nc5-synthesis"
+            / "workloads"
+            / "ocr-models-manifest.json"
+        ).read_text(encoding="utf-8")
+
+        # 2. Planted banned models and licenses inside ocr-models-manifest.json fail closed.
+        for label, needle, replacement, expected_code in (
+            ("tableformer-v1-id", '"tableformer-v2"', '"tableformer-v1"', "OCR_MODEL_LICENSE_BANNED"),
+            ("tableformer-bare-id", '"tableformer-v2"', '"tableformer"', "OCR_MODEL_LICENSE_BANNED"),
+            ("openrail-m-license", '"Apache-2.0"', '"OpenRAIL-M"', "OCR_MODEL_LICENSE_BANNED"),
+            ("marker-model", '"docling"', '"marker"', "OCR_MODEL_LICENSE_BANNED"),
+            ("surya-model", '"pp-ocrv5-onnx"', '"surya-ocr"', "OCR_MODEL_LICENSE_BANNED"),
+            ("mineru-model", '"pp-structure-v3"', '"mineru"', "OCR_MODEL_LICENSE_BANNED"),
+            (
+                "tier2-autocommit",
+                '"localOciPath": "/opt/ocr-models/olmocr-2-7b-1025/weights.safetensors",\n      "autoCommitNumeric": false',
+                '"localOciPath": "/opt/ocr-models/olmocr-2-7b-1025/weights.safetensors",\n      "autoCommitNumeric": true',
+                "OCR_MODEL_MANIFEST_INVALID",
+            ),
+            (
+                "remote-model-uri",
+                '"/opt/ocr-models/docling/weights.bin"',
+                '"https://huggingface.co/example/docling.bin"',
+                "OCR_MODEL_MANIFEST_INVALID",
+            ),
+            (
+                "placeholder-sha256",
+                '"969a4c9a1c77d6bbe713f64a7c46eec4b664fb4349f39f9097ba69545b2777f1"',
+                '"0000000000000000000000000000000000000000000000000000000000000000"',
+                "OCR_MODEL_MANIFEST_INVALID",
+            ),
+            (
+                "bool-tier",
+                '"tier": 1,',
+                '"tier": true,',
+                "OCR_MODEL_MANIFEST_INVALID",
+            ),
+            (
+                "unknown-key-smuggling-banned-model",
+                '"verifyDigestsOnBoot": true,',
+                '"verifyDigestsOnBoot": true,\n  "fallbackModels": [{"modelId": "marker-pdf"}],',
+                "OCR_MODEL_LICENSE_BANNED",
+            ),
+        ):
+            with self.subTest(manifest_case=label), tempfile.TemporaryDirectory() as tmp:
+                root = _create_clean_repo(Path(tmp))
+                mpath = root / "fixtures" / "nc5-test" / "workloads" / "ocr-models-manifest.json"
+                mpath.parent.mkdir(parents=True, exist_ok=True)
+                self.assertIn(needle, valid_manifest)
+                mpath.write_text(valid_manifest.replace(needle, replacement, 1), encoding="utf-8")
+                findings = check_rules.check_ocr_model_license_denylist(root)
+                self.assertIn(
+                    expected_code,
+                    {f.code for f in findings},
+                    msg=f"expected {expected_code} for {label}, got {findings}",
+                )
+
+        # 3. Planted banned package/model/license tokens (including underscore spellings) in
+        #    deploy/charts/ontology fail closed, while benign `workspace-throwaway-host-marker`,
+        #    `tableformer-v2`, and Rust `if marker == x` pass.
+        for label, rel_path, content in (
+            ("deploy-marker-pdf", "deploy/ocr/requirements.txt", "marker-pdf==1.0.0\n"),
+            ("deploy-marker-underscore", "deploy/ocr/import.py", "import marker_pdf\n"),
+            ("deploy-surya", "deploy/ocr/requirements.txt", "surya-ocr==0.9.0\n"),
+            ("deploy-surya-underscore", "deploy/ocr/import.py", "import surya_ocr\n"),
+            ("deploy-mineru", "deploy/ocr/requirements.txt", "magic-pdf==1.0.0\n"),
+            ("deploy-magic-underscore", "deploy/ocr/import.py", "import magic_pdf\n"),
+            ("chart-tableformer-v1", "charts/boundary/templates/cm.yaml", "model: tableformer-v1.0\n"),
+            ("chart-docling-tableformer-v1", "charts/boundary/templates/cm.yaml", "model: docling_tableformer_v1\n"),
+            ("ontology-openrail", "ontology/requirements.txt", "# license: OpenRAIL-M\n"),
+        ):
+            with self.subTest(artifact_case=label), tempfile.TemporaryDirectory() as tmp:
+                root = _create_clean_repo(Path(tmp))
+                target = root / rel_path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8")
+                findings = check_rules.check_ocr_model_license_denylist(root)
+                self.assertIn(
+                    "OCR_MODEL_LICENSE_BANNED",
+                    {f.code for f in findings},
+                    msg=f"expected OCR_MODEL_LICENSE_BANNED for {label}, got {findings}",
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _create_clean_repo(Path(tmp))
+            benign = root / "deploy" / "ok.yaml"
+            benign.parent.mkdir(parents=True, exist_ok=True)
+            benign.write_text(
+                "name: workspace-throwaway-host-marker\nmodel: tableformer-v2\nlicense: Apache-2.0\n",
+                encoding="utf-8",
+            )
+            benign_rs = root / "controller" / "crates" / "sample-crate" / "src" / "marker_check.rs"
+            benign_rs.write_text(
+                "//! Feature: WS0b\npub fn eq(marker: u8, expected: u8) -> bool { if marker == expected { true } else { false } }\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(check_rules.check_ocr_model_license_denylist(root), [])
+
 
 if __name__ == "__main__":
     unittest.main()

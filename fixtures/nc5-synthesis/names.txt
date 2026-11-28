@@ -1,0 +1,8 @@
+# Feature: WS-NC-5
+# Disjoint invented installation, Factory, Stream, and tombstone names for fixtures/nc5-synthesis (W7).
+eichenwerk
+eichenwerk-eu
+synth-normal
+synth-vertraulich
+ocr-worker
+old-synth

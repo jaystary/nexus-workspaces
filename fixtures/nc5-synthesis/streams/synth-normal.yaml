@@ -1,0 +1,19 @@
+schema: workspaces/v1
+stream:
+  name: synth-normal
+  lifecycle: active
+  size: medium
+  pool: own
+  runtime: sandboxed
+  access: gitops
+  usesKernel: true
+  dataClass: normal
+  modelTokensPerDay: 5000000
+  delivery:
+    repo: https://git.eichenwerk.example.org/eichenwerk/synth-normal.git
+    path: deploy
+    revision: main
+  offers: []
+  reaches: []
+  ring: 0
+  boardItem: 41

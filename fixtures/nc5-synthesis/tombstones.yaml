@@ -1,0 +1,3 @@
+schema: workspaces/v1
+tombstones:
+  - old-synth

@@ -1,0 +1,19 @@
+schema: workspaces/v1
+stream:
+  name: synth-vertraulich
+  lifecycle: active
+  size: medium
+  pool: own
+  runtime: sandboxed
+  access: gitops
+  usesKernel: true
+  dataClass: vertraulich
+  modelTokensPerDay: 5000000
+  delivery:
+    repo: https://git.eichenwerk.example.org/eichenwerk/synth-vertraulich.git
+    path: deploy
+    revision: main
+  offers: []
+  reaches: []
+  ring: 0
+  boardItem: 42
