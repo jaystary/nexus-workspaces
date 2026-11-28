@@ -241,9 +241,10 @@ verify-identity-live:
 		cargo test --manifest-path controller/Cargo.toml --locked -p workspace-controller --test identity_tests -- --ignored --nocapture --exact "$$live_test"; \
 	done
 
-# Live Git OIDC Bearer JWT proof (Issue #92, U24): runs digest-pinned Keycloak + Forgejo over strict
-# HTTPS with native AuthorizedIntegration and exercises workspace-controller's real RFC 7523 token
-# exchange + ForgejoGitAdapter (zero static PATs, zero client secrets, outside offline pre-ci).
+# Live Git OIDC Bearer JWT proof (Issues #92, #162, U24): runs digest-pinned Keycloak + Forgejo
+# over strict HTTPS with native AuthorizedIntegrations and exercises BOTH workspace-controller's
+# real RFC 7523 token exchange + ForgejoGitAdapter AND the handed-over nexus_v2 kernel-node K6
+# code fact reader (zero static PATs, zero client secrets, outside offline pre-ci).
 verify-git-jwt-live:
 	bash harness/verify-git-jwt-live.sh
 
@@ -513,7 +514,9 @@ THROWAWAY_GATE_CLASSES_JSON ?=
 THROWAWAY_EXTRA_KEYS_FILE ?=
 THROWAWAY_MODULES_DIR ?=
 THROWAWAY_ENABLE_VIEWS_KEY ?= 0
-THROWAWAY_FORGE_TOKEN_FILE ?=
+THROWAWAY_KERNEL_SERVICE_ACCOUNT ?=
+THROWAWAY_KERNEL_OIDC_CLIENT_ID ?=
+THROWAWAY_KERNEL_OIDC_SCOPE ?=
 THROWAWAY_CONTROLLER_GIT_TOKEN_FILE ?=
 THROWAWAY_CONTROLLER_OIDC_SCOPE ?=
 THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE ?=
@@ -561,7 +564,9 @@ export THROWAWAY_GATE_CLASSES_JSON
 export THROWAWAY_EXTRA_KEYS_FILE
 export THROWAWAY_MODULES_DIR
 export THROWAWAY_ENABLE_VIEWS_KEY
-export THROWAWAY_FORGE_TOKEN_FILE
+export THROWAWAY_KERNEL_SERVICE_ACCOUNT
+export THROWAWAY_KERNEL_OIDC_CLIENT_ID
+export THROWAWAY_KERNEL_OIDC_SCOPE
 export THROWAWAY_CONTROLLER_GIT_TOKEN_FILE
 export THROWAWAY_CONTROLLER_OIDC_SCOPE
 export THROWAWAY_FORGEJO_ADMIN_TOKEN_FILE

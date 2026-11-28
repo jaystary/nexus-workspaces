@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Feature: WS8a
-# Live U24 proof (#92): verifies end-to-end RFC 7523 OIDC Bearer JWT authentication from
-# `workspace-controller`'s real `OidcClientAssertionTokenProvider` + `ForgejoGitAdapter` to
-# digest-pinned `codeberg.org/forgejo/forgejo:17.0.1-rootless` via native `AuthorizedIntegration`
+# Live U24 proof (#92, #162): verifies end-to-end RFC 7523 OIDC Bearer JWT authentication from BOTH
+# `workspace-controller`'s real `OidcClientAssertionTokenProvider` + `ForgejoGitAdapter` AND the
+# handed-over `nexus_v2` `kernel-node` (`K6` code fact reader) to digest-pinned
+# `codeberg.org/forgejo/forgejo:17.0.1-rootless` via two separate native `AuthorizedIntegration`s
 # backed by digest-pinned `quay.io/keycloak/keycloak:26.8.2` over strict HTTPS with an ephemeral CA
 # and zero static PATs or static OIDC client secrets.
 #
@@ -12,6 +13,7 @@ set -euo pipefail
 umask 077
 
 LIVE_TEST="forgejo_keycloak_live_rfc7523_bearer_jwt_reads_repo_and_posts_statuses"
+K6_LIVE_TEST="forgejo_keycloak_live_kernel_k6_rfc7523_bearer_jwt_evaluates_code_gate"
 
 if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
   if [ "${E2E_REQUIRE_CONTAINER_RUNTIME:-0}" = "1" ]; then
@@ -41,8 +43,35 @@ case "$FG_IMAGE" in
   *) printf 'error: deps.txt has no digest-pinned codeberg.org/forgejo/forgejo entry\n' >&2; exit 1 ;;
 esac
 
-if ! cargo test --manifest-path controller/Cargo.toml --locked -p workspace-controller --test git_gate_tests -- --ignored --exact --list "$LIVE_TEST" | grep -qx "${LIVE_TEST}: test"; then
+CTRL_LIST_OUT="$(cargo test --manifest-path controller/Cargo.toml --locked -p workspace-controller --test git_gate_tests -- --ignored --exact --list "$LIVE_TEST")"
+if ! grep -Fxq -- "${LIVE_TEST}: test" <<< "$CTRL_LIST_OUT"; then
   printf 'error: live test %s not found\n' "$LIVE_TEST" >&2
+  exit 1
+fi
+K6_LIST_OUT="$(cargo test --manifest-path controller/Cargo.toml --locked -p workspace-controller --test kernel_wire_contract -- --ignored --exact --list "$K6_LIVE_TEST")"
+if ! grep -Fxq -- "${K6_LIVE_TEST}: test" <<< "$K6_LIST_OUT"; then
+  printf 'error: live test %s not found\n' "$K6_LIVE_TEST" >&2
+  exit 1
+fi
+
+HDIR="${KERNEL_HANDOVER_DIR:-}"
+if [ -n "$HDIR" ] && [ ! -d "$HDIR" ]; then
+  printf 'error: KERNEL_HANDOVER_DIR does not exist: %s\n' "$HDIR" >&2
+  exit 1
+fi
+if [ -z "$HDIR" ] && [ -z "${NEXUS_LIVE_KERNEL_NODE_BIN:-}" ] && [ -z "${NEXUS_LIVE_KEY_STAND_IN_BIN:-}" ]; then
+  CANDIDATE="$(python3 -c 'import json, pathlib; p = json.loads(pathlib.Path("fixtures/kernel-contract/kernel-pin.json").read_text(encoding="utf-8")); print(pathlib.Path((p.get("binaries") or {}).get("handover_root", "/opt/nexus-kernel")) / p["commit"])')"
+  if [ -d "$CANDIDATE" ]; then
+    HDIR="$CANDIDATE"
+  fi
+fi
+if [ -n "$HDIR" ]; then
+  NEXUS_LIVE_KERNEL_NODE_BIN="${NEXUS_LIVE_KERNEL_NODE_BIN:-${HDIR}/kernel-node}"
+  NEXUS_LIVE_KEY_STAND_IN_BIN="${NEXUS_LIVE_KEY_STAND_IN_BIN:-${HDIR}/key-stand-in}"
+fi
+if [ -z "${NEXUS_LIVE_KERNEL_NODE_BIN:-}" ] || [ ! -x "${NEXUS_LIVE_KERNEL_NODE_BIN}" ] \
+  || [ -z "${NEXUS_LIVE_KEY_STAND_IN_BIN:-}" ] || [ ! -x "${NEXUS_LIVE_KEY_STAND_IN_BIN}" ]; then
+  printf 'error: verify-git-jwt-live requires pinned nexus_v2 binaries (set KERNEL_HANDOVER_DIR or NEXUS_LIVE_KERNEL_NODE_BIN and NEXUS_LIVE_KEY_STAND_IN_BIN)\n' >&2
   exit 1
 fi
 
@@ -244,6 +273,18 @@ print(m.group(1), end="")
 unset FG_ADMIN_OUT
 docker exec "$FG_CTR" forgejo admin user create \
   --username ws-controller --random-password --email ws-controller@example.invalid --must-change-password=false >/dev/null
+docker exec "$FG_CTR" forgejo admin user create \
+  --username nexus-kernel --random-password --email nexus-kernel@example.invalid --must-change-password=false >/dev/null
+FG_REVIEWER_OUT="$(docker exec "$FG_CTR" forgejo admin user create \
+  --username fg-reviewer --random-password --email fg-reviewer@example.invalid --must-change-password=false)"
+FG_REVIEWER_PASS="$(FG_REVIEWER_OUT="$FG_REVIEWER_OUT" python3 -c '
+import os, re, sys
+m = re.search(r"generated random password is '\''([^'\'']+)'\''", os.environ["FG_REVIEWER_OUT"])
+if not m:
+    raise SystemExit("error: Forgejo did not report generated random password for fg-reviewer")
+print(m.group(1), end="")
+')"
+unset FG_REVIEWER_OUT
 
 SETUP_JSON="$TMP/setup.json"
 KC_TOKEN_FILE="$TMP/kc-master.token"
@@ -253,6 +294,7 @@ install -m 0600 /dev/null "$KC_TOKEN_FILE"
 KC_ADMIN_USER="$KC_ADMIN_USER" \
 KC_ADMIN_PASS="$KC_ADMIN_PASS" \
 FG_ADMIN_PASS="$FG_ADMIN_PASS" \
+FG_REVIEWER_PASS="$FG_REVIEWER_PASS" \
 python3 - "$KC_URL" "$FG_URL" "$TMP/ca.pem" "$TMP/sa-jwks.json" "$SETUP_JSON" "$KC_TOKEN_FILE" <<'PY'
 import base64
 import json
@@ -268,6 +310,7 @@ kc_url, fg_url, ca_path, jwks_path, out_path, kc_tok_path = sys.argv[1:7]
 kc_user = os.environ["KC_ADMIN_USER"]
 kc_pass = os.environ["KC_ADMIN_PASS"]
 fg_admin_pass = os.environ["FG_ADMIN_PASS"]
+fg_reviewer_pass = os.environ["FG_REVIEWER_PASS"]
 ctx = ssl.create_default_context(cafile=ca_path)
 
 def req(method: str, url: str, *, headers=None, body=None, json_body=None):
@@ -286,9 +329,14 @@ def req(method: str, url: str, *, headers=None, body=None, json_body=None):
 
 fg_auth = "Basic " + base64.b64encode(f"fg-admin:{fg_admin_pass}".encode()).decode("ascii")
 fg_hdrs = {"Authorization": fg_auth}
+fg_rev_auth = "Basic " + base64.b64encode(f"fg-reviewer:{fg_reviewer_pass}".encode()).decode("ascii")
+fg_rev_hdrs = {"Authorization": fg_rev_auth}
 
-# Create primary declaration repository and sibling private repository (ws-controller is collaborator on BOTH
-# so the negative test proves Forgejo `--repo` scope isolation rather than missing user access).
+# Create primary declaration repository and sibling private repository:
+# - ws-controller is write collaborator on BOTH
+# - nexus-kernel is read collaborator on BOTH (proving K6 needs read-only access and Forgejo
+#   `--repo` scope isolation rather than missing user access)
+# - fg-reviewer is write collaborator on declarations so non-author approval is official.
 req("POST", f"{fg_url}/api/v1/user/repos", headers=fg_hdrs, json_body={
     "name": "declarations",
     "private": True,
@@ -298,6 +346,12 @@ req("POST", f"{fg_url}/api/v1/user/repos", headers=fg_hdrs, json_body={
 req("PUT", f"{fg_url}/api/v1/repos/fg-admin/declarations/collaborators/ws-controller", headers=fg_hdrs, json_body={
     "permission": "write",
 })
+req("PUT", f"{fg_url}/api/v1/repos/fg-admin/declarations/collaborators/nexus-kernel", headers=fg_hdrs, json_body={
+    "permission": "read",
+})
+req("PUT", f"{fg_url}/api/v1/repos/fg-admin/declarations/collaborators/fg-reviewer", headers=fg_hdrs, json_body={
+    "permission": "write",
+})
 req("POST", f"{fg_url}/api/v1/user/repos", headers=fg_hdrs, json_body={
     "name": "other-secret",
     "private": True,
@@ -305,6 +359,12 @@ req("POST", f"{fg_url}/api/v1/user/repos", headers=fg_hdrs, json_body={
     "default_branch": "main",
 })
 req("PUT", f"{fg_url}/api/v1/repos/fg-admin/other-secret/collaborators/ws-controller", headers=fg_hdrs, json_body={
+    "permission": "write",
+})
+req("PUT", f"{fg_url}/api/v1/repos/fg-admin/other-secret/collaborators/nexus-kernel", headers=fg_hdrs, json_body={
+    "permission": "read",
+})
+req("PUT", f"{fg_url}/api/v1/repos/fg-admin/other-secret/collaborators/fg-reviewer", headers=fg_hdrs, json_body={
     "permission": "write",
 })
 
@@ -356,7 +416,50 @@ _, pr = req("POST", f"{fg_url}/api/v1/repos/fg-admin/declarations/pulls", header
     "head": "pr-jwt-check",
     "base": "main",
 })
+base_sha = pr["base"]["sha"]
 head_sha = pr["head"]["sha"]
+# Submit a non-author official approval on PR #2 so K6 `code-peer-approvals` opens.
+req("POST", f"{fg_url}/api/v1/repos/fg-admin/declarations/pulls/{pr['number']}/reviews", headers=fg_rev_hdrs, json_body={
+    "event": "APPROVED",
+    "body": "Live U24 K6 peer approval",
+})
+
+# Create an unreviewed PR on declarations so K6 proves `code-peer-approvals` closes when unapproved.
+req("POST", f"{fg_url}/api/v1/repos/fg-admin/declarations/branches", headers=fg_hdrs, json_body={
+    "new_branch_name": "pr-jwt-unreviewed",
+    "old_branch_name": "main",
+})
+req("POST", f"{fg_url}/api/v1/repos/fg-admin/declarations/contents/streams/harbor-unreviewed.yaml", headers=fg_hdrs, json_body={
+    "message": "unreviewed stream note",
+    "branch": "pr-jwt-unreviewed",
+    "content": base64.b64encode(b"note: unreviewed\n").decode("ascii"),
+})
+_, pr_unreviewed = req("POST", f"{fg_url}/api/v1/repos/fg-admin/declarations/pulls", headers=fg_hdrs, json_body={
+    "title": "Unreviewed PR for live K6 OIDC proof",
+    "head": "pr-jwt-unreviewed",
+    "base": "main",
+})
+
+# Create an approved PR in sibling repo `fg-admin/other-secret` for K6 `--repo` confinement test.
+req("POST", f"{fg_url}/api/v1/repos/fg-admin/other-secret/branches", headers=fg_hdrs, json_body={
+    "new_branch_name": "pr-secret-check",
+    "old_branch_name": "main",
+})
+req("POST", f"{fg_url}/api/v1/repos/fg-admin/other-secret/contents/secret.txt", headers=fg_hdrs, json_body={
+    "message": "secret file",
+    "branch": "pr-secret-check",
+    "content": base64.b64encode(b"secret\n").decode("ascii"),
+})
+_, pr_forbidden = req("POST", f"{fg_url}/api/v1/repos/fg-admin/other-secret/pulls", headers=fg_hdrs, json_body={
+    "title": "Forbidden repo PR for K6 confinement proof",
+    "head": "pr-secret-check",
+    "base": "main",
+})
+# Approve PR in `other-secret` too so only Forgejo `--repo` confinement keeps Gate closed (`facts-invalid`).
+req("POST", f"{fg_url}/api/v1/repos/fg-admin/other-secret/pulls/{pr_forbidden['number']}/reviews", headers=fg_rev_hdrs, json_body={
+    "event": "APPROVED",
+    "body": "Approval on forbidden repo to prove --repo confinement",
+})
 
 # Configure Keycloak realm `ws-live`, `jwt-authorization-grant` IdP, and RFC 7523 `federated-jwt` clients.
 _, tok = req(
@@ -434,20 +537,30 @@ def create_fed_client(client_id: str, sa_sub: str, grant_admin_scope: bool) -> s
     return cid
 
 ctrl_cid = create_fed_client("workspace-controller", "system:serviceaccount:ws-ctrl:workspace-controller-sa", True)
+kern_cid = create_fed_client("nexus-kernel", "system:serviceaccount:ws-core:nexus-kernel", False)
 wrong_cid = create_fed_client("wrong-client", "system:serviceaccount:ws-ctrl:wrong-client-sa", False)
 
 pathlib.Path(kc_tok_path).write_text(tok["access_token"], encoding="utf-8")
 pathlib.Path(out_path).write_text(json.dumps({
+    "base_sha": base_sha,
     "head_sha": head_sha,
     "pr_number": pr["number"],
+    "unreviewed_base_sha": pr_unreviewed["base"]["sha"],
+    "unreviewed_head_sha": pr_unreviewed["head"]["sha"],
+    "unreviewed_pr_number": pr_unreviewed["number"],
+    "forbidden_base_sha": pr_forbidden["base"]["sha"],
+    "forbidden_head_sha": pr_forbidden["head"]["sha"],
+    "forbidden_pr_number": pr_forbidden["number"],
     "issue_number": issue["number"],
     "ctrl_cid": ctrl_cid,
+    "kern_cid": kern_cid,
     "wrong_cid": wrong_cid,
 }), encoding="utf-8")
 PY
 
-# 5. Create native Forgejo 17.0.1 AuthorizedIntegration (zero static PAT, pinned to `azp=workspace-controller`
-#    and scoped strictly to `fg-admin/declarations` with `write:repository,read:issue,write:issue`).
+# 5. Create TWO native Forgejo 17.0.1 AuthorizedIntegrations (zero static PATs):
+#    (a) `workspace-controller-oidc` pinned to `azp=workspace-controller` with write:repository,read:issue,write:issue
+#    (b) `nexus-kernel-k6-oidc` pinned to `azp=nexus-kernel` with read-only `read:repository,read:issue`
 AI_OUTPUT="$(docker exec "$FG_CTR" forgejo admin user create-authorized-integration \
   --username ws-controller \
   --name workspace-controller-oidc \
@@ -456,9 +569,19 @@ AI_OUTPUT="$(docker exec "$FG_CTR" forgejo admin user create-authorized-integrat
   --scope write:repository,read:issue,write:issue \
   --repo fg-admin/declarations)"
 
-# 6. Wire the returned single-value audience `u:<uid>:<uuid>` onto optional Keycloak client scope `forgejo-api`
-#    for BOTH `workspace-controller` and `wrong-client` (proving Forgejo enforces `--claim-eq azp`).
-EXPECTED_AUD="$(python3 - "$KC_URL" "$TMP/ca.pem" "$SETUP_JSON" "$KC_TOKEN_FILE" "$AI_OUTPUT" <<'PY'
+K6_AI_OUTPUT="$(docker exec "$FG_CTR" forgejo admin user create-authorized-integration \
+  --username nexus-kernel \
+  --name nexus-kernel-k6-oidc \
+  --issuer https://keycloak:8443/realms/ws-live \
+  --claim-eq azp=nexus-kernel \
+  --scope read:repository,read:issue \
+  --repo fg-admin/declarations)"
+
+# 6. Wire both single-value audiences onto distinct optional Keycloak client scopes:
+#    - `forgejo-api` -> `workspace-controller` and `wrong-client`
+#    - `forgejo-kernel-api` -> `nexus-kernel` and `wrong-client`
+#    (attaching each scope to `wrong-client` proves Forgejo enforces `--claim-eq azp` on both paths).
+AUD_LINES="$(python3 - "$KC_URL" "$TMP/ca.pem" "$SETUP_JSON" "$KC_TOKEN_FILE" "$AI_OUTPUT" "$K6_AI_OUTPUT" <<'PY'
 import json
 import pathlib
 import re
@@ -466,14 +589,19 @@ import ssl
 import sys
 import urllib.request
 
-kc_url, ca_path, setup_path, kc_tok_path, ai_out = sys.argv[1:6]
+kc_url, ca_path, setup_path, kc_tok_path, ai_out, k6_ai_out = sys.argv[1:7]
 ctx = ssl.create_default_context(cafile=ca_path)
 setup = json.loads(pathlib.Path(setup_path).read_text(encoding="utf-8"))
 kc_token = pathlib.Path(kc_tok_path).read_text(encoding="utf-8").strip()
-m = re.search(r'"audience"\s*:\s*"([^"]+)"', ai_out)
-if not m:
-    raise SystemExit(f"error: could not parse audience from Forgejo AuthorizedIntegration output: {ai_out!r}")
-aud = m.group(1)
+
+def parse_aud(raw: str, label: str) -> str:
+    m = re.search(r'"audience"\s*:\s*"([^"]+)"', raw)
+    if not m:
+        raise SystemExit(f"error: could not parse audience from Forgejo {label} AuthorizedIntegration output: {raw!r}")
+    return m.group(1)
+
+ctrl_aud = parse_aud(ai_out, "controller")
+kern_aud = parse_aud(k6_ai_out, "kernel")
 
 kc_hdrs = {"Authorization": f"Bearer {kc_token}", "Content-Type": "application/json"}
 
@@ -484,35 +612,49 @@ def req(method: str, url: str, json_body=None):
         raw = resp.read()
         return resp.status, json.loads(raw.decode("utf-8")) if raw else None
 
-req("POST", f"{kc_url}/admin/realms/ws-live/client-scopes", json_body={
-    "name": "forgejo-api",
-    "protocol": "openid-connect",
-    "attributes": {"include.in.token.scope": "true"},
-    "protocolMappers": [
-        {
-            "name": "forgejo-aud",
-            "protocol": "openid-connect",
-            "protocolMapper": "oidc-audience-mapper",
-            "config": {
-                "included.custom.audience": aud,
-                "id.token.claim": "false",
-                "access.token.claim": "true",
-            },
-        }
-    ],
-})
-_, scopes = req("GET", f"{kc_url}/admin/realms/ws-live/client-scopes")
-fg_scope_id = next(s["id"] for s in scopes if s["name"] == "forgejo-api")
-for cid in (setup["ctrl_cid"], setup["wrong_cid"]):
-    req("PUT", f"{kc_url}/admin/realms/ws-live/clients/{cid}/optional-client-scopes/{fg_scope_id}")
-print(aud)
+def wire_scope(scope_name: str, mapper_name: str, aud: str, client_ids: tuple[str, ...]) -> None:
+    req("POST", f"{kc_url}/admin/realms/ws-live/client-scopes", json_body={
+        "name": scope_name,
+        "protocol": "openid-connect",
+        "attributes": {"include.in.token.scope": "true"},
+        "protocolMappers": [
+            {
+                "name": mapper_name,
+                "protocol": "openid-connect",
+                "protocolMapper": "oidc-audience-mapper",
+                "config": {
+                    "included.custom.audience": aud,
+                    "id.token.claim": "false",
+                    "access.token.claim": "true",
+                },
+            }
+        ],
+    })
+    _, scopes = req("GET", f"{kc_url}/admin/realms/ws-live/client-scopes")
+    scope_id = next(s["id"] for s in scopes if s["name"] == scope_name)
+    for cid in client_ids:
+        req("PUT", f"{kc_url}/admin/realms/ws-live/clients/{cid}/optional-client-scopes/{scope_id}")
+
+wire_scope("forgejo-api", "forgejo-aud", ctrl_aud, (setup["ctrl_cid"], setup["wrong_cid"]))
+wire_scope("forgejo-kernel-api", "forgejo-kernel-aud", kern_aud, (setup["kern_cid"], setup["wrong_cid"]))
+print(ctrl_aud)
+print(kern_aud)
 PY
 )"
 rm -f "$KC_TOKEN_FILE"
-printf 'Forgejo AuthorizedIntegration ready (aud=%s)\n' "$EXPECTED_AUD"
+EXPECTED_AUD="$(printf '%s\n' "$AUD_LINES" | sed -n '1p')"
+K6_EXPECTED_AUD="$(printf '%s\n' "$AUD_LINES" | sed -n '2p')"
+printf 'Forgejo AuthorizedIntegrations ready (controller aud=%s, kernel K6 aud=%s)\n' "$EXPECTED_AUD" "$K6_EXPECTED_AUD"
 
+BASE_SHA="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["base_sha"])' "$SETUP_JSON")"
 HEAD_SHA="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["head_sha"])' "$SETUP_JSON")"
 PR_NUMBER="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["pr_number"])' "$SETUP_JSON")"
+UNREVIEWED_BASE_SHA="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["unreviewed_base_sha"])' "$SETUP_JSON")"
+UNREVIEWED_HEAD_SHA="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["unreviewed_head_sha"])' "$SETUP_JSON")"
+UNREVIEWED_PR_NUMBER="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["unreviewed_pr_number"])' "$SETUP_JSON")"
+FORBIDDEN_BASE_SHA="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["forbidden_base_sha"])' "$SETUP_JSON")"
+FORBIDDEN_HEAD_SHA="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["forbidden_head_sha"])' "$SETUP_JSON")"
+FORBIDDEN_PR_NUMBER="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["forbidden_pr_number"])' "$SETUP_JSON")"
 ISSUE_NUMBER="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["issue_number"])' "$SETUP_JSON")"
 
 # 7. Mint fresh short-lived RS256 SA client-assertion JWTs right before running `cargo test`
@@ -558,11 +700,13 @@ def sign_jwt(sub: str, aud: str) -> str:
 
 realm_iss = "https://keycloak:8443/realms/ws-live"
 (tmp / "sa.jwt").write_text(sign_jwt("system:serviceaccount:ws-ctrl:workspace-controller-sa", realm_iss), encoding="utf-8")
+(tmp / "kernel-sa.jwt").write_text(sign_jwt("system:serviceaccount:ws-core:nexus-kernel", realm_iss), encoding="utf-8")
 (tmp / "wrong-sa.jwt").write_text(sign_jwt("system:serviceaccount:ws-ctrl:wrong-client-sa", realm_iss), encoding="utf-8")
 PY
-chmod 0600 "$TMP/sa.jwt" "$TMP/wrong-sa.jwt"
+chmod 0600 "$TMP/sa.jwt" "$TMP/kernel-sa.jwt" "$TMP/wrong-sa.jwt"
 
-# 8. Run the real workspace-controller Rust integration test with ZERO static PATs or client secrets.
+# 8. Run BOTH live U24 integration tests with ZERO static PATs or client secrets:
+#    (a) workspace-controller RFC 7523 OIDC -> Forgejo AuthorizedIntegration
 WS_GIT_JWT_LIVE_TOKEN_ENDPOINT="${KC_URL}/realms/ws-live/protocol/openid-connect/token" \
 WS_GIT_JWT_LIVE_KEYCLOAK_ADMIN_URL="${KC_URL}/admin/realms/ws-live/clients" \
 WS_GIT_JWT_LIVE_FORGEJO_API_URL="${FG_URL}/api/v1" \
@@ -579,3 +723,30 @@ WS_GIT_JWT_LIVE_HEAD_SHA="${HEAD_SHA}" \
 WS_GIT_JWT_LIVE_PR_NUMBER="${PR_NUMBER}" \
 WS_GIT_JWT_LIVE_ISSUE_NUMBER="${ISSUE_NUMBER}" \
 cargo test --manifest-path controller/Cargo.toml --locked -p workspace-controller --test git_gate_tests -- --ignored --nocapture --exact "$LIVE_TEST"
+
+#    (b) Real handed-over nexus_v2 kernel-node K6 RFC 7523 OIDC -> Forgejo AuthorizedIntegration
+NEXUS_LIVE_KERNEL_NODE_BIN="${NEXUS_LIVE_KERNEL_NODE_BIN}" \
+NEXUS_LIVE_KEY_STAND_IN_BIN="${NEXUS_LIVE_KEY_STAND_IN_BIN}" \
+WS_GIT_JWT_LIVE_TOKEN_ENDPOINT="${KC_URL}/realms/ws-live/protocol/openid-connect/token" \
+WS_GIT_JWT_LIVE_FORGEJO_ENDPOINT="${FG_ADDR}" \
+WS_GIT_JWT_LIVE_FORGEJO_NAME="localhost" \
+WS_GIT_JWT_LIVE_FORGEJO_API_URL="${FG_URL}/api/v1" \
+WS_GIT_JWT_LIVE_CA_BUNDLE="${TMP}/ca.pem" \
+WS_GIT_JWT_LIVE_KERNEL_SA_JWT_FILE="${TMP}/kernel-sa.jwt" \
+WS_GIT_JWT_LIVE_WRONG_SA_JWT_FILE="${TMP}/wrong-sa.jwt" \
+WS_GIT_JWT_LIVE_KERNEL_CLIENT_ID="nexus-kernel" \
+WS_GIT_JWT_LIVE_WRONG_CLIENT_ID="wrong-client" \
+WS_GIT_JWT_LIVE_KERNEL_OIDC_SCOPE="forgejo-kernel-api" \
+WS_GIT_JWT_LIVE_KERNEL_EXPECTED_AUD="${K6_EXPECTED_AUD}" \
+WS_GIT_JWT_LIVE_REPO="fg-admin/declarations" \
+WS_GIT_JWT_LIVE_FORBIDDEN_REPO="fg-admin/other-secret" \
+WS_GIT_JWT_LIVE_BASE_SHA="${BASE_SHA}" \
+WS_GIT_JWT_LIVE_HEAD_SHA="${HEAD_SHA}" \
+WS_GIT_JWT_LIVE_PR_NUMBER="${PR_NUMBER}" \
+WS_GIT_JWT_LIVE_UNREVIEWED_BASE_SHA="${UNREVIEWED_BASE_SHA}" \
+WS_GIT_JWT_LIVE_UNREVIEWED_HEAD_SHA="${UNREVIEWED_HEAD_SHA}" \
+WS_GIT_JWT_LIVE_UNREVIEWED_PR_NUMBER="${UNREVIEWED_PR_NUMBER}" \
+WS_GIT_JWT_LIVE_FORBIDDEN_BASE_SHA="${FORBIDDEN_BASE_SHA}" \
+WS_GIT_JWT_LIVE_FORBIDDEN_HEAD_SHA="${FORBIDDEN_HEAD_SHA}" \
+WS_GIT_JWT_LIVE_FORBIDDEN_PR_NUMBER="${FORBIDDEN_PR_NUMBER}" \
+cargo test --manifest-path controller/Cargo.toml --locked -p workspace-controller --test kernel_wire_contract -- --ignored --nocapture --exact "$K6_LIVE_TEST"

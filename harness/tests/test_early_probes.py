@@ -6,6 +6,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import copy
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -2020,6 +2021,28 @@ class TestDevHostLiveCollectors(unittest.TestCase):
             sig = base64.urlsafe_b64encode(b"sig").rstrip(b"=").decode("ascii")
             return f"{hdr}.{body}.{sig}"
 
+        _DEFAULT_INPUT_CM: Any = object()
+        default_issuer = inst_doc["installation"]["identity"]["issuer"].rstrip("/")
+        default_token_ep = f"{default_issuer}/protocol/openid-connect/token"
+
+        def _valid_kernel_input(
+            *,
+            client_id: str = "kernel-k6-sa",
+            scope: str = "",
+            token_endpoint: str | None = None,
+            assertion_file: str = "/var/run/nexus/forge-oidc/token",
+            bundle: str = "/etc/nexus/edge-roots/ca.pem",
+        ) -> dict[str, Any]:
+            oidc: dict[str, Any] = {
+                "token_endpoint": default_token_ep if token_endpoint is None else token_endpoint,
+                "client_id": client_id,
+                "assertion_file": assertion_file,
+                "bundle": bundle,
+            }
+            if scope:
+                oidc["scope"] = scope
+            return {"forge": {"oidc": oidc}}
+
         def u24_runner(
             argv: Sequence[str],
             timeout: int = 30,
@@ -2027,14 +2050,32 @@ class TestDevHostLiveCollectors(unittest.TestCase):
             static_pat: bool = False,
             git_token_file_env: bool = False,
             git_api_token_vol: bool = False,
+            projected_pat_secret: bool = False,
             git_path_env: bool = False,
             kernel_forge_token_vol: bool = False,
+            kernel_forge_token_mount: bool = False,
+            kernel_sa_name: str = "kernel-k6-sa",
+            kernel_oidc_vol: bool = True,
+            kernel_oidc_aud: str | None = None,
+            kernel_oidc_exp: int | None = 600,
+            kernel_oidc_omit_exp: bool = False,
+            kernel_oidc_readonly: bool = True,
+            kernel_oidc_mount_path: str = "/var/run/nexus/forge-oidc",
+            kernel_oidc_sidecar_mount: bool = False,
+            kernel_edge_roots_vol: bool = True,
+            kernel_edge_roots_readonly: bool = True,
+            kernel_kube_api_access_vol: bool = False,
+            kernel_input_cm: Any = _DEFAULT_INPUT_CM,
+            kernel_split_input: bool = False,
+            second_kernel_sa_name: str | None = None,
+            second_kernel_input_cm: dict[str, Any] | None = None,
             oidc_scope: str | None = None,
             sidecar_oidc_scope: str | None = None,
             kernel_pat_vol: bool = False,
             no_ctrl_pods: bool = False,
             no_kern_pods: bool = False,
         ) -> CommandResult:
+            eff_input_cm = _valid_kernel_input() if kernel_input_cm is _DEFAULT_INPUT_CM else kernel_input_cm
             cmd = " ".join(argv)
             if "get serviceaccount ws-controller-sa -n ws-ctrl" in cmd:
                 return CommandResult(0, json.dumps({"metadata": {"name": "ws-controller-sa"}}), "")
@@ -2051,7 +2092,16 @@ class TestDevHostLiveCollectors(unittest.TestCase):
                         env.append({"name": "GIT_PATH", "value": "/usr/bin/git"})
                     if oidc_scope is not None:
                         env.append({"name": "WORKSPACE_CONTROLLER_OIDC_SCOPE", "value": oidc_scope})
-                vols = [{"name": "git-tok", "secret": {"secretName": "git-api-token"}}] if git_api_token_vol else []
+                vols: list[dict[str, Any]] = []
+                if git_api_token_vol:
+                    vols.append({"name": "git-tok", "secret": {"secretName": "git-api-token"}})
+                if projected_pat_secret:
+                    vols.append(
+                        {
+                            "name": "bundle",
+                            "projected": {"sources": [{"secret": {"name": "forge-token"}}]},
+                        }
+                    )
                 containers: list[dict[str, Any]] = []
                 if sidecar_oidc_scope is not None:
                     containers.append(
@@ -2067,15 +2117,112 @@ class TestDevHostLiveCollectors(unittest.TestCase):
             if "get pods -n kern-sys" in cmd:
                 if no_kern_pods:
                     return CommandResult(0, json.dumps({"items": []}), "")
-                vols = []
-                if kernel_pat_vol:
-                    vols.append({"name": "pat", "secret": {"secretName": "git-pat-secret"}})
-                if kernel_forge_token_vol:
-                    vols.append({"name": "ftok", "secret": {"secretName": "forge-token"}})
-                return CommandResult(0, json.dumps({"items": [{"spec": {"serviceAccountName": "kernel-k6-sa", "volumes": vols, "containers": [{"name": "kernel"}]}}]}), "")
+
+                def _make_kern_pod(sa_name: str, input_cm_name: str | None) -> dict[str, Any]:
+                    vols_k: list[dict[str, Any]] = []
+                    mounts_k: list[dict[str, Any]] = []
+                    if kernel_oidc_vol:
+                        aud = kernel_oidc_aud if kernel_oidc_aud is not None else default_issuer
+                        sat_cfg: dict[str, Any] = {"audience": aud, "path": "token"}
+                        if not kernel_oidc_omit_exp:
+                            sat_cfg["expirationSeconds"] = kernel_oidc_exp
+                        vols_k.append(
+                            {
+                                "name": "forge-oidc",
+                                "projected": {"sources": [{"serviceAccountToken": sat_cfg}]},
+                            }
+                        )
+                        mounts_k.append(
+                            {
+                                "name": "forge-oidc",
+                                "mountPath": kernel_oidc_mount_path,
+                                "readOnly": kernel_oidc_readonly,
+                            }
+                        )
+                    if kernel_edge_roots_vol:
+                        vols_k.append({"name": "edge-roots", "configMap": {"name": "kern-identity-roots"}})
+                        mounts_k.append(
+                            {
+                                "name": "edge-roots",
+                                "mountPath": "/etc/nexus/edge-roots",
+                                "readOnly": kernel_edge_roots_readonly,
+                            }
+                        )
+                    if kernel_kube_api_access_vol:
+                        vols_k.append({"name": "kube-api-access-abc12", "projected": {"sources": []}})
+                    if input_cm_name is not None:
+                        if kernel_split_input and input_cm_name == "nexus-core-input":
+                            vols_k.append(
+                                {
+                                    "name": "input",
+                                    "projected": {
+                                        "sources": [
+                                            {"configMap": {"name": "nexus-core-input"}},
+                                            {"configMap": {"name": "nexus-core-input-0"}},
+                                            {"configMap": {"name": "nexus-core-input-1"}},
+                                        ]
+                                    },
+                                }
+                            )
+                        else:
+                            vols_k.append({"name": "input", "configMap": {"name": input_cm_name}})
+                    if kernel_pat_vol:
+                        vols_k.append({"name": "pat", "secret": {"secretName": "git-pat-secret"}})
+                    if kernel_forge_token_vol:
+                        vols_k.append({"name": "ftok", "secret": {"secretName": "forge-token"}})
+                    if kernel_forge_token_mount:
+                        mounts_k.append({"name": "custom-tok", "mountPath": "/var/run/nexus/forge-token", "readOnly": True})
+                    k_containers: list[dict[str, Any]] = [{"name": "node", "volumeMounts": mounts_k}]
+                    if kernel_oidc_sidecar_mount:
+                        k_containers.append(
+                            {
+                                "name": "sidecar",
+                                "volumeMounts": [
+                                    {
+                                        "name": "forge-oidc",
+                                        "mountPath": "/var/run/nexus/forge-oidc",
+                                        "readOnly": True,
+                                    }
+                                ],
+                            }
+                        )
+                    return {
+                        "spec": {
+                            "automountServiceAccountToken": False,
+                            "serviceAccountName": sa_name,
+                            "volumes": vols_k,
+                            "containers": k_containers,
+                        }
+                    }
+
+                pods = [_make_kern_pod(kernel_sa_name, "nexus-core-input" if eff_input_cm is not None else None)]
+                if second_kernel_sa_name is not None or second_kernel_input_cm is not None:
+                    pods.append(
+                        _make_kern_pod(
+                            second_kernel_sa_name or kernel_sa_name,
+                            "nexus-core-input-alt" if second_kernel_input_cm is not None else "nexus-core-input",
+                        )
+                    )
+                return CommandResult(0, json.dumps({"items": pods}), "")
+            if "get configmap nexus-core-input-alt -n kern-sys" in cmd and second_kernel_input_cm is not None:
+                return CommandResult(0, json.dumps({"data": {"input.json": json.dumps(second_kernel_input_cm)}}), "")
+            if "get configmap nexus-core-input -n kern-sys" in cmd and eff_input_cm is not None:
+                raw_json = json.dumps(eff_input_cm).encode("utf-8")
+                if kernel_split_input:
+                    manifest = {"digest": "sha256:" + hashlib.sha256(raw_json).hexdigest(), "parts": 2}
+                    return CommandResult(0, json.dumps({"data": {"manifest.json": json.dumps(manifest)}}), "")
+                return CommandResult(0, json.dumps({"data": {"input.json": raw_json.decode("utf-8")}}), "")
+            if "get configmap nexus-core-input-0 -n kern-sys" in cmd and eff_input_cm is not None and kernel_split_input:
+                raw_json = json.dumps(eff_input_cm).encode("utf-8")
+                mid = len(raw_json) // 2
+                return CommandResult(0, json.dumps({"binaryData": {"part-0000": base64.b64encode(raw_json[:mid]).decode("ascii")}}), "")
+            if "get configmap nexus-core-input-1 -n kern-sys" in cmd and eff_input_cm is not None and kernel_split_input:
+                raw_json = json.dumps(eff_input_cm).encode("utf-8")
+                mid = len(raw_json) // 2
+                return CommandResult(0, json.dumps({"binaryData": {"part-0001": base64.b64encode(raw_json[mid:]).decode("ascii")}}), "")
             if "create token ws-controller-sa" in cmd:
                 return CommandResult(0, sa_jwt, "")
-            if "create token kernel-k6-sa -n kern-sys" in cmd:
+            if f"create token {kernel_sa_name} -n kern-sys" in cmd:
                 return CommandResult(0, sa_jwt, "")
             return CommandResult(1, "", f"unexpected: {cmd}")
 
@@ -2089,11 +2236,18 @@ class TestDevHostLiveCollectors(unittest.TestCase):
             miss_gate: bool = False,
             k6_denied: bool = False,
             require_ctrl_scope: str = "",
+            require_kern_scope: str = "",
+            require_kern_client_id: str = "",
             ctrl_token_override: str | None = None,
             git_calls_seen: list[str] | None = None,
         ) -> HttpResponse:
             if url.endswith("/protocol/openid-connect/token"):
-                if body and "kernel-k6-sa" in body:
+                if body and (
+                    "kernel-k6-sa" in body
+                    or (require_kern_client_id and f"client_id={require_kern_client_id}" in body)
+                ):
+                    if require_kern_scope and f"scope={require_kern_scope}" not in body:
+                        return HttpResponse(401, {}, "{}")
                     return HttpResponse(401, {}, "{}") if k6_denied else HttpResponse(200, {}, json.dumps({"access_token": "kern-oidc-tok"}))
                 if require_ctrl_scope and (not body or f"scope={require_ctrl_scope}" not in body):
                     return HttpResponse(401, {}, "{}")
@@ -2145,9 +2299,10 @@ class TestDevHostLiveCollectors(unittest.TestCase):
             ).probe_u24_live(commit_sha="abcdef123456")
             self.assertEqual(res_bad_scope.failure_code, "U24_OIDC_EXCHANGE_FAILED", bad_scope)
             self.assertFalse(any("/statuses/" in c for c in git_calls), (bad_scope, git_calls))
-        # Returned Keycloak admin JWT (`kc-admin-api` or `realm-management` or non-string `scope`) is refused BEFORE Git.
+        # Returned Keycloak admin JWT (`kc-admin-api` prefix or `realm-management` or non-string `scope`) is refused BEFORE Git.
         for bad_jwt_claims in (
             {"scope": "basic kc-admin-api"},
+            {"scope": "basic KC-ADMIN-API:write"},
             {"scope": ["kc-admin-api"]},
             {"scope": "forgejo-api", "resource_access": {"realm-management": {"roles": ["manage-clients"]}}},
             {"scope": "forgejo-api", "resource_access": ["realm-management"]},
@@ -2166,8 +2321,111 @@ class TestDevHostLiveCollectors(unittest.TestCase):
         self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=lambda a, t=30: u24_runner(a, t, static_pat=True), http_requester=u24_http).probe_u24_live(commit_sha="abcdef123456").failure_code, "U24_STATIC_PAT_USED")
         self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=lambda a, t=30: u24_runner(a, t, git_token_file_env=True), http_requester=u24_http).probe_u24_live(commit_sha="abcdef123456").failure_code, "U24_STATIC_PAT_USED")
         self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=lambda a, t=30: u24_runner(a, t, git_api_token_vol=True), http_requester=u24_http).probe_u24_live(commit_sha="abcdef123456").failure_code, "U24_STATIC_PAT_USED")
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=lambda a, t=30: u24_runner(a, t, projected_pat_secret=True), http_requester=u24_http).probe_u24_live(commit_sha="abcdef123456").failure_code, "U24_STATIC_PAT_USED")
         self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=lambda a, t=30: u24_runner(a, t, kernel_pat_vol=True), http_requester=u24_http).probe_u24_live(commit_sha="abcdef123456").failure_code, "U24_STATIC_PAT_USED")
         self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=lambda a, t=30: u24_runner(a, t, kernel_forge_token_vol=True), http_requester=u24_http).probe_u24_live(commit_sha="abcdef123456").failure_code, "U24_STATIC_PAT_USED")
+        self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=lambda a, t=30: u24_runner(a, t, kernel_forge_token_mount=True), http_requester=u24_http).probe_u24_live(commit_sha="abcdef123456").failure_code, "U24_STATIC_PAT_USED")
+        # Kernel K6 OIDC requirements (#162): dedicated non-default SA, projected forge-oidc volume (exact issuer, <= 600s, node-only readOnly mount),
+        # edge-roots readOnly mount, zero kube-api-access-* volume, and mandatory input ConfigMap forge.oidc (forbidding forge.token, bad token_endpoint/bundle, and admin scopes).
+        for label, runner_kw in (
+            ("default-sa", {"kernel_sa_name": "default"}),
+            ("missing-oidc-vol", {"kernel_oidc_vol": False}),
+            ("wrong-aud", {"kernel_oidc_aud": "https://wrong-issuer.example.invalid"}),
+            ("trailing-slash-aud", {"kernel_oidc_aud": f"{default_issuer}/"}),
+            ("exp-over-600", {"kernel_oidc_exp": 601}),
+            ("exp-omitted", {"kernel_oidc_omit_exp": True}),
+            ("exp-none", {"kernel_oidc_exp": None}),
+            ("oidc-writable", {"kernel_oidc_readonly": False}),
+            ("oidc-wrong-mount", {"kernel_oidc_mount_path": "/var/run/nexus/other"}),
+            ("oidc-trailing-slash-mount", {"kernel_oidc_mount_path": "/var/run/nexus/forge-oidc/"}),
+            ("oidc-mounted-on-sidecar", {"kernel_oidc_sidecar_mount": True}),
+            ("missing-edge-roots", {"kernel_edge_roots_vol": False}),
+            ("edge-roots-writable", {"kernel_edge_roots_readonly": False}),
+            ("kube-api-access-present", {"kernel_kube_api_access_vol": True}),
+            ("missing-input-volume", {"kernel_input_cm": None}),
+            ("bad-token-endpoint-origin", {"kernel_input_cm": _valid_kernel_input(token_endpoint="https://evil.example.invalid/protocol/openid-connect/token")}),
+            ("bad-token-endpoint-path", {"kernel_input_cm": _valid_kernel_input(token_endpoint=f"{default_issuer}/../master/protocol/openid-connect/token")}),
+            ("bad-bundle-path", {"kernel_input_cm": _valid_kernel_input(bundle="/etc/ssl/certs/ca.pem")}),
+            ("forbidden-kc-admin-scope", {"kernel_input_cm": _valid_kernel_input(scope="kc-admin-api")}),
+            ("forbidden-kc-admin-prefix-scope", {"kernel_input_cm": _valid_kernel_input(scope="KC-ADMIN-API:read")}),
+            ("forbidden-realm-mgmt-scope", {"kernel_input_cm": _valid_kernel_input(scope="realm-management")}),
+            ("multi-pod-differing-sa", {"second_kernel_sa_name": "other-kernel-sa"}),
+            ("multi-pod-differing-input", {"second_kernel_input_cm": _valid_kernel_input(client_id="other-client")}),
+        ):
+            with self.subTest(k6_neg=label):
+                res = DevHostExecutor(
+                    installation_doc=inst_doc,
+                    stream_name="alpha",
+                    runner=lambda a, t=30, kw=runner_kw: u24_runner(a, t, **kw),
+                    http_requester=u24_http,
+                ).probe_u24_live(commit_sha="abcdef123456")
+                self.assertEqual(res.failure_code, "U24_K6_OIDC_READ_FAILED", label)
+
+        # Static `forge.token` in input ConfigMap must still be reported as U24_STATIC_PAT_USED
+        # even when the pod lacks a `forge-oidc` volume (SF-C).
+        self.assertEqual(
+            DevHostExecutor(
+                installation_doc=inst_doc,
+                stream_name="alpha",
+                runner=lambda a, t=30: u24_runner(
+                    a,
+                    t,
+                    kernel_oidc_vol=False,
+                    kernel_input_cm={"forge": {"token": "/var/run/nexus/forge-token/token"}},
+                ),
+                http_requester=u24_http,
+            ).probe_u24_live(commit_sha="abcdef123456").failure_code,
+            "U24_STATIC_PAT_USED",
+        )
+
+        # Empty identity.issuer fails closed at OIDC exchange (and kernel checks refuse empty issuer).
+        empty_iss_inst = copy.deepcopy(inst_doc)
+        empty_iss_inst["installation"]["identity"]["issuer"] = ""
+        self.assertEqual(
+            DevHostExecutor(
+                installation_doc=empty_iss_inst,
+                stream_name="alpha",
+                runner=lambda a, t=30: u24_runner(a, t, kernel_oidc_aud=""),
+                http_requester=u24_http,
+            ).probe_u24_live(commit_sha="abcdef123456").failure_code,
+            "U24_OIDC_EXCHANGE_FAILED",
+        )
+
+        for split_flag in (False, True):
+            self.assertEqual(
+                DevHostExecutor(
+                    installation_doc=inst_doc,
+                    stream_name="alpha",
+                    runner=lambda a, t=30, sp=split_flag: u24_runner(
+                        a,
+                        t,
+                        kernel_input_cm=_valid_kernel_input(
+                            client_id="nexus-kernel",
+                            scope="forgejo-kernel-api",
+                        ),
+                        kernel_split_input=sp,
+                    ),
+                    http_requester=lambda *a: u24_http(
+                        *a,
+                        require_kern_client_id="nexus-kernel",
+                        require_kern_scope="forgejo-kernel-api",
+                    ),
+                ).probe_u24_live(commit_sha="abcdef123456").status,
+                "PASS",
+            )
+        self.assertEqual(
+            DevHostExecutor(
+                installation_doc=inst_doc,
+                stream_name="alpha",
+                runner=lambda a, t=30: u24_runner(
+                    a,
+                    t,
+                    kernel_input_cm={"forge": {"token": "/var/run/nexus/forge-token/token"}},
+                ),
+                http_requester=u24_http,
+            ).probe_u24_live(commit_sha="abcdef123456").failure_code,
+            "U24_STATIC_PAT_USED",
+        )
         self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=lambda a, t=30: u24_runner(a, t, no_ctrl_pods=True), http_requester=u24_http).probe_u24_live(commit_sha="abcdef123456").failure_code, "U24_OIDC_EXCHANGE_FAILED")
         self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=lambda a, t=30: u24_runner(a, t, no_kern_pods=True), http_requester=u24_http).probe_u24_live(commit_sha="abcdef123456").failure_code, "U24_K6_OIDC_READ_FAILED")
         self.assertEqual(DevHostExecutor(installation_doc=inst_doc, stream_name="alpha", runner=u24_runner, http_requester=lambda *a: u24_http(*a, k6_denied=True)).probe_u24_live(commit_sha="abcdef123456").failure_code, "U24_K6_OIDC_READ_FAILED")

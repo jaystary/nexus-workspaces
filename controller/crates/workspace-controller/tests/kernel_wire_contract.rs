@@ -90,7 +90,7 @@ impl Drop for ChildGuard {
 }
 
 // ---------------------------------------------------------------------------
-// Test 1: Pinned `nexus_v2` `e91d8e06` (chart `0.2.3`) `openapi.json` + controller calls
+// Test 1: Pinned `nexus_v2` `4e0317d5` (chart `0.2.12`) `openapi.json` + controller calls
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -99,15 +99,15 @@ fn kernel_pin_and_gate_openapi_subset_match_serialized_dtos() {
     let pin: Value = serde_json::from_str(&pin_raw).unwrap();
     assert_eq!(
         pin["commit"].as_str(),
-        Some("e91d8e064203493dc288b13484c86234a773a49c")
+        Some("4e0317d54b25ed3db56f7dfbdfe918d3bb7e5358")
     );
-    assert_eq!(pin["short_commit"].as_str(), Some("e91d8e06"));
-    assert_eq!(pin["pr"].as_u64(), Some(259));
-    assert_eq!(pin["chart"]["version"].as_str(), Some("0.2.3"));
-    assert_eq!(pin["openapi"]["routes_count"].as_u64(), Some(47));
+    assert_eq!(pin["short_commit"].as_str(), Some("4e0317d5"));
+    assert_eq!(pin["pr"].as_u64(), Some(286));
+    assert_eq!(pin["chart"]["version"].as_str(), Some("0.2.12"));
+    assert_eq!(pin["openapi"]["routes_count"].as_u64(), Some(48));
     assert_eq!(
         pin["openapi"]["sha256"].as_str(),
-        Some("070efb889a02831692f20acc8083dcfe21cce832e8f95bdda8b409fd815e4920")
+        Some("17f3b1b3e853725d8dbf37036a1e924221af6f586d4a07054012e60e9b0e5fdb")
     );
     let values_schema_bytes =
         fs::read(kernel_contract_dir().join("kernel-values.schema.json")).unwrap();
@@ -155,16 +155,16 @@ fn kernel_pin_and_gate_openapi_subset_match_serialized_dtos() {
     assert_sha256_ref("image_manifest_digest", img_digest);
     assert_eq!(
         img_digest,
-        "sha256:bfd7a6f571f98d269fbcedb8b280efa472ef8551c411661de1ae58d5386c1236"
+        "sha256:04773737f7f70aa6cbd54da178e6d78bace98c937ec6991e77b6ab28094989cb"
     );
     for (plat, expected_digest) in [
         (
             "linux/amd64",
-            "sha256:2789d775a2ea60e8750ab46f432331e82694dee2230da31d5fa745814b9ca035",
+            "sha256:2ed47a22246aabcb5cd8ac3458328163126f424de629476dd562d893f98d8046",
         ),
         (
             "linux/arm64",
-            "sha256:75335c6e51629cbcb8991dd3da68994e93401775f42eff3f2b1418e9c3900b30",
+            "sha256:51061504c0bbab5f72d5ce536da3dd48027820651c226bcdb075c60b322d6a0f",
         ),
     ] {
         let plat_digest = pin["binaries"]["image_platform_digests"][plat]
@@ -2742,4 +2742,709 @@ async fn live_kernel_node_gate_end_to_end() {
 
     let _ = forge_stop_tx.send(true);
     let _ = forge_handle.await;
+}
+
+/// Live U24 / K6 integration test (`#162`, `make verify-git-jwt-live`): proves end-to-end RFC 7523
+/// (`federated-jwt`) OIDC Bearer JWT authentication from the REAL handed-over `nexus_v2`
+/// `kernel-node` (`K6` code fact reader) against stock digest-pinned Forgejo `17.0.1`
+/// `AuthorizedIntegration` (`--claim-eq azp=nexus-kernel --scope read:repository,read:issue --repo`)
+/// backed by digest-pinned Keycloak `26.8.2` over strict HTTPS with ZERO static PATs, plus
+/// fail-closed negative controls (write scope `403`, wrong `azp`, cross-repo `--repo` confinement,
+/// `kc-admin-api` / `realm-management` startup refusal, and `forge.token` + `forge.oidc` mutual
+/// exclusion).
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires live Keycloak + Forgejo containers and handed-over kernel-node via `make verify-git-jwt-live`"]
+async fn forgejo_keycloak_live_kernel_k6_rfc7523_bearer_jwt_evaluates_code_gate() {
+    use rustls::pki_types::ServerName;
+    use workspace_controller::gate::mtls::{
+        build_http1_request, build_https_client_config_from_ca_bundle, http1_roundtrip_tls,
+    };
+    use workspace_controller::git::{
+        OidcClientAssertionTokenProvider, ParsedHttpUrl, TokenProvider,
+    };
+
+    let env_req = |name: &str| {
+        std::env::var(name).unwrap_or_else(|_| {
+            panic!(
+                "missing required live K6 test env var {name}; run via `make verify-git-jwt-live`"
+            )
+        })
+    };
+
+    let kernel_node_bin = PathBuf::from(env_req("NEXUS_LIVE_KERNEL_NODE_BIN"));
+    let key_stand_in_bin = PathBuf::from(env_req("NEXUS_LIVE_KEY_STAND_IN_BIN"));
+    let token_endpoint = env_req("WS_GIT_JWT_LIVE_TOKEN_ENDPOINT");
+    let forgejo_endpoint = env_req("WS_GIT_JWT_LIVE_FORGEJO_ENDPOINT");
+    let forgejo_name = env_req("WS_GIT_JWT_LIVE_FORGEJO_NAME");
+    let forgejo_api_url = env_req("WS_GIT_JWT_LIVE_FORGEJO_API_URL");
+    let ca_bundle = PathBuf::from(env_req("WS_GIT_JWT_LIVE_CA_BUNDLE"));
+    let kernel_sa_jwt_file = PathBuf::from(env_req("WS_GIT_JWT_LIVE_KERNEL_SA_JWT_FILE"));
+    let wrong_sa_jwt_file = PathBuf::from(env_req("WS_GIT_JWT_LIVE_WRONG_SA_JWT_FILE"));
+    let kernel_client_id = env_req("WS_GIT_JWT_LIVE_KERNEL_CLIENT_ID");
+    let wrong_client_id = env_req("WS_GIT_JWT_LIVE_WRONG_CLIENT_ID");
+    let kernel_oidc_scope = env_req("WS_GIT_JWT_LIVE_KERNEL_OIDC_SCOPE");
+    let kernel_expected_aud = env_req("WS_GIT_JWT_LIVE_KERNEL_EXPECTED_AUD");
+    let repo_slug = env_req("WS_GIT_JWT_LIVE_REPO");
+    let forbidden_repo_slug = env_req("WS_GIT_JWT_LIVE_FORBIDDEN_REPO");
+    let approved_base_sha = env_req("WS_GIT_JWT_LIVE_BASE_SHA");
+    let approved_head_sha = env_req("WS_GIT_JWT_LIVE_HEAD_SHA");
+    let approved_pr: u64 = env_req("WS_GIT_JWT_LIVE_PR_NUMBER").parse().unwrap();
+    let unreviewed_base_sha = env_req("WS_GIT_JWT_LIVE_UNREVIEWED_BASE_SHA");
+    let unreviewed_head_sha = env_req("WS_GIT_JWT_LIVE_UNREVIEWED_HEAD_SHA");
+    let unreviewed_pr: u64 = env_req("WS_GIT_JWT_LIVE_UNREVIEWED_PR_NUMBER")
+        .parse()
+        .unwrap();
+    let forbidden_base_sha = env_req("WS_GIT_JWT_LIVE_FORBIDDEN_BASE_SHA");
+    let forbidden_head_sha = env_req("WS_GIT_JWT_LIVE_FORBIDDEN_HEAD_SHA");
+    let forbidden_pr: u64 = env_req("WS_GIT_JWT_LIVE_FORBIDDEN_PR_NUMBER")
+        .parse()
+        .unwrap();
+
+    // 1. Fail-closed binary SHA-256 verification against `fixtures/kernel-contract/kernel-pin.json`.
+    let pin: Value = serde_json::from_str(
+        &fs::read_to_string(kernel_contract_dir().join("kernel-pin.json")).unwrap(),
+    )
+    .unwrap();
+    for (bin_key, bin_path) in [
+        ("kernel_node_sha256", &kernel_node_bin),
+        ("key_stand_in_sha256", &key_stand_in_bin),
+    ] {
+        let expected = pin["binaries"][bin_key]
+            .as_str()
+            .unwrap_or_else(|| panic!("kernel-pin.json missing pinned binaries.{bin_key}"));
+        let bytes = fs::read(bin_path)
+            .unwrap_or_else(|e| panic!("failed to read {} ({}): {e}", bin_key, bin_path.display()));
+        let actual = encode_lowercase_hex(digest::digest(&digest::SHA256, &bytes).as_ref());
+        assert_eq!(
+            actual, expected,
+            "{bin_key} SHA-256 mismatch against fixtures/kernel-contract/kernel-pin.json"
+        );
+    }
+
+    // 2. Ephemeral SPIFFE PKI + real `key-stand-in` signer.
+    let tmp = TempDirGuard::new("ws-k6-oidc-live");
+    let trust_domain = "acme.example.org";
+    let kernel_spiffe_id = "spiffe://acme.example.org/core/kernel";
+    let controller_sub = "spiffe://acme.example.org/workspace-controller";
+    let pki = EphemeralSpiffePki::generate("acme-spiffe-ca", kernel_spiffe_id, controller_sub);
+    let (kernel_cert_path, kernel_key_path, spiffe_bundle_path) =
+        pki.write_server_files(tmp.path());
+    let (ctrl_cert_path, ctrl_key_path, ctrl_bundle_path) = pki.write_client_files(tmp.path());
+
+    let mut stand_in = ChildGuard::new(
+        Command::new(&key_stand_in_bin)
+            .args(["127.0.0.1:0", "node-1"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn key-stand-in"),
+    );
+    let stdout = stand_in.as_mut().stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut first_line = String::new();
+    reader.read_line(&mut first_line).unwrap();
+    let stand_in_info: Value = serde_json::from_str(first_line.trim()).unwrap();
+    let key_service_endpoint = stand_in_info["endpoint"].as_str().unwrap().to_owned();
+    let node_pub_hex = stand_in_info["keys"][0]["public"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let rng = SystemRandom::new();
+    let oidc_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let oidc_kp = Ed25519KeyPair::from_pkcs8(oidc_pkcs8.as_ref()).unwrap();
+    let edge_keys = json!({
+        "keys": [{
+            "alg": "EdDSA",
+            "crv": "Ed25519",
+            "kid": "oidc-live-1",
+            "kty": "OKP",
+            "use": "sig",
+            "x": base64url_encode(oidc_kp.public_key().as_ref()),
+        }]
+    });
+    let gate_rules = json!({
+        "classes": {
+            "docs/readme.md": 0,
+            "installation.yaml": 3,
+            "tombstones.yaml": 3
+        },
+        "names": {
+            "evidenz.code.approved": "int"
+        },
+        "required": {
+            "code": ["code-peer-approvals"]
+        },
+        "rules": [
+            {
+                "gilt": "art == \"code\"",
+                "meldung": "class 3 changes require at least two non-author approvals; class 0-2 changes require at least one",
+                "name": "code-peer-approvals",
+                "regel": "evidenz.code.approved >= 1 && (klasse < 3 || evidenz.code.approved >= 2)"
+            }
+        ]
+    });
+    let keys_list = json!({
+        "keys": [
+            {
+                "from": "1970-01-01T00:00:00Z",
+                "id": "node-1",
+                "kinds": ["gate", "checkpoint", "report"],
+                "public": node_pub_hex,
+                "scheme": "ed25519"
+            }
+        ]
+    });
+    let cell_key_list =
+        Arc::new(CellKeyList::from_json_bytes(&serde_json::to_vec(&keys_list).unwrap()).unwrap());
+
+    let build_node_input = |repos: &[&str], forge_oidc: Value, extra_static_token: Option<&str>| {
+        let mut forge_obj = serde_json::Map::new();
+        forge_obj.insert("repositories".into(), json!(repos));
+        forge_obj.insert("endpoint".into(), json!(forgejo_endpoint));
+        forge_obj.insert("name".into(), json!(forgejo_name));
+        forge_obj.insert("bundle".into(), json!(ca_bundle.to_str().unwrap()));
+        forge_obj.insert("oidc".into(), forge_oidc);
+        if let Some(tok_path) = extra_static_token {
+            forge_obj.insert("token".into(), json!(tok_path));
+        }
+        json!({
+            "authority": { "capabilities": [], "rows": [] },
+            "calls": [
+                {
+                    "call": "gate",
+                    "capability": "",
+                    "object_type": "code",
+                    "subject": controller_sub
+                }
+            ],
+            "chains": {
+                "budget": "budget/{task}",
+                "evidence": "evidenz/{factory}",
+                "hold": "hold/{factory}/{id}",
+                "install": "installation",
+                "lease": "lease/{factory}/{id}",
+                "mode": "modus/{factory}",
+                "pointer": "zeiger/{factory}/{stream}/{capability}/{major}",
+                "reservation": "reservierung/{factory}/{task}",
+                "run": "ausfuehrung/{factory}/{stream}/{capability}/{run}",
+                "scope": "bereich/{factory}",
+                "stream": "stream/{factory}/{stream}",
+                "task": "c-{capability}",
+                "usage": "verbrauch/{factory}/{task}"
+            },
+            "usage_kinds": {
+                "host_cpu": "mcpu-s",
+                "host_mem": "mib-s"
+            },
+            "reservation_deadline": 60000,
+            "edge": {
+                "audience": "nexus-kernel",
+                "digest": canonical_sha256_ref(&edge_keys),
+                "issuer": "https://id.example.org/realms/ws-live",
+                "keys": edge_keys
+            },
+            "forge": Value::Object(forge_obj),
+            "workloads": {
+                "trust_domain": trust_domain,
+                "bundle": spiffe_bundle_path.to_str().unwrap(),
+                "certificate": kernel_cert_path.to_str().unwrap(),
+                "key": kernel_key_path.to_str().unwrap()
+            },
+            "spiffe_id": kernel_spiffe_id,
+            "gate": {
+                "digest": canonical_sha256_ref(&gate_rules),
+                "rules": gate_rules
+            },
+            "key_service": {
+                "endpoint": key_service_endpoint,
+                "key": "node-1"
+            },
+            "keys": {
+                "digest": canonical_sha256_ref(&keys_list),
+                "list": keys_list
+            },
+            "latch": { "failures": 3, "window": 90000 },
+            "origin": "acme.example.org/journal",
+            "watch": { "baseline": 500, "runs": 3 }
+        })
+    };
+
+    let spawn_kernel_and_client = |label: &str, node_input: Value| {
+        let input_path = tmp.path().join(format!("{label}-input.json"));
+        fs::write(&input_path, serde_json::to_vec_pretty(&node_input).unwrap()).unwrap();
+        let port = {
+            let probe = StdTcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        let listen_addr = format!("127.0.0.1:{port}");
+        let stderr_path = tmp.path().join(format!("{label}.stderr"));
+        let stderr_file = fs::File::create(&stderr_path).unwrap();
+        let guard = ChildGuard::new(
+            Command::new(&kernel_node_bin)
+                .env("NEXUS_NODE_LISTEN", &listen_addr)
+                .env("NEXUS_NODE_INPUT", &input_path)
+                .env_remove("NEXUS_NODE_DATABASE")
+                .env_remove("NEXUS_NODE_BLOBS_S3_BUCKET")
+                .stdout(Stdio::null())
+                .stderr(Stdio::from(stderr_file))
+                .spawn()
+                .expect("spawn kernel-node"),
+        );
+        (guard, listen_addr, stderr_path)
+    };
+
+    let make_gate_client = |listen_addr: &str| {
+        let ctrl_mtls_cfg = SpiffeMtlsConfig::new(
+            ctrl_cert_path.clone(),
+            ctrl_key_path.clone(),
+            ctrl_bundle_path.clone(),
+            controller_sub,
+            kernel_spiffe_id,
+        )
+        .unwrap();
+        let ctrl_transport = HttpKernelTransport::from_config(
+            &KernelTransportConfig::spiffe_mtls(
+                format!("https://{listen_addr}"),
+                ctrl_mtls_cfg,
+                Duration::from_secs(10),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        HttpKernelGateClient::from_transport(ctrl_transport, Arc::clone(&cell_key_list)).unwrap()
+    };
+
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        * 1000;
+
+    // 3. Positive 1 & 2: real `kernel-node` using `forge.oidc` (ZERO static PAT!) evaluates:
+    //    - Reviewed PR -> `open: true`, `class: 2`, valid Ed25519 receipt.
+    //    - Unreviewed PR -> `open: false`, `code-peer-approvals` = `verletzt`.
+    {
+        let input_ok = build_node_input(
+            &[repo_slug.as_str()],
+            json!({
+                "token_endpoint": token_endpoint,
+                "client_id": kernel_client_id,
+                "assertion_file": kernel_sa_jwt_file.to_str().unwrap(),
+                "bundle": ca_bundle.to_str().unwrap(),
+                "scope": kernel_oidc_scope,
+            }),
+            None,
+        );
+        let (_kn, listen_addr, stderr_path) = spawn_kernel_and_client("k6-ok", input_ok);
+        let mut ready = false;
+        for _ in 0..100 {
+            if tokio::net::TcpStream::connect(&listen_addr).await.is_ok() {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            ready,
+            "k6-ok kernel-node did not start; stderr: {}",
+            fs::read_to_string(&stderr_path).unwrap_or_default()
+        );
+
+        let gate_client = make_gate_client(&listen_addr);
+        let req_approved = CodeGateRequest::new(
+            "acme",
+            "harbor",
+            "betrieb/harbor",
+            vec!["streams/harbor-note.yaml".to_owned()],
+            CodeChangeBody {
+                repository: repo_slug.clone(),
+                pull_request: approved_pr,
+                base_sha: approved_base_sha.clone(),
+                head_sha: approved_head_sha.clone(),
+            },
+            now_ms,
+        );
+        let resp_approved = gate_client.evaluate_code_gate(&req_approved).await.unwrap();
+        assert!(
+            resp_approved.open,
+            "approved PR #{approved_pr} must open via K6 OIDC Bearer JWT, got: {resp_approved:?} (stderr: {})",
+            fs::read_to_string(&stderr_path).unwrap_or_default()
+        );
+        assert_eq!(resp_approved.class, 2);
+        println!(
+            "LIVE_K6_OIDC_GATE_OPEN pr={approved_pr} open={} class={} seq={}",
+            resp_approved.open, resp_approved.class, resp_approved.chain_seq
+        );
+
+        let req_unreviewed = CodeGateRequest::new(
+            "acme",
+            "harbor",
+            "betrieb/harbor",
+            vec!["streams/harbor-unreviewed.yaml".to_owned()],
+            CodeChangeBody {
+                repository: repo_slug.clone(),
+                pull_request: unreviewed_pr,
+                base_sha: unreviewed_base_sha,
+                head_sha: unreviewed_head_sha,
+            },
+            now_ms + 1,
+        );
+        let resp_unreviewed = gate_client
+            .evaluate_code_gate(&req_unreviewed)
+            .await
+            .unwrap();
+        assert!(
+            !resp_unreviewed.open,
+            "unreviewed PR #{unreviewed_pr} must close via K6 OIDC Bearer JWT, got: {resp_unreviewed:?}"
+        );
+        assert!(
+            resp_unreviewed
+                .results
+                .iter()
+                .any(|r| r.rule == "code-peer-approvals" && r.outcome == "verletzt"),
+            "expected code-peer-approvals=verletzt for unreviewed PR, got: {:?}",
+            resp_unreviewed.results
+        );
+        println!(
+            "LIVE_K6_OIDC_GATE_UNREVIEWED_CLOSED pr={unreviewed_pr} open={} rule=code-peer-approvals outcome=verletzt",
+            resp_unreviewed.open
+        );
+    }
+
+    let decode_jwt_payload_claims = |jwt: &str| -> Value {
+        let payload_b64 = jwt
+            .split('.')
+            .nth(1)
+            .expect("JWT must have payload segment");
+        let trimmed = payload_b64.trim_end_matches('=');
+        let mut out = Vec::with_capacity(trimmed.len() * 3 / 4);
+        let mut buf: u32 = 0;
+        let mut bits: u8 = 0;
+        for b in trimmed.bytes() {
+            let val = match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'-' => 62,
+                b'_' => 63,
+                other => panic!("unexpected base64url byte {other}"),
+            };
+            buf = (buf << 6) | u32::from(val);
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push(u8::try_from((buf >> bits) & 0xff).unwrap());
+            }
+        }
+        serde_json::from_slice(&out).expect("JWT payload must be valid JSON")
+    };
+
+    // 4. Negative 1 (read-only least-privilege): verify K6's token carries expected single `aud` +
+    //    `azp = nexus-kernel` and is REJECTED with HTTP 403 when attempting to POST a commit status.
+    {
+        let k6_provider = OidcClientAssertionTokenProvider::new(
+            &token_endpoint,
+            &kernel_client_id,
+            Some(kernel_oidc_scope.clone()),
+            kernel_sa_jwt_file.clone(),
+            Some(ca_bundle.clone()),
+            false,
+        )
+        .unwrap();
+        let k6_jwt = k6_provider.fetch_bearer_token().await.unwrap();
+        assert_eq!(
+            k6_jwt.expose().split('.').count(),
+            3,
+            "K6 OIDC access token must be a JWT"
+        );
+        let claims = decode_jwt_payload_claims(k6_jwt.expose());
+        assert_eq!(
+            claims.get("aud").and_then(Value::as_str),
+            Some(kernel_expected_aud.as_str()),
+            "K6 OIDC JWT must carry exact single-value AuthorizedIntegration aud"
+        );
+        assert_eq!(
+            claims.get("azp").and_then(Value::as_str),
+            Some(kernel_client_id.as_str()),
+            "K6 OIDC JWT must carry expected azp"
+        );
+
+        let tls_cfg = build_https_client_config_from_ca_bundle(&ca_bundle).unwrap();
+        let parsed_fg = ParsedHttpUrl::parse(&forgejo_api_url, "apiUrl", false).unwrap();
+        let write_path = format!(
+            "{}/repos/{}/statuses/{}",
+            parsed_fg.base_path, repo_slug, approved_head_sha
+        );
+        let auth_hdr = format!("Bearer {}", k6_jwt.expose());
+        let body = br#"{"state":"success","context":"k6-write-probe","description":"must fail"}"#;
+        let req_bytes = build_http1_request(
+            "POST",
+            &write_path,
+            &parsed_fg.host_header(),
+            &[
+                ("Authorization", auth_hdr.as_str()),
+                ("Content-Type", "application/json"),
+                ("Accept", "application/json"),
+            ],
+            Some(body),
+        )
+        .unwrap();
+        let write_resp = http1_roundtrip_tls(
+            &parsed_fg.connect_addr(),
+            tls_cfg,
+            ServerName::try_from(parsed_fg.host.clone()).unwrap(),
+            &req_bytes,
+            Duration::from_secs(10),
+            256 * 1024,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            write_resp.status_code, 403,
+            "read-only K6 AuthorizedIntegration token must be refused with 403 on status POST, got {}",
+            write_resp.status_code
+        );
+        println!("LIVE_K6_OIDC_READ_ONLY_ENFORCED status_post=403");
+    }
+
+    // 5. Negative 2 (`--claim-eq azp=nexus-kernel` through real `kernel-node`): prove `wrong-client`
+    //    succeeds at Keycloak and receives a JWT carrying valid `aud == kernel_expected_aud` and
+    //    `azp == wrong-client`, then prove `kernel-node` fails closed with `code/facts-invalid`.
+    {
+        let wrong_provider = OidcClientAssertionTokenProvider::new(
+            &token_endpoint,
+            &wrong_client_id,
+            Some(kernel_oidc_scope.clone()),
+            wrong_sa_jwt_file.clone(),
+            Some(ca_bundle.clone()),
+            false,
+        )
+        .unwrap();
+        let wrong_jwt = wrong_provider.fetch_bearer_token().await.unwrap();
+        let wrong_claims = decode_jwt_payload_claims(wrong_jwt.expose());
+        assert_eq!(
+            wrong_claims.get("aud").and_then(Value::as_str),
+            Some(kernel_expected_aud.as_str()),
+            "wrong-client OIDC JWT must carry exact matching AuthorizedIntegration aud"
+        );
+        assert_eq!(
+            wrong_claims.get("azp").and_then(Value::as_str),
+            Some(wrong_client_id.as_str()),
+            "wrong-client OIDC JWT must carry wrong azp"
+        );
+        assert_ne!(
+            wrong_client_id, kernel_client_id,
+            "wrong-client must be distinct from nexus-kernel"
+        );
+
+        let input_wrong_azp = build_node_input(
+            &[repo_slug.as_str()],
+            json!({
+                "token_endpoint": token_endpoint,
+                "client_id": wrong_client_id,
+                "assertion_file": wrong_sa_jwt_file.to_str().unwrap(),
+                "bundle": ca_bundle.to_str().unwrap(),
+                "scope": kernel_oidc_scope,
+            }),
+            None,
+        );
+        let (_kn, listen_addr, stderr_path) =
+            spawn_kernel_and_client("k6-wrong-azp", input_wrong_azp);
+        let mut ready = false;
+        for _ in 0..100 {
+            if tokio::net::TcpStream::connect(&listen_addr).await.is_ok() {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            ready,
+            "k6-wrong-azp kernel-node did not start; stderr: {}",
+            fs::read_to_string(&stderr_path).unwrap_or_default()
+        );
+        let gate_client = make_gate_client(&listen_addr);
+        let req = CodeGateRequest::new(
+            "acme",
+            "harbor",
+            "betrieb/harbor",
+            vec!["streams/harbor-note.yaml".to_owned()],
+            CodeChangeBody {
+                repository: repo_slug.clone(),
+                pull_request: approved_pr,
+                base_sha: approved_base_sha,
+                head_sha: approved_head_sha,
+            },
+            now_ms + 2,
+        );
+        let resp = gate_client.evaluate_code_gate(&req).await.unwrap();
+        assert!(!resp.open, "wrong azp must never open Gate, got: {resp:?}");
+        assert!(
+            resp.results.iter().any(|r| r.rule == "code"
+                && r.outcome == "verletzt"
+                && r.message == "facts-invalid"),
+            "wrong azp must fail closed with code/facts-invalid, got: {:?}",
+            resp.results
+        );
+        println!(
+            "LIVE_K6_OIDC_WRONG_AZP_REFUSED open={} rule=code outcome=verletzt message=facts-invalid",
+            resp.open
+        );
+    }
+
+    // 6. Negative 3 (`--repo` confinement through real `kernel-node`): even when `other-secret` is
+    //    listed in `forge.repositories`, `nexus-kernel` is a repo collaborator, AND the PR has an
+    //    official non-author approval, Forgejo's AuthorizedIntegration `--repo` confinement denies
+    //    access (404) -> Gate fails closed with `open: false` and `code` / `facts-invalid`.
+    {
+        let input_cross_repo = build_node_input(
+            &[repo_slug.as_str(), forbidden_repo_slug.as_str()],
+            json!({
+                "token_endpoint": token_endpoint,
+                "client_id": kernel_client_id,
+                "assertion_file": kernel_sa_jwt_file.to_str().unwrap(),
+                "bundle": ca_bundle.to_str().unwrap(),
+                "scope": kernel_oidc_scope,
+            }),
+            None,
+        );
+        let (_kn, listen_addr, stderr_path) =
+            spawn_kernel_and_client("k6-cross-repo", input_cross_repo);
+        let mut ready = false;
+        for _ in 0..100 {
+            if tokio::net::TcpStream::connect(&listen_addr).await.is_ok() {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            ready,
+            "k6-cross-repo kernel-node did not start; stderr: {}",
+            fs::read_to_string(&stderr_path).unwrap_or_default()
+        );
+        let gate_client = make_gate_client(&listen_addr);
+        let req = CodeGateRequest::new(
+            "acme",
+            "harbor",
+            "betrieb/harbor",
+            vec!["secret.txt".to_owned()],
+            CodeChangeBody {
+                repository: forbidden_repo_slug,
+                pull_request: forbidden_pr,
+                base_sha: forbidden_base_sha,
+                head_sha: forbidden_head_sha,
+            },
+            now_ms + 3,
+        );
+        let resp = gate_client.evaluate_code_gate(&req).await.unwrap();
+        assert!(
+            !resp.open,
+            "cross-repo PR outside AuthorizedIntegration --repo must never open Gate, got: {resp:?}"
+        );
+        assert!(
+            resp.results.iter().any(|r| r.rule == "code"
+                && r.outcome == "verletzt"
+                && r.message == "facts-invalid"),
+            "cross-repo PR must fail closed with code/facts-invalid, got: {:?}",
+            resp.results
+        );
+        println!(
+            "LIVE_K6_OIDC_CROSS_REPO_REFUSED open={} rule=code outcome=verletzt message=facts-invalid",
+            resp.open
+        );
+    }
+
+    // 7. Negative 4 & 5: real `kernel-node` fails closed at startup (bounded timeout + explicit
+    //    `forge` config refusal on stderr) on forbidden admin scopes (`kc-admin-api`,
+    //    `realm-management`) AND on mixing `forge.token` + `forge.oidc`.
+    let dummy_static_tok = tmp.path().join("static-tok");
+    fs::write(&dummy_static_tok, "not-a-real-token\n").unwrap();
+    for (label, bad_input) in [
+        (
+            "bad-scope-kc-admin",
+            build_node_input(
+                &[repo_slug.as_str()],
+                json!({
+                    "token_endpoint": token_endpoint,
+                    "client_id": kernel_client_id,
+                    "assertion_file": kernel_sa_jwt_file.to_str().unwrap(),
+                    "bundle": ca_bundle.to_str().unwrap(),
+                    "scope": "kc-admin-api",
+                }),
+                None,
+            ),
+        ),
+        (
+            "bad-scope-realm-mgmt",
+            build_node_input(
+                &[repo_slug.as_str()],
+                json!({
+                    "token_endpoint": token_endpoint,
+                    "client_id": kernel_client_id,
+                    "assertion_file": kernel_sa_jwt_file.to_str().unwrap(),
+                    "bundle": ca_bundle.to_str().unwrap(),
+                    "scope": "realm-management",
+                }),
+                None,
+            ),
+        ),
+        (
+            "bad-mixed-token-and-oidc",
+            build_node_input(
+                &[repo_slug.as_str()],
+                json!({
+                    "token_endpoint": token_endpoint,
+                    "client_id": kernel_client_id,
+                    "assertion_file": kernel_sa_jwt_file.to_str().unwrap(),
+                    "bundle": ca_bundle.to_str().unwrap(),
+                    "scope": kernel_oidc_scope,
+                }),
+                Some(dummy_static_tok.to_str().unwrap()),
+            ),
+        ),
+    ] {
+        let input_path = tmp.path().join(format!("{label}.json"));
+        fs::write(&input_path, serde_json::to_vec_pretty(&bad_input).unwrap()).unwrap();
+        let port = {
+            let probe = StdTcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        let stderr_path = tmp.path().join(format!("{label}.stderr"));
+        let stderr_file = fs::File::create(&stderr_path).unwrap();
+        let mut child = Command::new(&kernel_node_bin)
+            .env("NEXUS_NODE_LISTEN", format!("127.0.0.1:{port}"))
+            .env("NEXUS_NODE_INPUT", &input_path)
+            .env_remove("NEXUS_NODE_DATABASE")
+            .env_remove("NEXUS_NODE_BLOBS_S3_BUCKET")
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr_file))
+            .spawn()
+            .expect("spawn kernel-node for negative startup test");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(st) = child.try_wait().expect("poll kernel-node exit") {
+                break st;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "kernel-node hung past 5s instead of refusing invalid config at startup for {label}"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        assert!(
+            !status.success(),
+            "kernel-node must exit non-zero for {label}, got success"
+        );
+        let err_str = fs::read_to_string(&stderr_path).unwrap_or_default();
+        assert!(
+            err_str.contains("forge") && err_str.to_ascii_lowercase().contains("config"),
+            "expected forge config startup refusal on stderr for {label}, got: {err_str}"
+        );
+        println!("LIVE_K6_OIDC_STARTUP_REFUSED case={label}");
+    }
 }

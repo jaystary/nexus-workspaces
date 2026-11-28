@@ -1,6 +1,6 @@
-# Feature: WS-INST-4, WS-ENT-1, WS-ENT-2
+# Feature: WS-INST-4, WS-ENT-1, WS-ENT-2, WS8a
 # Installation-owned Layer-2 Helm valuesObject for `nexus_v2` `kernel/deploy/` (pinned at commit
-# `e91d8e064203493dc288b13484c86234a773a49c` (chart `0.2.3`) in `fixtures/kernel-contract/kernel-pin.json`,
+# `4e0317d54b25ed3db56f7dfbdfe918d3bb7e5358` (chart `0.2.12`) in `fixtures/kernel-contract/kernel-pin.json`,
 # validated against `fixtures/kernel-contract/kernel-values.schema.json`).
 #
 # W2 two-layer GitOps contract (`SPEC.md` §8.4):
@@ -12,8 +12,8 @@
 #     coordinates, defence-in-depth pins (`input`, `imagePullPolicy`, `shutdown`, `edgeKeys`,
 #     `signer`, `secrets`, `objectStore`, `telemetry`, `serviceAccount`, `nodeSelector`,
 #     `tolerations`, `affinity`, `topologySpreadConstraints`), `forge.declarations`,
-#     `declarations.{gate, keys, publish}`, top-level `installationCalls`, `callers`, and `egress`
-#     (including sole throwaway-host `egress.adapters` per `SPEC.md` §8.5).
+#     `forge.oidc`, `declarations.{gate, keys, publish}`, top-level `installationCalls`,
+#     `callers`, and `egress` (including sole throwaway-host `egress.adapters` per `SPEC.md` §8.5).
 #   - Placeholder Layer-1 keys (`streams`, `declarations.authority`, `declarations.calls`) are
 #     intentionally omitted here so Layer 2 never clobbers Layer 1 during Argo CD sync.
 #
@@ -41,6 +41,10 @@ forge:
     - throwaway/declarations
   declarations: throwaway/declarations
   roots: kern-forge-roots
+  oidc:
+    clientId: nexus-kernel
+    scope: ""
+    tokenEndpoint: ""
 signer:
   endpoint: key-stand-in.ws-core.svc.cluster.local:8080
   region: ""
@@ -149,10 +153,10 @@ installationCalls:
     object_type: throwaway
     tasks:
       - betrieb/{stream}
-# Pinned `nexus_v2` `84a131fe` (`0.2.2-84a131f`) multi-arch OCI index digest (matching
+# Pinned `nexus_v2` `4e0317d5` (`0.2.12-4e0317d`) multi-arch OCI index digest (matching
 # `fixtures/kernel-contract/kernel-pin.json`) pulled through the throwaway host's read-only
 # pull-through proxy (`localhost:30500` -> HTTPS verified `oci-registry`).
-image: localhost:30500/nexus/kernel-node@sha256:bfd7a6f571f98d269fbcedb8b280efa472ef8551c411661de1ae58d5386c1236
+image: localhost:30500/nexus/kernel-node@sha256:04773737f7f70aa6cbd54da178e6d78bace98c937ec6991e77b6ab28094989cb
 imagePullPolicy: IfNotPresent
 input: ""
 replicas: 2
@@ -171,7 +175,7 @@ nodeSelector: {}
 tolerations: []
 affinity: {}
 topologySpreadConstraints: []
-serviceAccount: ""
+serviceAccount: nexus-kernel
 migration:
   role: kern_node
   deadlineSeconds: 300
