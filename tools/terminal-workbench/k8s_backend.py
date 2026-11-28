@@ -1009,6 +1009,38 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
         await att.resize(cols, rows)
         return att
 
+    def _count_ready_warm_pods_sync(self) -> int:
+        """Read-only live count of broker-owned compliant Running/Ready warm pods for `/api/pool`."""
+        if self._shutting_down or self.warm_pool_size <= 0:
+            self._last_ready_count = 0
+            return 0
+        warm_pods = self._list_session_pods_sync(f"{self.label_prefix}/warm-pool=ready")
+        ready = 0
+        for pod in warm_pods:
+            meta = pod.get("metadata") or {}
+            pod_name = str(meta.get("name") or "")
+            owned = self._owned_pods.get(pod_name)
+            if owned is None or str(meta.get("uid") or "") != owned[0]:
+                continue
+            if meta.get("deletionTimestamp"):
+                continue
+            if not audit_warm_pod_security(
+                pod,
+                self.label_prefix,
+                expected_image=self.pod_config.image,
+                expected_uid=owned[0],
+            ):
+                ready += 1
+        self._last_ready_count = ready
+        return ready
+
+    async def refresh_pool_telemetry(self) -> dict[str, object]:
+        try:
+            await asyncio.to_thread(self._count_ready_warm_pods_sync)
+        except Exception:  # noqa: BLE001
+            pass
+        return self.pool_telemetry()
+
     def pool_telemetry(self) -> dict[str, object]:
         avg_ms = (
             round(sum(self._claim_latencies_ms) / len(self._claim_latencies_ms), 2)

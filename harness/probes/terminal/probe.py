@@ -80,6 +80,7 @@ ALLOWED_TOP_KEYS = frozenset(
         "siblingPath",
         "caFile",
         "terminalNamespace",
+        "allowHttpOnly",
         "kubeconfig",
         "labelPrefix",
         "expectedRuntimeClass",
@@ -118,9 +119,10 @@ class TerminalProbeConfig:
     terminal_url: str
     user_a: UserCredentialSpec
     user_b: UserCredentialSpec
-    sibling_path: str = "/"
+    sibling_path: str = ""
     ca_file: str | None = None
     terminal_namespace: str = ""
+    allow_http_only: bool = False
     kubeconfig: str = ""
     label_prefix: str = "workspace.example.invalid"
     expected_runtime_class: str = ""
@@ -208,7 +210,7 @@ def validate_probe_config(cfg: TerminalProbeConfig) -> list[str]:
     except ValueError as exc:
         errors.append(str(exc))
 
-    if not cfg.sibling_path.startswith("/") or ".." in cfg.sibling_path:
+    if cfg.sibling_path and (not cfg.sibling_path.startswith("/") or ".." in cfg.sibling_path):
         errors.append(f"siblingPath must be a safe absolute path, got {cfg.sibling_path!r}")
 
     if cfg.ca_file and not Path(cfg.ca_file).is_file():
@@ -216,6 +218,12 @@ def validate_probe_config(cfg: TerminalProbeConfig) -> list[str]:
 
     if cfg.kubeconfig and not Path(cfg.kubeconfig).is_file():
         errors.append(f"kubeconfig does not exist: {cfg.kubeconfig}")
+
+    if not cfg.terminal_namespace and not cfg.allow_http_only:
+        errors.append(
+            "terminalNamespace is required for pod-level isolation and Throwaway Reset verification "
+            "(or explicitly set allowHttpOnly: true for HTTP/WSS-only checks)"
+        )
 
     if cfg.terminal_namespace and not SAFE_NS_RE.fullmatch(cfg.terminal_namespace):
         errors.append(f"terminalNamespace is not a valid DNS label: {cfg.terminal_namespace!r}")
@@ -284,13 +292,17 @@ def load_probe_config(path: Path) -> TerminalProbeConfig:
     user_b = _parse_user_block(raw.get("userB"), "userB")
 
     ca_raw = str(raw.get("caFile") or "").strip()
+    allow_http_only_raw = raw.get("allowHttpOnly", False)
+    if not isinstance(allow_http_only_raw, bool):
+        raise ValueError(f"allowHttpOnly must be a boolean, got {allow_http_only_raw!r}")
     cfg = TerminalProbeConfig(
         terminal_url=str(raw.get("terminalUrl") or "").strip(),
         user_a=user_a,
         user_b=user_b,
-        sibling_path=str(raw.get("siblingPath") or "/").strip() or "/",
+        sibling_path=str(raw.get("siblingPath") or "").strip(),
         ca_file=ca_raw or None,
         terminal_namespace=str(raw.get("terminalNamespace") or "").strip(),
+        allow_http_only=allow_http_only_raw,
         kubeconfig=str(raw.get("kubeconfig") or "").strip(),
         label_prefix=str(raw.get("labelPrefix") or "workspace.example.invalid").strip(),
         expected_runtime_class=str(raw.get("expectedRuntimeClass") or "").strip(),
@@ -433,6 +445,56 @@ def _extract_login_form_action(page_html: str) -> str | None:
     return fallback
 
 
+def _require_https_if_tls(url: str, *, use_tls: bool, context: str) -> None:
+    """Refuses plaintext `http://` redirects or form actions when targeting an `https://` endpoint."""
+    if not use_tls:
+        return
+    scheme = urlsplit(url).scheme.lower()
+    if scheme != "https":
+        raise RuntimeError(f"refused plaintext scheme downgrade ({scheme!r}) during {context}")
+
+
+def _resolve_oidc_redirect_target(
+    client: _HttpClient,
+    url: str,
+    *,
+    origin: str,
+    use_tls: bool,
+    headers: Mapping[str, str] | None = None,
+    label: str = "unauthenticated request",
+) -> tuple[str, str, str]:
+    """Requires HTTP 302 redirect to the OIDC IdP and returns `(scheme, netloc, path)`."""
+    tmp_jar = _HostCookieJar()
+    status, hdrs, _ = client.request(url, headers=headers, jar=tmp_jar)
+    loc = _first_header(hdrs, "location")
+    if status != 302 or not loc:
+        raise AssertionError(
+            f"{label} ({url}) expected HTTP 302 redirect to OIDC IdP, got HTTP {status} (Location={loc!r})"
+        )
+    target = urljoin(url, loc)
+    _require_https_if_tls(target, use_tls=use_tls, context=label)
+
+    # Follow local `/oauth2/` initiation hops (e.g. `/oauth2/start?...`) until the external IdP redirect.
+    for _hop in range(4):
+        parts = urlsplit(target)
+        t_default = 443 if parts.scheme == "https" else 80
+        t_port = parts.port or t_default
+        t_host_fmt = f"[{parts.hostname}]" if ":" in (parts.hostname or "") else (parts.hostname or "")
+        t_origin = f"{parts.scheme}://{t_host_fmt}" if t_port == t_default else f"{parts.scheme}://{t_host_fmt}:{t_port}"
+        if t_origin == origin and parts.path.startswith("/oauth2/"):
+            st2, hdrs2, _ = client.request(target, jar=tmp_jar)
+            loc2 = _first_header(hdrs2, "location")
+            if st2 != 302 or not loc2:
+                raise AssertionError(
+                    f"{label} /oauth2/ hop ({target}) expected HTTP 302 to OIDC IdP, got HTTP {st2}"
+                )
+            target = urljoin(target, loc2)
+            _require_https_if_tls(target, use_tls=use_tls, context=f"{label} /oauth2/ hop")
+            continue
+        return parts.scheme.lower(), parts.netloc.lower(), parts.path
+    raise AssertionError(f"{label} exceeded /oauth2/ redirect hops without reaching OIDC IdP")
+
+
 def authenticate_via_oidc(
     client: _HttpClient,
     *,
@@ -442,7 +504,7 @@ def authenticate_via_oidc(
     env: Mapping[str, str] | None = None,
 ) -> tuple[_HostCookieJar, dict[str, Any]]:
     """Authenticates one user via apps-login + Keycloak OIDC (or pre-supplied cookie) and returns `/api/me`."""
-    _scheme, host, _port, _origin, base_path, _use_tls = _parse_terminal_url(terminal_url)
+    _scheme, host, _port, _origin, base_path, use_tls = _parse_terminal_url(terminal_url)
     jar = _HostCookieJar()
 
     raw_cookie = user.resolve_cookie(env)
@@ -464,6 +526,7 @@ def authenticate_via_oidc(
                 if not loc:
                     raise RuntimeError(f"OIDC redirect from {cur_url} missing Location header")
                 cur_url = urljoin(cur_url, loc)
+                _require_https_if_tls(cur_url, use_tls=use_tls, context="OIDC login redirect")
                 continue
             if status == 200:
                 form_action = _extract_login_form_action(body.decode("utf-8", errors="replace"))
@@ -476,6 +539,7 @@ def authenticate_via_oidc(
             raise RuntimeError(f"no OIDC login form found at {form_page_url}")
 
         post_url = urljoin(form_page_url, form_action)
+        _require_https_if_tls(post_url, use_tls=use_tls, context="OIDC login form action")
         post_parts = urlsplit(post_url)
         post_default_port = 443 if post_parts.scheme == "https" else 80
         post_port = post_parts.port or post_default_port
@@ -504,6 +568,7 @@ def authenticate_via_oidc(
             )
 
         next_url = urljoin(post_url, _first_header(hdrs, "location"))
+        _require_https_if_tls(next_url, use_tls=use_tls, context="OIDC post-login callback redirect")
         for _hop in range(12):
             status, hdrs, _body = client.request(next_url, jar=jar)
             if status in (301, 302, 303, 307, 308):
@@ -511,6 +576,7 @@ def authenticate_via_oidc(
                 if not loc:
                     break
                 next_url = urljoin(next_url, loc)
+                _require_https_if_tls(next_url, use_tls=use_tls, context="OIDC callback hop")
                 continue
             break
 
@@ -735,22 +801,41 @@ def run_terminal_probe(
         )
         return ws
 
+    def _record_if_created(jar: _HostCookieJar, status: int, raw: bytes) -> None:
+        """Tracks any session created unexpectedly by a negative POST so `finally:` never leaks pods."""
+        if status == 201:
+            try:
+                doc = json.loads(raw.decode("utf-8"))
+                if isinstance(doc, dict) and doc.get("session_id"):
+                    created_sessions.append((jar, str(doc["session_id"])))
+            except Exception:  # noqa: BLE001
+                pass
+
+    idp_redirect_target: tuple[str, str, str] | None = None
+
     try:
         # ------------------------------------------------------------------
         # Check 1: Unauthenticated OIDC redirect + X-Forwarded-Uri spoofing
         # ------------------------------------------------------------------
         def _check_1() -> dict[str, Any]:
-            st_root, hdrs_root, _ = client.request(f"{base_url}/")
-            loc_root = _first_header(hdrs_root, "location")
-            if st_root != 302 or not loc_root:
+            nonlocal idp_redirect_target
+            idp_redirect_target = _resolve_oidc_redirect_target(
+                client,
+                f"{base_url}/",
+                origin=origin,
+                use_tls=use_tls,
+                label="unauthenticated GET terminal root",
+            )
+            api_target = _resolve_oidc_redirect_target(
+                client,
+                f"{base_url}/api/sessions",
+                origin=origin,
+                use_tls=use_tls,
+                label="unauthenticated GET /api/sessions",
+            )
+            if api_target != idp_redirect_target:
                 raise AssertionError(
-                    f"unauthenticated GET {base_url}/ expected 302 redirect to OIDC, got HTTP {st_root} (Location={loc_root!r})"
-                )
-
-            st_api, _, _ = client.request(f"{base_url}/api/sessions")
-            if st_api not in (302, 401, 403):
-                raise AssertionError(
-                    f"unauthenticated GET {base_url}/api/sessions must fail closed (302/401/403), got {st_api}"
+                    f"unauthenticated /api/sessions redirected to {api_target!r} != IdP {idp_redirect_target!r}"
                 )
 
             spoof_attach_path = f"{base_path}/ws/attach/tui-deadbeef0001"
@@ -761,18 +846,56 @@ def run_terminal_probe(
                 "X-Forwarded-Preferred-Username": "spoofed-admin",
                 "X-Forwarded-Groups": "/spoofed/stream/admin",
             }
-            st_spoof_api, _, _ = client.request(f"{base_url}/api/sessions", headers=spoof_hdrs)
-            if st_spoof_api not in (302, 401, 403):
+            # Must redirect 302 to the exact same OIDC IdP (never reach terminal-broker and return 401/403/200!).
+            spoof_api_target = _resolve_oidc_redirect_target(
+                client,
+                f"{base_url}/api/sessions",
+                origin=origin,
+                use_tls=use_tls,
+                headers=spoof_hdrs,
+                label="X-Forwarded-Uri spoofed GET /api/sessions",
+            )
+            if spoof_api_target != idp_redirect_target:
                 raise AssertionError(
-                    f"X-Forwarded-Uri spoofed GET {base_url}/api/sessions bypassed auth with HTTP {st_spoof_api}"
+                    f"X-Forwarded-Uri spoofed GET /api/sessions redirected to {spoof_api_target!r} != IdP {idp_redirect_target!r}"
                 )
 
-            sibling_url = f"{origin}{cfg.sibling_path}"
-            st_spoof_sib, _, _ = client.request(sibling_url, headers=spoof_hdrs)
-            if st_spoof_sib not in (302, 401, 403, 404):
-                raise AssertionError(
-                    f"X-Forwarded-Uri spoofed GET {sibling_url} returned unexpected HTTP {st_spoof_sib}"
-                )
+            sibling_info: dict[str, Any] = {"configured": False, "mounted": False}
+            if cfg.sibling_path:
+                sibling_url = f"{origin}{cfg.sibling_path}"
+                st_sib_base, _, _ = client.request(sibling_url)
+                if st_sib_base == 404:
+                    st_sib_spoof, _, _ = client.request(sibling_url, headers=spoof_hdrs)
+                    if st_sib_spoof != 404:
+                        raise AssertionError(
+                            f"X-Forwarded-Uri spoofed GET {sibling_url} returned HTTP {st_sib_spoof} (unauth baseline was 404)"
+                        )
+                    sibling_info = {"configured": True, "mounted": False, "status": st_sib_spoof}
+                else:
+                    sib_base_target = _resolve_oidc_redirect_target(
+                        client,
+                        sibling_url,
+                        origin=origin,
+                        use_tls=use_tls,
+                        label=f"unauthenticated GET sibling {cfg.sibling_path}",
+                    )
+                    if sib_base_target != idp_redirect_target:
+                        raise AssertionError(
+                            f"sibling {cfg.sibling_path} redirected to {sib_base_target!r} != IdP {idp_redirect_target!r}"
+                        )
+                    sib_spoof_target = _resolve_oidc_redirect_target(
+                        client,
+                        sibling_url,
+                        origin=origin,
+                        use_tls=use_tls,
+                        headers=spoof_hdrs,
+                        label=f"X-Forwarded-Uri spoofed GET sibling {cfg.sibling_path}",
+                    )
+                    if sib_spoof_target != idp_redirect_target:
+                        raise AssertionError(
+                            f"X-Forwarded-Uri spoofed GET {sibling_url} redirected to {sib_spoof_target!r} != IdP {idp_redirect_target!r}"
+                        )
+                    sibling_info = {"configured": True, "mounted": True, "status": 302}
 
             ws_spoof_code = _ws_expect_rejected(
                 host=host,
@@ -789,10 +912,11 @@ def run_terminal_probe(
                 label="unauthenticated /ws/attach/ with spoofed X-Forwarded-* headers",
             )
             return {
-                "unauthRootStatus": st_root,
-                "unauthApiStatus": st_api,
-                "spoofTerminalApiStatus": st_spoof_api,
-                "spoofSiblingStatus": st_spoof_sib,
+                "idpHost": idp_redirect_target[1],
+                "unauthRootStatus": 302,
+                "unauthApiStatus": 302,
+                "spoofTerminalApiStatus": 302,
+                "siblingCheck": sibling_info,
                 "spoofAttachWsStatus": ws_spoof_code,
             }
 
@@ -816,14 +940,40 @@ def run_terminal_probe(
             if hash_a == hash_b:
                 raise AssertionError("userA and userB must have strictly distinct owner_sub_hash values")
 
+            # Post-login authorized-group spoof check: unauthenticated request carrying an ACTUALLY
+            # authorized group from userA plus spoofed X-Forwarded-Uri MUST still redirect 302 to IdP!
+            authz_groups = me_a.get("groups") or []
+            authz_spoof_checked = False
+            if authz_groups and idp_redirect_target is not None:
+                authz_spoof_target = _resolve_oidc_redirect_target(
+                    client,
+                    f"{base_url}/api/sessions",
+                    origin=origin,
+                    use_tls=use_tls,
+                    headers={
+                        "X-Forwarded-Uri": f"{base_path}/ws/attach/tui-deadbeef0001",
+                        "X-Original-URL": f"{base_path}/ws/attach/tui-deadbeef0001",
+                        "X-Forwarded-User": "spoofed-real-group-caller",
+                        "X-Forwarded-Preferred-Username": "spoofed-real-group",
+                        "X-Forwarded-Groups": str(authz_groups[0]),
+                    },
+                    label="unauthenticated X-Forwarded-Uri + authorized-group spoof on /api/sessions",
+                )
+                if authz_spoof_target != idp_redirect_target:
+                    raise AssertionError(
+                        f"authorized-group spoof redirected to {authz_spoof_target!r} != IdP {idp_redirect_target!r}"
+                    )
+                authz_spoof_checked = True
+
             # Client-supplied owner override MUST fail closed with 400.
-            st_ovr, _, _ = client.request(
+            st_ovr, _, raw_ovr = client.request(
                 f"{base_url}/api/sessions",
                 method="POST",
                 headers={"Origin": origin},
                 body={"title": "spoof-owner", "owner_sub_hash": hash_b},
                 jar=jar_a,
             )
+            _record_if_created(jar_a, st_ovr, raw_ovr)
             if st_ovr != 400:
                 raise AssertionError(f"client owner_sub_hash override returned HTTP {st_ovr}, expected 400")
 
@@ -891,10 +1041,15 @@ def run_terminal_probe(
             m_a2 = f"ISO_A2_{nonce}"
             m_b1 = f"ISO_B1_{nonce}"
 
-            ws_a1 = _open_browser_ws(jar_a, sess_a1["session_id"])
-            ws_a2 = _open_browser_ws(jar_a, sess_a2["session_id"])
-            ws_b1 = _open_browser_ws(jar_b, sess_b1["session_id"])
+            opened_ws: list[SyncWebSocketClient] = []
             try:
+                ws_a1 = _open_browser_ws(jar_a, sess_a1["session_id"])
+                opened_ws.append(ws_a1)
+                ws_a2 = _open_browser_ws(jar_a, sess_a2["session_id"])
+                opened_ws.append(ws_a2)
+                ws_b1 = _open_browser_ws(jar_b, sess_b1["session_id"])
+                opened_ws.append(ws_b1)
+
                 _ws_wait_control(ws_a1, "ready", timeout=cfg.timeout_seconds)
                 _ws_wait_control(ws_a2, "ready", timeout=cfg.timeout_seconds)
                 _ws_wait_control(ws_b1, "ready", timeout=cfg.timeout_seconds)
@@ -926,9 +1081,8 @@ def run_terminal_probe(
                         if bad.encode("utf-8") in out:
                             raise AssertionError(f"cross-pod tmpfs leak detected in {tag}: found {bad}")
             finally:
-                ws_a1.close()
-                ws_a2.close()
-                ws_b1.close()
+                for ws in reversed(opened_ws):
+                    ws.close()
 
             # Cross-user list/GET/reset/attach-token/DELETE/WebSocket -> uniform 404!
             st_list_b, _, raw_list_b = client.request(f"{base_url}/api/sessions", jar=jar_b)
@@ -1009,6 +1163,7 @@ def run_terminal_probe(
             return {
                 "userAOwnerHash": hash_a,
                 "userBOwnerHash": hash_b,
+                "authorizedGroupSpoofChecked": authz_spoof_checked,
                 "distinctSessionCount": 4,
                 "distinctSlotCount": 4,
                 "crossUserWsStatus": ws_cross_code,
@@ -1140,33 +1295,33 @@ def run_terminal_probe(
 
             sess_a1["slot_id"] = new_slot
 
-            # Poll /api/pool until warm pool accounts for full replenishment (note: k8s_backend refreshes
-            # cached `warm_ready` on reconcile/next claim, so `warm_ready + warm_provisioning == warm_pool_size`
-            # immediately after reset while the newly spawned pod enters Pending/Running).
+            # Poll live /api/pool fail-closed until actual `warm_ready >= expected_ready` (no tautology!).
             pool_snapshot: dict[str, Any] = {}
+            got_pool_200 = False
+            last_pool_status = 0
+            expected_ready = cfg.expected_warm_pool_size
             replenish_deadline = time.monotonic() + cfg.pool_replenish_timeout_seconds
             while time.monotonic() < replenish_deadline:
                 st_p, _, raw_p = client.request(f"{base_url}/api/pool", jar=jar_a)
+                last_pool_status = st_p
                 if st_p == 200:
+                    got_pool_200 = True
                     pool_snapshot = json.loads(raw_p.decode("utf-8"))
                     warm_ready = int(pool_snapshot.get("warm_ready") or 0)
-                    warm_prov = int(pool_snapshot.get("warm_provisioning") or 0)
                     warm_target = int(pool_snapshot.get("warm_pool_size") or 0)
-                    expected_ready = (
-                        min(warm_target, cfg.expected_warm_pool_size)
-                        if cfg.expected_warm_pool_size > 0
-                        else warm_target
-                    )
-                    if warm_target == 0 or warm_ready >= expected_ready:
-                        break
-                    if (warm_ready + warm_prov) >= expected_ready and (
-                        expected_ready <= 1 or warm_ready >= (expected_ready - 1)
-                    ):
+                    expected_ready = cfg.expected_warm_pool_size if cfg.expected_warm_pool_size > 0 else warm_target
+                    if expected_ready == 0 or warm_ready >= expected_ready:
                         break
                 time.sleep(0.15)
             else:
-                if int(pool_snapshot.get("warm_pool_size") or 0) > 0:
-                    raise AssertionError(f"warm pool did not replenish in time: {pool_snapshot}")
+                if not got_pool_200:
+                    raise AssertionError(
+                        f"GET /api/pool never returned HTTP 200 during replenishment wait (last status: {last_pool_status})"
+                    )
+                if expected_ready > 0:
+                    raise AssertionError(
+                        f"warm pool did not replenish to live warm_ready >= {expected_ready}: {pool_snapshot}"
+                    )
 
             k8s_reset_verified = False
             if cfg.terminal_namespace:
@@ -1189,6 +1344,10 @@ def run_terminal_probe(
                         if ((p.get("metadata") or {}).get("labels") or {}).get(f"{lp}/warm-pool") == "ready"
                         and not (p.get("metadata") or {}).get("deletionTimestamp")
                         and (p.get("status") or {}).get("phase") == "Running"
+                        and any(
+                            isinstance(c, dict) and c.get("type") == "Ready" and c.get("status") == "True"
+                            for c in ((p.get("status") or {}).get("conditions") or [])
+                        )
                     ]
                     if cfg.expected_warm_pool_size == 0 or len(ready_warm_pods) >= cfg.expected_warm_pool_size:
                         break
@@ -1211,6 +1370,7 @@ def run_terminal_probe(
                 "poolWarmProvisioning": pool_snapshot.get("warm_provisioning"),
                 "poolWarmTarget": pool_snapshot.get("warm_pool_size"),
                 "k8sResetVerified": k8s_reset_verified,
+                "podLevelDeletionVerified": k8s_reset_verified,
             }
 
         _run_step("throwaway_reset", _check_4)
@@ -1347,10 +1507,11 @@ def run_terminal_probe(
                 if not cli_seen:
                     raise AssertionError("browser WS did not observe co-attached CLI client")
 
-                # 1) CLI -> PTY -> wait briefly for async resize delivery, then verify (42 132) + output on BOTH CLI and browser!
+                # 1) CLI -> PTY -> wait up to ~3s for async resize delivery, then verify (42 132) + output on BOTH CLI and browser!
                 cli_cmd = (
-                    'for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do '
-                    'sz="$(stty size)"; [ "$sz" = "42 132" ] && break; sleep 0.1 2>/dev/null || sleep 1; done; '
+                    'i=0; while [ "$i" -lt 30 ]; do '
+                    'sz="$(stty size)"; [ "$sz" = "42 132" ] && break; '
+                    'i=$((i + 1)); sleep 0.1 2>/dev/null || sleep 1; done; '
                     f'printf "CLI_RESIZE:%s:TX_%s\\n" "$(stty size)" "{nonce}"\r'
                 ).encode("utf-8")
                 cli_proc.stdin.write(cli_cmd)
@@ -1416,24 +1577,26 @@ def run_terminal_probe(
                 raise RuntimeError("skipped because multi_user_isolation failed")
             sid = str(sess_a1["session_id"])
 
-            st_no_orig, _, _ = client.request(
+            st_no_orig, _, raw_no_orig = client.request(
                 f"{base_url}/api/sessions",
                 method="POST",
                 body={},
                 jar=jar_a,
             )
+            _record_if_created(jar_a, st_no_orig, raw_no_orig)
             if st_no_orig != 403:
                 raise AssertionError(
                     f"POST /api/sessions without Origin/X-Requested-With returned HTTP {st_no_orig}, expected 403"
                 )
 
-            st_bad_orig, _, _ = client.request(
+            st_bad_orig, _, raw_bad_orig = client.request(
                 f"{base_url}/api/sessions",
                 method="POST",
                 headers={"Origin": "https://attacker.example.invalid"},
                 body={},
                 jar=jar_a,
             )
+            _record_if_created(jar_a, st_bad_orig, raw_bad_orig)
             if st_bad_orig != 403:
                 raise AssertionError(
                     f"POST /api/sessions with mismatched Origin returned HTTP {st_bad_orig}, expected 403"

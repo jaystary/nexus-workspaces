@@ -69,6 +69,9 @@ from session_agent import SessionAgentServer  # noqa: E402
 from harness.probes.terminal.probe import (  # noqa: E402
     TerminalProbeConfig,
     UserCredentialSpec,
+    _HttpClient,
+    _resolve_oidc_redirect_target,
+    authenticate_via_oidc,
     load_probe_config,
     run_terminal_probe,
 )
@@ -267,11 +270,13 @@ class _MockAppsLoginOidcProxy:
         upstream_port: int,
         users: dict[str, dict[str, Any]],
         plant_bypass_x_forwarded_uri: bool = False,
+        plant_inject_origin_on_post: bool = False,
     ) -> None:
         self.upstream_host = upstream_host
         self.upstream_port = upstream_port
         self.users = users
         self.plant_bypass_x_forwarded_uri = plant_bypass_x_forwarded_uri
+        self.plant_inject_origin_on_post = plant_inject_origin_on_post
         self._server: asyncio.AbstractServer | None = None
         self.bound_port: int = 0
         self._csrf_states: dict[str, str] = {}
@@ -529,9 +534,11 @@ class _MockAppsLoginOidcProxy:
                 "x-original-url",
             }
             if method == "GET" and ATTACH_SKIP_AUTH_RE.fullmatch(effective_match_path):
-                if self.plant_bypass_x_forwarded_uri and not ATTACH_SKIP_AUTH_RE.fullmatch(path):
-                    # Planted bypass reaches protected route cleanly with 200 (probe MUST catch this!).
-                    await self._send_http(writer, 200, "OK", b'{"bypassed":true}', content_type="application/json")
+                # Faithfully mirror real `oauth2-proxy --skip-auth-route --skip-auth-strip-headers=true`:
+                # strip all `X-Forwarded-*` headers and forward straight to upstream (sibling app returns 200;
+                # `TerminalBroker` receives no identity headers on `/terminal/api/sessions` and returns 401!).
+                if path == "/":
+                    await self._send_http(writer, 200, "OK", b"sibling app ok")
                     return
                 fwd = [(k, v) for k, v in raw_headers if k.lower() not in strip_names]
                 is_ws = lower.get("upgrade", "").lower() == "websocket"
@@ -546,12 +553,19 @@ class _MockAppsLoginOidcProxy:
                 await self._send_http(writer, 302, "Found", extra_headers=[f"Location: {start_loc}"])
                 return
 
+            # Mounted authenticated sibling app at `/` behind the same `apps-login` proxy.
+            if path == "/":
+                await self._send_http(writer, 200, "OK", b"sibling app ok")
+                return
+
             if not path.startswith("/terminal"):
                 await self._send_http(writer, 404, "Not Found", b"no sibling app")
                 return
 
             # Forward to real TerminalBroker with stripped client headers + verified apps-login identity headers.
             fwd = [(k, v) for k, v in raw_headers if k.lower() not in strip_names]
+            if self.plant_inject_origin_on_post and method == "POST" and "origin" not in lower:
+                fwd.append(("Origin", origin_base))
             fwd.extend(
                 [
                     ("X-Forwarded-User", user_rec["sub"]),
@@ -827,23 +841,44 @@ class TestPushTerminalArtifactsHelper(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, f"dry-run failed: {proc.stderr}")
         self.assertIn("registry=registry.example.invalid", proc.stdout)
+        tag_match = re.search(r"^dry-run: image_tag=(3\.14\.10-alpine3\.24-[0-9a-f]{12})$", proc.stdout, re.M)
+        self.assertIsNotNone(
+            tag_match, f"expected commit-unique default image tag in stdout:\n{proc.stdout}"
+        )
+        assert tag_match is not None
+        expected_tag = tag_match.group(1)
         self.assertIn("TERMINAL_WORKBENCH_PLATFORMS=linux/amd64,linux/arm64", proc.stdout)
         self.assertIn(
-            "TERMINAL_WORKBENCH_IMAGE_TAG=registry.example.invalid/spiegel/nexus-workspaces/terminal-workbench:3.14.10-alpine3.24",
+            f"TERMINAL_WORKBENCH_IMAGE_TAG=registry.example.invalid/spiegel/nexus-workspaces/terminal-workbench:{expected_tag}",
             proc.stdout,
         )
+        self.assertIn("TERMINAL_WORKBENCH_METADATA_FILE=<tmp-dir>/image-metadata.json", proc.stdout)
+        self.assertNotIn("imagetools inspect", proc.stdout)
         self.assertIn("tools/terminal-workbench/build-image.sh", proc.stdout)
+        self.assertIn(
+            "dry-run: chart_exists_guard=helm show chart oci://registry.example.invalid/spiegel/nexus-workspaces/charts/terminal-workbench --version ",
+            proc.stdout,
+        )
         self.assertIn("oci://registry.example.invalid/spiegel/nexus-workspaces/charts", proc.stdout)
 
-        proc_chart_only = subprocess.run(
-            ["bash", str(self.SCRIPT), "--registry", "oci://registry.example.invalid:5000", "--skip-image", "--dry-run"],
+        proc_force = subprocess.run(
+            [
+                "bash",
+                str(self.SCRIPT),
+                "--registry",
+                "oci://registry.example.invalid:5000",
+                "--skip-image",
+                "--force-chart",
+                "--dry-run",
+            ],
             capture_output=True,
             text=True,
             check=False,
         )
-        self.assertEqual(proc_chart_only.returncode, 0, proc_chart_only.stderr)
-        self.assertNotIn("image_cmd=", proc_chart_only.stdout)
-        self.assertIn("oci://registry.example.invalid:5000/spiegel/nexus-workspaces/charts", proc_chart_only.stdout)
+        self.assertEqual(proc_force.returncode, 0, proc_force.stderr)
+        self.assertNotIn("image_cmd=", proc_force.stdout)
+        self.assertNotIn("chart_exists_guard=", proc_force.stdout)
+        self.assertIn("oci://registry.example.invalid:5000/spiegel/nexus-workspaces/charts", proc_force.stdout)
 
     def test_invalid_inputs_fail_closed(self) -> None:
         bad_invocations = (
@@ -854,6 +889,8 @@ class TestPushTerminalArtifactsHelper(unittest.TestCase):
             ["--registry", "user:pass@registry.example.invalid", "--dry-run"],
             ["--registry", "registry.example.invalid", "--image-repo", "../escape", "--dry-run"],
             ["--registry", "registry.example.invalid", "--image-tag", "bad/tag", "--dry-run"],
+            ["--registry", "registry.example.invalid", "--image-tag", "latest", "--dry-run"],
+            ["--registry", "registry.example.invalid", "--image-tag", "LATEST", "--dry-run"],
         )
         for args in bad_invocations:
             with self.subTest(args=args):
@@ -873,9 +910,12 @@ class TestSampleTerminalEndToEndProbe(unittest.TestCase):
         self,
         *,
         plant_bypass_x_forwarded_uri: bool = False,
+        plant_inject_origin_on_post: bool = False,
         enable_k8s_pod_inspection: bool = False,
+        sibling_path: str = "/",
     ) -> dict[str, Any]:
         label_prefix = "workspace.example.invalid"
+        store_lock = threading.Lock()
         pods_store: dict[str, dict[str, Any]] = {}
         secrets_store: dict[str, dict[str, Any]] = {}
         deleted_pods: list[str] = []
@@ -924,62 +964,73 @@ class TestSampleTerminalEndToEndProbe(unittest.TestCase):
                     del content_type
                     nonlocal uid_counter
                     if method == "GET" and "/pods?" in path:
-                        items = list(pods_store.values())
-                        if "warm-pool%3Dready" in path or "warm-pool=ready" in path:
-                            items = [
-                                p
-                                for p in items
-                                if p["metadata"]["labels"].get(f"{label_prefix}/warm-pool") == "ready"
-                            ]
-                        return 200, {"items": [copy.deepcopy(p) for p in items]}
+                        with store_lock:
+                            items = list(pods_store.values())
+                            if "warm-pool%3Dready" in path or "warm-pool=ready" in path:
+                                items = [
+                                    p
+                                    for p in items
+                                    if p["metadata"]["labels"].get(f"{label_prefix}/warm-pool") == "ready"
+                                ]
+                            snap = [copy.deepcopy(p) for p in items]
+                        return 200, {"items": snap}
                     if method == "POST" and path.endswith("/pods") and body is not None:
-                        uid_counter += 1
-                        pname = body["metadata"]["name"]
-                        created = copy.deepcopy(body)
-                        created["metadata"]["uid"] = f"uid-e2e-{uid_counter}"
-                        created["metadata"]["resourceVersion"] = "1"
-                        created["status"] = {
-                            "phase": "Running",
-                            "podIP": "127.0.0.1",
-                            "conditions": [{"type": "Ready", "status": "True"}],
-                        }
-                        pods_store[pname] = created
-                        return 201, copy.deepcopy(created)
+                        with store_lock:
+                            uid_counter += 1
+                            pname = body["metadata"]["name"]
+                            created = copy.deepcopy(body)
+                            created["metadata"]["uid"] = f"uid-e2e-{uid_counter}"
+                            created["metadata"]["resourceVersion"] = "1"
+                            created["status"] = {
+                                "phase": "Running",
+                                "podIP": "127.0.0.1",
+                                "conditions": [{"type": "Ready", "status": "True"}],
+                            }
+                            pods_store[pname] = created
+                            snap = copy.deepcopy(created)
+                        return 201, snap
                     if method == "POST" and path.endswith("/secrets") and body is not None:
                         sname = body["metadata"]["name"]
-                        secrets_store[sname] = copy.deepcopy(body)
                         owner_pod = body["metadata"]["ownerReferences"][0]["name"]
                         raw_sec = base64.b64decode(body["data"]["secret"]).decode("utf-8")
                         fut = asyncio.run_coroutine_threadsafe(_spawn_agent(owner_pod, raw_sec), loop)
                         ag_port = fut.result(timeout=10.0)
-                        pods_store[owner_pod]["metadata"].setdefault("annotations", {})[
-                            f"{label_prefix}/agent-port"
-                        ] = str(ag_port)
+                        with store_lock:
+                            secrets_store[sname] = copy.deepcopy(body)
+                            pods_store[owner_pod]["metadata"].setdefault("annotations", {})[
+                                f"{label_prefix}/agent-port"
+                            ] = str(ag_port)
                         return 201, copy.deepcopy(body)
                     if method == "PATCH" and "/pods/" in path and body is not None:
                         pname = path.rsplit("/pods/", 1)[1].split("?", 1)[0]
-                        cur = pods_store.get(pname)
-                        if cur is None:
-                            return 404, {"message": "not found"}
-                        patch_meta = body.get("metadata") or {}
-                        if patch_meta.get("resourceVersion") != cur["metadata"]["resourceVersion"]:
-                            return 409, {"message": "resourceVersion mismatch"}
-                        cur["metadata"]["labels"].update(patch_meta.get("labels") or {})
-                        cur["metadata"]["resourceVersion"] = str(int(cur["metadata"]["resourceVersion"]) + 1)
-                        return 200, copy.deepcopy(cur)
+                        with store_lock:
+                            cur = pods_store.get(pname)
+                            if cur is None:
+                                return 404, {"message": "not found"}
+                            patch_meta = body.get("metadata") or {}
+                            if patch_meta.get("resourceVersion") != cur["metadata"]["resourceVersion"]:
+                                return 409, {"message": "resourceVersion mismatch"}
+                            cur["metadata"]["labels"].update(patch_meta.get("labels") or {})
+                            cur["metadata"]["resourceVersion"] = str(int(cur["metadata"]["resourceVersion"]) + 1)
+                            snap = copy.deepcopy(cur)
+                        return 200, snap
                     if method == "GET" and "/pods/" in path:
                         pname = path.rsplit("/pods/", 1)[1].split("?", 1)[0]
-                        cur = pods_store.get(pname)
-                        return (200, copy.deepcopy(cur)) if cur else (404, {"message": "not found"})
+                        with store_lock:
+                            cur = pods_store.get(pname)
+                            snap = copy.deepcopy(cur) if cur else None
+                        return (200, snap) if snap is not None else (404, {"message": "not found"})
                     if method == "DELETE" and "/pods/" in path:
                         pname = path.rsplit("/pods/", 1)[1].split("?", 1)[0]
-                        pods_store.pop(pname, None)
-                        deleted_pods.append(pname)
+                        with store_lock:
+                            pods_store.pop(pname, None)
+                            deleted_pods.append(pname)
                         return 200, {"status": "Success"}
                     if method == "DELETE" and "/secrets/" in path:
                         sname = path.rsplit("/secrets/", 1)[1].split("?", 1)[0]
-                        secrets_store.pop(sname, None)
-                        deleted_secrets.append(sname)
+                        with store_lock:
+                            secrets_store.pop(sname, None)
+                            deleted_secrets.append(sname)
                         return 200, {"status": "Success"}
                     return 404, {"message": f"unexpected {method} {path}"}
 
@@ -1020,6 +1071,7 @@ class TestSampleTerminalEndToEndProbe(unittest.TestCase):
                 upstream_port=broker.bound_port,
                 users=users,
                 plant_bypass_x_forwarded_uri=plant_bypass_x_forwarded_uri,
+                plant_inject_origin_on_post=plant_inject_origin_on_post,
             )
             await proxy.start()
 
@@ -1028,8 +1080,9 @@ class TestSampleTerminalEndToEndProbe(unittest.TestCase):
                     terminal_url=f"http://127.0.0.1:{proxy.bound_port}/terminal/",
                     user_a=UserCredentialSpec(username="alice", password_env="PROBE_PW_A"),
                     user_b=UserCredentialSpec(username="bob", password_env="PROBE_PW_B"),
-                    sibling_path="/",
+                    sibling_path=sibling_path,
                     terminal_namespace="workbench" if enable_k8s_pod_inspection else "",
+                    allow_http_only=not enable_k8s_pod_inspection,
                     label_prefix=label_prefix,
                     expected_runtime_class="kata" if enable_k8s_pod_inspection else "",
                     expected_warm_pool_size=3,
@@ -1044,10 +1097,14 @@ class TestSampleTerminalEndToEndProbe(unittest.TestCase):
                     from unittest import mock
                     from harness.probes.terminal import probe as terminal_probe_mod
 
+                    def _safe_list_pods(_c: Any) -> list[dict[str, Any]]:
+                        with store_lock:
+                            return [copy.deepcopy(p) for p in pods_store.values()]
+
                     with mock.patch.object(
                         terminal_probe_mod,
                         "_kubectl_list_session_pods",
-                        side_effect=lambda _c: [copy.deepcopy(p) for p in pods_store.values()],
+                        side_effect=_safe_list_pods,
                     ):
                         report = await asyncio.to_thread(run_terminal_probe, cfg, env=probe_env)
                 else:
@@ -1055,23 +1112,26 @@ class TestSampleTerminalEndToEndProbe(unittest.TestCase):
                 # Wait briefly for any trailing background replenish task so we can assert exact standing warm pods.
                 if backend._replenish_task is not None and not backend._replenish_task.done():
                     await asyncio.wait_for(asyncio.shield(backend._replenish_task), timeout=5.0)
-                claimed_remaining = [
-                    pn
-                    for pn, p in pods_store.items()
-                    if p["metadata"]["labels"].get(f"{label_prefix}/warm-pool") == "claimed"
-                ]
-                warm_ready_pods = [
-                    pn
-                    for pn, p in pods_store.items()
-                    if p["metadata"]["labels"].get(f"{label_prefix}/warm-pool") == "ready"
-                    and p["status"].get("phase") == "Running"
-                ]
+                with store_lock:
+                    claimed_remaining = [
+                        pn
+                        for pn, p in pods_store.items()
+                        if p["metadata"]["labels"].get(f"{label_prefix}/warm-pool") == "claimed"
+                    ]
+                    warm_ready_pods = [
+                        pn
+                        for pn, p in pods_store.items()
+                        if p["metadata"]["labels"].get(f"{label_prefix}/warm-pool") == "ready"
+                        and p["status"].get("phase") == "Running"
+                    ]
+                    del_pods_snap = list(deleted_pods)
+                    del_secs_snap = list(deleted_secrets)
                 return {
                     "report": report,
                     "claimed_remaining": claimed_remaining,
                     "warm_ready_pods": warm_ready_pods,
-                    "deleted_pods": list(deleted_pods),
-                    "deleted_secrets": list(deleted_secrets),
+                    "deleted_pods": del_pods_snap,
+                    "deleted_secrets": del_secs_snap,
                     "owned_after_probe": len(backend._owned_pods),
                 }
             finally:
@@ -1105,8 +1165,15 @@ class TestSampleTerminalEndToEndProbe(unittest.TestCase):
             ],
         )
 
-        # Verify K8s pod inspection verified all 4 claimed Kata pods AND Throwaway Reset pod swap + pool replenishment!
+        # Verify Check 1 exercised the mounted sibling app AND Check 2 exercised post-login authorized-group spoofing!
         by_name = {c.name: c for c in report.checks}
+        c1_details = by_name["auth_gate_and_header_spoof"].details
+        self.assertEqual(c1_details["spoofTerminalApiStatus"], 302)
+        self.assertTrue(c1_details["siblingCheck"]["mounted"])
+        self.assertEqual(c1_details["siblingCheck"]["status"], 302)
+        self.assertTrue(by_name["multi_user_isolation"].details["authorizedGroupSpoofChecked"])
+
+        # Verify K8s pod inspection verified all 4 claimed Kata pods AND Throwaway Reset pod swap + live pool replenishment!
         iso_k8s = by_name["multi_user_isolation"].details["k8sPodVerification"]
         self.assertTrue(iso_k8s["checked"])
         self.assertEqual(iso_k8s["runtimeClassName"], "kata")
@@ -1114,12 +1181,10 @@ class TestSampleTerminalEndToEndProbe(unittest.TestCase):
         reset_details = by_name["throwaway_reset"].details
         self.assertTrue(reset_details["warmHit"])
         self.assertTrue(reset_details["k8sResetVerified"])
+        self.assertTrue(reset_details["podLevelDeletionVerified"])
         self.assertIn(reset_details["previousSlotId"], outcome["deleted_pods"])
         self.assertIn(f"{reset_details['previousSlotId']}-secret", outcome["deleted_secrets"])
-        self.assertGreaterEqual(
-            int(reset_details["poolWarmReady"]) + int(reset_details["poolWarmProvisioning"]),
-            3,
-        )
+        self.assertGreaterEqual(int(reset_details["poolWarmReady"]), 3)
         self.assertEqual(len(outcome["warm_ready_pods"]), 3, "standing warm pool must replenish to 3 Running pods")
 
         # Verify nexus-attach verified resize (42x132), bidirectional co-attach, single-use replay 401, Origin 403.
@@ -1136,21 +1201,110 @@ class TestSampleTerminalEndToEndProbe(unittest.TestCase):
         for secret_needle in ("synthetic-alice-pw", "synthetic-bob-pw", "__Host-ws_app", "nat1."):
             self.assertNotIn(secret_needle, rendered)
 
-    def test_planted_x_forwarded_uri_auth_bypass_is_caught_by_probe(self) -> None:
-        outcome = self._run_probe_against_stack(plant_bypass_x_forwarded_uri=True)
+    def test_planted_x_forwarded_uri_auth_bypass_returning_broker_401_is_caught(self) -> None:
+        # With sibling_path="" the probe hits ONLY /terminal/api/sessions with spoofed X-Forwarded-Uri.
+        # Real `oauth2-proxy --skip-auth-route --skip-auth-strip-headers=true` strips headers and forwards
+        # to real TerminalBroker, which returns HTTP 401. Check 1 MUST reject HTTP 401 (only 302 to IdP passes!).
+        outcome = self._run_probe_against_stack(
+            plant_bypass_x_forwarded_uri=True,
+            enable_k8s_pod_inspection=False,
+            sibling_path="",
+        )
         report = outcome["report"]
-        self.assertFalse(report.passed, "probe MUST fail when X-Forwarded-Uri bypasses auth")
+        self.assertFalse(report.passed, "probe MUST fail when X-Forwarded-Uri bypasses oauth2-proxy into broker 401")
         c1 = next(c for c in report.checks if c.name == "auth_gate_and_header_spoof")
         self.assertFalse(c1.passed)
-        self.assertIn("bypassed auth", c1.error or "")
+        self.assertIn("HTTP 401", c1.error or "")
+
+    def test_unexpected_201_on_negative_post_is_cleaned_up_without_pod_leak(self) -> None:
+        # Simulate a broken CSRF/Origin gate returning 201 on Check 6's missing-Origin POST:
+        # Check 6 MUST fail AND `finally:` MUST delete the unexpectedly created session (zero leaked pods!).
+        outcome = self._run_probe_against_stack(
+            plant_inject_origin_on_post=True,
+            enable_k8s_pod_inspection=True,
+        )
+        report = outcome["report"]
+        self.assertFalse(report.passed)
+        c6 = next(c for c in report.checks if c.name == "cswsh_origin_defense")
+        self.assertFalse(c6.passed)
+        self.assertIn("HTTP 201", c6.error or "")
+        self.assertEqual(report.cleanup_errors, [])
+        self.assertEqual(outcome["claimed_remaining"], [], "unexpectedly created session must be cleaned up")
+
+    def test_refresh_pool_telemetry_updates_live_ready_count_after_pending_to_ready(self) -> None:
+        # Proves `GET /api/pool` via `refresh_pool_telemetry()` reports live Running+Ready warm pods
+        # rather than a stale pre-creation `_last_ready_count`.
+        label_prefix = "workspace.example.invalid"
+        pod_cfg = SessionPodConfig(
+            image=BUILT_WORKBENCH_IMAGE,
+            agent_port=7682,
+            runtime_class_name="kata",
+            task_label="terminal",
+        )
+        pods: dict[str, dict[str, Any]] = {}
+        uid_seq = 0
+
+        class _PendingThenReadyTransport:
+            def request(
+                self,
+                method: str,
+                path: str,
+                body: dict[str, Any] | None = None,
+                *,
+                content_type: str = "application/json",
+            ) -> tuple[int, dict[str, Any]]:
+                del content_type
+                nonlocal uid_seq
+                if method == "GET" and "/pods?" in path:
+                    return 200, {"items": [copy.deepcopy(p) for p in pods.values()]}
+                if method == "POST" and path.endswith("/pods") and body is not None:
+                    uid_seq += 1
+                    created = copy.deepcopy(body)
+                    created["metadata"]["uid"] = f"uid-pend-{uid_seq}"
+                    created["metadata"]["resourceVersion"] = "1"
+                    created["status"] = {"phase": "Pending", "conditions": []}
+                    pods[created["metadata"]["name"]] = created
+                    return 201, copy.deepcopy(created)
+                if method == "POST" and path.endswith("/secrets") and body is not None:
+                    return 201, copy.deepcopy(body)
+                if method == "DELETE":
+                    return 200, {"status": "Success"}
+                return 404, {"message": "not found"}
+
+        async def _run() -> tuple[dict[str, object], dict[str, object]]:
+            backend = KubernetesWarmPoolBackend(
+                namespace="workbench",
+                pod_config=pod_cfg,
+                label_prefix=label_prefix,
+                warm_pool_size=2,
+                transport=_PendingThenReadyTransport(),
+            )
+            await backend.start()
+            before = backend.pool_telemetry()
+            for p in pods.values():
+                p["status"] = {
+                    "phase": "Running",
+                    "podIP": "127.0.0.1",
+                    "conditions": [{"type": "Ready", "status": "True"}],
+                }
+            after = await backend.refresh_pool_telemetry()
+            await backend.shutdown()
+            return before, after
+
+        before, after = asyncio.run(_run())
+        self.assertEqual(before["warm_ready"], 0)
+        self.assertEqual(after["warm_ready"], 2)
+        self.assertEqual(after["warm_provisioning"], 0)
 
 
 class TestProbeConfigValidation(unittest.TestCase):
-    """Validates `harness/probes/terminal/probe.example.yaml` and fail-closed config refusals."""
+    """Validates `harness/probes/terminal/probe.example.yaml`, fail-closed configs, and TLS downgrade refusal."""
 
     def test_example_config_validates_via_api_and_cli(self) -> None:
         cfg = load_probe_config(PROBE_EXAMPLE_YAML)
         self.assertEqual(cfg.terminal_url, "https://terminal-sample.apps.example.invalid/terminal/")
+        self.assertEqual(cfg.terminal_namespace, "workbench")
+        self.assertIs(cfg.allow_http_only, False)
         self.assertEqual(cfg.expected_runtime_class, "kata")
         self.assertEqual(cfg.expected_warm_pool_size, 3)
 
@@ -1165,7 +1319,7 @@ class TestProbeConfigValidation(unittest.TestCase):
         out = json.loads(proc.stdout)
         self.assertTrue(out["valid"])
 
-    def test_invalid_probe_configs_fail_closed(self) -> None:
+    def test_invalid_probe_configs_fail_closed_and_allow_http_only_opt_in_works(self) -> None:
         base = yaml.safe_load(PROBE_EXAMPLE_YAML.read_text(encoding="utf-8"))
         bad_cases: list[tuple[str, Any]] = [
             ("literal-password", lambda d: d["userA"].__setitem__("password", "nope")),
@@ -1176,6 +1330,8 @@ class TestProbeConfigValidation(unittest.TestCase):
             ("same-users", lambda d: d["userB"].__setitem__("username", d["userA"]["username"])),
             ("no-cred-env", lambda d: (d["userA"].__setitem__("passwordEnv", ""), d["userA"].__setitem__("cookieEnv", ""))),
             ("traversal-sibling", lambda d: d.__setitem__("siblingPath", "/../etc/passwd")),
+            ("empty-namespace-without-opt-in", lambda d: d.__setitem__("terminalNamespace", "")),
+            ("non-bool-allow-http-only", lambda d: d.__setitem__("allowHttpOnly", "yes")),
         ]
         with tempfile.TemporaryDirectory(prefix="ws-ux3c-cfg-") as td:
             for name, mut in bad_cases:
@@ -1186,6 +1342,38 @@ class TestProbeConfigValidation(unittest.TestCase):
                     p.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
                     with self.assertRaises(ValueError):
                         load_probe_config(p)
+
+            # Explicit allowHttpOnly: true permits empty terminalNamespace.
+            opt_doc = copy.deepcopy(base)
+            opt_doc["terminalNamespace"] = ""
+            opt_doc["allowHttpOnly"] = True
+            opt_path = Path(td) / "http-only.yaml"
+            opt_path.write_text(yaml.safe_dump(opt_doc, sort_keys=False), encoding="utf-8")
+            opt_cfg = load_probe_config(opt_path)
+            self.assertEqual(opt_cfg.terminal_namespace, "")
+            self.assertIs(opt_cfg.allow_http_only, True)
+
+    def test_oidc_https_to_http_redirect_downgrade_is_refused(self) -> None:
+        from unittest import mock
+
+        client = _HttpClient(timeout=5.0)
+        downgrade_resp = (302, {"location": ["http://id.example.invalid/realms/sample/auth"]}, b"")
+        with mock.patch.object(client, "request", return_value=downgrade_resp):
+            with self.assertRaisesRegex(RuntimeError, "plaintext scheme downgrade"):
+                _resolve_oidc_redirect_target(
+                    client,
+                    "https://terminal-sample.apps.example.invalid/terminal/",
+                    origin="https://terminal-sample.apps.example.invalid",
+                    use_tls=True,
+                )
+            with self.assertRaisesRegex(RuntimeError, "plaintext scheme downgrade"):
+                authenticate_via_oidc(
+                    client,
+                    terminal_url="https://terminal-sample.apps.example.invalid/terminal/",
+                    origin="https://terminal-sample.apps.example.invalid",
+                    user=UserCredentialSpec(username="alice", password_env="PW_A"),
+                    env={"PW_A": "synthetic-pw"},
+                )
 
 
 if __name__ == "__main__":

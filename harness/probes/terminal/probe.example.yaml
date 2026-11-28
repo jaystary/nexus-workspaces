@@ -4,13 +4,16 @@
 # Run against a real cluster ONLY with the owner's explicit approval (AGENTS.md).
 schema: terminal-acceptance-probe/v1
 terminalUrl: https://terminal-sample.apps.example.invalid/terminal/
-# Optional sibling path on the same origin for X-Forwarded-Uri spoofing verification (defaults to `/`).
-siblingPath: /
+# Optional sibling path on the same origin for X-Forwarded-Uri spoofing verification (e.g. `/` or `/app/`
+# when a sibling browser app shares `<stream>.<appDomain>`; leave empty on terminal-only Streams).
+siblingPath: ""
 # Optional PEM CA bundle for private-CA HTTPS/WSS verification (omit to use system trust store).
 caFile: ""
-# Optional read-only Kubernetes pod inspection inside the Stream's vCluster (`kubectl` via kubeconfig).
-# Leave terminalNamespace empty to run purely over the public HTTPS/WSS endpoint.
-terminalNamespace: ""
+# Read-only Kubernetes pod inspection inside the Stream's vCluster (`kubectl` via kubeconfig).
+# Required for pod-level owner-sub-hash, RuntimeClass, and Throwaway Reset deletion verification
+# unless `allowHttpOnly: true` is explicitly set.
+terminalNamespace: workbench
+allowHttpOnly: false
 kubeconfig: ""
 labelPrefix: workspace.example.invalid
 expectedRuntimeClass: kata

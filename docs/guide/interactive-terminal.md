@@ -74,7 +74,7 @@ deploy/sample-terminal/push-terminal-artifacts.sh \
   --registry <registry-host>
 ```
 
-The helper prints the exact immutable multi-arch image digest (`sha256:...`) and OCI chart reference. `charts/terminal-workbench` fails closed if `image.digest` is empty, all-zero, or the vanilla upstream Python base digest.
+The helper tags each build with a commit-unique tag (`3.14.10-alpine3.24-<git-short-12-sha>`, refusing mutable `latest`), reads `containerimage.digest` atomically from BuildKit's `--metadata-file`, refuses to overwrite an existing OCI chart version unless `--force-chart` is passed, and prints the exact immutable multi-arch image digest (`sha256:...`) and OCI chart reference. `charts/terminal-workbench` fails closed if `image.digest` is empty, all-zero, or the vanilla upstream Python base digest.
 
 ## 3. Deploy `charts/terminal-workbench` inside the Stream
 
@@ -91,6 +91,7 @@ helm upgrade --install terminal-workbench \
   --set factoryName=<installation.factory> \
   --set streamName=<stream.name> \
   --set sessionPod.runtimeClassName=<installation.runtimes.sandboxed> \
+  --set image.tag=<tag-printed-in-step-2> \
   --set image.digest=sha256:<digest-printed-in-step-2>
 ```
 
@@ -106,11 +107,11 @@ Keep every `terminal.*` field (`namespace`, `service`, `port`, `path`, `roles`, 
 
 ### Running coding and agent CLIs without keys in the pod
 
-Session pods run under `restricted` Pod Security with read-only rootfs, memory-backed ephemeral scratch (`emptyDir: {medium: Memory}`), and zero stored model-provider API keys. Model requests from coding or agent CLIs inside the Stream go through the Stream's replicated `core.gateway` Service (`workspace/gateway`), where the installation base attaches provider credentials and enforces `dataClass` clearance (`W10`), daily token caps (`W11`), and monthly epic budgets (`D27`).
+Session pods run under `restricted` Pod Security with read-only rootfs, memory-backed ephemeral scratch (`emptyDir: {medium: Memory}`), and zero stored model-provider API keys. In installations where `installation.core` is configured, model requests from coding or agent CLIs inside the Stream go through the Stream's replicated `core.gateway` Service (`workspace/gateway`), where the installation base attaches provider credentials and enforces `dataClass` clearance (`W10`), daily token caps (`W11`), and monthly epic budgets (`D27`). (Standalone installations without `installation.core` omit `workspace/gateway`.)
 
 ### Persistence across browser disconnects
 
-Closing your browser tab or laptop detaches only the browser WebSocket. Your pod's PTY/tmux session stays alive until `idleTimeoutMinutes` elapses (or the Stream sleeps/suspends). Reopening `/terminal/` reattaches to the exact same running processes. Note that each browser WebSocket is capped at `15m` (`900 s`, matching `apps-login` `--cookie-expire=15m`), after which the UI triggers clean re-authentication without killing your pod.
+Closing your browser tab or laptop detaches only the browser WebSocket. Your pod's PTY/tmux session stays alive until `idleTimeoutMinutes` elapses, the hard pod lifetime ceiling (`sessionPod.activeDeadlineSeconds`, default `28800 s` / 8 h — standing idle warm pods are proactively recycled at half-life before reaching that cliff) expires, or the Stream sleeps/suspends. Reopening `/terminal/` reattaches to the exact same running processes. Note that each browser WebSocket is capped at `15m` (`900 s`, matching `apps-login` `--cookie-expire=15m`), after which the UI triggers clean re-authentication without killing your pod.
 
 ### Throwaway Reset
 

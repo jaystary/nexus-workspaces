@@ -772,7 +772,7 @@ class TerminalBroker:
             return
 
         if method == "GET" and path == "/api/pool":
-            telem = self.backend.pool_telemetry()
+            telem = await self.backend.refresh_pool_telemetry()
             caller_count = sum(1 for s in self._sessions.values() if s.owner_sub_hash == identity.owner_sub_hash)
             await self._send_json(
                 writer,

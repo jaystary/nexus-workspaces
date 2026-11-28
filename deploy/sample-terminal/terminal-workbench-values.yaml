@@ -12,9 +12,10 @@
 #     --set factoryName=<installation.factory> \
 #     --set streamName=<stream.name> \
 #     --set sessionPod.runtimeClassName=<installation.runtimes.sandboxed> \
+#     --set image.tag=<commit-unique-tag-printed-by-push-terminal-artifacts.sh> \
 #     --set image.digest=sha256:<digest-printed-by-push-terminal-artifacts.sh>
 #
-# Full mirrored image form: `<registry>/spiegel/nexus-workspaces/terminal-workbench:3.14.10-alpine3.24@sha256:...`
+# Full mirrored image form: `<registry>/spiegel/nexus-workspaces/terminal-workbench:3.14.10-alpine3.24-<git-sha12>@sha256:...`
 
 registry: registry.example.invalid
 labelPrefix: workspace.example.invalid
