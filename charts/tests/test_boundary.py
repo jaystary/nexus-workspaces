@@ -3115,6 +3115,24 @@ class ApplicationsRenderTests(unittest.TestCase):
 
         self.assertEqual(off_docs, no_desk_docs)
         self.assertEqual(off_vals, no_desk_vals)
+
+        inst_off_full, stream_off_full = self._docs([APP_UI])
+        stream_off_full["stream"]["applicationRoles"] = ["planung", "dev", "ops"]
+        stream_off_full["stream"]["terminal"] = dict(
+            term_base,
+            desktop={
+                "enabled": False,
+                "path": "/desk/",
+                "codexMode": "tab",
+                "storageMode": "browser-cache",
+                "routingJudge": "table-only",
+                "workVolume": {"mode": "persistent-per-user", "size": "20Gi"},
+            },
+        )
+        off_full_docs, off_full_vals = self._render(inst_off_full, stream_off_full)
+        self.assertEqual(off_full_docs, no_desk_docs)
+        self.assertEqual(off_full_vals, no_desk_vals)
+
         no_desk_ns = self._by_key(no_desk_docs)[("Namespace", "stream-lagerplanung")]
         self.assertNotIn("desktop", json.loads(no_desk_ns["metadata"]["annotations"][f"{NORDWERK_PREFIX}/terminal-json"]))
 

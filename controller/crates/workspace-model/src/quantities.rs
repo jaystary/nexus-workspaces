@@ -246,28 +246,70 @@ impl fmt::Display for ExactBytes {
 /// Validates `stream.terminal.desktop.workVolume.size` (`SPEC.md` §§4.3, 5.10, `WS-UX-4a`):
 /// valid Kubernetes storage quantity strictly bounded in `1Gi..=100Gi` matching
 /// `schemas/stream.schema.json` `$defs/desktopWorkVolumeSize` (`Gi` with optional fraction,
-/// integer `Mi` `1024Mi..=102400Mi`, or integer `G` `2G..=107G`).
+/// integer `Mi` `1024Mi..=102400Mi`, or integer `G` `2G..=107G`, rejecting leading `0`/`+`
+/// and trailing `.`).
 #[must_use]
 pub fn is_desktop_work_volume_size(raw: &str) -> bool {
     if raw.len() < 2 || raw.len() > 32 {
+        return false;
+    }
+    let bytes_slice = raw.as_bytes();
+    if !matches!(bytes_slice[0], b'1'..=b'9') {
+        return false;
+    }
+    if let Some(num) = raw.strip_suffix("Gi") {
+        let (int_part, frac_part) = match num.split_once('.') {
+            Some((i, f)) => {
+                if i.is_empty() || f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()) {
+                    return false;
+                }
+                (i, Some(f))
+            }
+            None => (num, None),
+        };
+        if !int_part.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        let Ok(int_val) = int_part.parse::<u64>() else {
+            return false;
+        };
+        if int_val == 100 {
+            if let Some(frac) = frac_part
+                && !frac.bytes().all(|b| b == b'0')
+            {
+                return false;
+            }
+        } else if !(1..=99).contains(&int_val) {
+            return false;
+        }
+    } else if let Some(num) = raw.strip_suffix("Mi") {
+        if !num.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        let Ok(val) = num.parse::<u64>() else {
+            return false;
+        };
+        if !(1024..=102_400).contains(&val) {
+            return false;
+        }
+    } else if let Some(num) = raw.strip_suffix('G') {
+        if !num.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        let Ok(val) = num.parse::<u64>() else {
+            return false;
+        };
+        if !(2..=107).contains(&val) {
+            return false;
+        }
+    } else {
         return false;
     }
     let Ok(parsed) = ExactBytes::parse(raw) else {
         return false;
     };
     let bytes = parsed.whole_bytes();
-    if !(MIN_DESKTOP_WORK_VOLUME_BYTES..=MAX_DESKTOP_WORK_VOLUME_BYTES).contains(&bytes) {
-        return false;
-    }
-    if raw.ends_with("Gi") {
-        true
-    } else if let Some(num) = raw.strip_suffix("Mi") {
-        !num.contains('.')
-    } else if let Some(num) = raw.strip_suffix('G') {
-        !num.contains('.')
-    } else {
-        false
-    }
+    (MIN_DESKTOP_WORK_VOLUME_BYTES..=MAX_DESKTOP_WORK_VOLUME_BYTES).contains(&bytes)
 }
 
 fn split_byte_suffix(raw: &str) -> Option<(&str, u128)> {
@@ -2389,6 +2431,48 @@ AiBxrNxUCO3Glx6iPwD/3li9HoZ+R75Y24Ijm/G+HCBhoQ==
             assert!(
                 !is_ec2_instance_family(bad),
                 "expected invalid EC2 instance family: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn desktop_work_volume_size_matches_schema_and_rejects_edge_cases() {
+        for good in [
+            "1Gi", "1.5Gi", "20Gi", "99.99Gi", "100Gi", "100.0Gi", "100.00Gi", "1024Mi",
+            "102400Mi", "2G", "107G",
+        ] {
+            assert!(
+                is_desktop_work_volume_size(good),
+                "expected valid desktop workVolume.size: {good}"
+            );
+        }
+
+        for bad in [
+            "",
+            "0Gi",
+            "0.9999999999Gi",
+            "010Gi",
+            "+10Gi",
+            "10.Gi",
+            "100.0000000001Gi",
+            "100.5Gi",
+            "101Gi",
+            "01024Mi",
+            "+1024Mi",
+            "1023Mi",
+            "102401Mi",
+            "1024.0Mi",
+            "02G",
+            "+2G",
+            "1G",
+            "108G",
+            "2.5G",
+            "1Ti",
+            "1073741824",
+        ] {
+            assert!(
+                !is_desktop_work_volume_size(bad),
+                "expected invalid desktop workVolume.size: {bad:?}"
             );
         }
     }
