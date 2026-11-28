@@ -74,14 +74,17 @@ def unregister_tracked_child(pid: int) -> None:
 def reap_untracked_zombies() -> list[int]:
     """Reaps ONLY orphaned zombie children not owned by active `exec`/PTY tasks.
 
-    On Linux, inspects `/proc/<pid>/stat` for direct zombie children outside `_TRACKED_CHILD_PIDS`
-    and reaps only those exact PIDs. On non-Linux (e.g. macOS tests), peeks via `os.waitid`
-    with `WNOWAIT` and reaps only if the waitable child is not tracked.
+    Uses non-blocking lock acquisition so even synchronous signal-handler invocations
+    can never self-deadlock on `_TRACKED_PIDS_LOCK` (R2-H1).
     """
-    with _TRACKED_PIDS_LOCK:
+    if not _TRACKED_PIDS_LOCK.acquire(blocking=False):
+        return []
+    try:
         if _SPAWN_IN_PROGRESS > 0:
             return []
         tracked_snapshot = frozenset(_TRACKED_CHILD_PIDS)
+    finally:
+        _TRACKED_PIDS_LOCK.release()
 
     reaped: list[int] = []
     my_pid = os.getpid()
@@ -125,10 +128,13 @@ def reap_untracked_zombies() -> list[int]:
             if info is None or getattr(info, "si_pid", 0) <= 0:
                 break
             cand_pid = int(info.si_pid)
-            with _TRACKED_PIDS_LOCK:
+            if not _TRACKED_PIDS_LOCK.acquire(blocking=False):
+                break
+            try:
                 if _SPAWN_IN_PROGRESS > 0 or cand_pid in _TRACKED_CHILD_PIDS:
-                    # Leave tracked child unreaped so asyncio/Popen.wait() consumes its exit status.
                     break
+            finally:
+                _TRACKED_PIDS_LOCK.release()
             try:
                 got_pid, _ = os.waitpid(cand_pid, os.WNOHANG)
                 if got_pid > 0:
@@ -451,26 +457,29 @@ async def _run_exec_pipe(
     recv_frame: Callable[[], Awaitable[tuple[int, bytes] | None]],
     send_frame: Callable[[int, bytes], Awaitable[None]],
 ) -> None:
+    proc: asyncio.subprocess.Process | None = None
     proc_pid: int | None = None
     begin_child_spawn()
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *argv,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            cwd=str(cwd),
-            env=env,
-            start_new_session=True,
-        )
-        proc_pid = proc.pid
-    except OSError as exc:
-        end_child_spawn(None)
-        await send_frame(EXEC_ERROR, f"exec failed: {exc}".encode("utf-8"))
-        await send_frame(EXEC_EXIT, struct.pack("!i", 127))
-        return
-    else:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=str(cwd),
+                env=env,
+                start_new_session=True,
+            )
+            proc_pid = proc.pid
+        except (OSError, ValueError, UnicodeEncodeError, subprocess.SubprocessError) as exc:
+            await send_frame(EXEC_ERROR, f"exec failed: {exc}".encode("utf-8"))
+            await send_frame(EXEC_EXIT, struct.pack("!i", 127))
+            return
+    finally:
+        # R2-M4: Always pair begin_child_spawn/end_child_spawn even on UnicodeEncodeError or CancelledError.
         end_child_spawn(proc_pid)
+    assert proc is not None
 
     disconnected = False
 
@@ -558,38 +567,60 @@ async def _run_exec_pty(
     send_frame: Callable[[int, bytes], Awaitable[None]],
 ) -> None:
     master_fd, slave_fd = pty.openpty()
+    proc: asyncio.subprocess.Process | None = None
     proc_pid: int | None = None
     begin_child_spawn()
     try:
-        _set_pty_winsize(slave_fd, cols, rows)
-        proc = subprocess.Popen(
-            argv,
-            stdin=slave_fd,
-            stdout=slave_fd,
-            stderr=slave_fd,
-            cwd=str(cwd),
-            env=env,
-            close_fds=True,
-            preexec_fn=_make_ctty_preexec(slave_fd),
-        )
-        proc_pid = proc.pid
-    except OSError as exc:
-        end_child_spawn(None)
-        os.close(master_fd)
-        os.close(slave_fd)
-        await send_frame(EXEC_ERROR, f"pty exec failed: {exc}".encode("utf-8"))
-        await send_frame(EXEC_EXIT, struct.pack("!i", 127))
-        return
-    else:
+        try:
+            _set_pty_winsize(slave_fd, cols, rows)
+            # R2-M5: Use asyncio.create_subprocess_exec so PTY exec never ties up a default-executor thread!
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                cwd=str(cwd),
+                env=env,
+                close_fds=True,
+                preexec_fn=_make_ctty_preexec(slave_fd),
+            )
+            proc_pid = proc.pid
+        except (OSError, ValueError, UnicodeEncodeError, subprocess.SubprocessError) as exc:
+            os.close(master_fd)
+            os.close(slave_fd)
+            await send_frame(EXEC_ERROR, f"pty exec failed: {exc}".encode("utf-8"))
+            await send_frame(EXEC_EXIT, struct.pack("!i", 127))
+            return
+        except BaseException:
+            os.close(master_fd)
+            os.close(slave_fd)
+            raise
+    finally:
+        # R2-M4: Always clear _SPAWN_IN_PROGRESS on every exit path.
         end_child_spawn(proc_pid)
+    assert proc is not None
     os.close(slave_fd)
 
     loop = asyncio.get_running_loop()
     out_queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=256)
     os.set_blocking(master_fd, False)
     disconnected = False
+    reader_paused = False
+    reader_eof = False
+    master_closed = False
 
     def _on_readable() -> None:
+        nonlocal reader_paused, reader_eof
+        if master_closed or reader_eof:
+            return
+        # R2-M6: Pause PTY reads via loop.remove_reader before reading when out_queue is full (zero dropped output!).
+        if out_queue.full():
+            try:
+                loop.remove_reader(master_fd)
+            except Exception:  # noqa: BLE001
+                pass
+            reader_paused = True
+            return
         try:
             chunk = os.read(master_fd, 16384)
         except BlockingIOError:
@@ -597,30 +628,30 @@ async def _run_exec_pty(
         except OSError:
             chunk = b""
         if not chunk:
+            reader_eof = True
             try:
                 loop.remove_reader(master_fd)
             except Exception:  # noqa: BLE001
                 pass
-            if out_queue.full():
-                try:
-                    out_queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    pass
             try:
                 out_queue.put_nowait(None)
             except asyncio.QueueFull:
                 pass
             return
-        try:
-            out_queue.put_nowait(chunk)
-        except asyncio.QueueFull:
-            pass
+        out_queue.put_nowait(chunk)
 
     loop.add_reader(master_fd, _on_readable)
 
     async def _pump_pty_out() -> None:
+        nonlocal reader_paused
         while True:
             chunk = await out_queue.get()
+            if reader_paused and not reader_eof and not master_closed:
+                reader_paused = False
+                try:
+                    loop.add_reader(master_fd, _on_readable)
+                except Exception:  # noqa: BLE001
+                    pass
             if chunk is None:
                 break
             await send_frame(EXEC_STDOUT, chunk)
@@ -654,28 +685,29 @@ async def _run_exec_pty(
                 new_cols, new_rows = struct.unpack("!HH", data)
                 try:
                     _set_pty_winsize(master_fd, new_cols, new_rows)
-                    if proc.poll() is None:
+                    if proc.returncode is None:
                         _kill_process_group(proc.pid, int(signal.SIGWINCH))
                 except OSError:
                     pass
             elif mtype == EXEC_SIGNAL and len(data) == 1:
                 sig_num = ALLOWED_EXEC_SIGNALS.get(data[0])
-                if sig_num is not None and proc.poll() is None:
+                if sig_num is not None and proc.returncode is None:
                     _kill_process_group(proc.pid, sig_num)
 
     out_task = asyncio.create_task(_pump_pty_out())
     in_task = asyncio.create_task(_pump_pty_in())
     try:
-        rc = await asyncio.to_thread(proc.wait)
+        rc = await proc.wait()
         if not disconnected:
             try:
-                await asyncio.wait_for(out_task, timeout=2.0)
+                await asyncio.wait_for(out_task, timeout=5.0)
             except asyncio.TimeoutError:
                 pass
             await send_frame(EXEC_EXIT, struct.pack("!i", int(rc)))
     finally:
         in_task.cancel()
         out_task.cancel()
+        master_closed = True
         try:
             loop.remove_reader(master_fd)
         except Exception:  # noqa: BLE001
@@ -686,13 +718,13 @@ async def _run_exec_pty(
             pass
         # R1-M2: Unconditionally terminate entire process group so background children never leak.
         _kill_process_group(proc.pid, int(signal.SIGKILL))
-        if proc.poll() is None:
+        if proc.returncode is None:
             try:
                 proc.kill()
             except OSError:
                 pass
             try:
-                await asyncio.to_thread(proc.wait, 2.0)
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
             except Exception:  # noqa: BLE001
                 pass
         if proc_pid is not None:
@@ -1093,7 +1125,7 @@ class NineP2000LServer:
             return self._error(tag, LINUX_ELOOP)
         except OSError as exc:
             return self._error(tag, _os_errno_to_linux(exc))
-        except (ValueError, struct.error):
+        except (ValueError, OverflowError, struct.error):
             return self._error(tag, LINUX_EINVAL)
 
     def _handle_version(self, tag: int, body: bytes) -> bytes:
@@ -1317,9 +1349,20 @@ class NineP2000LServer:
         target = parent_real / name
         if not _is_within_root(target, self.work_root):
             return self._error(tag, LINUX_EPERM)
-        if target.is_symlink():
-            return self._error(tag, LINUX_EEXIST)
+        # L3: Inspect pre-existing target before os.open so a FIFO/device/symlink can never hang or bypass jail.
+        try:
+            st_existing = os.lstat(target)
+        except FileNotFoundError:
+            st_existing = None
+        if st_existing is not None:
+            if stat.S_ISLNK(st_existing.st_mode):
+                return self._error(tag, LINUX_EEXIST)
+            self._reject_special_mode(st_existing.st_mode)
+            if stat.S_ISDIR(st_existing.st_mode):
+                return self._error(tag, LINUX_EISDIR)
         os_flags = self._translate_open_flags(p9_flags) | os.O_CREAT
+        if hasattr(os, "O_NONBLOCK"):
+            os_flags |= os.O_NONBLOCK
         if p9_flags & P9_DOTL_EXCL:
             os_flags |= os.O_EXCL
         safe_mode = (mode & 0o777) or 0o644

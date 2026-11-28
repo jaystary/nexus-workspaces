@@ -46,6 +46,7 @@ from k8s_backend import KubernetesWarmPoolBackend, SessionPodConfig  # noqa: E40
 from session_agent import AGENT_DEFAULT_PORT  # noqa: E402
 from desktop.wisp_mux import (  # noqa: E402
     WispMuxManager,
+    WispMuxSession,
     build_agent_ws_stream_factory,
     build_local_stream_factory,
     compute_handover_seconds,
@@ -1587,13 +1588,23 @@ class TerminalBroker:
             return False
         handover_prev = (qs.get("handover") or [""])[0].strip() or None
 
+        reserved_handover_mux: WispMuxSession | None = None
         if handover_prev is not None:
-            target = await self._wisp_manager.lookup_for_handover(
+            # L1: Allow at most 1 pending handover socket per mux (409 on concurrent duplicate).
+            target, ho_status = await self._wisp_manager.reserve_handover(
                 prev_conn_id=handover_prev,
                 session_id=sess.session_id,
                 owner_sub_hash=identity.owner_sub_hash,
                 new_epoch=epoch,
             )
+            if ho_status == "conflict":
+                await self._send_json(
+                    writer,
+                    409,
+                    {"error": "another handover is already in progress for this connection"},
+                    desktop_headers=True,
+                )
+                return False
             if target is None:
                 await self._send_json(
                     writer,
@@ -1602,94 +1613,109 @@ class TerminalBroker:
                     desktop_headers=True,
                 )
                 return False
+            reserved_handover_mux = target
 
         reserved_wisp_slot = False
-        async with sess.op_lock:
-            if self._sessions.get(session_id) is not sess:
-                await self._send_json(writer, 404, {"error": "session not found"}, desktop_headers=True)
-                return False
-            # R1-M4: Enforce per-session client cap across PTY + Wisp muxes (exempting in-place HANDOVER).
-            if handover_prev is None:
-                active_total = (
-                    len(sess.clients)
-                    + self._wisp_manager.count_for_session(session_id)
-                    + sess.pending_wisp_connects
-                )
-                if active_total >= MAX_CLIENTS_PER_SESSION:
-                    await self._send_json(
-                        writer,
-                        429,
-                        {"error": "max concurrent clients per session reached"},
-                        desktop_headers=True,
-                    )
-                    return False
-                sess.pending_wisp_connects += 1
-                reserved_wisp_slot = True
-            slot = sess.slot
-            if isinstance(self.backend, KubernetesWarmPoolBackend):
-                k8s_backend = self.backend
-                stream_factory = build_agent_ws_stream_factory(
-                    lambda channel: k8s_backend.open_desktop_channel(slot, channel)
-                )
-            else:
-                stream_factory = build_local_stream_factory(
-                    slot.workspace_dir,
-                    slot.slot_id,
-                    home_dir=slot.home_dir,
-                    tmp_dir=slot.tmp_dir,
-                )
+        released_handover = False
 
-            accept = compute_accept_key(ws_key)
-            resp = (
-                "HTTP/1.1 101 Switching Protocols\r\n"
-                "Upgrade: websocket\r\n"
-                "Connection: Upgrade\r\n"
-                f"Sec-WebSocket-Accept: {accept}\r\n"
-                "Cache-Control: no-store\r\n\r\n"
-            )
-            try:
-                writer.write(resp.encode("ascii"))
-                await writer.drain()
-            except Exception:
-                if reserved_wisp_slot:
-                    sess.pending_wisp_connects = max(0, sess.pending_wisp_connects - 1)
-                raise
-
-        ws = AsyncWebSocketServerConn(
-            reader,
-            writer,
-            drain_timeout=self.ws_drain_timeout,
-            close_timeout=self.ws_close_timeout,
-        )
-
-        def _touch_activity() -> None:
-            sess.last_activity_at = time.time()
-
-        released_pending = False
-
-        def _release_pending() -> None:
-            nonlocal released_pending
-            if reserved_wisp_slot and not released_pending:
-                released_pending = True
-                sess.pending_wisp_connects = max(0, sess.pending_wisp_connects - 1)
+        async def _release_handover_once() -> None:
+            nonlocal released_handover
+            if reserved_handover_mux is not None and not released_handover:
+                released_handover = True
+                await self._wisp_manager.release_handover_reservation(reserved_handover_mux)
 
         try:
-            await serve_wisp_connection(
-                manager=self._wisp_manager,
-                ws=ws,
-                session_id=sess.session_id,
-                owner_sub_hash=identity.owner_sub_hash,
-                epoch=epoch,
-                handover_prev_conn_id=handover_prev,
-                stream_factory=stream_factory,
-                max_ws_lifetime_seconds=self.max_ws_lifetime_seconds,
-                ws_close_timeout=self.ws_close_timeout,
-                on_activity=_touch_activity,
-                on_registered=_release_pending,
+            async with sess.op_lock:
+                if self._sessions.get(session_id) is not sess:
+                    await self._send_json(writer, 404, {"error": "session not found"}, desktop_headers=True)
+                    return False
+                # R1-M4: Enforce per-session client cap across PTY + Wisp muxes (exempting in-place HANDOVER).
+                if handover_prev is None:
+                    active_total = (
+                        len(sess.clients)
+                        + self._wisp_manager.count_for_session(session_id)
+                        + sess.pending_wisp_connects
+                    )
+                    if active_total >= MAX_CLIENTS_PER_SESSION:
+                        await self._send_json(
+                            writer,
+                            429,
+                            {"error": "max concurrent clients per session reached"},
+                            desktop_headers=True,
+                        )
+                        return False
+                    sess.pending_wisp_connects += 1
+                    reserved_wisp_slot = True
+                slot = sess.slot
+                if isinstance(self.backend, KubernetesWarmPoolBackend):
+                    k8s_backend = self.backend
+                    stream_factory = build_agent_ws_stream_factory(
+                        lambda channel: k8s_backend.open_desktop_channel(slot, channel)
+                    )
+                else:
+                    stream_factory = build_local_stream_factory(
+                        slot.workspace_dir,
+                        slot.slot_id,
+                        home_dir=slot.home_dir,
+                        tmp_dir=slot.tmp_dir,
+                    )
+
+                accept = compute_accept_key(ws_key)
+                resp = (
+                    "HTTP/1.1 101 Switching Protocols\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Accept: {accept}\r\n"
+                    "Cache-Control: no-store\r\n\r\n"
+                )
+                try:
+                    writer.write(resp.encode("ascii"))
+                    await writer.drain()
+                except Exception:
+                    if reserved_wisp_slot:
+                        sess.pending_wisp_connects = max(0, sess.pending_wisp_connects - 1)
+                    raise
+
+            ws = AsyncWebSocketServerConn(
+                reader,
+                writer,
+                drain_timeout=self.ws_drain_timeout,
+                close_timeout=self.ws_close_timeout,
             )
+
+            def _touch_activity() -> None:
+                sess.last_activity_at = time.time()
+
+            released_pending = False
+
+            def _release_pending() -> None:
+                nonlocal released_pending, released_handover
+                if reserved_wisp_slot and not released_pending:
+                    released_pending = True
+                    sess.pending_wisp_connects = max(0, sess.pending_wisp_connects - 1)
+                if reserved_handover_mux is not None and not released_handover:
+                    released_handover = True
+                    reserved_handover_mux.pending_handover = False
+
+            try:
+                await serve_wisp_connection(
+                    manager=self._wisp_manager,
+                    ws=ws,
+                    session_id=sess.session_id,
+                    owner_sub_hash=identity.owner_sub_hash,
+                    epoch=epoch,
+                    handover_prev_conn_id=handover_prev,
+                    stream_factory=stream_factory,
+                    max_ws_lifetime_seconds=self.max_ws_lifetime_seconds,
+                    ws_close_timeout=self.ws_close_timeout,
+                    on_activity=_touch_activity,
+                    on_registered=_release_pending,
+                )
+            finally:
+                _release_pending()
+            return True
         finally:
-            _release_pending()
-        return True
+            await _release_handover_once()
 
 
 def _load_broker_config_file(config_file: str | None) -> dict[str, Any]:

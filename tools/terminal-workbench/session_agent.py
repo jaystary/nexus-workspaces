@@ -443,8 +443,10 @@ class SessionAgentServer:
         self._active_clients += 1
         decoder = ExecFrameDecoder()
         in_queue: asyncio.Queue[tuple[int, bytes] | None] = asyncio.Queue(maxsize=256)
+        stdin_overflow = False
 
         async def _ws_reader() -> None:
+            nonlocal stdin_overflow
             try:
                 while not ws.closed:
                     msg = await ws.recv()
@@ -455,7 +457,13 @@ class SessionAgentServer:
                     except ValueError:
                         break
                     for frame in frames:
-                        await in_queue.put(frame)
+                        try:
+                            # R2-M7: Never block WS reader on stalled child stdin; overflow fails closed (1008).
+                            in_queue.put_nowait(frame)
+                        except asyncio.QueueFull:
+                            stdin_overflow = True
+                            await ws.close(1008, "exec stdin buffer overflow")
+                            return
             except (WebSocketClosed, WebSocketError):
                 pass
             finally:
@@ -492,15 +500,23 @@ class SessionAgentServer:
                 {reader_task, exec_task}, return_when=asyncio.FIRST_COMPLETED
             )
             if reader_task in done and exec_task in pending:
-                # Give exec_task brief grace to receive None EOF and kill child PGID, then cancel.
-                try:
-                    await asyncio.wait_for(exec_task, timeout=1.5)
-                except asyncio.TimeoutError:
+                if stdin_overflow:
+                    # R2-M7: Child is blocked on stdin backpressure; cancel immediately to kill PGID.
                     exec_task.cancel()
                     try:
                         await exec_task
                     except BaseException:
                         pass
+                else:
+                    # Give exec_task brief grace to receive None EOF and kill child PGID, then cancel.
+                    try:
+                        await asyncio.wait_for(exec_task, timeout=1.5)
+                    except asyncio.TimeoutError:
+                        exec_task.cancel()
+                        try:
+                            await exec_task
+                        except BaseException:
+                            pass
             else:
                 reader_task.cancel()
                 try:
@@ -574,7 +590,12 @@ def _load_secret(args: argparse.Namespace) -> str:
 
 async def _run_cli(args: argparse.Namespace) -> int:
     harden_process_dumpable()
-    _install_sigchld_reaper()
+    loop = asyncio.get_running_loop()
+    # R2-H1: Register SIGCHLD reaper on the event loop so it never interrupts a thread holding a lock.
+    try:
+        loop.add_signal_handler(signal.SIGCHLD, reap_untracked_zombies)
+    except (NotImplementedError, RuntimeError):
+        _install_sigchld_reaper()
     secret = _load_secret(args)
     if not secret or len(secret) < 32:
         print("error: --secret-file (or NEXUS_AGENT_SECRET) with >= 32 chars is required", file=sys.stderr)
@@ -590,7 +611,6 @@ async def _run_cli(args: argparse.Namespace) -> int:
     )
     await agent.start()
     stop_event = asyncio.Event()
-    loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
             loop.add_signal_handler(sig, stop_event.set)

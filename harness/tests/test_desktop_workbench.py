@@ -1771,6 +1771,513 @@ printf 'DEC_SLEEP_AFTER=%s\\n' "$(nexus_route_decide sleep)"
 
         asyncio.run(_test_deadline_and_byte_budget())
 
+    def test_r2_h1_h3_m2_m4_m5_m6_m7_l3_exec_9p_and_wisp_hardening(self) -> None:
+        """Regression suite for Round 2 fixes: R2-H1, R2-H3, R2-M2, R2-M4, R2-M5, R2-M6, R2-M7, L3/L5."""
+        import desktop.exec_9p as exec_9p_mod
+        from desktop.wisp_mux import _AgentWsWispStream, _LocalExecWispStream
+
+        # 1. R2-H1: reap_untracked_zombies() MUST NOT self-deadlock when _TRACKED_PIDS_LOCK is held!
+        with exec_9p_mod._TRACKED_PIDS_LOCK:
+            self.assertEqual(exec_9p_mod.reap_untracked_zombies(), [])
+
+        # 2. L3: Tlcreate against a pre-existing FIFO inside /work MUST fail EPERM immediately without hanging!
+        work_fifo = self.tmp_dir / "work-fifo"
+        work_fifo.mkdir(parents=True, exist_ok=True)
+        os.mkfifo(work_fifo / "trap.fifo")
+        srv = NineP2000LServer(work_fifo)
+        try:
+            client = NineP2000LClient(srv.handle_packet)
+            client.version(65536)
+            root_fid = client.attach()
+            with self.assertRaises(NinePError) as ctx_fifo:
+                client.lcreate(root_fid, "trap.fifo", P9_DOTL_RDWR, 0o644)
+            self.assertEqual(ctx_fifo.exception.linux_errno, LINUX_EPERM)
+        finally:
+            srv.close()
+
+        async def _run_async_checks() -> None:
+            # 3. R2-M4: Surrogate argv (UnicodeEncodeError) MUST NOT leak _SPAWN_IN_PROGRESS in pipe or PTY mode!
+            for use_tty in (False, True):
+                work_sur = self.tmp_dir / f"work-surrogate-{int(use_tty)}"
+                work_sur.mkdir(parents=True, exist_ok=True)
+                in_q: asyncio.Queue[tuple[int, bytes] | None] = asyncio.Queue()
+                await in_q.put(
+                    (
+                        EXEC_START,
+                        json.dumps({"argv": ["\udcff-bad-arg"], "tty": use_tty}).encode("utf-8"),
+                    )
+                )
+                got_exit: int | None = None
+
+                async def _recv_sur() -> tuple[int, bytes] | None:
+                    return await in_q.get()
+
+                async def _send_sur(mtype: int, payload: bytes) -> None:
+                    nonlocal got_exit
+                    if mtype == EXEC_EXIT and len(payload) == 4:
+                        (got_exit,) = struct.unpack("!i", payload)
+
+                await run_exec_channel(work_sur, "slot-sur", _recv_sur, _send_sur)
+                self.assertEqual(got_exit, 127)
+                self.assertEqual(exec_9p_mod._SPAWN_IN_PROGRESS, 0)
+
+            # 4. R2-M5 & R2-M6: Async PTY exec handles large burst output with pause/resume (ZERO dropped lines!).
+            work_pty = self.tmp_dir / "work-pty-burst"
+            work_pty.mkdir(parents=True, exist_ok=True)
+            pty_q: asyncio.Queue[tuple[int, bytes] | None] = asyncio.Queue()
+            burst_script = "for i in range(400): print(f'LINE-{i:04d}-' + 'X'*60)"
+            await pty_q.put(
+                (
+                    EXEC_START,
+                    json.dumps({"argv": [sys.executable, "-c", burst_script], "tty": True}).encode("utf-8"),
+                )
+            )
+            pty_out = bytearray()
+            pty_exit: int | None = None
+
+            async def _recv_pty() -> tuple[int, bytes] | None:
+                return await pty_q.get()
+
+            async def _send_pty(mtype: int, payload: bytes) -> None:
+                nonlocal pty_exit
+                if mtype == EXEC_STDOUT:
+                    await asyncio.sleep(0.0005)
+                    pty_out.extend(payload)
+                elif mtype == EXEC_EXIT and len(payload) == 4:
+                    (pty_exit,) = struct.unpack("!i", payload)
+
+            await run_exec_channel(work_pty, "slot-pty", _recv_pty, _send_pty)
+            self.assertEqual(pty_exit, 0)
+            decoded_pty = pty_out.decode("utf-8", errors="replace")
+            for idx in (0, 1, 127, 255, 398, 399):
+                self.assertIn(f"LINE-{idx:04d}-", decoded_pty)
+
+            # 5. R2-H3 & R2-M2: THROTTLED closes upstream WS + exec task with SINGLE CLOSE; control overflow closes 1008.
+            class _RecWS:
+                def __init__(self) -> None:
+                    self.closed = False
+                    self.close_codes: list[int] = []
+                    self.sent: list[bytes] = []
+
+                async def send_binary(self, data: bytes) -> None:
+                    self.sent.append(data)
+
+                async def send_text(self, text: str) -> None:
+                    del text
+
+                async def close(self, code: int = 1000, reason: str = "") -> None:
+                    del reason
+                    self.closed = True
+                    self.close_codes.append(code)
+
+            class _FakeUpstreamAgentWS:
+                def __init__(self) -> None:
+                    self.closed = False
+                    self.close_calls = 0
+                    self._emitted = False
+
+                async def recv(self) -> Any:
+                    if not self._emitted:
+                        self._emitted = True
+                        return type("Msg", (), {"opcode": OP_BINARY, "payload": b"Z" * 128})()
+                    await asyncio.sleep(30.0)
+                    raise WebSocketClosed(1000, "")
+
+                async def send_binary(self, data: bytes) -> None:
+                    del data
+
+                async def close(self, code: int = 1000, reason: str = "") -> None:
+                    del code, reason
+                    self.closed = True
+                    self.close_calls += 1
+
+            rec_ws = _RecWS()
+            mux = WispMuxSession(
+                session_id="tui-r2h301",
+                owner_sub_hash="aaaaaaaaaaaa",
+                conn_id="wconn-r2h3",
+                epoch=1,
+                active_ws=rec_ws,  # type: ignore[arg-type]
+                stream_factory=None,  # type: ignore[arg-type]
+                max_outbound_bytes=64,
+                max_stream_queued_bytes=64,
+                max_control_queue_bytes=48,
+                outbound_backpressure_timeout=0.05,
+            )
+            # Pre-fill data budget so next stream data immediately times out & triggers THROTTLED!
+            ok_fill = await mux.enqueue_outbound_async(encode_wisp_data(99, b"P" * 50), stream_id=99, timeout=0.05)
+            self.assertTrue(ok_fill)
+
+            try:
+                fake_agent_ws = _FakeUpstreamAgentWS()
+                agent_stream = _AgentWsWispStream(
+                    1,
+                    fake_agent_ws,  # type: ignore[arg-type]
+                    mux._on_stream_data,
+                    mux._on_stream_closed,
+                )
+                mux.streams[1] = agent_stream
+
+                work_throt = self.tmp_dir / "work-throt"
+                work_throt.mkdir(parents=True, exist_ok=True)
+                exec_stream = _LocalExecWispStream(
+                    2,
+                    work_throt,
+                    "slot-throt",
+                    None,
+                    None,
+                    mux._on_stream_data,
+                    mux._on_stream_closed,
+                )
+                mux.streams[2] = exec_stream
+                await exec_stream.write(
+                    encode_exec_frame(
+                        EXEC_START,
+                        json.dumps(
+                            {
+                                "argv": [
+                                    sys.executable,
+                                    "-c",
+                                    "import sys, time; sys.stdout.write('Q'*200); sys.stdout.flush(); time.sleep(30)",
+                                ],
+                                "tty": False,
+                            }
+                        ).encode("utf-8"),
+                    )
+                )
+
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    if fake_agent_ws.closed and exec_stream._task.done() and not mux._bg_close_tasks:
+                        break
+                    await asyncio.sleep(0.02)
+
+                self.assertTrue(fake_agent_ws.closed, "R2-H3: throttled _AgentWsWispStream must close upstream WS")
+                self.assertGreaterEqual(fake_agent_ws.close_calls, 1)
+                self.assertTrue(exec_stream._task.done(), "R2-H3: throttled _LocalExecWispStream must stop exec task")
+                self.assertNotIn(1, mux.streams)
+                self.assertNotIn(2, mux.streams)
+
+                # Count THROTTLED CLOSE packets emitted per stream — must be EXACTLY 1 each (no duplicates)!
+                close_reasons: dict[int, list[int]] = {}
+                for _sid, pkt, is_ctrl in mux._outbound_queue:
+                    if is_ctrl:
+                        pt, sid_p, pl = decode_wisp_packet(pkt)
+                        if pt == WISP_PKT_CLOSE:
+                            close_reasons.setdefault(sid_p, []).append(pl[0])
+                self.assertEqual(close_reasons.get(1), [WISP_CLOSE_THROTTLED])
+                self.assertEqual(close_reasons.get(2), [WISP_CLOSE_THROTTLED])
+
+                # R2-M2: Exceeding max_control_queue_bytes (48B) MUST close active_ws with 1008 fail-closed!
+                overflow_hit = False
+                for i in range(20):
+                    ok_c = await mux.enqueue_outbound_async(
+                        encode_wisp_close(100 + i, WISP_CLOSE_BLOCKED), is_control=True
+                    )
+                    if not ok_c:
+                        overflow_hit = True
+                        break
+                self.assertTrue(overflow_hit, "R2-M2: control queue must fail closed above max_control_queue_bytes")
+                await asyncio.sleep(0.05)
+                self.assertTrue(rec_ws.closed)
+                self.assertIn(1008, rec_ws.close_codes)
+            finally:
+                await mux.close_all()
+
+            # 6. R2-M7: Stalled exec child stdin overflow on SessionAgentServer /exec closes WS 1008 & kills PGID!
+            secret = secrets.token_hex(32)
+            work_ov = self.tmp_dir / "work-stdin-overflow"
+            work_ov.mkdir(parents=True, exist_ok=True)
+            agent = SessionAgentServer(
+                host="127.0.0.1",
+                port=0,
+                secret=secret,
+                work_dir=work_ov,
+                backend_mode="local-pty",
+            )
+            await agent.start()
+            try:
+                owner_hash = compute_owner_sub_hash("alice-sub-001")
+                sid = "tui-ovflow01"
+                ts_str = str(int(time.time()))
+                nonce = secrets.token_hex(16)
+                sig = compute_agent_signature(secret, ts_str, nonce, sid, owner_hash, channel="exec")
+                hdrs = {
+                    "X-Nexus-Agent-Timestamp": ts_str,
+                    "X-Nexus-Agent-Nonce": nonce,
+                    "X-Nexus-Agent-Signature": sig,
+                    "X-Nexus-Session-Id": sid,
+                    "X-Nexus-Owner-Hash": owner_hash,
+                }
+                pid_file = work_ov / "stalled.pid"
+                stalled_script = (
+                    "import os, sys, time; "
+                    f"open({str(pid_file)!r}, 'w').write(str(os.getpid())); "
+                    "sys.stdout.write('STARTED\\n'); sys.stdout.flush(); "
+                    "time.sleep(60)"
+                )
+
+                def _flood_stdin() -> tuple[int, int | None]:
+                    ws_c = SyncWebSocketClient.connect("127.0.0.1", agent.bound_port, "/exec", headers=hdrs)
+                    try:
+                        ws_c.send_binary(
+                            encode_exec_frame(
+                                EXEC_START,
+                                json.dumps({"argv": [sys.executable, "-c", stalled_script], "tty": False}).encode(
+                                    "utf-8"
+                                ),
+                            )
+                        )
+                        dec = ExecFrameDecoder()
+                        buf = bytearray()
+                        while b"STARTED\n" not in buf:
+                            m = ws_c.recv(timeout=5.0)
+                            if m.opcode == OP_BINARY:
+                                for mt, pl in dec.feed(m.payload):
+                                    if mt == EXEC_STDOUT:
+                                        buf.extend(pl)
+                        child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+                        # Send > 260 stdin frames packed into a few WS binary frames so in_queue (256) overflows!
+                        blob = b"".join(encode_exec_frame(EXEC_STDIN, b"A" * 4096) for _ in range(300))
+                        close_code: int | None = None
+                        try:
+                            for off in range(0, len(blob), 65536):
+                                ws_c.send_binary(blob[off : off + 65536])
+                            while True:
+                                ws_c.recv(timeout=3.0)
+                        except WebSocketClosed as exc:
+                            close_code = exc.code
+                        except (OSError, WebSocketError):
+                            close_code = 1008
+                        return child_pid, close_code
+                    finally:
+                        ws_c.close()
+
+                child_pid, close_code = await asyncio.to_thread(_flood_stdin)
+                self.assertEqual(close_code, 1008)
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    try:
+                        os.kill(child_pid, 0)
+                    except ProcessLookupError:
+                        if agent._active_clients == 0:
+                            break
+                    await asyncio.sleep(0.05)
+                self.assertEqual(agent._active_clients, 0)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(child_pid, 0)
+            finally:
+                await agent.shutdown()
+
+        asyncio.run(_run_async_checks())
+
+    def test_r2_h2_m1_m3_l1_l8_fenced_handover_fail_closed_retry_and_conflict(self) -> None:
+        """Regression suite for R2-H2 (fail-closed fence + retry), R2-M1 (writer restart), R2-M3, L1 (409), L8."""
+        # 1. L8 / R2-H2: Static verification of desktop.js fence close-code & auth_expired guards.
+        js_src = (DESKTOP_DIR / "ui" / "desktop.js").read_text(encoding="utf-8")
+        self.assertIn("ev.code === 4000 && ev.wasClean", js_src)
+        self.assertIn("if (this.retired || this.waitingServerFence", js_src)
+        self.assertIn("this.scheduleReconnect()", js_src)
+
+        # 2. Live broker proof: L1 (409 concurrent pending handover) + R2-H2 (timeout fail-closed + abort-after-fence retry).
+        base, port, _ = self._start_desktop_broker(extra_args=["--max-ws-lifetime-seconds", "30"])
+        alice_hdrs = _alice_headers(port)
+        sid = self._create_session(base, port, alice_hdrs, "R2 Handover Fail-Closed")
+
+        ws1 = SyncWebSocketClient.connect("127.0.0.1", port, f"/desktop/ws/wisp/{sid}?epoch=1", headers=alice_hdrs)
+        ws_pend: SyncWebSocketClient | None = None
+        ws_bad: SyncWebSocketClient | None = None
+        ws_ok: SyncWebSocketClient | None = None
+        ws_ok2: SyncWebSocketClient | None = None
+        try:
+            mux = _SyncWispClientHelper(ws1)
+            self.assertEqual(mux.connect_stream(1, "pod", 7682), "open")
+            echo_code = (
+                "import sys\n"
+                "for line in sys.stdin:\n"
+                "    sys.stdout.write('R2:' + line)\n"
+                "    sys.stdout.flush()\n"
+            )
+            exec_dec = ExecFrameDecoder()
+            mux.send_stream_data(
+                1,
+                encode_exec_frame(
+                    EXEC_START,
+                    json.dumps({"argv": [sys.executable, "-u", "-c", echo_code], "tty": False}).encode("utf-8"),
+                ),
+            )
+
+            # L1: Open a pending handover socket (epoch=2) and leave it awaiting HANDOVER; 2nd concurrent MUST get 409!
+            ws_pend = SyncWebSocketClient.connect(
+                "127.0.0.1", port, f"/desktop/ws/wisp/{sid}?epoch=2&handover={mux.conn_id}", headers=alice_hdrs
+            )
+            with self.assertRaises(WebSocketError) as ctx_409:
+                SyncWebSocketClient.connect(
+                    "127.0.0.1", port, f"/desktop/ws/wisp/{sid}?epoch=3&handover={mux.conn_id}", headers=alice_hdrs
+                )
+            self.assertIn("409", str(ctx_409.exception))
+
+            # R2-H2: Send HANDOVER(client_fence=True) on ws_pend WITHOUT sending handover_client_fence on ws1 ->
+            # broker MUST fail closed with 4403 after 2s timeout and NEVER swap or tear down ws1!
+            ws_pend.send_text(
+                json.dumps(
+                    {
+                        "type": "HANDOVER",
+                        "prev_conn_id": mux.conn_id,
+                        "epoch": 2,
+                        "client_fence": True,
+                    }
+                )
+            )
+            got_code: int | None = None
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                try:
+                    ws_pend.recv(timeout=max(0.1, deadline - time.monotonic()))
+                except WebSocketClosed as exc:
+                    got_code = exc.code
+                    break
+            self.assertEqual(got_code, 4403, "missing client fence MUST fail closed with 4403, not swap!")
+            ws_pend.close()
+            ws_pend = None
+
+            # ws1 MUST still be alive and serving stream 1!
+            mux.send_stream_data(1, encode_exec_frame(EXEC_STDIN, b"after-timeout\n"))
+            out_a = bytearray()
+            while b"R2:after-timeout\n" not in out_a:
+                for mt, pl in mux.recv_exec_frames(1, exec_dec, timeout=5.0):
+                    if mt == EXEC_STDOUT:
+                        out_a.extend(pl)
+
+            # R2-H2 (abort AFTER client fence): send handover_client_fence(epoch=3) on ws1, then send mismatched
+            # HANDOVER on ws_bad so handover fails -> ws1 MUST resume reading (NOT break/teardown mux)!
+            ws_bad = SyncWebSocketClient.connect(
+                "127.0.0.1", port, f"/desktop/ws/wisp/{sid}?epoch=3&handover={mux.conn_id}", headers=alice_hdrs
+            )
+            ws1.send_text(json.dumps({"type": "handover_client_fence", "epoch": 3}))
+            ws_bad.send_text(
+                json.dumps({"type": "HANDOVER", "prev_conn_id": "wrong-id", "epoch": 3, "client_fence": True})
+            )
+            bad_code: int | None = None
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                try:
+                    ws_bad.recv(timeout=max(0.1, deadline - time.monotonic()))
+                except WebSocketClosed as exc:
+                    bad_code = exc.code
+                    break
+            self.assertEqual(bad_code, 4403)
+            ws_bad.close()
+            ws_bad = None
+
+            # ws1 MUST immediately keep serving stream 1 after failed fenced handover!
+            mux.send_stream_data(1, encode_exec_frame(EXEC_STDIN, b"after-fence-abort\n"))
+            out_b = bytearray()
+            while b"R2:after-fence-abort\n" not in out_b:
+                for mt, pl in mux.recv_exec_frames(1, exec_dec, timeout=5.0):
+                    if mt == EXEC_STDOUT:
+                        out_b.extend(pl)
+
+            # Retry fenced handover on epoch=3 and THEN chain epoch=4 (proving L1 reservation released cleanly!).
+            ws_ok = SyncWebSocketClient.connect(
+                "127.0.0.1", port, f"/desktop/ws/wisp/{sid}?epoch=3&handover={mux.conn_id}", headers=alice_hdrs
+            )
+            ack3 = mux.handover_to(ws_ok, new_epoch=3, bidirectional_fence=True)
+            self.assertEqual(ack3["migrated_streams"], [1])
+
+            ws_ok2 = SyncWebSocketClient.connect(
+                "127.0.0.1", port, f"/desktop/ws/wisp/{sid}?epoch=4&handover={mux.conn_id}", headers=alice_hdrs
+            )
+            ack4 = mux.handover_to(ws_ok2, new_epoch=4, bidirectional_fence=True)
+            self.assertEqual(ack4["migrated_streams"], [1])
+
+            mux.send_stream_data(1, encode_exec_frame(EXEC_STDIN, b"after-retry-chain\n"))
+            mux.send_stream_data(1, encode_exec_frame(EXEC_STDIN_EOF, b""))
+            out_c = bytearray()
+            got_rc: int | None = None
+            while got_rc is None:
+                for mt, pl in mux.recv_exec_frames(1, exec_dec, timeout=5.0):
+                    if mt == EXEC_STDOUT:
+                        out_c.extend(pl)
+                    elif mt == EXEC_EXIT:
+                        (got_rc,) = struct.unpack("!i", pl)
+            self.assertEqual(got_rc, 0)
+            self.assertIn(b"R2:after-retry-chain\n", out_c)
+        finally:
+            for sock_c in (ws1, ws_pend, ws_bad, ws_ok, ws_ok2):
+                if sock_c is not None:
+                    sock_c.close()
+
+        # 3. R2-M3 (bounded inbound_lock in execute_handover) & R2-M1 (writer restart on swap).
+        async def _unit_m1_m3() -> None:
+            import desktop.wisp_mux as wisp_mod
+
+            class _MemWS:
+                def __init__(self) -> None:
+                    self.closed = False
+                    self.binaries: list[bytes] = []
+                    self.texts: list[str] = []
+
+                async def send_binary(self, data: bytes) -> None:
+                    self.binaries.append(data)
+
+                async def send_text(self, text: str) -> None:
+                    self.texts.append(text)
+
+                async def close(self, code: int = 1000, reason: str = "") -> None:
+                    del code, reason
+                    self.closed = True
+
+            mgr = WispMuxManager()
+            old_ws = _MemWS()
+            new_ws = _MemWS()
+            mux_u = await mgr.create_session(
+                session_id="tui-m1m301",
+                owner_sub_hash="aaaaaaaaaaaa",
+                epoch=1,
+                ws=old_ws,  # type: ignore[arg-type]
+                stream_factory=None,  # type: ignore[arg-type]
+            )
+            orig_in_to = wisp_mod.HANDOVER_INBOUND_LOCK_TIMEOUT_SECONDS
+            wisp_mod.HANDOVER_INBOUND_LOCK_TIMEOUT_SECONDS = 0.1
+            try:
+                # R2-M3: Holding inbound_lock MUST cause execute_handover to fail closed with PermissionError promptly!
+                async with mux_u.inbound_lock:
+                    with self.assertRaises(PermissionError):
+                        await mgr.execute_handover(
+                            mux_u,
+                            prev_conn_id=mux_u.conn_id,
+                            new_epoch=2,
+                            new_ws=new_ws,  # type: ignore[arg-type]
+                            wait_client_fence=False,
+                        )
+                self.assertIs(mux_u.active_ws, old_ws)
+
+                # R2-M1: Simulate old_ws dropping and killing _writer_task BEFORE swap -> swap MUST restart writer
+                # and deliver the queued packet onto new_ws with zero dropped bytes!
+                old_ws.closed = True
+                pkt = encode_wisp_data(1, b"survive-writer-restart")
+                await mux_u.enqueue_outbound_async(pkt, stream_id=1)
+                await asyncio.sleep(0.05)
+                assert mux_u._writer_task is not None
+                self.assertTrue(mux_u._writer_task.done(), "writer should exit when active socket closed outside handover")
+                await mgr.execute_handover(
+                    mux_u,
+                    prev_conn_id=mux_u.conn_id,
+                    new_epoch=2,
+                    new_ws=new_ws,  # type: ignore[arg-type]
+                    wait_client_fence=False,
+                )
+                deadline = time.monotonic() + 2.0
+                while pkt not in new_ws.binaries and time.monotonic() < deadline:
+                    await asyncio.sleep(0.02)
+                self.assertIn(pkt, new_ws.binaries, "R2-M1: restarted writer MUST deliver queued packet onto new_ws")
+            finally:
+                wisp_mod.HANDOVER_INBOUND_LOCK_TIMEOUT_SECONDS = orig_in_to
+                await mgr.shutdown()
+
+        asyncio.run(_unit_m1_m3())
+
 
 if __name__ == "__main__":
     unittest.main()

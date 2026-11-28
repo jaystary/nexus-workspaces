@@ -97,7 +97,7 @@
     }
 
     _completeSwapIfReady() {
-      if (this.waitingServerFence || !this.pendingHandoverAck || !this.pendingHandoverWs) {
+      if (this.retired || this.waitingServerFence || !this.pendingHandoverAck || !this.pendingHandoverWs) {
         return;
       }
       const msg = this.pendingHandoverAck;
@@ -140,25 +140,40 @@
     }
 
     _abortHandoverAndRetry(reason) {
+      const pending = this.pendingHandoverWs;
       this.handingOver = false;
       this.waitingServerFence = false;
       this.pendingHandoverWs = null;
       this.pendingHandoverAck = null;
       this.pendingNewWsBinary.length = 0;
       this.outboundFrozen = false;
+      if (pending && (pending.readyState === WebSocket.OPEN || pending.readyState === WebSocket.CONNECTING)) {
+        try {
+          pending.close(1000, "handover aborted");
+        } catch (_err) {
+          // ignore close race
+        }
+      }
       const queued = this.frozenOutboundQueue.splice(0);
+      if (this.retired) {
+        return;
+      }
       if (this.ws && this.ws.readyState === WebSocket.OPEN) {
         for (const frame of queued) {
           this.ws.send(frame);
         }
         setStatus("warn", "Handover failed; retrying…");
         logLine(`handover attempt failed (${reason}); scheduling retry`);
-        if (!this.handoverRetryTimer && !this.retired) {
+        if (!this.handoverRetryTimer) {
           this.handoverRetryTimer = setTimeout(() => {
             this.handoverRetryTimer = null;
             this.performPreExpiryHandover();
           }, 3000);
         }
+      } else {
+        setStatus("warn", "Primary socket closed during handover; recovering…");
+        logLine(`handover aborted (${reason}) while primary socket closed; scheduling Layer-2 reconnect`);
+        this.scheduleReconnect();
       }
     }
 
@@ -211,9 +226,13 @@
           return;
         }
         if (sock === this.ws && this.waitingServerFence) {
-          // oldWs closed after server fence (code 4000): release fence and complete swap.
-          this.waitingServerFence = false;
-          this._completeSwapIfReady();
+          // R2-H2: Release fence ONLY on clean server-fence close (4000); abnormal close (e.g. 1006) must reconnect!
+          if (ev.code === 4000 && ev.wasClean) {
+            this.waitingServerFence = false;
+            this._completeSwapIfReady();
+            return;
+          }
+          this._abortHandoverAndRetry(`primary socket closed abnormally (${ev.code}) during server fence`);
           return;
         }
         if (sock !== this.ws) return;
@@ -276,6 +295,7 @@
       }
 
       if (msg.type === "handover_ack" && sock === this.pendingHandoverWs) {
+        if (this.retired) return;
         this.pendingHandoverAck = msg;
         this._completeSwapIfReady();
         return;
@@ -338,6 +358,18 @@
 
     showAuthExpired(reason) {
       this.retired = true;
+      this.handingOver = false;
+      this.waitingServerFence = false;
+      this.pendingHandoverAck = null;
+      const pending = this.pendingHandoverWs;
+      this.pendingHandoverWs = null;
+      if (pending && (pending.readyState === WebSocket.OPEN || pending.readyState === WebSocket.CONNECTING)) {
+        try {
+          pending.close(1000, "auth expired");
+        } catch (_err) {
+          // ignore close race
+        }
+      }
       this.clearTimers();
       setStatus("err", "Re-authentication required");
       if (els.authReason) els.authReason.textContent = reason;

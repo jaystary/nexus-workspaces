@@ -100,9 +100,11 @@ WISP_CONTINUE_REFILL_THRESHOLD = WISP_INITIAL_BUFFER // 2
 MAX_WISP_STREAMS_PER_SESSION = 32
 MAX_WISP_OUTBOUND_BYTES = 8 * 1024 * 1024  # 8 MiB per-mux outbound memory cap (R1-H2)
 MAX_WISP_STREAM_QUEUED_BYTES = 4 * 1024 * 1024  # 4 MiB per-stream outbound cap
+MAX_WISP_CONTROL_QUEUE_BYTES = 256 * 1024  # 256 KiB per-mux control packet cap (R2-M2)
 MAX_WISP_DATA_CHUNK_BYTES = MAX_FRAME_BYTES - 16  # Guaranteed to fit inside WS MAX_FRAME_BYTES with 5-byte Wisp header
 OUTBOUND_BACKPRESSURE_TIMEOUT_SECONDS = 10.0
 HANDOVER_CLIENT_FENCE_TIMEOUT_SECONDS = 2.0
+HANDOVER_INBOUND_LOCK_TIMEOUT_SECONDS = 2.0
 WS_CLOSE_HANDOVER_COMPLETE = 4000
 WS_CLOSE_AUTH_EXPIRED = 4401
 
@@ -286,7 +288,7 @@ class _LocalExecWispStream(WispUpstreamStream):
             if not self._closed:
                 ok = await self._on_data(self._stream_id, encode_exec_frame(msg_type, payload))
                 if not ok:
-                    self._closed = True
+                    # R2-H3: Do NOT set _closed here so close() still cancels/reaps _task cleanly!
                     raise ConnectionError("wisp stream throttled or closed")
 
         reason = WISP_CLOSE_VOLUNTARY
@@ -306,8 +308,10 @@ class _LocalExecWispStream(WispUpstreamStream):
         except Exception:  # noqa: BLE001
             reason = WISP_CLOSE_UNEXPECTED
         finally:
-            if not self._closed:
-                self._closed = True
+            was_closed = self._closed
+            self._closed = True
+            # R2-H3: _on_stream_data already emitted WISP_CLOSE_THROTTLED once on backpressure failure.
+            if not was_closed and reason != WISP_CLOSE_THROTTLED:
                 await self._on_close(self._stream_id, reason)
 
     async def write(self, data: bytes) -> None:
@@ -320,11 +324,15 @@ class _LocalExecWispStream(WispUpstreamStream):
             await self._on_close(self._stream_id, WISP_CLOSE_INVALID_INFO)
             return
         for frame in frames:
-            await self._in_queue.put(frame)
+            try:
+                # R2-M3 / R2-M7: Never block inbound_lock on stalled child stdin; throttle cleanly.
+                self._in_queue.put_nowait(frame)
+            except asyncio.QueueFull:
+                await self.close()
+                await self._on_close(self._stream_id, WISP_CLOSE_THROTTLED)
+                return
 
     async def close(self) -> None:
-        if self._closed:
-            return
         self._closed = True
         try:
             self._in_queue.put_nowait(None)
@@ -334,11 +342,13 @@ class _LocalExecWispStream(WispUpstreamStream):
                 self._in_queue.put_nowait(None)
             except Exception:  # noqa: BLE001
                 pass
-        self._task.cancel()
-        try:
-            await self._task
-        except BaseException:
-            pass
+        # R2-H3: Always cancel and await _task whenever still running (even if _closed was already True).
+        if not self._task.done() and asyncio.current_task() is not self._task:
+            self._task.cancel()
+            try:
+                await self._task
+            except BaseException:
+                pass
 
 
 class _LocalNinePWispStream(WispUpstreamStream):
@@ -428,8 +438,16 @@ class _AgentWsWispStream(WispUpstreamStream):
         except Exception:  # noqa: BLE001
             reason = WISP_CLOSE_UNEXPECTED
         finally:
-            if not self._closed:
-                self._closed = True
+            was_closed = self._closed
+            self._closed = True
+            # R2-H3: Unconditionally close upstream agent WS so _active_clients slot is never leaked!
+            if not self._ws.closed:
+                try:
+                    await self._ws.close(1000, "wisp stream closed")
+                except Exception:  # noqa: BLE001
+                    pass
+            # R2-H3: _on_stream_data already emitted WISP_CLOSE_THROTTLED once on backpressure failure.
+            if not was_closed and reason != WISP_CLOSE_THROTTLED:
                 await self._on_close(self._stream_id, reason)
 
     async def write(self, data: bytes) -> None:
@@ -438,15 +456,18 @@ class _AgentWsWispStream(WispUpstreamStream):
         await self._ws.send_binary(data)
 
     async def close(self) -> None:
-        if self._closed:
-            return
         self._closed = True
-        self._reader_task.cancel()
-        try:
-            await self._reader_task
-        except BaseException:
-            pass
-        await self._ws.close(1000, "wisp stream closed")
+        if not self._reader_task.done() and asyncio.current_task() is not self._reader_task:
+            self._reader_task.cancel()
+            try:
+                await self._reader_task
+            except BaseException:
+                pass
+        if not self._ws.closed:
+            try:
+                await self._ws.close(1000, "wisp stream closed")
+            except Exception:  # noqa: BLE001
+                pass
 
 
 StreamFactory = Callable[
@@ -470,11 +491,14 @@ class WispMuxSession:
     )
     max_outbound_bytes: int = MAX_WISP_OUTBOUND_BYTES
     max_stream_queued_bytes: int = MAX_WISP_STREAM_QUEUED_BYTES
+    max_control_queue_bytes: int = MAX_WISP_CONTROL_QUEUE_BYTES
+    outbound_backpressure_timeout: float = OUTBOUND_BACKPRESSURE_TIMEOUT_SECONDS
     on_activity: Callable[[], None] | None = None
     streams: dict[int, WispUpstreamStream] = field(default_factory=dict)
     _stream_rx_count: dict[int, int] = field(default_factory=dict)
     _outbound_queue: deque[tuple[int, bytes, bool]] = field(default_factory=deque)
     _outbound_bytes: int = 0
+    _control_outbound_bytes: int = 0
     _stream_outbound_bytes: dict[int, int] = field(default_factory=dict)
     _outbound_cond: asyncio.Condition = field(default_factory=asyncio.Condition)
     inbound_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -483,6 +507,8 @@ class WispMuxSession:
     writer_idle: asyncio.Event = field(default_factory=asyncio.Event)
     _client_fence_events: dict[int, asyncio.Event] = field(default_factory=dict)
     _retired_events: dict[int, asyncio.Event] = field(default_factory=dict)
+    _bg_close_tasks: set[asyncio.Task[None]] = field(default_factory=set)
+    pending_handover: bool = False
     closed: bool = False
     handover_count: int = 0
     _writer_task: asyncio.Task[None] | None = None
@@ -492,8 +518,15 @@ class WispMuxSession:
         self.writer_idle.set()
 
     def start_writer(self) -> None:
-        if self._writer_task is None:
+        # R2-M1: Idempotently start or restart outbound writer if previous task exited before handover swap.
+        if not self.closed and (self._writer_task is None or self._writer_task.done()):
             self._writer_task = asyncio.get_running_loop().create_task(self._pump_outbound())
+
+    def _schedule_bg_task(self, coro: Awaitable[None]) -> None:
+        # R2-H3 / L9: Maintain strong references to background cleanup tasks until completion.
+        task = asyncio.get_running_loop().create_task(coro)  # type: ignore[arg-type]
+        self._bg_close_tasks.add(task)
+        task.add_done_callback(self._bg_close_tasks.discard)
 
     def _get_client_fence_event(self, target_epoch: int) -> asyncio.Event:
         ev = self._client_fence_events.get(target_epoch)
@@ -528,10 +561,11 @@ class WispMuxSession:
             return True
         try:
             await asyncio.wait_for(ev.wait(), timeout=timeout)
-            return True
         except asyncio.TimeoutError:
+            pass
+        finally:
             self._retired_events.pop(id(ws), None)
-            return self.active_ws is not ws
+        return self.active_ws is not ws
 
     async def enqueue_outbound_async(
         self,
@@ -539,17 +573,25 @@ class WispMuxSession:
         *,
         stream_id: int = 0,
         is_control: bool = False,
-        timeout: float = OUTBOUND_BACKPRESSURE_TIMEOUT_SECONDS,
+        timeout: float | None = None,
     ) -> bool:
         """Enqueues an outbound Wisp packet under strict byte-budget backpressure (zero silent popleft)."""
         if self.closed:
             return False
+        eff_timeout = self.outbound_backpressure_timeout if timeout is None else timeout
         pkt_len = len(packet)
+        close_ws_on_ctrl_overflow: AsyncWebSocketServerConn | None = None
         async with self._outbound_cond:
             if self.closed:
                 return False
-            if not is_control:
-                deadline = time.monotonic() + timeout
+            if is_control:
+                # R2-M2: Cap control packets strictly so slow readers spamming invalid CONNECT/DATA cannot OOM broker.
+                if self._control_outbound_bytes + pkt_len > self.max_control_queue_bytes:
+                    close_ws_on_ctrl_overflow = self.active_ws
+                else:
+                    self._control_outbound_bytes += pkt_len
+            else:
+                deadline = time.monotonic() + eff_timeout
                 while (
                     not self.closed
                     and (
@@ -572,9 +614,13 @@ class WispMuxSession:
                 self._outbound_bytes += pkt_len
                 if stream_id > 0:
                     self._stream_outbound_bytes[stream_id] = self._stream_outbound_bytes.get(stream_id, 0) + pkt_len
-            self._outbound_queue.append((stream_id, packet, is_control))
-            self._outbound_cond.notify_all()
-            return True
+            if close_ws_on_ctrl_overflow is None:
+                self._outbound_queue.append((stream_id, packet, is_control))
+                self._outbound_cond.notify_all()
+                return True
+        if not close_ws_on_ctrl_overflow.closed:
+            self._schedule_bg_task(close_ws_on_ctrl_overflow.close(1008, "control queue overflow"))
+        return False
 
     async def _pump_outbound(self) -> None:
         try:
@@ -590,7 +636,9 @@ class WispMuxSession:
                     if not self.handover_pause.is_set():
                         continue
                     stream_id, pkt, is_control = self._outbound_queue.popleft()
-                    if not is_control:
+                    if is_control:
+                        self._control_outbound_bytes = max(0, self._control_outbound_bytes - len(pkt))
+                    else:
                         self._outbound_bytes = max(0, self._outbound_bytes - len(pkt))
                         if stream_id > 0:
                             cur_s = self._stream_outbound_bytes.get(stream_id, 0) - len(pkt)
@@ -604,25 +652,30 @@ class WispMuxSession:
                 self.writer_idle.clear()
                 try:
                     if ws.closed:
-                        if not self.closed and self.active_ws is not ws:
-                            await self._requeue_front(stream_id, pkt, is_control)
-                            await asyncio.sleep(0.005)
+                        await self._requeue_front(stream_id, pkt, is_control)
+                        if not self.closed and (self.active_ws is not ws or self.pending_handover):
+                            await self.handover_pause.wait()
+                            await asyncio.sleep(0.01)
                             continue
-                        # Active socket died outside handover — stop silently dropping frames.
+                        # Active socket died outside handover — keep packet queued for any subsequent restart and exit.
                         break
                     await ws.send_binary(pkt)
                     if ws.closed:
-                        if not self.closed and self.active_ws is not ws:
-                            await self._requeue_front(stream_id, pkt, is_control)
+                        await self._requeue_front(stream_id, pkt, is_control)
+                        if not self.closed and (self.active_ws is not ws or self.pending_handover):
+                            await self.handover_pause.wait()
+                            await asyncio.sleep(0.01)
                             continue
                         break
                     if self.on_activity is not None:
                         self.on_activity()
                 except Exception:  # noqa: BLE001
-                    if not self.closed and self.active_ws is not ws:
-                        await self._requeue_front(stream_id, pkt, is_control)
+                    await self._requeue_front(stream_id, pkt, is_control)
+                    if not self.closed and (self.active_ws is not ws or self.pending_handover):
+                        await self.handover_pause.wait()
+                        await asyncio.sleep(0.01)
                     else:
-                        # Do not silently drop binary packets on a broken active socket (R1-H2).
+                        # Do not silently drop binary packets on a broken active socket (R1-H2 / R2-M1).
                         ws.closed = True
                         break
                 finally:
@@ -633,7 +686,9 @@ class WispMuxSession:
     async def _requeue_front(self, stream_id: int, pkt: bytes, is_control: bool) -> None:
         async with self._outbound_cond:
             self._outbound_queue.appendleft((stream_id, pkt, is_control))
-            if not is_control:
+            if is_control:
+                self._control_outbound_bytes += len(pkt)
+            else:
                 self._outbound_bytes += len(pkt)
                 if stream_id > 0:
                     self._stream_outbound_bytes[stream_id] = self._stream_outbound_bytes.get(stream_id, 0) + len(pkt)
@@ -657,7 +712,7 @@ class WispMuxSession:
                 upstream = self.streams.pop(stream_id, None)
                 self._stream_rx_count.pop(stream_id, None)
                 if upstream is not None:
-                    asyncio.create_task(upstream.close())
+                    self._schedule_bg_task(upstream.close())
                 if not self.closed:
                     await self.enqueue_outbound_async(
                         encode_wisp_close(stream_id, WISP_CLOSE_THROTTLED),
@@ -784,17 +839,18 @@ class WispMuxSession:
                     )
                     return
 
-                # R1-M6: Refill Wisp CONTINUE flow-control credits once half the window is consumed.
-                rx_count = self._stream_rx_count.get(stream_id, 0) + 1
-                if rx_count >= WISP_CONTINUE_REFILL_THRESHOLD:
-                    self._stream_rx_count[stream_id] = 0
-                    await self.enqueue_outbound_async(
-                        encode_wisp_continue(stream_id, WISP_INITIAL_BUFFER),
-                        stream_id=stream_id,
-                        is_control=True,
-                    )
-                else:
-                    self._stream_rx_count[stream_id] = rx_count
+                # R1-M6 / L2: Refill Wisp CONTINUE flow-control credits ONLY if stream is still open.
+                if stream_id in self.streams:
+                    rx_count = self._stream_rx_count.get(stream_id, 0) + 1
+                    if rx_count >= WISP_CONTINUE_REFILL_THRESHOLD:
+                        self._stream_rx_count[stream_id] = 0
+                        await self.enqueue_outbound_async(
+                            encode_wisp_continue(stream_id, WISP_INITIAL_BUFFER),
+                            stream_id=stream_id,
+                            is_control=True,
+                        )
+                    else:
+                        self._stream_rx_count[stream_id] = rx_count
                 return
 
             if pkt_type == WISP_PKT_CLOSE:
@@ -814,15 +870,18 @@ class WispMuxSession:
         if self.closed:
             return
         self.closed = True
+        self.pending_handover = False
         self.handover_pause.set()
         for ev in self._client_fence_events.values():
             ev.set()
+        self._client_fence_events.clear()
         for ev in self._retired_events.values():
             ev.set()
         self._retired_events.clear()
         async with self._outbound_cond:
             self._outbound_queue.clear()
             self._outbound_bytes = 0
+            self._control_outbound_bytes = 0
             self._stream_outbound_bytes.clear()
             self._outbound_cond.notify_all()
         if self._writer_task is not None:
@@ -837,6 +896,10 @@ class WispMuxSession:
         self._stream_rx_count.clear()
         if streams:
             await asyncio.gather(*(s.close() for s in streams), return_exceptions=True)
+        bg_tasks = list(self._bg_close_tasks)
+        self._bg_close_tasks.clear()
+        if bg_tasks:
+            await asyncio.gather(*bg_tasks, return_exceptions=True)
 
 
 class WispMuxManager:
@@ -906,6 +969,32 @@ class WispMuxManager:
                 return None
             return mux
 
+    async def reserve_handover(
+        self,
+        *,
+        prev_conn_id: str,
+        session_id: str,
+        owner_sub_hash: str,
+        new_epoch: int,
+    ) -> tuple[WispMuxSession | None, str]:
+        """L1: Atomically reserves the single allowed pending handover slot for `prev_conn_id`."""
+        async with self._lock:
+            mux = self._by_conn_id.get(prev_conn_id)
+            if mux is None or mux.closed:
+                return None, "not_found"
+            if mux.session_id != session_id or mux.owner_sub_hash != owner_sub_hash:
+                return None, "not_found"
+            if new_epoch <= mux.epoch:
+                return None, "not_found"
+            if mux.pending_handover:
+                return None, "conflict"
+            mux.pending_handover = True
+            return mux, "ok"
+
+    async def release_handover_reservation(self, mux: WispMuxSession) -> None:
+        async with self._lock:
+            mux.pending_handover = False
+
     async def execute_handover(
         self,
         mux: WispMuxSession,
@@ -915,89 +1004,127 @@ class WispMuxManager:
         new_ws: AsyncWebSocketServerConn,
         wait_client_fence: bool = False,
     ) -> tuple[str, list[int], AsyncWebSocketServerConn]:
-        """Atomically migrates all open Wisp streams from `old_ws` onto `new_ws` with bidirectional fencing."""
+        """Atomically migrates all open Wisp streams from `old_ws` onto `new_ws` with fail-closed bidirectional fencing."""
         new_conn_id = f"wconn-{secrets.token_hex(8)}"
+        swapped = False
         async with mux.handover_lock:
-            # L5: Re-check liveness and conn_id under manager lock before draining.
-            async with self._lock:
-                if mux.closed or mux.conn_id != prev_conn_id or new_epoch <= mux.epoch:
-                    raise PermissionError("handover target is no longer active or epoch is stale")
-
-            # 1. R1-H1 Client -> Server fence: if client signalled client_fence, let old_ws drain
-            #    every preceding client binary frame until `handover_client_fence` arrives.
-            if wait_client_fence:
-                fence_ev = mux._get_client_fence_event(new_epoch)
-                try:
-                    await asyncio.wait_for(fence_ev.wait(), timeout=HANDOVER_CLIENT_FENCE_TIMEOUT_SECONDS)
-                except asyncio.TimeoutError:
-                    pass
-
-            # 2. Acquire inbound_lock so zero in-flight handle_wisp_frame calls remain on old_ws,
-            #    and pause outbound pump so zero concurrent writes race on old_ws.
-            async with mux.inbound_lock:
-                mux.handover_pause.clear()
-                try:
-                    await asyncio.wait_for(mux.writer_idle.wait(), timeout=2.0)
-                except asyncio.TimeoutError:
-                    pass
-
-                old_ws = mux.active_ws
-
-                # 3. R1-H1 Server -> Client fence: emit final ordered server fence frame on old_ws
-                #    so the client knows every server->client tail frame on old_ws has been delivered.
-                if not old_ws.closed:
-                    try:
-                        await asyncio.wait_for(
-                            old_ws.send_text(
-                                json.dumps(
-                                    {
-                                        "type": "handover_server_fence",
-                                        "conn_id": prev_conn_id,
-                                        "next_epoch": new_epoch,
-                                    }
-                                )
-                            ),
-                            timeout=2.0,
-                        )
-                    except Exception:  # noqa: BLE001
-                        pass
-
-                # 4. L5: Atomically swap active_ws, conn_id, epoch, and lookup map under self._lock.
+            try:
+                # L5: Re-check liveness and conn_id under manager lock before draining.
                 async with self._lock:
-                    if mux.closed or mux.conn_id != prev_conn_id:
-                        mux.handover_pause.set()
-                        raise PermissionError("handover target closed during swap")
-                    mux.active_ws = new_ws
-                    mux.conn_id = new_conn_id
-                    mux.epoch = new_epoch
-                    mux.handover_count += 1
-                    migrated_ids = sorted(mux.streams.keys())
-                    self._by_conn_id.pop(prev_conn_id, None)
-                    self._by_conn_id[new_conn_id] = mux
+                    if mux.closed or mux.conn_id != prev_conn_id or new_epoch <= mux.epoch:
+                        raise PermissionError("handover target is no longer active or epoch is stale")
 
-                # 5. Send handover_ack + Wisp CONTINUE credits on new_ws BEFORE resuming outbound drain.
-                await new_ws.send_text(
-                    json.dumps(
-                        {
-                            "type": "handover_ack",
-                            "conn_id": new_conn_id,
-                            "prev_conn_id": prev_conn_id,
-                            "session_id": mux.session_id,
-                            "epoch": new_epoch,
-                            "migrated_streams": migrated_ids,
-                            "handover_count": mux.handover_count,
-                        }
+                # 1. R1-H1 / R2-H2 Client -> Server fence: fail closed on timeout and remove stale epoch event.
+                if wait_client_fence:
+                    fence_ev = mux._get_client_fence_event(new_epoch)
+                    try:
+                        await asyncio.wait_for(fence_ev.wait(), timeout=HANDOVER_CLIENT_FENCE_TIMEOUT_SECONDS)
+                    except asyncio.TimeoutError as exc:
+                        raise PermissionError("client handover fence timed out") from exc
+                    finally:
+                        mux._client_fence_events.pop(new_epoch, None)
+                    if mux.closed:
+                        raise PermissionError("handover target closed while awaiting client fence")
+
+                # 2. R2-M3: Bound inbound_lock acquisition so stalled upstream writes cannot hang handover indefinitely.
+                try:
+                    await asyncio.wait_for(
+                        mux.inbound_lock.acquire(), timeout=HANDOVER_INBOUND_LOCK_TIMEOUT_SECONDS
                     )
-                )
-                for sid in migrated_ids:
-                    await new_ws.send_binary(encode_wisp_continue(sid, WISP_INITIAL_BUFFER))
+                except asyncio.TimeoutError as exc:
+                    raise PermissionError("inbound stream busy; handover timed out") from exc
 
-                # 6. Resume outbound pump directly onto new_ws (draining any queued upstream bytes!)
-                #    and wake old_ws reader now that active_ws has atomically swapped.
-                mux.signal_ws_retired(old_ws)
-                mux.handover_pause.set()
-                async with mux._outbound_cond:
-                    mux._outbound_cond.notify_all()
+                try:
+                    mux.handover_pause.clear()
+                    try:
+                        try:
+                            await asyncio.wait_for(mux.writer_idle.wait(), timeout=2.0)
+                        except asyncio.TimeoutError as exc:
+                            raise PermissionError("outbound writer busy; handover timed out") from exc
+
+                        old_ws = mux.active_ws
+
+                        # 3. R2-H2 Server -> Client fence: fail closed before swap if fenced handover cannot emit server fence!
+                        if wait_client_fence:
+                            if old_ws.closed:
+                                raise PermissionError("previous websocket closed before server handover fence")
+                            try:
+                                await asyncio.wait_for(
+                                    old_ws.send_text(
+                                        json.dumps(
+                                            {
+                                                "type": "handover_server_fence",
+                                                "conn_id": prev_conn_id,
+                                                "next_epoch": new_epoch,
+                                            }
+                                        )
+                                    ),
+                                    timeout=2.0,
+                                )
+                            except Exception as exc:  # noqa: BLE001
+                                raise PermissionError(f"failed to send server handover fence: {exc}") from exc
+                        elif not old_ws.closed:
+                            try:
+                                await asyncio.wait_for(
+                                    old_ws.send_text(
+                                        json.dumps(
+                                            {
+                                                "type": "handover_server_fence",
+                                                "conn_id": prev_conn_id,
+                                                "next_epoch": new_epoch,
+                                            }
+                                        )
+                                    ),
+                                    timeout=2.0,
+                                )
+                            except Exception:  # noqa: BLE001
+                                pass
+
+                        # 4. L5: Atomically swap active_ws, conn_id, epoch, and lookup map under self._lock.
+                        async with self._lock:
+                            if mux.closed or mux.conn_id != prev_conn_id:
+                                raise PermissionError("handover target closed during swap")
+                            mux.active_ws = new_ws
+                            mux.conn_id = new_conn_id
+                            mux.epoch = new_epoch
+                            mux.handover_count += 1
+                            migrated_ids = sorted(mux.streams.keys())
+                            self._by_conn_id.pop(prev_conn_id, None)
+                            self._by_conn_id[new_conn_id] = mux
+                        swapped = True
+
+                        # 5. Send handover_ack + Wisp CONTINUE credits on new_ws BEFORE resuming outbound drain.
+                        await new_ws.send_text(
+                            json.dumps(
+                                {
+                                    "type": "handover_ack",
+                                    "conn_id": new_conn_id,
+                                    "prev_conn_id": prev_conn_id,
+                                    "session_id": mux.session_id,
+                                    "epoch": new_epoch,
+                                    "migrated_streams": migrated_ids,
+                                    "handover_count": mux.handover_count,
+                                }
+                            )
+                        )
+                        for sid in migrated_ids:
+                            await new_ws.send_binary(encode_wisp_continue(sid, WISP_INITIAL_BUFFER))
+
+                        # 6. R2-M1: Ensure outbound writer is running on new_ws and wake old_ws reader.
+                        mux.signal_ws_retired(old_ws)
+                        mux.start_writer()
+                    finally:
+                        # R2-H2: Always restore handover_pause even when handover fails before swap!
+                        mux.handover_pause.set()
+                        async with mux._outbound_cond:
+                            mux._outbound_cond.notify_all()
+                finally:
+                    mux.inbound_lock.release()
+            finally:
+                if not swapped and not mux.closed:
+                    mux._client_fence_events.pop(new_epoch, None)
+                    # Wake any old_ws waiting on wait_ws_retired so it sees retired==False and resumes reading!
+                    mux.signal_ws_retired(mux.active_ws)
 
         # 7. Cleanly retire old_ws outside locks without touching any upstream stream.
         try:
@@ -1116,6 +1243,8 @@ async def serve_wisp_connection(
     ws_deadline = loop.time() + float(max_ws_lifetime_seconds)
     handover_at = compute_handover_seconds(max_ws_lifetime_seconds)
     mux: WispMuxSession | None = None
+    handover_target: WispMuxSession | None = None
+    handover_swapped = False
     expired = False
     deadline_task: asyncio.Task[None] | None = None
     current_task = asyncio.current_task()
@@ -1127,22 +1256,23 @@ async def serve_wisp_connection(
         if mux is not None and mux.active_ws is not ws:
             return
         expired = True
-        try:
-            await asyncio.wait_for(
-                ws.send_text(
-                    json.dumps(
-                        {
-                            "type": "auth_expired",
-                            "session_id": session_id,
-                            "reason": "max websocket lifetime reached; re-authenticate",
-                        }
-                    )
-                ),
-                timeout=ws_close_timeout,
-            )
-        except Exception:  # noqa: BLE001
-            pass
-        await ws.close(WS_CLOSE_AUTH_EXPIRED, "auth expired")
+        if not ws.closed:
+            try:
+                await asyncio.wait_for(
+                    ws.send_text(
+                        json.dumps(
+                            {
+                                "type": "auth_expired",
+                                "session_id": session_id,
+                                "reason": "max websocket lifetime reached; re-authenticate",
+                            }
+                        )
+                    ),
+                    timeout=ws_close_timeout,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            await ws.close(WS_CLOSE_AUTH_EXPIRED, "auth expired")
         if mux is not None:
             await manager.release_if_active(mux, ws)
         if current_task is not None and not current_task.done():
@@ -1152,7 +1282,8 @@ async def serve_wisp_connection(
         nonlocal deadline_task
         if mux is not None and mux.active_ws is not ws:
             return
-        if not ws.closed and deadline_task is None:
+        # L6: Always fire hard deadline (and cancel blocked serve task) even if ws.closed is already True.
+        if deadline_task is None:
             deadline_task = loop.create_task(_expire_ws())
 
     # R1-M5: Independent hard deadline timer fires regardless of reader or handle_wisp_frame state.
@@ -1169,6 +1300,7 @@ async def serve_wisp_connection(
             if target is None:
                 await ws.close(4404, "handover target missing or invalid")
                 return
+            handover_target = target
 
             await ws.send_text(
                 json.dumps(
@@ -1252,6 +1384,7 @@ async def serve_wisp_connection(
             except PermissionError as exc:
                 await ws.close(4403, str(exc))
                 return
+            handover_swapped = True
             mux = target
             if on_registered is not None:
                 on_registered()
@@ -1306,19 +1439,22 @@ async def serve_wisp_connection(
                 if ctype == "ping":
                     await ws.send_text(json.dumps({"type": "pong", "epoch": mux.epoch}))
                 elif ctype == "handover_client_fence":
-                    # R1-H1: Client finished sending all pre-handover frames on this old_ws.
+                    # R1-H1 / R2-H2: Client finished sending all pre-handover frames on this old_ws.
                     try:
                         next_ep = int(ctrl.get("epoch", mux.epoch + 1))
                     except (TypeError, ValueError):
                         next_ep = mux.epoch + 1
                     mux.signal_client_fence(next_ep)
-                    # Wait for execute_handover to atomically swap active_ws before exiting into finally.
+                    # Wait for execute_handover to atomically swap active_ws; if handover fails, KEEP reading!
                     rem_wait = min(
                         HANDOVER_CLIENT_FENCE_TIMEOUT_SECONDS + 3.0,
                         max(0.1, ws_deadline - loop.time()),
                     )
-                    await mux.wait_ws_retired(ws, timeout=rem_wait)
-                    break
+                    retired = await mux.wait_ws_retired(ws, timeout=rem_wait)
+                    if retired:
+                        break
+                    mux._client_fence_events.pop(next_ep, None)
+                    continue
     except (WebSocketClosed, WebSocketError, asyncio.CancelledError):
         pass
     finally:
@@ -1328,6 +1464,9 @@ async def serve_wisp_connection(
                 await asyncio.wait_for(deadline_task, timeout=ws_close_timeout + 1.0)
             except Exception:  # noqa: BLE001
                 pass
+        if handover_target is not None and not handover_swapped and not handover_target.closed:
+            handover_target._client_fence_events.pop(epoch, None)
+            handover_target.signal_ws_retired(handover_target.active_ws)
         if mux is not None:
             await manager.release_if_active(mux, ws)
         if not ws.closed:
