@@ -54,7 +54,7 @@ from ws_protocol import (  # noqa: E402
 )
 
 UI_DIR = Path(__file__).resolve().parent / "ui"
-SESSION_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{2,63}$")
+SESSION_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$")
 SAFE_HOST_HEADER_RE = re.compile(
     r"^(?:[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?|\[[0-9A-Fa-f:]+\])(?::[0-9]{1,5})?$"
 )
@@ -1050,7 +1050,9 @@ class TerminalBroker:
 
         try:
             if attach_only:
-                # M1: `/ws/attach/<id>` accepts ONLY single-use HMAC attach token (strictly ignores X-Forwarded-*/Cookie).
+                # M1 + SPEC.md §5.10 (R2-L3): `/ws/attach/<id>` exempts missing Origin (native CLI),
+                # rejects mismatched Origin if present, and accepts ONLY single-use HMAC attach token.
+                validate_same_origin(headers, require_origin=False, require_origin_or_xhr=False)
                 if not self.allow_native_attach:
                     raise AuthError(403, "native terminal attach is disabled")
                 if not attach_token:

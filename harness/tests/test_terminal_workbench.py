@@ -720,6 +720,22 @@ class TestTerminalWorkbenchRuntime(unittest.TestCase):
             SyncWebSocketClient.connect("127.0.0.1", port, f"/ws/attach/{sid_a}", headers=alice)
         self.assertIn("401", str(ctx_hdrs_on_attach.exception))
 
+        # R2-L3: `/ws/attach/<id>` exempts missing Origin (CLI) but rejects mismatched Origin (403) without consuming token!
+        with self.assertRaises(WebSocketError) as ctx_bad_origin_attach:
+            SyncWebSocketClient.connect(
+                "127.0.0.1",
+                port,
+                f"/ws/attach/{sid_a}",
+                headers={"X-Nexus-Attach-Token": token, "Origin": "https://evil.example.invalid"},
+            )
+        self.assertIn("403", str(ctx_bad_origin_attach.exception))
+
+        # R2-L2: Trailing-hyphen and >63-char session IDs rejected cleanly (404).
+        for bad_sid in ("tui-trailing-", "a" * 64):
+            with self.assertRaises(WebSocketError) as ctx_bad_sid:
+                SyncWebSocketClient.connect("127.0.0.1", port, f"/ws/attach/{bad_sid}", headers={"X-Nexus-Attach-Token": token})
+            self.assertIn("404", str(ctx_bad_sid.exception))
+
         # Cross-session attach token refused with 403!
         with self.assertRaises(WebSocketError) as ctx_cross:
             SyncWebSocketClient.connect(

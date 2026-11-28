@@ -60,7 +60,7 @@ MAX_CLOCK_SKEW_SECONDS = 30.0
 MAX_AGENT_CLIENTS = 8
 PR_SET_DUMPABLE = 4
 OWNER_HASH_RE = re.compile(r"^[0-9a-f]{12}$")
-SESSION_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{2,63}$")
+SESSION_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$")
 NONCE_RE = re.compile(r"^[0-9a-fA-F]{16,64}$")
 TIMESTAMP_RE = re.compile(r"^[0-9]{9,12}$")
 
