@@ -49,7 +49,9 @@ class SlotHandle:
     _pty_proc: subprocess.Popen[bytes] | None = field(default=None, repr=False)
     _replay_buf: bytearray = field(default_factory=bytearray, repr=False)
     _subscribers: set[Callable[[bytes], None]] = field(default_factory=set, repr=False)
+    _exit_callbacks: set[Callable[[], None]] = field(default_factory=set, repr=False)
     _loop_registered: bool = field(default=False, repr=False)
+    _exited: bool = field(default=False, repr=False)
 
     def isolation_metadata(self, label_prefix: str = "nexus.workspace") -> dict[str, object]:
         return {
@@ -138,6 +140,10 @@ class RuntimeBackend(ABC):
     @abstractmethod
     def pool_telemetry(self) -> dict[str, object]:
         """Returns current warm-pool readiness and claim latency metrics."""
+
+    async def check_ready(self) -> bool:
+        """Returns True when the backend is ready to serve session requests."""
+        return True
 
 
 def _copy_clean_template(template_dir: Path | None, dest_workspace: Path) -> None:
@@ -634,22 +640,35 @@ class _PtyFanoutAttachment(ClientAttachment):
         self,
         slot: SlotHandle,
         on_output: Callable[[bytes], None],
+        on_exit: Callable[[], None],
     ) -> None:
         self._slot = slot
         self._on_output = on_output
+        self._on_exit = on_exit
         self._detached = False
         slot._subscribers.add(on_output)
+        slot._exit_callbacks.add(on_exit)
         if slot._replay_buf:
             on_output(bytes(slot._replay_buf))
+        if slot._exited:
+            on_exit()
 
     async def write(self, data: bytes) -> None:
         fd = self._slot._pty_master_fd
         if self._detached or fd is None or fd < 0 or not data:
             return
-        try:
-            os.write(fd, data)
-        except OSError:
-            pass
+        view = memoryview(data)
+        offset = 0
+        while offset < len(view):
+            try:
+                written = os.write(fd, view[offset:])
+                if written <= 0:
+                    break
+                offset += written
+            except BlockingIOError:
+                await asyncio.sleep(0.002)
+            except OSError:
+                break
 
     async def resize(self, cols: int, rows: int) -> None:
         fd = self._slot._pty_master_fd
@@ -668,6 +687,7 @@ class _PtyFanoutAttachment(ClientAttachment):
             return
         self._detached = True
         self._slot._subscribers.discard(self._on_output)
+        self._slot._exit_callbacks.discard(self._on_exit)
 
 
 class LocalPtyBackend(RuntimeBackend):
@@ -718,6 +738,17 @@ class LocalPtyBackend(RuntimeBackend):
                 except Exception:  # noqa: BLE001
                     pass
                 slot._loop_registered = False
+                slot._exited = True
+                if slot._pty_proc is not None and slot._pty_proc.poll() is None:
+                    try:
+                        slot._pty_proc.wait(timeout=0.05)
+                    except Exception:  # noqa: BLE001
+                        pass
+                for exit_cb in list(slot._exit_callbacks):
+                    try:
+                        exit_cb()
+                    except Exception:  # noqa: BLE001
+                        pass
                 return
             slot._replay_buf.extend(chunk)
             if len(slot._replay_buf) > REPLAY_BUFFER_MAX_BYTES:
@@ -902,9 +933,8 @@ class LocalPtyBackend(RuntimeBackend):
         cols: int = DEFAULT_COLS,
         rows: int = DEFAULT_ROWS,
     ) -> ClientAttachment:
-        del on_exit
         self._register_slot_reader(slot)
-        att = _PtyFanoutAttachment(slot, on_output)
+        att = _PtyFanoutAttachment(slot, on_output, on_exit)
         await att.resize(cols, rows)
         return att
 

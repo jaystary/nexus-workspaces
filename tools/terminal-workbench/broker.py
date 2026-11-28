@@ -41,7 +41,7 @@ from backends import (  # noqa: E402
     RuntimeBackend,
     SlotHandle,
 )
-from k8s_backend import KubernetesWarmPoolBackend  # noqa: E402
+from k8s_backend import KubernetesWarmPoolBackend, SessionPodConfig  # noqa: E402
 from session_agent import AGENT_DEFAULT_PORT  # noqa: E402
 from ws_protocol import (  # noqa: E402
     AsyncWebSocketServerConn,
@@ -58,12 +58,17 @@ SESSION_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{2,63}$")
 SAFE_HOST_HEADER_RE = re.compile(
     r"^(?:[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?|\[[0-9A-Fa-f:]+\])(?::[0-9]{1,5})?$"
 )
+# Reject duplicate security-critical headers and Transfer-Encoding (HTTP smuggling guard — H5).
 SINGLETON_HEADERS: frozenset[str] = frozenset(
     {
         "host",
         "content-length",
+        "transfer-encoding",
         "authorization",
         "origin",
+        "sec-fetch-site",
+        "cookie",
+        "x-forwarded-proto",
         "x-forwarded-user",
         "x-forwarded-preferred-username",
         "x-forwarded-groups",
@@ -71,6 +76,8 @@ SINGLETON_HEADERS: frozenset[str] = frozenset(
     }
 )
 MAX_HTTP_BODY_BYTES = 65536
+MAX_CLIENTS_PER_SESSION = 8
+MAX_WS_LIFETIME_SECONDS_LIMIT = 900  # 15m cap matching apps-login --cookie-expire=15m (SPEC.md §5.10)
 
 STATIC_ASSETS: dict[str, tuple[str, str]] = {
     "/assets/app.js": ("app.js", "application/javascript; charset=utf-8"),
@@ -78,17 +85,25 @@ STATIC_ASSETS: dict[str, tuple[str, str]] = {
     "/assets/styles.css": ("styles.css", "text/css; charset=utf-8"),
 }
 
+# Narrow CSP: 'self' covers same-origin HTTP and WebSocket upgrades in CSP3 (M5).
 STRICT_CSP = (
     "default-src 'none'; "
     "script-src 'self'; "
     "style-src 'self'; "
-    "connect-src 'self' ws: wss:; "
+    "connect-src 'self'; "
     "img-src 'self' data:; "
     "font-src 'self'; "
     "base-uri 'none'; "
     "form-action 'self'; "
     "frame-ancestors 'none'"
 )
+
+
+class _BadRequestError(Exception):
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.message = message
 
 
 @dataclass
@@ -100,6 +115,7 @@ class ConnectedClient:
     cols: int = DEFAULT_COLS
     rows: int = DEFAULT_ROWS
     connected_at: float = field(default_factory=time.time)
+    resetting: bool = False
     out_queue: asyncio.Queue[bytes | None] = field(default_factory=lambda: asyncio.Queue(maxsize=256))
 
 
@@ -174,8 +190,8 @@ def _render_dev_login_html(base_path: str, error_msg: str = "") -> bytes:
         '<main class="login-shell">\n'
         '  <div class="login-badge">LOOPBACK DEV SSO MODE · 127.0.0.1 ONLY</div>\n'
         "  <h1>Nexus Terminal Workbench</h1>\n"
-        "  <p class=\"login-sub\">Select an invented demo persona to test per-person multi-user isolation "
-        "(separate tmux servers, 0700 scratch dirs, and owner_sub_hash boundaries) in the same broker.</p>\n"
+        '  <p class="login-sub">Select an invented demo persona to test per-person multi-user isolation '
+        "(separate isolated sessions, 0700 scratch dirs, and owner_sub_hash boundaries) in the same broker.</p>\n"
         f"  {err_html}\n"
         '  <div class="persona-grid">\n'
         + "\n".join(cards)
@@ -200,6 +216,7 @@ class TerminalBroker:
         max_sessions_per_user: int = 4,
         max_total_sessions: int = 16,
         idle_timeout_minutes: int = 60,
+        max_ws_lifetime_seconds: int = MAX_WS_LIFETIME_SECONDS_LIMIT,
         allow_native_attach: bool = True,
         cockpit_split_pane: bool = True,
         base_path: str = "",
@@ -213,6 +230,8 @@ class TerminalBroker:
             raise ValueError("max_total_sessions must be in max_sessions_per_user..64")
         if not (5 <= idle_timeout_minutes <= 1440):
             raise ValueError("idle_timeout_minutes must be in 5..1440")
+        if not (1 <= max_ws_lifetime_seconds <= MAX_WS_LIFETIME_SECONDS_LIMIT):
+            raise ValueError(f"max_ws_lifetime_seconds must be in 1..{MAX_WS_LIFETIME_SECONDS_LIMIT}")
 
         self.host = host
         self.port = port
@@ -221,6 +240,7 @@ class TerminalBroker:
         self.max_sessions_per_user = max_sessions_per_user
         self.max_total_sessions = max_total_sessions
         self.idle_timeout_minutes = idle_timeout_minutes
+        self.max_ws_lifetime_seconds = max_ws_lifetime_seconds
         self.allow_native_attach = allow_native_attach
         self.cockpit_split_pane = cockpit_split_pane
         self.base_path = base_path.rstrip("/") if base_path and base_path != "/" else ""
@@ -256,35 +276,63 @@ class TerminalBroker:
         async with self._lock:
             all_sessions = list(self._sessions.values())
             self._sessions.clear()
-        for sess in all_sessions:
-            await self._teardown_session(sess)
+        # H4: Parallelize session teardown with bounded timeout inside terminationGracePeriodSeconds.
+        if all_sessions:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*(self._teardown_session(s) for s in all_sessions), return_exceptions=True),
+                    timeout=15.0,
+                )
+            except asyncio.TimeoutError:
+                pass
         await self.backend.shutdown()
 
     async def _idle_reaper_loop(self) -> None:
         timeout_sec = float(self.idle_timeout_minutes * 60)
         while True:
             await asyncio.sleep(30.0)
-            now = time.time()
-            stale: list[ManagedSession] = []
-            async with self._lock:
-                for sid, sess in list(self._sessions.items()):
-                    if not sess.clients and (now - sess.last_activity_at) > timeout_sec:
-                        stale.append(self._sessions.pop(sid))
-            for sess in stale:
-                await self._teardown_session(sess)
+            try:
+                now = time.time()
+                stale: list[ManagedSession] = []
+                async with self._lock:
+                    for sid, sess in list(self._sessions.items()):
+                        if not sess.clients and (now - sess.last_activity_at) > timeout_sec:
+                            stale.append(self._sessions.pop(sid))
+                for sess in stale:
+                    try:
+                        async with sess.op_lock:
+                            await self._teardown_session(sess)
+                    except Exception:  # noqa: BLE001
+                        # M3: Never let one transient backend error kill the idle reaper loop.
+                        pass
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001
+                pass
 
     async def _teardown_session(self, sess: ManagedSession) -> None:
         clients = list(sess.clients.values())
         sess.clients.clear()
         for client in clients:
+            client.resetting = True
             try:
                 await client.ws.send_text(json.dumps({"type": "session_closed", "session_id": sess.session_id}))
             except Exception:  # noqa: BLE001
                 pass
             if client.attachment is not None:
-                await client.attachment.detach()
-            await client.ws.close(1000, "session closed")
-        await self.backend.destroy_slot(sess.slot)
+                try:
+                    await client.attachment.detach()
+                except Exception:  # noqa: BLE001
+                    pass
+                client.attachment = None
+            try:
+                await client.ws.close(1000, "session closed")
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            await self.backend.destroy_slot(sess.slot)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _strip_base_path(self, raw_path: str) -> str:
         path = raw_path.split("?", 1)[0]
@@ -292,6 +340,24 @@ class TerminalBroker:
             stripped = path[len(self.base_path) :]
             return stripped if stripped else "/"
         return path
+
+    def _allowed_dev_hosts(self) -> frozenset[str]:
+        hosts = {
+            f"127.0.0.1:{self.bound_port}",
+            f"[::1]:{self.bound_port}",
+            f"localhost:{self.bound_port}",
+        }
+        if self.bound_port == 80:
+            hosts.update({"127.0.0.1", "[::1]", "localhost"})
+        return frozenset(hosts)
+
+    def _validate_dev_loopback_host(self, headers: dict[str, str]) -> None:
+        """Blocks DNS-rebinding attacks against loopback `--dev-login` broker (H5)."""
+        if not self.auth.dev_login:
+            return
+        host_hdr = next((v.strip().lower() for k, v in headers.items() if k.lower() == "host"), "")
+        if host_hdr not in self._allowed_dev_hosts():
+            raise AuthError(403, f"non-loopback Host header {host_hdr!r} refused in --dev-login mode")
 
     def _security_headers(self) -> list[str]:
         return [
@@ -341,6 +407,7 @@ class TerminalBroker:
             403: "Forbidden",
             404: "Not Found",
             405: "Method Not Allowed",
+            413: "Payload Too Large",
             429: "Too Many Requests",
             500: "Internal Server Error",
             503: "Service Unavailable",
@@ -379,30 +446,32 @@ class TerminalBroker:
             return None
         parts = lines[0].split(" ")
         if len(parts) < 2:
-            return None
+            raise _BadRequestError(400, "malformed HTTP request line")
         method = parts[0].upper()
         raw_target = parts[1]
         headers: dict[str, str] = {}
         seen_lower: set[str] = set()
         for line in lines[1:]:
-            if ":" in line:
-                k, v = line.split(":", 1)
-                ks = k.strip()
-                kl = ks.lower()
-                if kl in SINGLETON_HEADERS and kl in seen_lower:
-                    return None
-                seen_lower.add(kl)
-                headers[ks] = v.strip()
+            if ":" not in line:
+                raise _BadRequestError(400, "malformed HTTP header")
+            k, v = line.split(":", 1)
+            ks = k.strip()
+            kl = ks.lower()
+            if kl == "transfer-encoding":
+                raise _BadRequestError(400, "Transfer-Encoding is not permitted")
+            if kl in SINGLETON_HEADERS and kl in seen_lower:
+                raise _BadRequestError(400, f"duplicate header {kl!r} refused")
+            seen_lower.add(kl)
+            headers[ks] = v.strip()
 
         content_length = 0
         for k, v in headers.items():
             if k.lower() == "content-length":
-                try:
-                    content_length = int(v)
-                except ValueError:
-                    return None
+                if not v.isdigit():
+                    raise _BadRequestError(400, "invalid Content-Length")
+                content_length = int(v)
         if content_length < 0 or content_length > MAX_HTTP_BODY_BYTES:
-            return None
+            raise _BadRequestError(413, "HTTP request body exceeds limit")
         body = b""
         if content_length > 0:
             try:
@@ -444,14 +513,18 @@ class TerminalBroker:
     ) -> None:
         keep_open = False
         try:
-            req = await self._read_http_request(reader)
+            try:
+                req = await self._read_http_request(reader)
+            except _BadRequestError as exc:
+                await self._send_json(writer, exc.status, {"error": exc.message})
+                return
             if req is None:
                 return
             method, raw_target, headers, body = req
             path = self._strip_base_path(raw_target)
 
             # 1. Health endpoints (unauthenticated minimal status; zero user data).
-            if method == "GET" and path in ("/healthz", "/readyz"):
+            if method == "GET" and path == "/healthz":
                 telem = self.backend.pool_telemetry()
                 await self._send_json(
                     writer,
@@ -463,6 +536,28 @@ class TerminalBroker:
                         "warm_pool_size": telem.get("warm_pool_size"),
                     },
                 )
+                return
+
+            if method == "GET" and path == "/readyz":
+                ready = await self.backend.check_ready()
+                telem = self.backend.pool_telemetry()
+                await self._send_json(
+                    writer,
+                    200 if ready else 503,
+                    {
+                        "status": "ok" if ready else "unavailable",
+                        "backend": telem.get("backend"),
+                        "warm_ready": telem.get("warm_ready"),
+                        "warm_pool_size": telem.get("warm_pool_size"),
+                    },
+                )
+                return
+
+            # H5: Block DNS-rebinding Host headers on loopback `--dev-login` mode before routing.
+            try:
+                self._validate_dev_loopback_host(headers)
+            except AuthError as exc:
+                await self._send_json(writer, exc.status, {"error": exc.message})
                 return
 
             # 2. Static UI assets (strict hardcoded allowlist, zero CDN, zero path traversal).
@@ -494,7 +589,7 @@ class TerminalBroker:
                     return
                 if method == "POST":
                     try:
-                        validate_same_origin(headers, require_origin_or_xhr=False)
+                        validate_same_origin(headers, require_origin_or_xhr=True)
                     except AuthError as exc:
                         await self._send_json(writer, exc.status, {"error": exc.message})
                         return
@@ -547,7 +642,7 @@ class TerminalBroker:
                 if method in ("GET", "POST"):
                     if method == "POST":
                         try:
-                            validate_same_origin(headers, require_origin_or_xhr=False)
+                            validate_same_origin(headers, require_origin_or_xhr=True)
                         except AuthError as exc:
                             await self._send_json(writer, exc.status, {"error": exc.message})
                             return
@@ -559,10 +654,16 @@ class TerminalBroker:
                     )
                     return
 
-            # 4. WebSocket PTY endpoint: `/ws/sessions/<session_id>`
+            # 4a. Browser WebSocket PTY endpoint: `/ws/sessions/<session_id>` (apps-login / dev-cookie ONLY — M1).
             if method == "GET" and path.startswith("/ws/sessions/"):
                 session_id = path[len("/ws/sessions/") :]
-                keep_open = await self._handle_ws_upgrade(reader, writer, headers, session_id)
+                keep_open = await self._handle_ws_upgrade(reader, writer, headers, session_id, attach_only=False)
+                return
+
+            # 4b. Native CLI attach WebSocket endpoint: `/ws/attach/<session_id>` (single-use HMAC token ONLY — M1).
+            if method == "GET" and path.startswith("/ws/attach/"):
+                session_id = path[len("/ws/attach/") :]
+                keep_open = await self._handle_ws_upgrade(reader, writer, headers, session_id, attach_only=True)
                 return
 
             # 5. Authenticated UI root `/`
@@ -593,12 +694,10 @@ class TerminalBroker:
                 await self._send_json(writer, exc.status, {"error": exc.message})
                 return
 
+            # H5: Enforce same-origin / X-Requested-With on ALL state-changing REST calls (cluster + dev).
             if method in ("POST", "DELETE", "PUT", "PATCH"):
                 try:
-                    validate_same_origin(
-                        headers,
-                        require_origin_or_xhr=(identity.auth_source == "dev-cookie"),
-                    )
+                    validate_same_origin(headers, require_origin_or_xhr=True)
                 except AuthError as exc:
                     await self._send_json(writer, exc.status, {"error": exc.message})
                     return
@@ -639,6 +738,7 @@ class TerminalBroker:
                         "max_sessions_per_user": self.max_sessions_per_user,
                         "max_total_sessions": self.max_total_sessions,
                         "idle_timeout_minutes": self.idle_timeout_minutes,
+                        "max_ws_lifetime_seconds": self.max_ws_lifetime_seconds,
                     },
                 },
             )
@@ -750,7 +850,6 @@ class TerminalBroker:
             await self._send_json(writer, 201, sess.to_public_dict(self.label_prefix))
             return
 
-        # Session-specific routes: `/api/sessions/<id>[/reset|/attach-token]`
         if path.startswith("/api/sessions/"):
             rest = path[len("/api/sessions/") :]
             parts = rest.split("/")
@@ -762,7 +861,6 @@ class TerminalBroker:
 
             sess = self._get_owned_session_or_none(session_id, identity.owner_sub_hash)
             if sess is None:
-                # Uniform 404 for unknown AND foreign-owned sessions (zero existence oracle).
                 await self._send_json(writer, 404, {"error": "session not found"})
                 return
 
@@ -786,17 +884,28 @@ class TerminalBroker:
                         return
                     prev_slot = sess.slot
                     prev_slot_id = prev_slot.slot_id
-                    # Detach existing clients from old slot before swapping.
                     old_clients = list(sess.clients.values())
                     for c in old_clients:
+                        c.resetting = True
                         if c.attachment is not None:
-                            await c.attachment.detach()
+                            try:
+                                await c.attachment.detach()
+                            except Exception:  # noqa: BLE001
+                                pass
                             c.attachment = None
                     try:
                         new_slot, warm_hit, reset_ms = await self.backend.reset_slot(
                             prev_slot, identity.owner_sub_hash, sess.session_id
                         )
                     except Exception as exc:  # noqa: BLE001
+                        # M3: Reattach clients to previous slot so a failed reset never strands them detached!
+                        for c in old_clients:
+                            c.resetting = False
+                            if not c.ws.closed:
+                                try:
+                                    await self._attach_client_to_slot(c, prev_slot)
+                                except Exception:  # noqa: BLE001
+                                    pass
                         await self._send_json(writer, 503, {"error": f"throwaway reset failed: {exc}"})
                         return
 
@@ -806,7 +915,6 @@ class TerminalBroker:
                     sess.warm_hit = warm_hit
                     sess.last_activity_at = time.time()
 
-                    # Rebind live connected clients seamlessly to the fresh warm slot!
                     reset_event = json.dumps(
                         {
                             "type": "session_reset",
@@ -819,11 +927,13 @@ class TerminalBroker:
                         }
                     )
                     for c in list(sess.clients.values()):
-                        try:
-                            await c.ws.send_text(reset_event)
-                            await self._attach_client_to_slot(c, sess.slot)
-                        except Exception:  # noqa: BLE001
-                            pass
+                        c.resetting = False
+                        if not c.ws.closed:
+                            try:
+                                await c.ws.send_text(reset_event)
+                                await self._attach_client_to_slot(c, sess.slot)
+                            except Exception:  # noqa: BLE001
+                                pass
 
                     await self._send_json(
                         writer,
@@ -850,7 +960,8 @@ class TerminalBroker:
                 )
                 scheme = "https" if proto == "https" else "http"
                 base_url = f"{scheme}://{host_hdr}{self.base_path}"
-                ws_path = f"{self.base_path}/ws/sessions/{sess.session_id}"
+                # M1: Native attach uses dedicated `/ws/attach/<session_id>` route.
+                ws_path = f"{self.base_path}/ws/attach/{sess.session_id}"
                 cli_cmd = (
                     f"./tools/terminal-workbench/nexus-attach "
                     f"--url {shlex.quote(base_url)} --session {shlex.quote(sess.session_id)} "
@@ -879,12 +990,29 @@ class TerminalBroker:
 
     async def _attach_client_to_slot(self, client: ConnectedClient, slot: SlotHandle) -> None:
         def _on_output(chunk: bytes) -> None:
-            if not client.out_queue.full():
+            if client.out_queue.full():
+                try:
+                    client.out_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            try:
                 client.out_queue.put_nowait(chunk)
+            except asyncio.QueueFull:
+                pass
 
         def _on_exit() -> None:
-            # If the underlying PTY exited unexpectedly (not during reset), notify gracefully.
-            pass
+            # M2: Propagate unexpected PTY exit cleanly (never drop None sentinel; skip planned reset detach).
+            if client.resetting:
+                return
+            if client.out_queue.full():
+                try:
+                    client.out_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                client.out_queue.put_nowait(None)
+            except asyncio.QueueFull:
+                pass
 
         client.attachment = await self.backend.attach_client(
             slot,
@@ -900,6 +1028,8 @@ class TerminalBroker:
         writer: asyncio.StreamWriter,
         headers: dict[str, str],
         session_id: str,
+        *,
+        attach_only: bool,
     ) -> bool:
         try:
             ws_key = validate_ws_upgrade_headers(headers)
@@ -914,18 +1044,25 @@ class TerminalBroker:
         lower = {k.lower(): v.strip() for k, v in headers.items()}
         raw_auth = lower.get("authorization", "")
         bearer_token = raw_auth[7:].strip() if raw_auth.lower().startswith("bearer ") else ""
-        attach_token = bearer_token or lower.get("x-nexus-attach-token", "")
+        # Primary header is X-Nexus-Attach-Token (forwarded untouched by apps-login --skip-auth-strip-headers=true);
+        # Authorization: Bearer is supported as secondary fallback.
+        attach_token = lower.get("x-nexus-attach-token", "") or bearer_token
 
         try:
-            if attach_token:
+            if attach_only:
+                # M1: `/ws/attach/<id>` accepts ONLY single-use HMAC attach token (strictly ignores X-Forwarded-*/Cookie).
                 if not self.allow_native_attach:
                     raise AuthError(403, "native terminal attach is disabled")
+                if not attach_token:
+                    raise AuthError(401, "single-use attach token required on /ws/attach/")
                 identity = self.auth.consume_attach_token(attach_token, session_id)
                 client_kind = "cli"
             else:
-                validate_same_origin(headers, require_origin_or_xhr=False)
+                # M1 + SPEC.md §5.10: `/ws/sessions/<id>` requires non-empty same-origin Origin (CSWSH guard)
+                # and authenticates strictly via apps-login / dev-cookie (never attach tokens).
+                validate_same_origin(headers, require_origin=True)
                 identity = self.auth.authenticate_http(headers)
-                client_kind = "cli" if lower.get("x-nexus-client-kind") == "cli" else "browser"
+                client_kind = "browser"
         except AuthError as exc:
             await self._send_json(writer, exc.status, {"error": exc.message})
             return False
@@ -935,21 +1072,36 @@ class TerminalBroker:
             await self._send_json(writer, 404, {"error": "session not found"})
             return False
 
-        accept = compute_accept_key(ws_key)
-        resp = (
-            "HTTP/1.1 101 Switching Protocols\r\n"
-            "Upgrade: websocket\r\n"
-            "Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Accept: {accept}\r\n"
-            "Cache-Control: no-store\r\n\r\n"
-        )
-        writer.write(resp.encode("ascii"))
-        await writer.drain()
+        # M2 + M5: Guard client cap and attachment against concurrent reset/DELETE via sess.op_lock.
+        async with sess.op_lock:
+            if self._sessions.get(session_id) is not sess:
+                await self._send_json(writer, 404, {"error": "session not found"})
+                return False
+            if len(sess.clients) >= MAX_CLIENTS_PER_SESSION:
+                await self._send_json(writer, 429, {"error": "max concurrent clients per session reached"})
+                return False
 
-        ws = AsyncWebSocketServerConn(reader, writer)
-        client = ConnectedClient(client_id=f"c-{secrets.token_hex(4)}", kind=client_kind, ws=ws)
-        sess.clients[client.client_id] = client
-        sess.last_activity_at = time.time()
+            accept = compute_accept_key(ws_key)
+            resp = (
+                "HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Accept: {accept}\r\n"
+                "Cache-Control: no-store\r\n\r\n"
+            )
+            writer.write(resp.encode("ascii"))
+            await writer.drain()
+
+            ws = AsyncWebSocketServerConn(reader, writer)
+            client = ConnectedClient(client_id=f"c-{secrets.token_hex(4)}", kind=client_kind, ws=ws)
+            sess.clients[client.client_id] = client
+            sess.last_activity_at = time.time()
+            try:
+                await self._attach_client_to_slot(client, sess.slot)
+            except Exception:
+                sess.clients.pop(client.client_id, None)
+                await ws.close(1011, "attach failed")
+                return True
 
         loop = asyncio.get_running_loop()
         pump_task: asyncio.Task[None] | None = None
@@ -958,11 +1110,24 @@ class TerminalBroker:
             while not ws.closed:
                 chunk = await client.out_queue.get()
                 if chunk is None:
+                    # M2: Propagate unexpected PTY exit cleanly to client.
+                    try:
+                        await ws.send_text(
+                            json.dumps(
+                                {
+                                    "type": "session_closed",
+                                    "session_id": sess.session_id,
+                                    "reason": "pty exited",
+                                }
+                            )
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+                    await ws.close(1000, "pty exited")
                     return
                 await ws.send_binary(chunk)
 
         try:
-            await self._attach_client_to_slot(client, sess.slot)
             await ws.send_text(
                 json.dumps(
                     {
@@ -981,9 +1146,42 @@ class TerminalBroker:
             )
             await self._broadcast_clients(sess)
             pump_task = loop.create_task(_pump_output())
+            ws_deadline = time.monotonic() + float(self.max_ws_lifetime_seconds)
 
             while not ws.closed:
-                msg = await ws.recv()
+                remaining = ws_deadline - time.monotonic()
+                if remaining <= 0:
+                    try:
+                        await ws.send_text(
+                            json.dumps(
+                                {
+                                    "type": "auth_expired",
+                                    "session_id": sess.session_id,
+                                    "reason": "max websocket lifetime reached; re-authenticate",
+                                }
+                            )
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+                    await ws.close(4401, "auth expired")
+                    break
+                try:
+                    msg = await asyncio.wait_for(ws.recv(), timeout=remaining)
+                except asyncio.TimeoutError:
+                    try:
+                        await ws.send_text(
+                            json.dumps(
+                                {
+                                    "type": "auth_expired",
+                                    "session_id": sess.session_id,
+                                    "reason": "max websocket lifetime reached; re-authenticate",
+                                }
+                            )
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+                    await ws.close(4401, "auth expired")
+                    break
                 sess.last_activity_at = time.time()
                 if msg.opcode == OP_BINARY:
                     if client.attachment is not None:
@@ -997,8 +1195,11 @@ class TerminalBroker:
                         continue
                     ctype = ctrl.get("type")
                     if ctype == "resize":
-                        cols = max(20, min(500, int(ctrl.get("cols", DEFAULT_COLS))))
-                        rows = max(5, min(200, int(ctrl.get("rows", DEFAULT_ROWS))))
+                        try:
+                            cols = max(20, min(500, int(ctrl.get("cols", DEFAULT_COLS))))
+                            rows = max(5, min(200, int(ctrl.get("rows", DEFAULT_ROWS))))
+                        except (TypeError, ValueError):
+                            continue
                         client.cols = cols
                         client.rows = rows
                         if client.attachment is not None:
@@ -1019,28 +1220,54 @@ class TerminalBroker:
                 except BaseException:
                     pass
             if client.attachment is not None:
-                await client.attachment.detach()
+                try:
+                    await client.attachment.detach()
+                except Exception:  # noqa: BLE001
+                    pass
                 client.attachment = None
             await ws.close(1000, "")
             await self._broadcast_clients(sess)
         return True
 
 
-def build_backend_from_args(args: argparse.Namespace) -> RuntimeBackend:
+def _load_broker_config_file(config_file: str | None) -> dict[str, Any]:
+    if not config_file:
+        return {}
+    p = Path(config_file)
+    if not p.is_file():
+        raise FileNotFoundError(f"broker config file not found: {config_file}")
+    data = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("broker config file must contain a JSON object")
+    return data
+
+
+def build_backend_from_args(args: argparse.Namespace, cfg: dict[str, Any]) -> RuntimeBackend:
     if args.backend == "k8s":
-        node_sel: dict[str, str] | None = None
-        if args.k8s_node_selector:
-            node_sel = json.loads(args.k8s_node_selector)
+        if cfg:
+            pod_cfg = SessionPodConfig.from_config_dict(cfg)
+            ns = str(cfg.get("namespace") or args.k8s_namespace)
+            label_prefix = str(cfg.get("labelPrefix") or args.label_prefix)
+            warm_size = int(cfg.get("warmPoolSize", args.warm_pool_size))
+        else:
+            node_sel: dict[str, str] = {}
+            if args.k8s_node_selector:
+                node_sel = json.loads(args.k8s_node_selector)
+            pod_cfg = SessionPodConfig(
+                image=args.k8s_session_image,
+                agent_port=args.k8s_agent_port,
+                runtime_class_name=args.k8s_runtime_class,
+                task_label=args.k8s_task_label,
+                node_selector=node_sel,
+            )
+            ns = args.k8s_namespace
+            label_prefix = args.label_prefix
+            warm_size = args.warm_pool_size
         return KubernetesWarmPoolBackend(
-            namespace=args.k8s_namespace,
-            label_prefix=args.label_prefix,
-            warm_pool_size=args.warm_pool_size,
-            agent_port=args.k8s_agent_port,
-            session_image=args.k8s_session_image or None,
-            runtime_class_name=args.k8s_runtime_class or None,
-            task_label=args.k8s_task_label or None,
-            node_selector=node_sel,
-            manage_warm_pods=args.k8s_manage_warm_pods,
+            namespace=ns,
+            pod_config=pod_cfg,
+            label_prefix=label_prefix,
+            warm_pool_size=warm_size,
         )
     tpl = Path(args.workspace_template) if args.workspace_template else None
     state = Path(args.state_dir) if args.state_dir else None
@@ -1056,7 +1283,6 @@ def build_backend_from_args(args: argparse.Namespace) -> RuntimeBackend:
             state_dir=state,
             workspace_template=tpl,
         )
-    # auto: prefer real tmux when installed, fall back cleanly to persistent local-pty.
     if shutil.which("tmux"):
         return LocalTmuxBackend(
             warm_pool_size=args.warm_pool_size,
@@ -1071,8 +1297,8 @@ def build_backend_from_args(args: argparse.Namespace) -> RuntimeBackend:
 
 
 async def _run_broker(args: argparse.Namespace) -> int:
-    # Enforce hard fail-closed guard BEFORE allocating any socket or backend!
-    if os.environ.get("NEXUS_CLUSTER_MODE") == "1" and args.dev_login:
+    cluster_mode = os.environ.get("NEXUS_CLUSTER_MODE") == "1"
+    if cluster_mode and args.dev_login:
         print("error: --dev-login is strictly forbidden when NEXUS_CLUSTER_MODE=1", file=sys.stderr)
         return 2
     try:
@@ -1081,23 +1307,68 @@ async def _run_broker(args: argparse.Namespace) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
-    allowed_roles = tuple(r.strip() for r in (args.allowed_roles or "").split(",") if r.strip())
-    auth = Authenticator(dev_login=args.dev_login, allowed_roles=allowed_roles)
-    backend = build_backend_from_args(args)
-    broker = TerminalBroker(
-        host=args.host,
-        port=args.port,
-        backend=backend,
-        authenticator=auth,
-        max_sessions_per_user=args.max_sessions_per_user,
-        max_total_sessions=args.max_total_sessions,
-        idle_timeout_minutes=args.idle_timeout_minutes,
-        allow_native_attach=not args.no_native_attach,
-        cockpit_split_pane=not args.no_cockpit_split_pane,
-        base_path=args.base_path,
-        label_prefix=args.label_prefix,
-        stream_name=args.stream_name,
-    )
+    # H5: Refuse unguarded header auth on local backends unless NEXUS_CLUSTER_MODE=1 or explicit test flag.
+    if args.backend != "k8s" and not args.dev_login and not cluster_mode and not args.allow_unverified_local_headers:
+        print(
+            "error: local backend without --dev-login refuses unverified X-Forwarded-* headers; "
+            "pass --dev-login for loopback dev SSO (or --allow-unverified-local-headers for offline tests)",
+            file=sys.stderr,
+        )
+        return 2
+
+    try:
+        cfg = _load_broker_config_file(args.config_file)
+    except Exception as exc:  # noqa: BLE001
+        print(f"error: failed to load --config-file: {exc}", file=sys.stderr)
+        return 2
+
+    cfg_roles = cfg.get("roles")
+    if isinstance(cfg_roles, list) and cfg_roles:
+        allowed_roles = tuple(str(r).strip() for r in cfg_roles if str(r).strip())
+    else:
+        allowed_roles = tuple(r.strip() for r in (args.allowed_roles or "").split(",") if r.strip())
+
+    group_scheme = str(cfg.get("groupScheme") or args.group_scheme or "").strip()
+    factory_name = str(cfg.get("factoryName") or args.factory_name or "").strip()
+    stream_name = str(cfg.get("streamName") or args.stream_name or "workbench").strip()
+    label_prefix = str(cfg.get("labelPrefix") or args.label_prefix or "nexus.workspace").strip()
+    base_path = str(cfg.get("path") or args.base_path or "").rstrip("/")
+    max_per_user = int(cfg.get("maxSessionsPerUser", args.max_sessions_per_user))
+    max_total = int(cfg.get("maxTotalSessions", args.max_total_sessions))
+    idle_mins = int(cfg.get("idleTimeoutMinutes", args.idle_timeout_minutes))
+    max_ws_life = int(cfg.get("maxWsLifetimeSeconds", args.max_ws_lifetime_seconds))
+    warm_size = int(cfg.get("warmPoolSize", args.warm_pool_size))
+    allow_native = bool(cfg.get("allowNativeAttach", not args.no_native_attach))
+    cockpit_split = bool(cfg.get("cockpitSplitPane", not args.no_cockpit_split_pane))
+
+    try:
+        auth = Authenticator(
+            dev_login=args.dev_login,
+            allowed_roles=allowed_roles,
+            group_scheme=group_scheme,
+            factory_name=factory_name,
+            stream_name=stream_name,
+        )
+        backend = build_backend_from_args(args, cfg)
+        broker = TerminalBroker(
+            host=args.host,
+            port=args.port,
+            backend=backend,
+            authenticator=auth,
+            max_sessions_per_user=max_per_user,
+            max_total_sessions=max_total,
+            idle_timeout_minutes=idle_mins,
+            max_ws_lifetime_seconds=max_ws_life,
+            allow_native_attach=allow_native,
+            cockpit_split_pane=cockpit_split,
+            base_path=base_path,
+            label_prefix=label_prefix,
+            stream_name=stream_name,
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"error: invalid broker configuration: {exc}", file=sys.stderr)
+        return 2
+
     await broker.start()
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -1114,7 +1385,7 @@ async def _run_broker(args: argparse.Namespace) -> int:
                 "port": broker.bound_port,
                 "backend": broker.backend.backend_name,
                 "dev_login": broker.auth.dev_login,
-                "warm_pool_size": args.warm_pool_size,
+                "warm_pool_size": warm_size,
                 "base_path": broker.base_path or "/",
             }
         ),
@@ -1129,6 +1400,7 @@ async def _run_broker(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Nexus Per-Stream Multi-Person Terminal Broker.")
+    parser.add_argument("--config-file", default=os.environ.get("NEXUS_BROKER_CONFIG_FILE") or None)
     parser.add_argument("--host", default=os.environ.get("NEXUS_BROKER_HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("NEXUS_BROKER_PORT", "7681")))
     parser.add_argument(
@@ -1152,27 +1424,36 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         default=int(os.environ.get("NEXUS_IDLE_TIMEOUT_MINUTES", "60")),
     )
+    parser.add_argument(
+        "--max-ws-lifetime-seconds",
+        type=int,
+        default=int(os.environ.get("NEXUS_MAX_WS_LIFETIME_SECONDS", str(MAX_WS_LIFETIME_SECONDS_LIMIT))),
+    )
     parser.add_argument("--no-native-attach", action="store_true")
     parser.add_argument("--no-cockpit-split-pane", action="store_true")
     parser.add_argument("--allowed-roles", default=os.environ.get("NEXUS_ALLOWED_ROLES", ""))
+    parser.add_argument("--group-scheme", default=os.environ.get("NEXUS_GROUP_SCHEME", ""))
+    parser.add_argument("--factory-name", default=os.environ.get("NEXUS_FACTORY_NAME", ""))
     parser.add_argument("--workspace-template", default=os.environ.get("NEXUS_WORKSPACE_TEMPLATE") or None)
     parser.add_argument("--state-dir", default=os.environ.get("NEXUS_STATE_DIR") or None)
     parser.add_argument("--dev-login", action="store_true", help="Loopback-only local demo persona login.")
+    parser.add_argument(
+        "--allow-unverified-local-headers",
+        action="store_true",
+        help="Offline test-only opt-in to accept X-Forwarded-* headers on local backends.",
+    )
     parser.add_argument("--base-path", default=os.environ.get("NEXUS_BASE_PATH", ""))
     parser.add_argument("--label-prefix", default=os.environ.get("NEXUS_LABEL_PREFIX", "nexus.workspace"))
     parser.add_argument("--stream-name", default=os.environ.get("NEXUS_STREAM_NAME", "workbench"))
-    # Kubernetes backend options
+    # Kubernetes backend overrides (normally supplied via --config-file from ConfigMap/terminal-broker-config)
     parser.add_argument("--k8s-namespace", default=os.environ.get("NEXUS_TERMINAL_NAMESPACE", "terminal-workbench"))
-    parser.add_argument("--k8s-agent-port", type=int, default=int(os.environ.get("NEXUS_AGENT_PORT", str(AGENT_DEFAULT_PORT))))
+    parser.add_argument(
+        "--k8s-agent-port", type=int, default=int(os.environ.get("NEXUS_AGENT_PORT", str(AGENT_DEFAULT_PORT)))
+    )
     parser.add_argument("--k8s-session-image", default=os.environ.get("NEXUS_SESSION_IMAGE", ""))
     parser.add_argument("--k8s-runtime-class", default=os.environ.get("NEXUS_RUNTIME_CLASS", ""))
     parser.add_argument("--k8s-task-label", default=os.environ.get("NEXUS_TASK_LABEL", ""))
     parser.add_argument("--k8s-node-selector", default=os.environ.get("NEXUS_SESSION_NODE_SELECTOR", ""))
-    parser.add_argument(
-        "--k8s-manage-warm-pods",
-        action="store_true",
-        default=os.environ.get("NEXUS_K8S_MANAGE_WARM_PODS", "0") == "1",
-    )
     args = parser.parse_args(argv)
     return asyncio.run(_run_broker(args))
 

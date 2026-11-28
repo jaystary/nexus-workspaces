@@ -506,7 +506,7 @@
           break;
         }
         case "X": {
-          const n = Math.max(1, param(0, 1));
+          const n = Math.max(1, Math.min(this.cols, param(0, 1)));
           const row = st.grid[st.cy];
           for (let c = st.cx; c < Math.min(this.cols, st.cx + n); c += 1) {
             row[c] = { ch: " ", attr: defaultAttr() };
@@ -515,7 +515,7 @@
           break;
         }
         case "P": {
-          const n = Math.max(1, param(0, 1));
+          const n = Math.max(1, Math.min(this.cols, param(0, 1)));
           const row = st.grid[st.cy];
           row.splice(st.cx, n);
           while (row.length < this.cols) row.push({ ch: " ", attr: defaultAttr() });
@@ -523,7 +523,7 @@
           break;
         }
         case "@": {
-          const n = Math.max(1, param(0, 1));
+          const n = Math.max(1, Math.min(this.cols, param(0, 1)));
           const row = st.grid[st.cy];
           for (let i = 0; i < n; i += 1) row.splice(st.cx, 0, { ch: " ", attr: defaultAttr() });
           row.length = this.cols;
@@ -531,7 +531,7 @@
           break;
         }
         case "L": {
-          const n = Math.max(1, param(0, 1));
+          const n = Math.max(1, Math.min(this.rows, param(0, 1)));
           for (let i = 0; i < n; i += 1) {
             st.grid.splice(st.scrollBottom, 1);
             st.grid.splice(st.cy, 0, makeRow(this.cols));
@@ -540,7 +540,7 @@
           break;
         }
         case "M": {
-          const n = Math.max(1, param(0, 1));
+          const n = Math.max(1, Math.min(this.rows, param(0, 1)));
           for (let i = 0; i < n; i += 1) {
             st.grid.splice(st.cy, 1);
             st.grid.splice(st.scrollBottom, 0, makeRow(this.cols));
@@ -787,7 +787,9 @@
         if (!text) return;
         ev.preventDefault();
         if (this.bracketedPaste) {
-          this.onInput("\x1b[200~" + text + "\x1b[201~");
+          // Strip ESC bytes so clipboard text cannot inject CSI 201~ bracketed-paste breakout (M4).
+          const safeText = text.replace(/\x1b/g, "");
+          this.onInput("\x1b[200~" + safeText + "\x1b[201~");
         } else {
           this.onInput(text);
         }

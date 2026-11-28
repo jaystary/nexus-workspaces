@@ -24,6 +24,14 @@ OP_PONG = 0xA
 
 MAX_FRAME_BYTES = 1024 * 1024  # 1 MiB DoS cap per frame/message
 MAX_CONTROL_BYTES = 125
+RESERVED_CLOSE_CODES: frozenset[int] = frozenset({1004, 1005, 1006, 1015})
+
+
+def sanitize_close_code(code: int) -> int:
+    """Returns a wire-valid RFC 6455 close code (never echoing reserved 1004/1005/1006/1015)."""
+    if code < 1000 or code >= 5000 or code in RESERVED_CLOSE_CODES:
+        return 1000
+    return code
 
 
 class WebSocketError(Exception):
@@ -155,7 +163,8 @@ class AsyncWebSocketServerConn:
     async def close(self, code: int = 1000, reason: str = "") -> None:
         if self.closed:
             return
-        body = struct.pack("!H", code) + reason.encode("utf-8")[:120]
+        safe_code = sanitize_close_code(code)
+        body = struct.pack("!H", safe_code) + reason.encode("utf-8")[:120]
         try:
             await self.send_frame(OP_CLOSE, body)
         finally:
@@ -371,7 +380,8 @@ class AsyncWebSocketClient:
     async def close(self, code: int = 1000, reason: str = "") -> None:
         if self.closed:
             return
-        body = struct.pack("!H", code) + reason.encode("utf-8")[:120]
+        safe_code = sanitize_close_code(code)
+        body = struct.pack("!H", safe_code) + reason.encode("utf-8")[:120]
         try:
             await self.send_frame(OP_CLOSE, body)
         finally:
@@ -393,6 +403,8 @@ class AsyncWebSocketClient:
         opcode = b0 & 0x0F
         masked = bool(b1 & 0x80)
         length = b1 & 0x7F
+        if masked:
+            raise WebSocketError("RFC 6455 forbids masked server-to-client frames")
         try:
             if length == 126:
                 (length,) = struct.unpack("!H", await self._reader.readexactly(2))
@@ -404,13 +416,10 @@ class AsyncWebSocketClient:
         if length > MAX_FRAME_BYTES:
             raise WebSocketError("upstream frame exceeds 1 MiB limit", close_code=1009)
         try:
-            mask_key = await self._reader.readexactly(4) if masked else None
             payload = await self._reader.readexactly(length) if length else b""
         except (asyncio.IncompleteReadError, ConnectionError, OSError) as exc:
             self.closed = True
             raise WebSocketClosed(1006, "EOF in payload") from exc
-        if mask_key is not None:
-            payload = apply_mask(payload, mask_key)
         return fin, opcode, payload
 
     async def recv(self) -> WSMessage:
@@ -568,7 +577,8 @@ class SyncWebSocketClient:
             return
         self.closed = True
         try:
-            body = struct.pack("!H", code) + reason.encode("utf-8")[:120]
+            safe_code = sanitize_close_code(code)
+            body = struct.pack("!H", safe_code) + reason.encode("utf-8")[:120]
             self.sock.sendall(encode_frame(OP_CLOSE, body, masked=True))
         except OSError:
             pass
@@ -585,16 +595,15 @@ class SyncWebSocketClient:
         opcode = b0 & 0x0F
         masked = bool(b1 & 0x80)
         length = b1 & 0x7F
+        if masked:
+            raise WebSocketError("RFC 6455 forbids masked server-to-client frames")
         if length == 126:
             (length,) = struct.unpack("!H", self._read_exact(2))
         elif length == 127:
             (length,) = struct.unpack("!Q", self._read_exact(8))
         if length > MAX_FRAME_BYTES:
             raise WebSocketError("server frame exceeds 1 MiB limit", close_code=1009)
-        mask_key = self._read_exact(4) if masked else None
         payload = self._read_exact(length) if length else b""
-        if mask_key is not None:
-            payload = apply_mask(payload, mask_key)
         return fin, opcode, payload
 
     def recv(self, timeout: float | None = None) -> WSMessage:

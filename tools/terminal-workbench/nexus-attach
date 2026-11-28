@@ -26,7 +26,7 @@ from ws_protocol import (  # noqa: E402
     WebSocketError,
 )
 
-DETACH_BYTE = b"\x1d"  # Ctrl+] detaches cleanly without killing the remote tmux session.
+DETACH_BYTE = b"\x1d"  # Ctrl+] detaches cleanly without killing the remote persistent session.
 
 
 def _query_tty_size(fd: int, default_cols: int, default_rows: int) -> tuple[int, int]:
@@ -51,7 +51,7 @@ def _build_ws_target(base_url: str, session_id: str) -> tuple[str, int, str, boo
         raise ValueError(f"missing host in URL {base_url!r}")
     port = parsed.port or (443 if use_tls else 80)
     prefix = parsed.path.rstrip("/")
-    ws_path = f"{prefix}/ws/sessions/{session_id}"
+    ws_path = f"{prefix}/ws/attach/{session_id}"
     return host, port, ws_path, use_tls
 
 
@@ -68,7 +68,7 @@ def attach_session(
     """Connects local stdin/stdout directly to a live remote terminal session over RFC 6455 WebSocket."""
     host, port, ws_path, use_tls = _build_ws_target(base_url, session_id)
     headers = {
-        "Authorization": f"Bearer {token.strip()}",
+        "X-Nexus-Attach-Token": token.strip(),
         "X-Nexus-Client-Kind": "cli",
     }
     client = SyncWebSocketClient.connect(

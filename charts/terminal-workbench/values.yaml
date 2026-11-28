@@ -4,6 +4,9 @@
 
 registry: registry.example.invalid
 labelPrefix: nexus.workspace
+# Required Factory name & Stream groupScheme matching `installation.identity.groupScheme` (exact group equality, H1).
+factoryName: ""
+groupScheme: "/{factory}/{stream}/{role}"
 streamName: workbench
 # Optional non-betrieb Task label required by A5 when deployed inside a `usesKernel: true` Stream.
 taskLabel: ""
@@ -13,7 +16,9 @@ devLogin: false
 image:
   repository: spiegel/nexus-workspaces/terminal-workbench
   tag: 3.14.10-alpine3.24
-  digest: sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67
+  # Immutable OCI digest (`sha256:<64-lowercase-hex>`) of the built Terminal Workbench image.
+  # MUST be supplied on deploy via `-f` or `--set`; empty, all-zero, or vanilla base-image digests fail closed (H2).
+  digest: ""
   pullPolicy: IfNotPresent
 
 terminal:
@@ -28,13 +33,16 @@ terminal:
   maxTotalSessions: 16
   warmPoolSize: 3
   idleTimeoutMinutes: 60
+  # Maximum WebSocket connection lifetime in seconds (<= 900s / 15m matching apps-login --cookie-expire=15m).
+  maxWsLifetimeSeconds: 900
   allowNativeAttach: true
   cockpitSplitPane: true
 
 broker:
+  # Single active broker replica owns in-memory session/token state and per-pod warm-pool Secrets (H4).
+  # Values other than 1 fail closed.
   replicas: 1
   terminationGracePeriodSeconds: 30
-  manageWarmPods: true
   nodeSelector: {}
   tolerations: []
   resources:
@@ -48,13 +56,15 @@ broker:
       ephemeral-storage: 256Mi
 
 warmPool:
-  # "broker-managed" spawns per-pod unique-secret warm pods via K8s API + renders PodTemplate;
-  # "replicaset" additionally renders a ReplicaSet maintaining warmPoolSize idle pods.
+  # Broker is the sole warm-pool manager (creates per-pod 0400 Secrets + restricted-PSS Pods via K8s API).
+  # Any other mode (e.g. legacy ReplicaSet) fails closed (C2).
   mode: broker-managed
 
 sessionPod:
   runtimeClassName: ""
   terminationGracePeriodSeconds: 15
+  # Hard pod lifetime safety net (seconds) guaranteeing automatic cleanup even if broker terminates abnormally (H4).
+  activeDeadlineSeconds: 28800
   scratchSizeLimit: 512Mi
   nodeSelector: {}
   tolerations: []

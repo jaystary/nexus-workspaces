@@ -1,8 +1,24 @@
 {{- /* Feature: WS-UX-3 — Terminal Workbench Runtime (WS-UX-3b, #173) */ -}}
-{{- /* Non-secret declarative runtime configuration for terminal-broker. */ -}}
+{{- /* Single-source-of-truth declarative runtime & SessionPodConfig JSON for terminal-broker (H1/H3/H4). */ -}}
 {{- include "terminal-workbench.validate" . -}}
 {{- $ns := include "terminal-workbench.namespace" . -}}
 {{- $t := .Values.terminal -}}
+{{- $img := include "terminal-workbench.imageRef" . -}}
+{{- $agentPort := int ($t.agentPort | default 7682) -}}
+{{- $sessionPod := dict
+  "image" $img
+  "imagePullPolicy" (.Values.image.pullPolicy | default "IfNotPresent")
+  "agentPort" $agentPort
+  "serviceAccountName" "terminal-session"
+  "runtimeClassName" (.Values.sessionPod.runtimeClassName | default "")
+  "taskLabel" (.Values.taskLabel | default "")
+  "terminationGracePeriodSeconds" (int (.Values.sessionPod.terminationGracePeriodSeconds | default 15))
+  "activeDeadlineSeconds" (int (.Values.sessionPod.activeDeadlineSeconds | default 28800))
+  "scratchSizeLimit" (.Values.sessionPod.scratchSizeLimit | default "512Mi")
+  "nodeSelector" (.Values.sessionPod.nodeSelector | default dict)
+  "tolerations" (.Values.sessionPod.tolerations | default list)
+  "resources" (.Values.sessionPod.resources | default dict)
+-}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -16,17 +32,21 @@ data:
     "namespace" $ns
     "service" $t.service
     "port" (int $t.port)
-    "agentPort" (int ($t.agentPort | default 7682))
+    "agentPort" $agentPort
     "path" $t.path
     "roles" $t.roles
+    "factoryName" .Values.factoryName
+    "groupScheme" .Values.groupScheme
+    "streamName" .Values.streamName
+    "labelPrefix" .Values.labelPrefix
     "maxSessionsPerUser" (int $t.maxSessionsPerUser)
     "maxTotalSessions" (int $t.maxTotalSessions)
     "warmPoolSize" (int $t.warmPoolSize)
     "idleTimeoutMinutes" (int $t.idleTimeoutMinutes)
+    "maxWsLifetimeSeconds" (int ($t.maxWsLifetimeSeconds | default 900))
     "allowNativeAttach" (eq $t.allowNativeAttach true)
     "cockpitSplitPane" (eq $t.cockpitSplitPane true)
-    "labelPrefix" .Values.labelPrefix
-    "streamName" .Values.streamName
     "runtimeClassName" (.Values.sessionPod.runtimeClassName | default "")
     "taskLabel" (.Values.taskLabel | default "")
+    "sessionPod" $sessionPod
     | toJson | quote }}

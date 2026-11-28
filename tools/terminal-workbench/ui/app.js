@@ -97,6 +97,11 @@
     if (state.me) {
       $("stream-badge").textContent = "stream: " + state.me.stream_name;
       $("backend-badge").textContent = "backend: " + state.me.backend;
+      const persistLabel = state.me.backend === "local-tmux" ? "tmux persistent" : "persistent PTY";
+      const hintEl = $("footer-hint");
+      if (hintEl) {
+        hintEl.textContent = "VT100 / ANSI / 256-color / TrueColor · Alt-Screen (?1049h) · " + persistLabel + " across disconnect";
+      }
       $("user-name").textContent = state.me.username;
       $("user-hash").textContent = state.me.owner_sub_hash;
       if (state.me.auth_mode === "dev-login") {
@@ -240,7 +245,8 @@
       state.ws = null;
     }
     state.wsConnected = false;
-    setWsVisual("disconnected", manual ? "Disconnected (tmux session kept alive)" : "Disconnected");
+    const engineLabel = state.me && state.me.backend === "local-tmux" ? "tmux" : "persistent PTY";
+    setWsVisual("disconnected", manual ? "Disconnected (" + engineLabel + " session kept alive)" : "Disconnected");
     renderTabs();
   }
 
@@ -298,6 +304,16 @@
         } else if (msg.type === "session_closed") {
           showToast("Session closed");
           refreshState();
+        } else if (msg.type === "auth_expired") {
+          state.manualDisconnect = true;
+          showToast("Session authentication expired — re-authenticating…");
+          window.setTimeout(() => {
+            if (state.me && state.me.auth_mode === "dev-login") {
+              window.location.assign(apiUrl("/login"));
+            } else {
+              window.location.reload();
+            }
+          }, 400);
         }
       }
     };
@@ -306,13 +322,26 @@
       /* handled by onclose */
     };
 
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
       if (state.ws !== ws) return;
       state.ws = null;
       state.wsConnected = false;
       renderTabs();
+      if (ev && ev.code === 4401) {
+        state.manualDisconnect = true;
+        setWsVisual("disconnected", "Authentication expired — reloading…");
+        window.setTimeout(() => {
+          if (state.me && state.me.auth_mode === "dev-login") {
+            window.location.assign(apiUrl("/login"));
+          } else {
+            window.location.reload();
+          }
+        }, 400);
+        return;
+      }
       if (state.manualDisconnect || state.activeSessionId !== sessionId) {
-        setWsVisual("disconnected", "Disconnected (tmux session kept alive)");
+        const engineLabel = state.me && state.me.backend === "local-tmux" ? "tmux" : "persistent PTY";
+        setWsVisual("disconnected", "Disconnected (" + engineLabel + " session kept alive)");
         return;
       }
       setWsVisual("reconnecting", "Reconnecting in " + Math.round(state.reconnectDelayMs / 100) / 10 + "s…");
@@ -502,7 +531,8 @@
       if (!state.activeSessionId) return;
       if (state.wsConnected) {
         disconnectWs(true);
-        showToast("WebSocket disconnected — tmux keeps running in background");
+        const engineLabel = state.me && state.me.backend === "local-tmux" ? "tmux" : "persistent PTY";
+        showToast("WebSocket disconnected — " + engineLabel + " keeps running in background");
       } else {
         connectWs(state.activeSessionId);
       }

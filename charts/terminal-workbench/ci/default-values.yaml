@@ -1,14 +1,17 @@
 # Feature: WS-UX-3 — Terminal Workbench Runtime (WS-UX-3b, #173)
 # Default CI overlay for `make check-helm` (`helm lint` + `helm template`).
+# Supplies a synthetic built-image digest distinct from all-zeros and the vanilla python base digest.
 registry: registry.example.invalid
 labelPrefix: workspace.example.invalid
+factoryName: sample-factory
+groupScheme: "/{factory}/{stream}/{role}"
 streamName: sample-stream
 taskLabel: terminal
 
 image:
   repository: spiegel/nexus-workspaces/terminal-workbench
   tag: 3.14.10-alpine3.24
-  digest: sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67
+  digest: "sha256:1111111111111111111111111111111111111111111111111111111111111111"
 
 terminal:
   namespace: terminal-workbench
@@ -23,5 +26,6 @@ terminal:
   maxTotalSessions: 16
   warmPoolSize: 3
   idleTimeoutMinutes: 60
+  maxWsLifetimeSeconds: 900
   allowNativeAttach: true
   cockpitSplitPane: true

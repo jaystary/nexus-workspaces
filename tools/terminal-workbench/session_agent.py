@@ -4,20 +4,26 @@
 
 Security invariants:
   - Runs with zero Kubernetes API privileges (`automountServiceAccountToken: false`).
-  - Verifies timestamped + nonce-protected HMAC-SHA256 broker headers on every `WS /pty` upgrade.
-  - Permanently latches the first verified `(owner_sub_hash, session_id)` for the pod lifetime;
-    any subsequent request for a different owner or session is refused with `403 Forbidden`.
-  - Strips `NEXUS_AGENT_SECRET` from `os.environ` at startup and spawns shells with a minimal
-    credential-free environment rooted inside the pod's `tmpfs` scratch directory.
+  - Loads its unique per-pod shared secret from a `0400` projected/Secret volume (`--secret-file`,
+    the sole delivery mechanism used by `KubernetesWarmPoolBackend` so zero secret sits in Pod spec
+    YAML; env fallback is kept strictly for standalone offline tests).
+  - On Linux, invokes `prctl(PR_SET_DUMPABLE, 0)` before spawning any user shell so same-UID child
+    processes cannot read `/proc/1/{environ,mem}` or `ptrace` the agent process, and installs a
+    `SIGCHLD` reaper so PID 1 never accumulates zombie children.
+  - Verifies strict integer timestamp + single-use nonce + HMAC-SHA256 broker headers on every
+    `WS /pty` upgrade, and permanently latches the first verified `(owner_sub_hash, session_id)`
+    for the pod lifetime (refusing any other owner/session with `403 Forbidden`).
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import ctypes
 import hashlib
 import hmac
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -51,9 +57,43 @@ from ws_protocol import (  # noqa: E402
 
 AGENT_DEFAULT_PORT = 7682
 MAX_CLOCK_SKEW_SECONDS = 30.0
+MAX_AGENT_CLIENTS = 8
+PR_SET_DUMPABLE = 4
 OWNER_HASH_RE = re.compile(r"^[0-9a-f]{12}$")
 SESSION_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{2,63}$")
 NONCE_RE = re.compile(r"^[0-9a-fA-F]{16,64}$")
+TIMESTAMP_RE = re.compile(r"^[0-9]{9,12}$")
+
+
+def harden_process_dumpable() -> bool:
+    """Disables Linux process dumpability (`PR_SET_DUMPABLE=0`) to block same-UID `/proc/1` & `ptrace`."""
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        rc = libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)
+        return rc == 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _install_sigchld_reaper() -> None:
+    """Reaps orphaned child processes when session_agent runs as container PID 1."""
+    def _reap(_signum: int, _frame: object) -> None:
+        while True:
+            try:
+                pid, _status = os.waitpid(-1, os.WNOHANG)
+                if pid <= 0:
+                    break
+            except ChildProcessError:
+                break
+            except OSError:
+                break
+
+    try:
+        signal.signal(signal.SIGCHLD, _reap)
+    except (OSError, ValueError):
+        pass
 
 
 def compute_agent_signature(
@@ -76,11 +116,14 @@ class SessionAgentServer:
         *,
         host: str = "0.0.0.0",
         port: int = AGENT_DEFAULT_PORT,
-        secret: str,
+        secret: str = "",
+        secret_file: Path | None = None,
         scratch_dir: Path | None = None,
         workspace_template: Path | None = None,
         backend_mode: str = "auto",
     ) -> None:
+        if not secret and secret_file is not None:
+            secret = Path(secret_file).read_text(encoding="utf-8").strip()
         if not secret or len(secret) < 32:
             raise ValueError("session_agent requires a non-empty per-pod secret (>= 32 chars)")
         self.host = host
@@ -137,18 +180,19 @@ class SessionAgentServer:
             raise PermissionError("400:invalid session_id or owner_sub_hash format")
         if not NONCE_RE.fullmatch(nonce):
             raise PermissionError("401:invalid nonce format")
+        if not TIMESTAMP_RE.fullmatch(ts_str):
+            raise PermissionError("401:invalid timestamp format (expected integer unix epoch)")
 
-        try:
-            ts_val = float(ts_str)
-        except ValueError as exc:
-            raise PermissionError("401:invalid timestamp") from exc
+        ts_val = float(int(ts_str))
+        if not math.isfinite(ts_val):
+            raise PermissionError("401:non-finite timestamp")
 
         now = time.time()
         if abs(now - ts_val) > MAX_CLOCK_SKEW_SECONDS:
             raise PermissionError("401:agent request timestamp outside allowed skew window")
 
         expected_sig = compute_agent_signature(self._secret, ts_str, nonce, session_id, owner_hash)
-        if not hmac.compare_digest(sig.lower(), expected_sig.lower()):
+        if not hmac.compare_digest(sig.lower().encode("utf-8"), expected_sig.lower().encode("utf-8")):
             raise PermissionError("401:invalid broker HMAC-SHA256 signature")
 
         self._prune_nonces(now)
@@ -161,8 +205,10 @@ class SessionAgentServer:
 
         # Enforce immutable single-owner latch for the entire lifetime of this pod.
         if self._latched_owner is not None:
-            if not hmac.compare_digest(self._latched_owner, owner_hash) or not hmac.compare_digest(
-                self._latched_session_id or "", session_id
+            if not hmac.compare_digest(
+                self._latched_owner.encode("utf-8"), owner_hash.encode("utf-8")
+            ) or not hmac.compare_digest(
+                (self._latched_session_id or "").encode("utf-8"), session_id.encode("utf-8")
             ):
                 raise PermissionError("403:session pod is permanently latched to another owner/session")
 
@@ -237,6 +283,11 @@ class SessionAgentServer:
                 return
 
             if method == "GET" and target == "/pty":
+                if self._active_clients >= MAX_AGENT_CLIENTS:
+                    await self._send_http(
+                        writer, 429, "Too Many Requests", b'{"error":"max concurrent clients reached"}'
+                    )
+                    return
                 try:
                     ws_key = validate_ws_upgrade_headers(headers)
                 except WebSocketError as exc:
@@ -283,12 +334,27 @@ class SessionAgentServer:
         attachment: ClientAttachment | None = None
 
         def _on_output(chunk: bytes) -> None:
-            if not out_queue.full():
+            if out_queue.full():
+                try:
+                    out_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            try:
                 out_queue.put_nowait(chunk)
+            except asyncio.QueueFull:
+                pass
 
         def _on_exit() -> None:
-            if not out_queue.full():
+            # Never drop the None EOF sentinel even under output backpressure (M2).
+            if out_queue.full():
+                try:
+                    out_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            try:
                 out_queue.put_nowait(None)
+            except asyncio.QueueFull:
+                pass
 
         async def _pump_output() -> None:
             while not ws.closed:
@@ -321,8 +387,11 @@ class SessionAgentServer:
                         continue
                     ctype = ctrl.get("type")
                     if ctype == "resize":
-                        cols = int(ctrl.get("cols", DEFAULT_COLS))
-                        rows = int(ctrl.get("rows", DEFAULT_ROWS))
+                        try:
+                            cols = max(20, min(500, int(ctrl.get("cols", DEFAULT_COLS))))
+                            rows = max(5, min(200, int(ctrl.get("rows", DEFAULT_ROWS))))
+                        except (TypeError, ValueError):
+                            continue
                         await attachment.resize(cols, rows)
                     elif ctype == "input" and isinstance(ctrl.get("data"), str):
                         await attachment.write(ctrl["data"].encode("utf-8"))
@@ -363,16 +432,16 @@ class SessionAgentServer:
 
 def _load_secret(args: argparse.Namespace) -> str:
     if args.secret_file:
-        val = Path(args.secret_file).read_text(encoding="utf-8").strip()
-        return val
-    # Pop secret from os.environ immediately so spawned shells never inherit it.
+        return Path(args.secret_file).read_text(encoding="utf-8").strip()
     return os.environ.pop("NEXUS_AGENT_SECRET", "").strip()
 
 
 async def _run_cli(args: argparse.Namespace) -> int:
+    harden_process_dumpable()
+    _install_sigchld_reaper()
     secret = _load_secret(args)
     if not secret or len(secret) < 32:
-        print("error: NEXUS_AGENT_SECRET (or --secret-file) with >= 32 chars is required", file=sys.stderr)
+        print("error: --secret-file (or NEXUS_AGENT_SECRET) with >= 32 chars is required", file=sys.stderr)
         return 2
     agent = SessionAgentServer(
         host=args.host,

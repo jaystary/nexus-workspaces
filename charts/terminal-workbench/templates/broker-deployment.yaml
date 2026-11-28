@@ -1,5 +1,5 @@
 {{- /* Feature: WS-UX-3 — Terminal Workbench Runtime (WS-UX-3b, #173) */ -}}
-{{- /* Hardened restricted-PSS Deployment for terminal-broker (port 7681, apps-login verified headers, k8s warm-pool backend). */ -}}
+{{- /* Hardened restricted-PSS single-replica Deployment for terminal-broker (port 7681, Recreate strategy, ConfigMap single source of truth). */ -}}
 {{- include "terminal-workbench.validate" . -}}
 {{- $ns := include "terminal-workbench.namespace" . -}}
 {{- $t := .Values.terminal -}}
@@ -7,7 +7,6 @@
 {{- $prefix := .Values.labelPrefix -}}
 {{- $task := toString (.Values.taskLabel | default "") -}}
 {{- $nodeSel := .Values.broker.nodeSelector | default dict -}}
-{{- $sessNodeSel := .Values.sessionPod.nodeSelector | default dict -}}
 {{- $tols := .Values.broker.tolerations | default list -}}
 apiVersion: apps/v1
 kind: Deployment
@@ -20,18 +19,18 @@ metadata:
     app.kubernetes.io/component: terminal-broker
     component: terminal-broker
 spec:
-  replicas: {{ int (.Values.broker.replicas | default 1) }}
+  replicas: 1
+  # H4: Recreate prevents two concurrent broker replicas from competing over warm-pool pods, Secrets, or tokens.
   strategy:
-    type: RollingUpdate
-    rollingUpdate:
-      maxUnavailable: 0
-      maxSurge: 1
+    type: Recreate
   selector:
     matchLabels:
       app.kubernetes.io/name: terminal-broker
       component: terminal-broker
   template:
     metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
       labels:
         {{- include "terminal-workbench.commonLabels" . | nindent 8 }}
         app.kubernetes.io/name: terminal-broker
@@ -80,54 +79,13 @@ spec:
             - {{ int $t.port | quote }}
             - --backend
             - k8s
-            - --base-path
-            - {{ trimSuffix "/" $t.path | quote }}
-            - --warm-pool-size
-            - {{ int $t.warmPoolSize | quote }}
-            - --max-sessions-per-user
-            - {{ int $t.maxSessionsPerUser | quote }}
-            - --max-total-sessions
-            - {{ int $t.maxTotalSessions | quote }}
-            - --idle-timeout-minutes
-            - {{ int $t.idleTimeoutMinutes | quote }}
-            {{- if not $t.allowNativeAttach }}
-            - --no-native-attach
-            {{- end }}
-            {{- if not $t.cockpitSplitPane }}
-            - --no-cockpit-split-pane
-            {{- end }}
-            {{- if .Values.broker.manageWarmPods }}
-            - --k8s-manage-warm-pods
-            {{- end }}
+            - --config-file
+            - /etc/terminal-workbench/config.json
           env:
             - name: NEXUS_CLUSTER_MODE
               value: "1"
             - name: PYTHONDONTWRITEBYTECODE
               value: "1"
-            - name: NEXUS_TERMINAL_NAMESPACE
-              value: {{ $ns | quote }}
-            - name: NEXUS_AGENT_PORT
-              value: {{ int ($t.agentPort | default 7682) | quote }}
-            - name: NEXUS_ALLOWED_ROLES
-              value: {{ join "," $t.roles | quote }}
-            - name: NEXUS_LABEL_PREFIX
-              value: {{ $prefix | quote }}
-            - name: NEXUS_STREAM_NAME
-              value: {{ .Values.streamName | quote }}
-            - name: NEXUS_SESSION_IMAGE
-              value: {{ $img | quote }}
-            {{- if .Values.sessionPod.runtimeClassName }}
-            - name: NEXUS_RUNTIME_CLASS
-              value: {{ .Values.sessionPod.runtimeClassName | quote }}
-            {{- end }}
-            {{- if ne $task "" }}
-            - name: NEXUS_TASK_LABEL
-              value: {{ $task | quote }}
-            {{- end }}
-            {{- if gt (len $sessNodeSel) 0 }}
-            - name: NEXUS_SESSION_NODE_SELECTOR
-              value: {{ $sessNodeSel | toJson | quote }}
-            {{- end }}
           ports:
             - name: http
               containerPort: {{ int $t.port }}

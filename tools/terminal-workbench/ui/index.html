@@ -49,7 +49,7 @@
         <div class="divider-v"></div>
         <button type="button" class="btn btn-warn btn-sm" id="btn-reset-session" disabled title="Swap to a fresh clean warm-pool sandbox in <200ms">Throwaway Reset</button>
         <span class="latency-pill hidden" id="latency-pill">—</span>
-        <button type="button" class="btn btn-ghost btn-sm" id="btn-reconnect" disabled title="Disconnect or reconnect WebSocket without killing tmux">Disconnect</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-reconnect" disabled title="Disconnect or reconnect WebSocket without killing the persistent backend session">Disconnect</button>
       </div>
     </div>
 
@@ -73,7 +73,7 @@
         <div class="terminal-viewport" id="terminal-viewport" tabindex="0" role="application" aria-label="VT100 interactive terminal"></div>
         <footer class="pane-footer">
           <span id="ws-status-text">Idle</span>
-          <span class="footer-hint">VT100 / ANSI / 256-color / TrueColor · Alt-Screen (?1049h) · tmux persistent across disconnect</span>
+          <span class="footer-hint" id="footer-hint">VT100 / ANSI / 256-color / TrueColor · Alt-Screen (?1049h) · persistent session across disconnect</span>
         </footer>
       </section>
 
@@ -163,7 +163,7 @@
             <ul class="bullet-list">
               <li>Token is HMAC-SHA256 signed, bound strictly to your verified <code>owner_sub_hash</code> and the selected <code>session_id</code>, expires in 60 seconds, and is atomically consumed on first WebSocket upgrade.</li>
               <li>Transmitted via <code>Authorization: Bearer</code> header on the WebSocket upgrade — never placed in URL query strings.</li>
-              <li>Press <code>Ctrl+]</code> in your native terminal to detach cleanly without terminating the remote <code>tmux</code> session.</li>
+              <li>Press <code>Ctrl+]</code> in your native terminal to detach cleanly without terminating the remote persistent session.</li>
             </ul>
           </div>
         </div>

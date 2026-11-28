@@ -1,5 +1,6 @@
 {{- /* Feature: WS-UX-3 — Terminal Workbench Runtime (WS-UX-3b, #173) */ -}}
-{{- /* Standing warm-pool PodTemplate (and optional ReplicaSet) enforcing restricted PSS, Kata runtimeClass, and zero credentials. */ -}}
+{{- /* Reference warm-pool PodTemplate matching broker-spawned Pods (restricted PSS, Kata runtimeClass, 0400 per-pod Secret mount). */ -}}
+{{- /* C2: No ReplicaSet is rendered; terminal-broker is the sole warm-pool manager creating per-pod Secrets and Pods. */ -}}
 {{- include "terminal-workbench.validate" . -}}
 {{- $ns := include "terminal-workbench.namespace" . -}}
 {{- $t := .Values.terminal -}}
@@ -35,7 +36,9 @@ template:
     serviceAccountName: terminal-session
     automountServiceAccountToken: false
     enableServiceLinks: false
+    restartPolicy: Never
     terminationGracePeriodSeconds: {{ int (.Values.sessionPod.terminationGracePeriodSeconds | default 15) }}
+    activeDeadlineSeconds: {{ int (.Values.sessionPod.activeDeadlineSeconds | default 28800) }}
     hostNetwork: false
     hostPID: false
     hostIPC: false
@@ -74,6 +77,8 @@ template:
           - {{ $agentPort | quote }}
           - --scratch-dir
           - /tmp/sandbox
+          - --secret-file
+          - /var/run/nexus-agent/secret
         env:
           - name: HOME
             value: /home/nonroot
@@ -108,6 +113,9 @@ template:
             mountPath: /home/nonroot
           - name: tmp-scratch
             mountPath: /tmp
+          - name: agent-secret
+            mountPath: /var/run/nexus-agent
+            readOnly: true
     volumes:
       - name: home-scratch
         emptyDir:
@@ -117,118 +125,12 @@ template:
         emptyDir:
           medium: Memory
           sizeLimit: {{ $scratchLimit | quote }}
-{{- if eq (.Values.warmPool.mode | default "broker-managed") "replicaset" }}
----
-apiVersion: apps/v1
-kind: ReplicaSet
-metadata:
-  name: terminal-warm-pool
-  namespace: {{ $ns | quote }}
-  labels:
-    {{- include "terminal-workbench.commonLabels" . | nindent 4 }}
-    component: terminal-session
-spec:
-  replicas: {{ $warm }}
-  selector:
-    matchLabels:
-      component: terminal-session
-      {{ printf "%s/warm-pool" $prefix | quote }}: "ready"
-  template:
-    metadata:
-      labels:
-        {{- include "terminal-workbench.commonLabels" . | nindent 8 }}
-        app.kubernetes.io/name: terminal-session
-        app.kubernetes.io/component: terminal-session
-        component: terminal-session
-        {{ printf "%s/warm-pool" $prefix | quote }}: "ready"
-        {{- if ne $task "" }}
-        {{ printf "%s/task" $prefix | quote }}: {{ $task | quote }}
-        {{- end }}
-    spec:
-      serviceAccountName: terminal-session
-      automountServiceAccountToken: false
-      enableServiceLinks: false
-      terminationGracePeriodSeconds: {{ int (.Values.sessionPod.terminationGracePeriodSeconds | default 15) }}
-      hostNetwork: false
-      hostPID: false
-      hostIPC: false
-      shareProcessNamespace: false
-      {{- if .Values.sessionPod.runtimeClassName }}
-      runtimeClassName: {{ .Values.sessionPod.runtimeClassName | quote }}
-      {{- end }}
-      {{- if gt (len $nodeSel) 0 }}
-      nodeSelector:
-        {{- range $k := keys $nodeSel | sortAlpha }}
-        {{ $k | quote }}: {{ index $nodeSel $k | quote }}
-        {{- end }}
-      {{- end }}
-      {{- if gt (len $tols) 0 }}
-      tolerations:
-        {{- toYaml $tols | nindent 8 }}
-      {{- end }}
-      securityContext:
-        runAsNonRoot: true
-        runAsUser: 65532
-        runAsGroup: 65532
-        fsGroup: 65532
-        seccompProfile:
-          type: RuntimeDefault
-      containers:
-        - name: session-agent
-          image: {{ $img | quote }}
-          imagePullPolicy: {{ .Values.image.pullPolicy | default "IfNotPresent" | quote }}
-          command:
-            - python3
-            - /opt/terminal-workbench/session_agent.py
-          args:
-            - --host
-            - "0.0.0.0"
-            - --port
-            - {{ $agentPort | quote }}
-            - --scratch-dir
-            - /tmp/sandbox
-          env:
-            - name: HOME
-              value: /home/nonroot
-            - name: TMPDIR
-              value: /tmp
-            - name: PYTHONDONTWRITEBYTECODE
-              value: "1"
-          ports:
-            - name: pty
-              containerPort: {{ $agentPort }}
-              protocol: TCP
-          securityContext:
-            runAsNonRoot: true
-            runAsUser: 65532
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop:
-                - ALL
-            seccompProfile:
-              type: RuntimeDefault
-          resources:
-            {{- toYaml .Values.sessionPod.resources | nindent 12 }}
-          readinessProbe:
-            httpGet:
-              path: /healthz
-              port: pty
-            initialDelaySeconds: 1
-            periodSeconds: 3
-          volumeMounts:
-            - name: home-scratch
-              mountPath: /home/nonroot
-            - name: tmp-scratch
-              mountPath: /tmp
-      volumes:
-        - name: home-scratch
-          emptyDir:
-            medium: Memory
-            sizeLimit: {{ $scratchLimit | quote }}
-        - name: tmp-scratch
-          emptyDir:
-            medium: Memory
-            sizeLimit: {{ $scratchLimit | quote }}
-{{- end }}
+      - name: agent-secret
+        # Per-pod Secret dynamically created by terminal-broker with Pod ownerReferences (mode 0400).
+        secret:
+          secretName: terminal-session-per-pod-secret
+          defaultMode: 256
+          items:
+            - key: secret
+              path: secret
 {{- end }}

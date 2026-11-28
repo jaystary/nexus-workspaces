@@ -1,10 +1,15 @@
 # Feature: WS-UX-3 — Terminal Workbench Runtime (WS-UX-3b, #173)
-"""Cluster-grade Kubernetes warm-pool pod backend with optimistic resourceVersion claiming and live WS PTY proxying."""
+"""Cluster-grade Kubernetes warm-pool backend: broker-owned per-pod Secret provisioning,
+optimistic resourceVersion claiming, strict restricted-PSS audit, and live WS PTY proxying.
+"""
 
 from __future__ import annotations
 
 import asyncio
+import base64
 from collections import deque
+from dataclasses import dataclass, field
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -30,6 +35,70 @@ DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 DIGEST_PIN_RE = re.compile(r"@sha256:[0-9a-f]{64}$")
 SA_TOKEN_PATH = Path("/var/run/secrets/kubernetes.io/serviceaccount/token")
 SA_CA_PATH = Path("/var/run/secrets/kubernetes.io/serviceaccount/ca.crt")
+AGENT_SECRET_MOUNT_DIR = "/var/run/nexus-agent"
+AGENT_SECRET_FILE = f"{AGENT_SECRET_MOUNT_DIR}/secret"
+DEFAULT_ACTIVE_DEADLINE_SECONDS = 28800
+
+
+@dataclass(frozen=True)
+class SessionPodConfig:
+    """Single-source-of-truth Pod template parameters loaded from ConfigMap/terminal-broker-config."""
+
+    image: str
+    image_pull_policy: str = "IfNotPresent"
+    agent_port: int = AGENT_DEFAULT_PORT
+    service_account_name: str = "terminal-session"
+    runtime_class_name: str = ""
+    task_label: str = ""
+    termination_grace_period_seconds: int = 15
+    active_deadline_seconds: int = DEFAULT_ACTIVE_DEADLINE_SECONDS
+    scratch_size_limit: str = "512Mi"
+    node_selector: dict[str, str] = field(default_factory=dict)
+    tolerations: list[dict[str, Any]] = field(default_factory=list)
+    resources: dict[str, dict[str, str]] = field(
+        default_factory=lambda: {
+            "requests": {"cpu": "100m", "memory": "256Mi", "ephemeral-storage": "64Mi"},
+            "limits": {"cpu": "1000m", "memory": "1Gi", "ephemeral-storage": "256Mi"},
+        }
+    )
+
+    @classmethod
+    def from_config_dict(cls, cfg: dict[str, Any]) -> "SessionPodConfig":
+        sp = cfg.get("sessionPod") if isinstance(cfg.get("sessionPod"), dict) else {}
+        image = str(sp.get("image") or cfg.get("sessionImage") or "").strip()
+        grace = int(sp.get("terminationGracePeriodSeconds", 15))
+        if not (0 <= grace <= 30):
+            raise ValueError(f"sessionPod.terminationGracePeriodSeconds must be 0..30 (A7), got {grace}")
+        deadline = int(sp.get("activeDeadlineSeconds", DEFAULT_ACTIVE_DEADLINE_SECONDS))
+        if not (300 <= deadline <= 86400):
+            raise ValueError(f"sessionPod.activeDeadlineSeconds must be 300..86400, got {deadline}")
+        agent_port = int(sp.get("agentPort") or cfg.get("agentPort") or AGENT_DEFAULT_PORT)
+        if not (1 <= agent_port <= 65535):
+            raise ValueError(f"agentPort must be 1..65535, got {agent_port}")
+        raw_ns = sp.get("nodeSelector")
+        node_sel = {str(k): str(v) for k, v in raw_ns.items()} if isinstance(raw_ns, dict) else {}
+        raw_tols = sp.get("tolerations")
+        tols = [dict(t) for t in raw_tols if isinstance(t, dict)] if isinstance(raw_tols, list) else []
+        raw_res = sp.get("resources")
+        default_res = {
+            "requests": {"cpu": "100m", "memory": "256Mi", "ephemeral-storage": "64Mi"},
+            "limits": {"cpu": "1000m", "memory": "1Gi", "ephemeral-storage": "256Mi"},
+        }
+        resources = raw_res if isinstance(raw_res, dict) and raw_res else default_res
+        return cls(
+            image=image,
+            image_pull_policy=str(sp.get("imagePullPolicy") or "IfNotPresent"),
+            agent_port=agent_port,
+            service_account_name=str(sp.get("serviceAccountName") or "terminal-session"),
+            runtime_class_name=str(sp.get("runtimeClassName") or cfg.get("runtimeClassName") or "").strip(),
+            task_label=str(sp.get("taskLabel") or cfg.get("taskLabel") or "").strip(),
+            termination_grace_period_seconds=grace,
+            active_deadline_seconds=deadline,
+            scratch_size_limit=str(sp.get("scratchSizeLimit") or "512Mi"),
+            node_selector=node_sel,
+            tolerations=tols,
+            resources=resources,
+        )
 
 
 class K8sApiError(RuntimeError):
@@ -105,7 +174,10 @@ class InClusterK8sTransport:
                 raw = resp.read().decode("utf-8")
                 return resp.status, (json.loads(raw) if raw.strip() else {})
         except HTTPError as err:
-            raw = err.read().decode("utf-8", errors="replace")
+            try:
+                raw = err.read().decode("utf-8", errors="replace")
+            finally:
+                err.close()
             try:
                 parsed = json.loads(raw) if raw.strip() else {"message": raw}
             except json.JSONDecodeError:
@@ -113,18 +185,67 @@ class InClusterK8sTransport:
             return err.code, parsed
 
 
-def audit_warm_pod_security(pod: dict[str, Any], label_prefix: str) -> list[str]:
-    """Fail-closed security audit verifying a warm pod meets restricted PSS and carries zero prior owner."""
+def _audit_container_security(
+    container: dict[str, Any],
+    kind_label: str,
+    *,
+    expected_image: str | None = None,
+    pod_seccomp_ok: bool = False,
+) -> list[str]:
+    errs: list[str] = []
+    cname = str(container.get("name", "<unnamed>"))
+    sc = container.get("securityContext") or {}
+    if expected_image and str(container.get("image") or "") != expected_image:
+        errs.append(f"{kind_label} {cname} image does not match pinned session_image")
+    if sc.get("privileged") is True:
+        errs.append(f"{kind_label} {cname} must not be privileged")
+    if sc.get("runAsNonRoot") is not True:
+        errs.append(f"{kind_label} {cname} must set runAsNonRoot=true")
+    if sc.get("runAsUser") == 0:
+        errs.append(f"{kind_label} {cname} must not set runAsUser=0")
+    if sc.get("readOnlyRootFilesystem") is not True:
+        errs.append(f"{kind_label} {cname} must set readOnlyRootFilesystem=true")
+    if sc.get("allowPrivilegeEscalation") is not False:
+        errs.append(f"{kind_label} {cname} must set allowPrivilegeEscalation=false")
+    caps = sc.get("capabilities") or {}
+    drop_caps = caps.get("drop") or []
+    add_caps = caps.get("add") or []
+    if "ALL" not in drop_caps:
+        errs.append(f"{kind_label} {cname} must drop ALL capabilities")
+    if add_caps:
+        errs.append(f"{kind_label} {cname} must not add capabilities")
+    c_seccomp = (sc.get("seccompProfile") or {}).get("type")
+    if not (c_seccomp == "RuntimeDefault" or (c_seccomp is None and pod_seccomp_ok)):
+        errs.append(f"{kind_label} {cname} must set RuntimeDefault seccompProfile")
+    return errs
+
+
+def audit_warm_pod_security(
+    pod: dict[str, Any],
+    label_prefix: str = "nexus.workspace",
+    *,
+    expected_image: str | None = None,
+    expected_uid: str | None = None,
+) -> list[str]:
+    """Fail-closed security audit verifying provenance, lifecycle readiness, and restricted PSS (C1/H6)."""
     errors: list[str] = []
     meta = pod.get("metadata") or {}
     labels = meta.get("labels") or {}
     spec = pod.get("spec") or {}
     status = pod.get("status") or {}
 
+    if meta.get("deletionTimestamp"):
+        errors.append("pod is terminating (deletionTimestamp set)")
+    if expected_uid is not None and str(meta.get("uid") or "") != expected_uid:
+        errors.append("pod UID does not match broker-created provenance")
+    if labels.get("component") != "terminal-session":
+        errors.append("pod missing component=terminal-session label")
     if labels.get(f"{label_prefix}/warm-pool") != "ready":
-        errors.append("pod is not labelled warm-pool=ready")
-    if labels.get(f"{label_prefix}/owner-sub-hash"):
+        errors.append(f"pod is not labelled {label_prefix}/warm-pool=ready")
+    if labels.get(f"{label_prefix}/owner-sub-hash") or labels.get("owner-sub-hash"):
         errors.append("pod already carries an owner-sub-hash label")
+    if f"{label_prefix}/component" in labels:
+        errors.append("pod must not carry <labelPrefix>/component (A8)")
     if spec.get("automountServiceAccountToken") is not False:
         errors.append("pod must set automountServiceAccountToken=false")
     if spec.get("hostNetwork") or spec.get("hostPID") or spec.get("hostIPC"):
@@ -133,28 +254,44 @@ def audit_warm_pod_security(pod: dict[str, Any], label_prefix: str) -> list[str]
     pod_sc = spec.get("securityContext") or {}
     if pod_sc.get("runAsNonRoot") is not True:
         errors.append("pod securityContext must set runAsNonRoot=true")
+    if pod_sc.get("runAsUser") == 0:
+        errors.append("pod securityContext must not set runAsUser=0")
+    pod_seccomp_ok = (pod_sc.get("seccompProfile") or {}).get("type") == "RuntimeDefault"
+    if not pod_seccomp_ok:
+        errors.append("pod securityContext must set seccompProfile.type=RuntimeDefault")
 
     containers = spec.get("containers") or []
     if not containers:
         errors.append("pod has no containers")
     for container in containers:
-        cname = container.get("name", "<unnamed>")
-        sc = container.get("securityContext") or {}
-        if sc.get("readOnlyRootFilesystem") is not True:
-            errors.append(f"container {cname} must set readOnlyRootFilesystem=true")
-        if sc.get("allowPrivilegeEscalation") is not False:
-            errors.append(f"container {cname} must set allowPrivilegeEscalation=false")
-        caps = (sc.get("capabilities") or {}).get("drop") or []
-        if "ALL" not in caps:
-            errors.append(f"container {cname} must drop ALL capabilities")
+        errors.extend(
+            _audit_container_security(
+                container, "container", expected_image=expected_image, pod_seccomp_ok=pod_seccomp_ok
+            )
+        )
+    for init_c in spec.get("initContainers") or []:
+        errors.extend(
+            _audit_container_security(
+                init_c, "initContainer", expected_image=expected_image, pod_seccomp_ok=pod_seccomp_ok
+            )
+        )
 
-    if status.get("phase") not in (None, "Running"):
-        errors.append(f"pod phase is {status.get('phase')!r}, expected Running")
-    if status and not str(status.get("podIP") or "").strip():
-        errors.append("pod has no status.podIP assigned yet")
-    for cond in status.get("conditions") or []:
-        if cond.get("type") == "Ready" and cond.get("status") != "True":
-            errors.append("pod Ready condition is not True")
+    if status.get("phase") != "Running":
+        errors.append(f"pod phase is {status.get('phase')!r}, expected 'Running'")
+    pod_ip = str(status.get("podIP") or "").strip()
+    if not pod_ip:
+        errors.append("pod has no status.podIP assigned")
+    else:
+        try:
+            ipaddress.ip_address(pod_ip)
+        except ValueError:
+            errors.append(f"pod has invalid status.podIP {pod_ip!r}")
+
+    conditions = status.get("conditions") or []
+    ready_conds = [c for c in conditions if isinstance(c, dict) and c.get("type") == "Ready"]
+    if not ready_conds or ready_conds[-1].get("status") != "True":
+        errors.append("pod Ready condition is missing or not True")
+
     return errors
 
 
@@ -162,43 +299,39 @@ def build_warm_pod_manifest(
     *,
     pod_name: str,
     namespace: str,
-    image: str,
-    agent_secret: str,
+    secret_name: str,
+    pod_config: SessionPodConfig,
     label_prefix: str = "nexus.workspace",
-    agent_port: int = AGENT_DEFAULT_PORT,
-    service_account_name: str = "terminal-session",
-    runtime_class_name: str | None = None,
-    task_label: str | None = None,
-    node_selector: dict[str, str] | None = None,
-    cpu_request: str = "100m",
-    memory_request: str = "256Mi",
-    cpu_limit: str = "1000m",
-    memory_limit: str = "1Gi",
-    scratch_size_limit: str = "512Mi",
 ) -> dict[str, Any]:
-    """Builds a restricted-PSS warm session Pod manifest carrying zero user data or K8s credentials."""
+    """Builds a restricted-PSS warm session Pod manifest mounting its per-pod 0400 Secret (zero env secrets)."""
+    image = pod_config.image
     if not DIGEST_PIN_RE.search(image) or image.endswith("@sha256:" + ("0" * 64)):
         raise ValueError(f"session pod image must carry a non-zero @sha256 digest pin: {image!r}")
-    if task_label == "betrieb":
+    if pod_config.task_label == "betrieb":
         raise ValueError("session pod task_label must not be 'betrieb' (reserved for layer-owned pods under A5)")
+    if not (0 <= pod_config.termination_grace_period_seconds <= 30):
+        raise ValueError("terminationGracePeriodSeconds must be 0..30 (A7)")
+
     labels: dict[str, str] = {
         "component": "terminal-session",
         "app.kubernetes.io/name": "terminal-session",
         "app.kubernetes.io/component": "terminal-session",
         f"{label_prefix}/warm-pool": "ready",
     }
-    if task_label:
-        labels[f"{label_prefix}/task"] = task_label
+    if pod_config.task_label:
+        labels[f"{label_prefix}/task"] = pod_config.task_label
 
     spec: dict[str, Any] = {
-        "serviceAccountName": service_account_name,
+        "serviceAccountName": pod_config.service_account_name,
         "automountServiceAccountToken": False,
         "enableServiceLinks": False,
         "restartPolicy": "Never",
-        "terminationGracePeriodSeconds": 15,
+        "terminationGracePeriodSeconds": pod_config.termination_grace_period_seconds,
+        "activeDeadlineSeconds": pod_config.active_deadline_seconds,
         "hostNetwork": False,
         "hostPID": False,
         "hostIPC": False,
+        "shareProcessNamespace": False,
         "securityContext": {
             "runAsNonRoot": True,
             "runAsUser": 65532,
@@ -210,35 +343,33 @@ def build_warm_pod_manifest(
             {
                 "name": "session-agent",
                 "image": image,
-                "imagePullPolicy": "IfNotPresent",
+                "imagePullPolicy": pod_config.image_pull_policy,
                 "command": ["python3", "/opt/terminal-workbench/session_agent.py"],
-                "args": ["--host", "0.0.0.0", "--port", str(agent_port), "--scratch-dir", "/tmp/sandbox"],
-                "ports": [{"name": "pty", "containerPort": agent_port, "protocol": "TCP"}],
+                "args": [
+                    "--host",
+                    "0.0.0.0",
+                    "--port",
+                    str(pod_config.agent_port),
+                    "--scratch-dir",
+                    "/tmp/sandbox",
+                    "--secret-file",
+                    AGENT_SECRET_FILE,
+                ],
+                "ports": [{"name": "pty", "containerPort": pod_config.agent_port, "protocol": "TCP"}],
                 "env": [
                     {"name": "HOME", "value": "/home/nonroot"},
                     {"name": "TMPDIR", "value": "/tmp"},
                     {"name": "PYTHONDONTWRITEBYTECODE", "value": "1"},
-                    {"name": "NEXUS_AGENT_SECRET", "value": agent_secret},
                 ],
                 "securityContext": {
                     "runAsNonRoot": True,
+                    "runAsUser": 65532,
                     "allowPrivilegeEscalation": False,
                     "readOnlyRootFilesystem": True,
                     "capabilities": {"drop": ["ALL"]},
                     "seccompProfile": {"type": "RuntimeDefault"},
                 },
-                "resources": {
-                    "requests": {
-                        "cpu": cpu_request,
-                        "memory": memory_request,
-                        "ephemeral-storage": "64Mi",
-                    },
-                    "limits": {
-                        "cpu": cpu_limit,
-                        "memory": memory_limit,
-                        "ephemeral-storage": "256Mi",
-                    },
-                },
+                "resources": pod_config.resources,
                 "readinessProbe": {
                     "httpGet": {"path": "/healthz", "port": "pty"},
                     "initialDelaySeconds": 1,
@@ -247,18 +378,29 @@ def build_warm_pod_manifest(
                 "volumeMounts": [
                     {"name": "home-scratch", "mountPath": "/home/nonroot"},
                     {"name": "tmp-scratch", "mountPath": "/tmp"},
+                    {"name": "agent-secret", "mountPath": AGENT_SECRET_MOUNT_DIR, "readOnly": True},
                 ],
             }
         ],
         "volumes": [
-            {"name": "home-scratch", "emptyDir": {"medium": "Memory", "sizeLimit": scratch_size_limit}},
-            {"name": "tmp-scratch", "emptyDir": {"medium": "Memory", "sizeLimit": scratch_size_limit}},
+            {"name": "home-scratch", "emptyDir": {"medium": "Memory", "sizeLimit": pod_config.scratch_size_limit}},
+            {"name": "tmp-scratch", "emptyDir": {"medium": "Memory", "sizeLimit": pod_config.scratch_size_limit}},
+            {
+                "name": "agent-secret",
+                "secret": {
+                    "secretName": secret_name,
+                    "defaultMode": 0o400,
+                    "items": [{"key": "secret", "path": "secret"}],
+                },
+            },
         ],
     }
-    if runtime_class_name:
-        spec["runtimeClassName"] = runtime_class_name
-    if node_selector:
-        spec["nodeSelector"] = dict(node_selector)
+    if pod_config.runtime_class_name:
+        spec["runtimeClassName"] = pod_config.runtime_class_name
+    if pod_config.node_selector:
+        spec["nodeSelector"] = dict(pod_config.node_selector)
+    if pod_config.tolerations:
+        spec["tolerations"] = [dict(t) for t in pod_config.tolerations]
 
     return {
         "apiVersion": "v1",
@@ -269,6 +411,43 @@ def build_warm_pod_manifest(
             "labels": labels,
         },
         "spec": spec,
+    }
+
+
+def build_pod_secret_manifest(
+    *,
+    secret_name: str,
+    namespace: str,
+    pod_name: str,
+    pod_uid: str,
+    agent_secret: str,
+) -> dict[str, Any]:
+    """Builds a per-pod 0400 Secret owned by its Pod for automatic Kubernetes garbage collection."""
+    return {
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "type": "Opaque",
+        "metadata": {
+            "name": secret_name,
+            "namespace": namespace,
+            "labels": {
+                "component": "terminal-session",
+                "app.kubernetes.io/part-of": "terminal-workbench",
+            },
+            "ownerReferences": [
+                {
+                    "apiVersion": "v1",
+                    "kind": "Pod",
+                    "name": pod_name,
+                    "uid": pod_uid,
+                    "controller": True,
+                    "blockOwnerDeletion": False,
+                }
+            ],
+        },
+        "data": {
+            "secret": base64.b64encode(agent_secret.encode("utf-8")).decode("ascii"),
+        },
     }
 
 
@@ -322,8 +501,9 @@ class _K8sWebSocketProxyAttachment(ClientAttachment):
 
 
 class KubernetesWarmPoolBackend(RuntimeBackend):
-    """Claims pre-booted warm-pool pods in `terminal.namespace` via optimistic resourceVersion label patch
-    and proxies PTY WebSockets directly to `ws://<podIP>:7682/pty` with per-pod HMAC-SHA256 headers."""
+    """Sole manager of per-Stream warm session pods: creates per-pod Secret-backed pods, verifies
+    broker provenance (pod name + UID + pinned image), claims atomically via resourceVersion PATCH,
+    cleans orphans on startup/shutdown, and proxies PTY WebSockets to `ws://<podIP>:7682/pty`."""
 
     backend_name = "k8s"
 
@@ -331,130 +511,227 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
         self,
         *,
         namespace: str,
+        pod_config: SessionPodConfig,
         label_prefix: str = "nexus.workspace",
         warm_pool_size: int = 3,
-        agent_port: int = AGENT_DEFAULT_PORT,
-        session_image: str | None = None,
-        runtime_class_name: str | None = None,
-        task_label: str | None = None,
-        node_selector: dict[str, str] | None = None,
-        manage_warm_pods: bool = False,
-        default_agent_secret: str | None = None,
         transport: K8sTransport | None = None,
     ) -> None:
         if not DNS_LABEL_RE.fullmatch(namespace) or namespace == "kube-system":
             raise ValueError(f"invalid terminal.namespace {namespace!r}")
+        if not pod_config.image or not DIGEST_PIN_RE.search(pod_config.image):
+            raise ValueError("k8s backend requires a digest-pinned session pod image")
         self.namespace = namespace
+        self.pod_config = pod_config
         self.label_prefix = label_prefix
         self.warm_pool_size = max(0, int(warm_pool_size))
-        self.agent_port = int(agent_port)
-        self.session_image = session_image
-        self.runtime_class_name = runtime_class_name
-        self.task_label = task_label
-        self.node_selector = dict(node_selector) if node_selector else None
-        self.manage_warm_pods = manage_warm_pods
-        self._default_agent_secret = default_agent_secret or os.environ.get("NEXUS_DEFAULT_AGENT_SECRET")
         self._transport: K8sTransport = transport if transport is not None else InClusterK8sTransport()
         self._claim_latencies_ms: deque[float] = deque(maxlen=64)
         self._last_ready_count = 0
-        self._pod_endpoints: dict[str, tuple[str, int, str]] = {}  # pod_name -> (pod_ip, port, secret)
-        self._pod_secrets: dict[str, str] = {}
-        self._bg_tasks: set[asyncio.Task[None]] = set()
+        # Provenance map of ONLY pods created by THIS broker instance: pod_name -> (pod_uid, secret_name, pod_secret)
+        self._owned_pods: dict[str, tuple[str, str, str]] = {}
+        # Active claimed pod endpoints: pod_name -> (pod_ip, port, pod_secret)
+        self._pod_endpoints: dict[str, tuple[str, int, str]] = {}
+        self._replenish_lock = asyncio.Lock()
+        self._replenish_task: asyncio.Task[None] | None = None
         self._shutting_down = False
-
-    def _extract_pod_secret(self, pod: dict[str, Any], pod_name: str) -> str:
-        if pod_name in self._pod_secrets:
-            return self._pod_secrets[pod_name]
-        for container in (pod.get("spec") or {}).get("containers") or []:
-            for env_item in container.get("env") or []:
-                if env_item.get("name") == "NEXUS_AGENT_SECRET" and isinstance(env_item.get("value"), str):
-                    val = env_item["value"].strip()
-                    if val:
-                        return val
-        if self._default_agent_secret:
-            return self._default_agent_secret
-        raise RuntimeError(f"cannot determine per-pod agent secret for pod {pod_name!r}")
 
     def _extract_pod_endpoint(self, pod: dict[str, Any], pod_name: str) -> tuple[str, int]:
         pod_ip = str((pod.get("status") or {}).get("podIP") or "").strip()
-        if not pod_ip:
-            raise RuntimeError(f"claimed pod {pod_name!r} has no status.podIP")
+        try:
+            ipaddress.ip_address(pod_ip)
+        except ValueError as exc:
+            raise RuntimeError(f"claimed pod {pod_name!r} has invalid status.podIP {pod_ip!r}") from exc
         annotations = (pod.get("metadata") or {}).get("annotations") or {}
         raw_port = annotations.get(f"{self.label_prefix}/agent-port")
-        port = int(raw_port) if raw_port is not None else self.agent_port
+        if raw_port is not None:
+            try:
+                port = int(str(raw_port))
+            except ValueError as exc:
+                raise RuntimeError(f"invalid agent-port annotation on pod {pod_name!r}") from exc
+            if not (1 <= port <= 65535):
+                raise RuntimeError(f"out-of-range agent-port {port} on pod {pod_name!r}")
+        else:
+            port = self.pod_config.agent_port
         return pod_ip, port
 
-    def _list_ready_pods_sync(self) -> list[dict[str, Any]]:
-        selector = f"component=terminal-session,{self.label_prefix}/warm-pool=ready"
+    def _list_session_pods_sync(self, extra_selector: str = "") -> list[dict[str, Any]]:
+        selector = "component=terminal-session"
+        if extra_selector:
+            selector = f"{selector},{extra_selector}"
         qs = urlencode({"labelSelector": selector})
         status, data = self._transport.request("GET", f"/api/v1/namespaces/{quote(self.namespace)}/pods?{qs}")
         if status != 200:
-            raise K8sApiError(status, str(data.get("message", "failed to list warm pods")))
+            raise K8sApiError(status, str(data.get("message", "failed to list session pods")))
         items = data.get("items") or []
-        if not isinstance(items, list):
-            return []
-        self._last_ready_count = len(items)
-        return items
+        return items if isinstance(items, list) else []
+
+    def _delete_pod_and_secret_sync(self, pod_name: str, secret_name: str | None = None) -> None:
+        pod_path = f"/api/v1/namespaces/{quote(self.namespace)}/pods/{quote(pod_name)}?gracePeriodSeconds=0"
+        del_status, del_resp = self._transport.request("DELETE", pod_path)
+        if del_status not in (200, 202, 404):
+            raise K8sApiError(del_status, str(del_resp.get("message", f"failed to delete pod {pod_name}")))
+        sec = secret_name or f"{pod_name}-secret"
+        try:
+            self._transport.request("DELETE", f"/api/v1/namespaces/{quote(self.namespace)}/secrets/{quote(sec)}")
+        except Exception:  # noqa: BLE001
+            pass
+        self._owned_pods.pop(pod_name, None)
+        self._pod_endpoints.pop(pod_name, None)
+
+    def _cleanup_orphans_sync(self) -> int:
+        """Deletes any stale `component=terminal-session` pods left behind by a prior broker instance (H4)."""
+        existing = self._list_session_pods_sync()
+        cleaned = 0
+        for pod in existing:
+            meta = pod.get("metadata") or {}
+            pod_name = str(meta.get("name") or "")
+            if not pod_name or pod_name in self._owned_pods:
+                continue
+            try:
+                self._delete_pod_and_secret_sync(pod_name)
+                cleaned += 1
+            except Exception:  # noqa: BLE001
+                pass
+        return cleaned
+
+    def _create_warm_pod_sync(self) -> tuple[str, str]:
+        pod_name = f"term-warm-{secrets.token_hex(4)}"
+        secret_name = f"{pod_name}-secret"
+        pod_secret = secrets.token_hex(32)
+        pod_manifest = build_warm_pod_manifest(
+            pod_name=pod_name,
+            namespace=self.namespace,
+            secret_name=secret_name,
+            pod_config=self.pod_config,
+            label_prefix=self.label_prefix,
+        )
+        status, created_pod = self._transport.request(
+            "POST",
+            f"/api/v1/namespaces/{quote(self.namespace)}/pods",
+            body=pod_manifest,
+        )
+        if status not in (200, 201):
+            raise K8sApiError(status, str(created_pod.get("message", f"failed to create warm pod {pod_name}")))
+        pod_uid = str((created_pod.get("metadata") or {}).get("uid") or "").strip()
+        if not pod_uid:
+            # Fail closed: never trust a pod without a server-assigned UID for provenance & ownerRef.
+            try:
+                self._delete_pod_and_secret_sync(pod_name, secret_name)
+            except Exception:  # noqa: BLE001
+                pass
+            raise RuntimeError(f"created warm pod {pod_name!r} returned empty metadata.uid")
+
+        sec_manifest = build_pod_secret_manifest(
+            secret_name=secret_name,
+            namespace=self.namespace,
+            pod_name=pod_name,
+            pod_uid=pod_uid,
+            agent_secret=pod_secret,
+        )
+        sec_status, sec_resp = self._transport.request(
+            "POST",
+            f"/api/v1/namespaces/{quote(self.namespace)}/secrets",
+            body=sec_manifest,
+        )
+        if sec_status not in (200, 201):
+            try:
+                self._delete_pod_and_secret_sync(pod_name, secret_name)
+            except Exception:  # noqa: BLE001
+                pass
+            raise K8sApiError(sec_status, str(sec_resp.get("message", f"failed to create secret {secret_name}")))
+
+        self._owned_pods[pod_name] = (pod_uid, secret_name, pod_secret)
+        return pod_name, pod_uid
 
     def _ensure_warm_pods_sync(self) -> int:
-        """Spawns replacement warm-pool pods via Kubernetes API when broker manages warm pods directly."""
-        if not self.manage_warm_pods or self.warm_pool_size <= 0 or not self.session_image:
+        """Reconciles warm-pool pods: reaps Failed/Succeeded pods, counts Pending+Running owned warm pods (H6)."""
+        if self._shutting_down or self.warm_pool_size <= 0:
             return 0
-        ready = self._list_ready_pods_sync()
-        compliant_ready = [p for p in ready if not audit_warm_pod_security(p, self.label_prefix)]
-        deficit = self.warm_pool_size - len(compliant_ready)
+        warm_pods = self._list_session_pods_sync(f"{self.label_prefix}/warm-pool=ready")
+        active_owned_warm = 0
+        ready_owned_warm = 0
+
+        for pod in warm_pods:
+            meta = pod.get("metadata") or {}
+            status = pod.get("status") or {}
+            pod_name = str(meta.get("name") or "")
+            phase = str(status.get("phase") or "")
+            if not pod_name:
+                continue
+            # Clean up Failed/Succeeded warm pods so they never leak or stall replenishment.
+            if phase in ("Failed", "Succeeded"):
+                try:
+                    self._delete_pod_and_secret_sync(pod_name)
+                except Exception:  # noqa: BLE001
+                    pass
+                continue
+            # Ignore foreign pods not created by this broker (never count or claim them — C1).
+            owned = self._owned_pods.get(pod_name)
+            if owned is None or str(meta.get("uid") or "") != owned[0]:
+                continue
+            if meta.get("deletionTimestamp"):
+                continue
+            if phase in ("Pending", "Running", ""):
+                active_owned_warm += 1
+                if not audit_warm_pod_security(
+                    pod,
+                    self.label_prefix,
+                    expected_image=self.pod_config.image,
+                    expected_uid=owned[0],
+                ):
+                    ready_owned_warm += 1
+
+        deficit = max(0, self.warm_pool_size - active_owned_warm)
         created = 0
-        for _ in range(max(0, deficit)):
-            pod_name = f"term-warm-{secrets.token_hex(4)}"
-            pod_secret = secrets.token_hex(32)
-            manifest = build_warm_pod_manifest(
-                pod_name=pod_name,
-                namespace=self.namespace,
-                image=self.session_image,
-                agent_secret=pod_secret,
-                label_prefix=self.label_prefix,
-                agent_port=self.agent_port,
-                runtime_class_name=self.runtime_class_name,
-                task_label=self.task_label,
-                node_selector=self.node_selector,
-            )
-            status, resp = self._transport.request(
-                "POST",
-                f"/api/v1/namespaces/{quote(self.namespace)}/pods",
-                body=manifest,
-            )
-            if status in (200, 201):
-                self._pod_secrets[pod_name] = pod_secret
-                created += 1
-        if created:
-            self._last_ready_count += created
+        for _ in range(deficit):
+            if self._shutting_down:
+                break
+            self._create_warm_pod_sync()
+            created += 1
+        self._last_ready_count = ready_owned_warm
         return created
 
     def _schedule_replenish(self) -> None:
-        if self._shutting_down or not self.manage_warm_pods or self.warm_pool_size <= 0:
+        """Serialized single-inflight replenishment preventing warm-pool creation storms (H6)."""
+        if self._shutting_down or self.warm_pool_size <= 0:
             return
-        task = asyncio.create_task(self._replenish_bg())
-        self._bg_tasks.add(task)
-        task.add_done_callback(self._bg_tasks.discard)
+        if self._replenish_task is not None and not self._replenish_task.done():
+            return
+        self._replenish_task = asyncio.create_task(self._replenish_serialized())
 
-    async def _replenish_bg(self) -> None:
-        try:
-            await asyncio.to_thread(self._ensure_warm_pods_sync)
-        except Exception:  # noqa: BLE001
-            pass
+    async def _replenish_serialized(self) -> None:
+        async with self._replenish_lock:
+            if self._shutting_down:
+                return
+            try:
+                await asyncio.to_thread(self._ensure_warm_pods_sync)
+            except Exception:  # noqa: BLE001
+                pass
 
     def _claim_pod_sync(self, owner_sub_hash: str, session_id: str) -> tuple[SlotHandle, bool, float]:
         t0 = time.perf_counter()
-        candidates = self._list_ready_pods_sync()
+        candidates = self._list_session_pods_sync(f"{self.label_prefix}/warm-pool=ready")
         audit_failures: list[str] = []
 
         for pod in candidates:
             meta = pod.get("metadata") or {}
-            pod_name = str(meta.get("name", ""))
-            rv = str(meta.get("resourceVersion", ""))
+            pod_name = str(meta.get("name") or "")
+            rv = str(meta.get("resourceVersion") or "")
             if not pod_name or not rv:
                 continue
-            errs = audit_warm_pod_security(pod, self.label_prefix)
+
+            # C1: Strictly refuse any foreign pod not created by THIS broker instance + exact UID!
+            owned = self._owned_pods.get(pod_name)
+            if owned is None:
+                audit_failures.append(f"{pod_name}: foreign pod not owned by this broker")
+                continue
+            expected_uid, _secret_name, pod_secret = owned
+            errs = audit_warm_pod_security(
+                pod,
+                self.label_prefix,
+                expected_image=self.pod_config.image,
+                expected_uid=expected_uid,
+            )
             if errs:
                 audit_failures.append(f"{pod_name}: {', '.join(errs)}")
                 continue
@@ -462,7 +739,6 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
             patch_body: dict[str, Any] = {
                 "metadata": {
                     "resourceVersion": rv,
-                    "ownerReferences": None,
                     "labels": {
                         f"{self.label_prefix}/warm-pool": "claimed",
                         f"{self.label_prefix}/owner-sub-hash": owner_sub_hash,
@@ -484,7 +760,6 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
 
             claimed_pod = resp if isinstance(resp, dict) and resp.get("spec") else pod
             pod_ip, port = self._extract_pod_endpoint(claimed_pod, pod_name)
-            pod_secret = self._extract_pod_secret(claimed_pod, pod_name)
             self._pod_endpoints[pod_name] = (pod_ip, port, pod_secret)
 
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -509,9 +784,7 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
 
         if audit_failures:
             raise RuntimeError(
-                "no compliant warm-pool pod available (failed security audit: "
-                + "; ".join(audit_failures)
-                + ")"
+                "no compliant broker-owned warm-pool pod available (" + "; ".join(audit_failures) + ")"
             )
         raise RuntimeError(f"no warm-pool pods ready in namespace {self.namespace!r}")
 
@@ -519,8 +792,8 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
         path = f"/api/v1/namespaces/{quote(self.namespace)}/pods/{quote(pod_name)}"
         status, pod = self._transport.request("GET", path)
         if status == 404:
+            self._owned_pods.pop(pod_name, None)
             self._pod_endpoints.pop(pod_name, None)
-            self._pod_secrets.pop(pod_name, None)
             return
         if status != 200:
             raise K8sApiError(status, str(pod.get("message", "failed to inspect pod before delete")))
@@ -528,27 +801,47 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
         actual_owner = labels.get(f"{self.label_prefix}/owner-sub-hash")
         if actual_owner != expected_owner_sub_hash:
             raise PermissionError(f"refusing to delete pod {pod_name}: owner-sub-hash mismatch")
-        del_status, del_resp = self._transport.request("DELETE", f"{path}?gracePeriodSeconds=0")
-        if del_status not in (200, 202, 404):
-            raise K8sApiError(del_status, str(del_resp.get("message", f"failed to delete pod {pod_name}")))
-        self._pod_endpoints.pop(pod_name, None)
-        self._pod_secrets.pop(pod_name, None)
+        owned = self._owned_pods.get(pod_name)
+        sec_name = owned[1] if owned else f"{pod_name}-secret"
+        self._delete_pod_and_secret_sync(pod_name, sec_name)
+
+    async def check_ready(self) -> bool:
+        """Actively checks Kubernetes API reachability for `/readyz` (M6)."""
+        try:
+            status, _data = await asyncio.to_thread(
+                self._transport.request,
+                "GET",
+                f"/api/v1/namespaces/{quote(self.namespace)}/pods?limit=1",
+            )
+            return status == 200
+        except Exception:  # noqa: BLE001
+            return False
 
     async def start(self) -> None:
-        try:
-            if self.manage_warm_pods:
-                await asyncio.to_thread(self._ensure_warm_pods_sync)
-            else:
-                await asyncio.to_thread(self._list_ready_pods_sync)
-        except Exception:  # noqa: BLE001
-            pass
+        # H4: Reap orphaned session pods from prior broker instances before seeding fresh warm pool.
+        await asyncio.to_thread(self._cleanup_orphans_sync)
+        async with self._replenish_lock:
+            await asyncio.to_thread(self._ensure_warm_pods_sync)
 
     async def shutdown(self) -> None:
         self._shutting_down = True
-        for task in list(self._bg_tasks):
-            task.cancel()
-        if self._bg_tasks:
-            await asyncio.gather(*self._bg_tasks, return_exceptions=True)
+        if self._replenish_task is not None and not self._replenish_task.done():
+            self._replenish_task.cancel()
+            try:
+                await self._replenish_task
+            except BaseException:
+                pass
+        # H4: Delete all owned warm/claimed pods + secrets in parallel with bounded timeout.
+        remaining = list(self._owned_pods.items())
+        if remaining:
+            tasks = [
+                asyncio.to_thread(self._delete_pod_and_secret_sync, pname, info[1])
+                for pname, info in remaining
+            ]
+            try:
+                await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=15.0)
+            except asyncio.TimeoutError:
+                pass
 
     async def claim_slot(self, owner_sub_hash: str, session_id: str) -> tuple[SlotHandle, bool, float]:
         slot, warm_hit, latency_ms = await asyncio.to_thread(self._claim_pod_sync, owner_sub_hash, session_id)
@@ -566,7 +859,16 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
             self._claim_pod_sync, owner_sub_hash, session_id
         )
         if old_slot.pod_name:
-            await asyncio.to_thread(self._delete_owned_pod_sync, old_slot.pod_name, owner_sub_hash)
+            try:
+                await asyncio.to_thread(self._delete_owned_pod_sync, old_slot.pod_name, owner_sub_hash)
+            except Exception:
+                # M3: Clean up newly claimed pod so reset failure never leaks an orphan pod.
+                if new_slot.pod_name:
+                    try:
+                        await asyncio.to_thread(self._delete_owned_pod_sync, new_slot.pod_name, owner_sub_hash)
+                    except Exception:  # noqa: BLE001
+                        pass
+                raise
         total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         self._schedule_replenish()
         return new_slot, warm_hit, total_ms

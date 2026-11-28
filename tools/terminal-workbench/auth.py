@@ -1,5 +1,5 @@
 # Feature: WS-UX-3 — Terminal Workbench Runtime (WS-UX-3b, #173)
-"""Identity verification, loopback-only dev SSO cookies, and single-use HMAC attach tokens."""
+"""Identity verification, exact Stream group matching, loopback-only dev SSO, and single-use HMAC attach tokens."""
 
 from __future__ import annotations
 
@@ -115,6 +115,25 @@ def validate_dev_login_bind(host: str, dev_login: bool) -> None:
         )
 
 
+def render_stream_group(group_scheme: str, factory_name: str, stream_name: str, role: str) -> str:
+    """Renders an exact Stream group string from `identity.groupScheme` (matching `connect/authz.rs`)."""
+    for placeholder in ("{factory}", "{stream}", "{role}"):
+        if placeholder not in group_scheme:
+            raise ValueError(f"group_scheme {group_scheme!r} must contain {placeholder}")
+    if not factory_name.strip() or not stream_name.strip() or not role.strip():
+        raise ValueError("factory_name, stream_name, and role must be non-empty when group_scheme is set")
+    return (
+        group_scheme.replace("{factory}", factory_name.strip())
+        .replace("{stream}", stream_name.strip())
+        .replace("{role}", role.strip())
+    )
+
+
+def _const_eq(a: str, b: str) -> bool:
+    """UTF-8 constant-time string comparison (never raises TypeError on non-ASCII strings)."""
+    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+
 def _b64url_encode(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
@@ -139,43 +158,44 @@ def _parse_groups(raw: str) -> tuple[str, ...]:
     return tuple(items)
 
 
-def _group_matches_role(group: str, allowed_role: str) -> bool:
-    """Matches bare role name or `/<factory>/<stream>/<role>` trailing segment."""
-    g = group.strip()
-    r = allowed_role.strip()
-    if not g or not r:
-        return False
-    if g == r:
-        return True
-    if g.endswith("/" + r):
-        return True
-    return False
-
-
 class Authenticator:
-    """Authenticates REST and WebSocket callers in cluster mode or loopback-only dev-login mode."""
+    """Authenticates REST and WebSocket callers with exact Stream-scoped group enforcement."""
 
     def __init__(
         self,
         *,
         dev_login: bool = False,
         allowed_roles: tuple[str, ...] = (),
+        group_scheme: str = "",
+        factory_name: str = "",
+        stream_name: str = "",
         signing_key: bytes | None = None,
     ) -> None:
         self.dev_login = dev_login
         self.allowed_roles = tuple(r.strip() for r in allowed_roles if r.strip())
+        self.group_scheme = group_scheme.strip()
+        self.factory_name = factory_name.strip()
+        self.stream_name = stream_name.strip()
         self._key = signing_key if signing_key is not None else secrets.token_bytes(32)
+
+        # Precompute exact allowed group strings (zero loose suffix matching — H1).
+        if self.allowed_roles and self.group_scheme:
+            self._allowed_groups: frozenset[str] = frozenset(
+                render_stream_group(self.group_scheme, self.factory_name, self.stream_name, role)
+                for role in self.allowed_roles
+            )
+        else:
+            self._allowed_groups = frozenset(self.allowed_roles)
+
         # Active minted single-use attach tokens: jti -> (exp_ts, session_id, owner_sub_hash, username, groups)
         self._attach_tokens: dict[str, tuple[float, str, str, str, tuple[str, ...]]] = {}
 
     def _check_roles(self, groups: tuple[str, ...]) -> None:
-        if not self.allowed_roles:
+        if not self._allowed_groups:
             return
-        for grp in groups:
-            for role in self.allowed_roles:
-                if _group_matches_role(grp, role):
-                    return
-        raise AuthError(403, "caller lacks an authorized terminal role")
+        if any(grp in self._allowed_groups for grp in groups):
+            return
+        raise AuthError(403, "caller lacks an authorized terminal role for this Stream")
 
     def issue_dev_cookie_value(self, persona_id: str, now: float | None = None) -> tuple[str, VerifiedIdentity]:
         if not self.dev_login:
@@ -184,10 +204,18 @@ class Authenticator:
         if persona is None:
             raise AuthError(400, "unknown dev persona")
         ts = time.time() if now is None else now
+        rendered_groups = (
+            tuple(
+                render_stream_group(self.group_scheme, self.factory_name, self.stream_name, r)
+                for r in persona.groups
+            )
+            if self.group_scheme
+            else persona.groups
+        )
         payload = {
             "sub": persona.sub,
             "usr": persona.username,
-            "grp": list(persona.groups),
+            "grp": list(rendered_groups),
             "exp": int(ts + DEV_COOKIE_TTL_SECONDS),
         }
         body_b64 = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
@@ -196,7 +224,7 @@ class Authenticator:
         ident = VerifiedIdentity(
             sub=persona.sub,
             username=persona.username,
-            groups=persona.groups,
+            groups=rendered_groups,
             owner_sub_hash=compute_owner_sub_hash(persona.sub),
             auth_source="dev-cookie",
         )
@@ -230,8 +258,8 @@ class Authenticator:
         if morsel is None or "." not in morsel.value:
             raise AuthError(401, "dev session cookie missing")
         body_b64, got_sig = morsel.value.rsplit(".", 1)
-        expected_sig = _sign_bytes(self._key, f"devcookie:{body_b64}".encode("ascii"))
-        if not hmac.compare_digest(got_sig, expected_sig):
+        expected_sig = _sign_bytes(self._key, f"devcookie:{body_b64}".encode("utf-8"))
+        if not _const_eq(got_sig, expected_sig):
             raise AuthError(401, "invalid dev session cookie signature")
         try:
             payload = json.loads(_b64url_decode(body_b64).decode("utf-8"))
@@ -295,7 +323,6 @@ class Authenticator:
         """Mints a single-use HMAC-signed attach token bound strictly to (session_id, owner_sub_hash)."""
         ts = time.time() if now is None else now
         self._prune_attach_tokens(ts)
-        # Bound table memory under sustained load.
         if len(self._attach_tokens) >= 4096:
             oldest_jti = min(self._attach_tokens, key=lambda k: self._attach_tokens[k][0])
             self._attach_tokens.pop(oldest_jti, None)
@@ -308,7 +335,7 @@ class Authenticator:
             "exp": int(exp),
         }
         body_b64 = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
-        sig = _sign_bytes(self._key, f"{ATTACH_TOKEN_PREFIX}:{body_b64}".encode("ascii"))
+        sig = _sign_bytes(self._key, f"{ATTACH_TOKEN_PREFIX}:{body_b64}".encode("utf-8"))
         token = f"{ATTACH_TOKEN_PREFIX}.{body_b64}.{sig}"
         self._attach_tokens[jti] = (exp, session_id, identity.owner_sub_hash, identity.username, identity.groups)
         return token, ttl_seconds
@@ -326,8 +353,8 @@ class Authenticator:
         if len(parts) != 3 or parts[0] != ATTACH_TOKEN_PREFIX:
             raise AuthError(401, "invalid attach token format")
         body_b64, got_sig = parts[1], parts[2]
-        expected_sig = _sign_bytes(self._key, f"{ATTACH_TOKEN_PREFIX}:{body_b64}".encode("ascii"))
-        if not hmac.compare_digest(got_sig, expected_sig):
+        expected_sig = _sign_bytes(self._key, f"{ATTACH_TOKEN_PREFIX}:{body_b64}".encode("utf-8"))
+        if not _const_eq(got_sig, expected_sig):
             raise AuthError(401, "invalid attach token signature")
         try:
             payload = json.loads(_b64url_decode(body_b64).decode("utf-8"))
@@ -349,7 +376,6 @@ class Authenticator:
         if ts > float(exp):
             self._attach_tokens.pop(jti, None)
             raise AuthError(401, "attach token expired")
-        # Check replay table BEFORE verifying session_id so stolen tokens cannot probe session IDs.
         rec = self._attach_tokens.get(jti)
         if rec is None:
             raise AuthError(401, "attach token already used or unknown")
@@ -357,11 +383,10 @@ class Authenticator:
         if ts > rec_exp:
             self._attach_tokens.pop(jti, None)
             raise AuthError(401, "attach token expired")
-        if not hmac.compare_digest(rec_sid, sid) or not hmac.compare_digest(rec_own, own):
+        if not _const_eq(rec_sid, sid) or not _const_eq(rec_own, own):
             raise AuthError(401, "attach token mismatch")
-        if not hmac.compare_digest(rec_sid, expected_session_id):
+        if not _const_eq(rec_sid, expected_session_id):
             raise AuthError(403, "attach token is not valid for this session")
-        # Atomically consume single-use jti.
         self._attach_tokens.pop(jti, None)
         return VerifiedIdentity(
             sub=f"attach:{rec_own}",
@@ -372,12 +397,18 @@ class Authenticator:
         )
 
 
-def validate_same_origin(headers: Mapping[str, str], *, require_origin_or_xhr: bool = False) -> None:
+def validate_same_origin(
+    headers: Mapping[str, str],
+    *,
+    require_origin_or_xhr: bool = False,
+    require_origin: bool = False,
+) -> None:
     """Rejects cross-origin state mutations and Cross-Site WebSocket Hijacking (CSWSH)."""
     lower = {k.lower(): v for k, v in headers.items()}
     host_hdr = lower.get("host", "").strip().lower()
     origin_hdr = lower.get("origin", "").strip()
     fetch_site = lower.get("sec-fetch-site", "").strip().lower()
+    fwd_proto = lower.get("x-forwarded-proto", "").split(",")[0].strip().lower()
 
     if fetch_site and fetch_site not in {"same-origin", "none"}:
         raise AuthError(403, f"cross-site request blocked (Sec-Fetch-Site: {fetch_site})")
@@ -386,15 +417,20 @@ def validate_same_origin(headers: Mapping[str, str], *, require_origin_or_xhr: b
         parsed = urlparse(origin_hdr)
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
             raise AuthError(403, "malformed Origin header")
+        if fwd_proto == "https" and parsed.scheme != "https":
+            raise AuthError(403, "Origin scheme must be https behind TLS gateway")
         origin_host = parsed.netloc.lower()
         if not host_hdr or origin_host != host_hdr:
             raise AuthError(403, "cross-origin request refused")
         return
 
+    if require_origin:
+        raise AuthError(403, "same-origin Origin header required")
+
     if require_origin_or_xhr:
         xhr = lower.get("x-requested-with", "").strip().lower()
         if xhr != "nexus-terminal-workbench":
-            raise AuthError(403, "same-origin or X-Requested-With header required for cookie mutation")
+            raise AuthError(403, "same-origin Origin or X-Requested-With header required for state mutation")
 
 
 def reject_client_owner_override(body: Mapping[str, object]) -> None:

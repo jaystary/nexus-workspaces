@@ -1,5 +1,7 @@
 {{- /* Feature: WS-UX-3 — Terminal Workbench Runtime (WS-UX-3b, #173) */ -}}
 {{- /* Fail-closed pod-isolation NetworkPolicies inside terminal.namespace (zero cross-session lateral ingress). */ -}}
+{{- /* Note (M6 / SPEC.md §5.10): Inside Stream vClusters (`sync.toHost.networkPolicies.enabled: false`), host-CNI */ -}}
+{{- /* isolation is enforced by charts/boundary; these virtual policies provide defense-in-depth for non-vCluster clusters. */ -}}
 {{- include "terminal-workbench.validate" . -}}
 {{- if .Values.networkPolicy.enabled }}
 {{- $ns := include "terminal-workbench.namespace" . -}}
