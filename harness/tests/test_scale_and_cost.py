@@ -460,6 +460,64 @@ class AlertEvalEngineTests(unittest.TestCase):
         with self.assertRaises(ALERT_EVAL.PromQLEvalError):
             ALERT_EVAL.evaluate_promql("increase(awscni_no_available_ip_addresses)", ds_mono, eval_time=1000.0)
 
+    def test_and_on_empty_and_zero_stream_signal_guard_semantics(self) -> None:
+        inst = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "installation.yaml").read_text(encoding="utf-8"))["installation"]
+        prom_rule = _render_prom_rule_for_fixture("nordwerk")
+        sig_rule = next(
+            r for r in prom_rule["spec"]["groups"][0]["rules"] if r["alert"] == ALERT_EVAL.SIGNAL_HEALTH_ALERT_NAME
+        )
+        sig_expr = sig_rule["expr"]
+        prom_prefix = ALERT_EVAL.sanitize_prom_label_prefix(inst["labelPrefix"])
+        lbl_life = f"label_{prom_prefix}_lifecycle"
+
+        # Direct unit check of `and on()` with `count(...) > 0`:
+        # empty stream vector -> count() is empty -> `and on()` suppresses absent()
+        expr_gated = (
+            f'absent(kube_namespace_labels{{namespace=~"stream-.*",{lbl_life}=~"active|draining|sleeping|detached"}}) '
+            'and on() (count(kube_namespace_labels{namespace=~"stream-.*"}) > 0)'
+        )
+        ds_zero_ns = [ALERT_EVAL.TimeSeries("kube_namespace_labels", {"namespace": "argocd-sys"}, ((1000.0, 1.0),))]
+        self.assertEqual(ALERT_EVAL.evaluate_promql(expr_gated, ds_zero_ns), [])
+        # non-empty stream vector lacking lifecycle label -> count() == 1 > 0 -> `and on()` preserves 1.0
+        ds_stream_no_life = ds_zero_ns + [
+            ALERT_EVAL.TimeSeries("kube_namespace_labels", {"namespace": "stream-alpha"}, ((1000.0, 1.0),))
+        ]
+        fired_gated = ALERT_EVAL.evaluate_promql(expr_gated, ds_stream_no_life)
+        self.assertEqual(len(fired_gated), 1)
+        self.assertAlmostEqual(fired_gated[0].value, 1.0)
+        # stream vector with allowlisted lifecycle label -> absent() is empty -> silent
+        ds_stream_ok = ds_zero_ns + [
+            ALERT_EVAL.TimeSeries(
+                "kube_namespace_labels",
+                {"namespace": "stream-alpha", lbl_life: "active"},
+                ((1000.0, 1.0),),
+            )
+        ]
+        self.assertEqual(ALERT_EVAL.evaluate_promql(expr_gated, ds_stream_ok), [])
+
+        # Full rendered WorkspaceHostCeilingMetricsAbsent rule across all 3 required cases:
+        # (a) healthy 0-Stream cluster -> silent
+        zero_ds = ALERT_EVAL.build_healthy_zero_stream_dataset(inst)
+        self.assertEqual(ALERT_EVAL.evaluate_promql(sig_expr, zero_ds), [])
+        # (b) N >= 1 Streams missing ANY allowlisted label (stream, pool, or lifecycle) -> fires
+        for dropped_lbl in (f"label_{prom_prefix}_stream", f"label_{prom_prefix}_pool", lbl_life):
+            with self.subTest(dropped_allowlist_label=dropped_lbl):
+                broken_allowlist_ds = [
+                    ALERT_EVAL.TimeSeries(ts.metric, {k: v for k, v in ts.labels.items() if k != dropped_lbl}, ts.samples)
+                    if ts.metric == "kube_namespace_labels" and ts.labels.get("namespace", "").startswith("stream-")
+                    else ts
+                    for ts in ALERT_EVAL.build_healthy_dataset(inst)
+                ]
+                self.assertTrue(ALERT_EVAL.evaluate_promql(sig_expr, broken_allowlist_ds))
+        # (c) missing kube_namespace_labels entirely -> fires at both N = 0 and N >= 1
+        self.assertTrue(ALERT_EVAL.evaluate_promql(sig_expr, [ts for ts in zero_ds if ts.metric != "kube_namespace_labels"]))
+        self.assertTrue(
+            ALERT_EVAL.evaluate_promql(
+                sig_expr,
+                [ts for ts in ALERT_EVAL.build_healthy_dataset(inst) if ts.metric != "kube_namespace_labels"],
+            )
+        )
+
     def test_alert_eval_cli_end_to_end(self) -> None:
         if shutil.which("helm") is None:
             raise RuntimeError("helm CLI is required for test_alert_eval_cli_end_to_end")
@@ -933,11 +991,59 @@ class CurReconcileTests(unittest.TestCase):
             with self.assertRaises(CUR_RECONCILE.K3ContractError):
                 CUR_RECONCILE.parse_k3_records(legacy_rows, inst)
 
-        # Low: impossible calendar dates/hours rejected
-        for bad_ts in ("2026-13-01T01Z", "2026-11-32T01Z", "2026-11-24T25Z"):
-            with self.subTest(bad_ts=bad_ts):
+        # Strict K3 UTC hour validation (SPEC.md §9.4) vs CUR 2.0 export timestamp parsing:
+        for strict_ok in ("2026-11-27T15Z", "2026-11-27T15:00Z", "2026-11-27T15:00:00Z"):
+            with self.subTest(strict_k3_ok=strict_ok):
+                self.assertEqual(CUR_RECONCILE.parse_valid_utc_hour(strict_ok), "2026-11-27T15Z")
+        for strict_bad in (
+            "2026-11-27 15:00:00+00:00",
+            "2026-11-27T15:00:00+00:00",
+            "2026-11-27 15:00:00",
+            "2026-13-01T01Z",
+            "2026-11-32T01Z",
+            "2026-11-24T25Z",
+        ):
+            with self.subTest(strict_k3_bad=strict_bad):
                 with self.assertRaises(ValueError):
-                    CUR_RECONCILE.parse_valid_utc_hour(bad_ts)
+                    CUR_RECONCILE.parse_valid_utc_hour(strict_bad)
+
+        # K3 records reject space-separated or offset timestamps directly in parse_k3_records
+        loose_k3 = copy.deepcopy(k3_rows)
+        loose_k3[0]["hour_utc"] = "2026-11-24 01:00:00+00:00"
+        with self.assertRaises(CUR_RECONCILE.K3ContractError):
+            CUR_RECONCILE.parse_k3_records(loose_k3, inst)
+
+        # CUR export timestamp parser accepts ISO-8601 UTC and naive UTC Parquet formats, rejects non-UTC/non-hour/impossible
+        for valid_cur_ts, expected_hour in (
+            ("2026-11-27T15Z", "2026-11-27T15Z"),
+            ("2026-11-27T15:00Z", "2026-11-27T15Z"),
+            ("2026-11-27T15:00:00Z", "2026-11-27T15Z"),
+            ("2026-11-27T15:00:00+00:00", "2026-11-27T15Z"),
+            ("2026-11-27T15:00:00-00:00", "2026-11-27T15Z"),
+            ("2026-11-27T15:00:00+0000", "2026-11-27T15Z"),
+            ("2026-11-27 15:00:00+00:00", "2026-11-27T15Z"),
+            ("2026-11-27 15:00:00Z", "2026-11-27T15Z"),
+            ("2026-11-27 15:00:00.000000+00:00", "2026-11-27T15Z"),
+            ("2026-11-27 15:00:00", "2026-11-27T15Z"),
+            ("2026-11-27T15:00:00", "2026-11-27T15Z"),
+            ("2026-11-27 15:00:00.000000", "2026-11-27T15Z"),
+        ):
+            with self.subTest(valid_cur_ts=valid_cur_ts):
+                self.assertEqual(CUR_RECONCILE.parse_cur_utc_hour(valid_cur_ts), expected_hour)
+
+        for bad_cur_ts in (
+            "2026-13-01T01Z",
+            "2026-11-32T01Z",
+            "2026-11-24T25Z",
+            "2026-11-27T15",
+            "2026-11-27T15:00:00+02:00",
+            "2026-11-27T15:30:00Z",
+            "2026-11-27T15:00:01Z",
+            "2026-11-27T15:00:00.1Z",
+        ):
+            with self.subTest(bad_cur_ts=bad_cur_ts):
+                with self.assertRaises(ValueError):
+                    CUR_RECONCILE.parse_cur_utc_hour(bad_cur_ts)
 
     def test_planted_fault_unredacted_aws_identifiers_pii_and_secrets_rejected_m4(self) -> None:
         fake_acct = "".join(("1234", "5678", "9012"))
@@ -997,17 +1103,29 @@ class CurReconcileTests(unittest.TestCase):
             self.assertTrue(any("UNTAGGED_STREAM_RESOURCE" in a for a in report.anomalies))
             self.assertTrue(any("PARITY_MISSING_CUR_POD_COMPUTE" in a for a in report.anomalies))
 
-        with self.subTest(fault="omitted Stream/pool tags on own-pool EC2 node"):
+        with self.subTest(fault="omitted karpenter.sh/nodepool on stream-tagged own-pool EC2 node"):
             bad = copy.deepcopy(cur_rows)
             for row in bad:
                 if row["resource_tags"].get("karpenter.sh/nodepool") == "workspace-own-versand":
-                    row["resource_tags"].pop(f"{prefix}/stream", None)
-                    row["resource_tags"].pop(f"{prefix}/pool", None)
+                    row["resource_tags"].pop("karpenter.sh/nodepool", None)
             items = CUR_RECONCILE.parse_cur_json_text(json.dumps(bad))
             report = CUR_RECONCILE.reconcile_cur_with_k3(inst, streams, items, k3_parsed, tombstones=tombstones)
             self.assertFalse(report.passed)
             self.assertTrue(any("PARTIAL_OWN_NODE_TAGS" in a for a in report.anomalies))
             self.assertTrue(any("PARITY_OWN_NODE_MISMATCH" in a for a in report.anomalies))
+
+        with self.subTest(ok="B4 own-pool EC2 node carrying ONLY karpenter.sh/nodepool without stream/pool tags passes"):
+            b4_only = copy.deepcopy(cur_rows)
+            for row in b4_only:
+                if row["resource_tags"].get("karpenter.sh/nodepool") == "workspace-own-versand":
+                    row["resource_tags"].pop(f"{prefix}/stream", None)
+                    row["resource_tags"].pop(f"{prefix}/pool", None)
+            items = CUR_RECONCILE.parse_cur_json_text(json.dumps(b4_only))
+            report = CUR_RECONCILE.reconcile_cur_with_k3(inst, streams, items, k3_parsed, tombstones=tombstones)
+            self.assertTrue(report.passed, f"B4 own-pool without stream/pool tags failed: {report.anomalies}")
+            self.assertEqual(report.scad_deduplicated_child_lines, 2)
+            versand = next(s for s in report.per_stream if s.stream == "versand")
+            self.assertAlmostEqual(versand.cur_net_attributed_cost, 0.23, places=6)
 
         with self.subTest(fault="omitted EBS volume tags on Stream PVC"):
             bad = copy.deepcopy(cur_rows)
@@ -1069,6 +1187,762 @@ class CurReconcileTests(unittest.TestCase):
                 with self.assertRaises(CUR_RECONCILE.K3ContractError) as ctx:
                     CUR_RECONCILE.parse_k3_records(bad_k3, inst)
                 self.assertIn(expected_code, str(ctx.exception))
+
+    def test_37_column_bcm_projected_cur_b4_own_pool_and_installation_pvc_parity(self) -> None:
+        """Verifies live 37-column BCM CUR 2.0 projection (SPEC.md §9.5 B2/B4) in CSV and JSON."""
+        bcm_37_columns = [
+            "identity_line_item_id",
+            "bill_billing_period_start_date",
+            "bill_billing_period_end_date",
+            "line_item_usage_start_date",
+            "line_item_usage_end_date",
+            "line_item_line_item_type",
+            "line_item_product_code",
+            "line_item_usage_type",
+            "line_item_operation",
+            "line_item_resource_id",
+            "line_item_usage_amount",
+            "pricing_unit",
+            "line_item_currency_code",
+            "line_item_unblended_cost",
+            "line_item_net_unblended_cost",
+            "reservation_effective_cost",
+            "reservation_net_effective_cost",
+            "savings_plan_savings_plan_effective_cost",
+            "savings_plan_net_savings_plan_effective_cost",
+            "split_line_item_parent_resource_id",
+            "split_line_item_reserved_usage",
+            "split_line_item_actual_usage",
+            "split_line_item_split_usage",
+            "split_line_item_split_usage_ratio",
+            "split_line_item_split_cost",
+            "split_line_item_unused_cost",
+            "split_line_item_net_split_cost",
+            "split_line_item_net_unused_cost",
+            "factory",
+            "cell",
+            "stream",
+            "task",
+            "agent",
+            "eks_cluster",
+            "eks_namespace",
+            "karpenter_nodepool",
+            "installation_pvc",
+        ]
+        self.assertEqual(len(bcm_37_columns), 37)
+
+        def _empty_37(line_id: str, inst_name: str, factory: str, start_ts: str, end_ts: str) -> dict[str, Any]:
+            row = {col: "" for col in bcm_37_columns}
+            row.update(
+                {
+                    "identity_line_item_id": line_id,
+                    "bill_billing_period_start_date": "2026-11-01 00:00:00+00:00",
+                    "bill_billing_period_end_date": "2026-12-01 00:00:00+00:00",
+                    "line_item_usage_start_date": start_ts,
+                    "line_item_usage_end_date": end_ts,
+                    "line_item_line_item_type": "Usage",
+                    "line_item_currency_code": "USD",
+                    "factory": factory,
+                    "cell": inst_name,
+                    "eks_cluster": inst_name,
+                }
+            )
+            return row
+
+        for fixture_name, start_ts, end_ts in (
+            ("nordwerk", "2026-11-27 15:00:00+00:00", "2026-11-27 16:00:00+00:00"),
+            ("suedlicht", "2026-11-27T15:00:00+00:00", "2026-11-27T16:00:00+00:00"),
+        ):
+            with self.subTest(fixture=fixture_name):
+                base = FIXTURES_DIR / fixture_name
+                inst = yaml.safe_load((base / "installation.yaml").read_text(encoding="utf-8"))["installation"]
+                streams = CUR_RECONCILE.load_streams_from_dir(base / "streams")
+                tombstones = {str(x) for x in yaml.safe_load((base / "tombstones.yaml").read_text(encoding="utf-8"))["tombstones"]}
+                inst_name = inst["name"]
+                factory = inst["factory"]
+                del_ns = inst["delivery"]["namespace"]
+                tel_ns = inst["core"]["telemetry"]["service"].split("/", 1)[0]
+                usage_kinds = inst["core"]["usageKinds"]
+                hour_short = "2026-11-27T15Z"
+
+                rows_37: list[dict[str, Any]] = []
+                k3_rows: list[dict[str, Any]] = []
+
+                # 1) Base installation managed node (no eks:nodegroup-name in 37-col export, carries eks_cluster + cell)
+                mng = _empty_37("base-mng-1", inst_name, factory, start_ts, end_ts)
+                mng.update(
+                    {
+                        "line_item_product_code": "AmazonEC2",
+                        "line_item_usage_type": "EUC1-BoxUsage:t4g.large",
+                        "line_item_resource_id": "i-base0001",
+                        "line_item_usage_amount": "1.0",
+                        "line_item_unblended_cost": "0.075",
+                    }
+                )
+                rows_37.append(mng)
+
+                # 2) Base shared Karpenter node (`karpenter_nodepool="shared"`) -> excluded
+                shared_np = _empty_37("base-shared-np-1", inst_name, factory, start_ts, end_ts)
+                shared_np.update(
+                    {
+                        "line_item_product_code": "AmazonEC2",
+                        "line_item_usage_type": "EUC1-BoxUsage:t4g.large",
+                        "line_item_resource_id": "i-shared0001",
+                        "line_item_usage_amount": "1.0",
+                        "line_item_unblended_cost": "0.075",
+                        "karpenter_nodepool": "shared",
+                    }
+                )
+                rows_37.append(shared_np)
+
+                # 2b) Shared Karpenter node root EBS volume (`karpenter_nodepool="shared"`, no installation_pvc) -> excluded
+                shared_np_vol = _empty_37("base-shared-np-root-vol", inst_name, factory, start_ts, end_ts)
+                shared_np_vol.update(
+                    {
+                        "line_item_product_code": "AmazonEC2",
+                        "line_item_usage_type": "EUC1-EBS:VolumeUsage.gp3",
+                        "line_item_resource_id": "vol-sharednp0001",
+                        "line_item_usage_amount": "20.0",
+                        "line_item_unblended_cost": "0.025",
+                        "karpenter_nodepool": "shared",
+                    }
+                )
+                rows_37.append(shared_np_vol)
+
+                # 3) Base plattform EBS root volume (`stream="plattform"`, no installation_pvc) -> excluded
+                base_vol = _empty_37("base-plattform-vol", inst_name, factory, start_ts, end_ts)
+                base_vol.update(
+                    {
+                        "line_item_product_code": "AmazonEC2",
+                        "line_item_usage_type": "EUC1-EBS:VolumeUsage.gp3",
+                        "line_item_resource_id": "vol-base0001",
+                        "line_item_usage_amount": "20.0",
+                        "line_item_unblended_cost": "0.03",
+                        "stream": "plattform",
+                    }
+                )
+                rows_37.append(base_vol)
+
+                # 4) System-namespace PVC via bare `installation_pvc` -> excluded
+                sys_pvc = _empty_37("sys-tel-pvc", inst_name, factory, start_ts, end_ts)
+                sys_pvc.update(
+                    {
+                        "line_item_product_code": "AmazonEC2",
+                        "line_item_usage_type": "EUC1-EBS:VolumeUsage.gp3",
+                        "line_item_resource_id": "vol-tel0001",
+                        "line_item_usage_amount": "50.0",
+                        "line_item_unblended_cost": "0.10",
+                        "installation_pvc": f"{inst_name}/{tel_ns}/mimir-data-0",
+                    }
+                )
+                rows_37.append(sys_pvc)
+
+                # 5) System-namespace pod SCAD via bare `eks_namespace` -> excluded
+                sys_pod = _empty_37("sys-del-pod", inst_name, factory, start_ts, end_ts)
+                sys_pod.update(
+                    {
+                        "line_item_product_code": "AmazonEKS",
+                        "line_item_usage_type": "EUC1-EKS-EC2-vCPU-Hours",
+                        "line_item_resource_id": "arn:aws:eks:eu-central-1:REDACTED:pod/delivery-0",
+                        "split_line_item_parent_resource_id": "i-base0001",
+                        "split_line_item_split_usage": "0.5",
+                        "split_line_item_split_cost": "0.02",
+                        "split_line_item_unused_cost": "0.01",
+                        "eks_namespace": del_ns,
+                    }
+                )
+                rows_37.append(sys_pod)
+
+                # 6) Inter-region data transfer -> not_covered
+                xfer = _empty_37("spec-xfer-1", inst_name, factory, start_ts, end_ts)
+                xfer.update(
+                    {
+                        "line_item_product_code": "AmazonEC2",
+                        "line_item_usage_type": "EUC1-USE1-AWS-Out-Bytes",
+                        "line_item_usage_amount": "0.5",
+                        "line_item_unblended_cost": "0.01",
+                    }
+                )
+                rows_37.append(xfer)
+
+                idx = 0
+                for s_name, st in sorted(streams.items()):
+                    idx += 1
+                    awake = st["lifecycle"] in {"active", "draining"}
+                    pool = st["pool"]
+
+                    # Storage via bare `installation_pvc=<inst>/stream-<name>/data-vc-<name>-0`
+                    vol_gb_h = 5.0
+                    vol_row = _empty_37(f"s-vol-{idx}", inst_name, factory, start_ts, end_ts)
+                    vol_row.update(
+                        {
+                            "line_item_product_code": "AmazonEC2",
+                            "line_item_usage_type": "EUC1-EBS:VolumeUsage.gp3",
+                            "line_item_resource_id": f"vol-0000{idx:04d}00000001",
+                            "line_item_usage_amount": str(vol_gb_h),
+                            "line_item_unblended_cost": "0.02",
+                            "installation_pvc": f"{inst_name}/stream-{s_name}/data-vc-{s_name}-0",
+                        }
+                    )
+                    rows_37.append(vol_row)
+                    k3_rows.append(
+                        {
+                            "idempotency_key": f"host-usage.{factory}.{s_name}.{hour_short}.{usage_kinds['storage']['name']}",
+                            "factory": factory,
+                            "stream": s_name,
+                            "task": f"betrieb/{s_name}",
+                            "hour_utc": hour_short,
+                            "usage_kind": usage_kinds["storage"]["name"],
+                            "quantity": _k3_expected_int("storage", vol_gb_h, usage_kinds["storage"]["unit"]),
+                        }
+                    )
+
+                    if awake:
+                        parent_id = f"i-own000{idx:04d}" if pool == "own" else "i-shared0001"
+                        if pool == "own":
+                            # B4 real EKS Karpenter node: ONLY `karpenter_nodepool=workspace-own-<name>` (no stream/pool tags!)
+                            own_row = _empty_37(f"s-own-{idx}", inst_name, factory, start_ts, end_ts)
+                            own_row.update(
+                                {
+                                    "line_item_product_code": "AmazonEC2",
+                                    "line_item_usage_type": "EUC1-BoxUsage:t3a.micro",
+                                    "line_item_resource_id": parent_id,
+                                    "line_item_usage_amount": "1.0",
+                                    "line_item_unblended_cost": "0.21",
+                                    "karpenter_nodepool": f"workspace-own-{s_name}",
+                                }
+                            )
+                            rows_37.append(own_row)
+                            # DaemonSet pod in kube-system on own-pool node (SPEC.md §9.1 / W50): excluded,
+                            # already covered by whole own-pool parent EC2 line (no double-count).
+                            ds_own_pod = _empty_37(f"s-own-ds-{idx}", inst_name, factory, start_ts, end_ts)
+                            ds_own_pod.update(
+                                {
+                                    "line_item_product_code": "AmazonEKS",
+                                    "line_item_usage_type": "EUC1-EKS-EC2-vCPU-Hours",
+                                    "line_item_resource_id": "arn:aws:eks:eu-central-1:REDACTED:pod/kube-system/aws-node-0",
+                                    "split_line_item_parent_resource_id": parent_id,
+                                    "split_line_item_split_usage": "0.05",
+                                    "split_line_item_split_cost": "0.005",
+                                    "split_line_item_unused_cost": "0.005",
+                                    "eks_namespace": "kube-system",
+                                }
+                            )
+                            rows_37.append(ds_own_pod)
+                            # Own-pool Karpenter node root EBS volume (B4: karpenter_nodepool=workspace-own-<name>,
+                            # no installation_pvc) -> cost (0.015) attributed to Stream, excluded from K3 PVC qty parity.
+                            own_root_vol = _empty_37(f"s-own-root-vol-{idx}", inst_name, factory, start_ts, end_ts)
+                            own_root_vol.update(
+                                {
+                                    "line_item_product_code": "AmazonEC2",
+                                    "line_item_usage_type": "EUC1-EBS:VolumeUsage.gp3",
+                                    "line_item_resource_id": f"vol-ownroot{idx:04d}",
+                                    "line_item_usage_amount": "20.0",
+                                    "line_item_unblended_cost": "0.015",
+                                    "karpenter_nodepool": f"workspace-own-{s_name}",
+                                }
+                            )
+                            rows_37.append(own_root_vol)
+                            k3_rows.append(
+                                {
+                                    "idempotency_key": f"host-usage.{factory}.{s_name}.{hour_short}.{usage_kinds['ownNode']['name']}",
+                                    "factory": factory,
+                                    "stream": s_name,
+                                    "task": f"betrieb/{s_name}",
+                                    "hour_utc": hour_short,
+                                    "usage_kind": usage_kinds["ownNode"]["name"],
+                                    "quantity": _k3_expected_int("ownNode", 1.0, usage_kinds["ownNode"]["unit"]),
+                                }
+                            )
+
+                        # SCAD pod rows with bare `eks_namespace` and non-zero `split_line_item_unused_cost`
+                        # On own-pool: CPU (0.09+0.045) + Mem (0.04+0.025) + kube-system DS (0.005+0.005) = 0.210 == parent EC2!
+                        cpu_row = _empty_37(f"s-cpu-{idx}", inst_name, factory, start_ts, end_ts)
+                        cpu_row.update(
+                            {
+                                "line_item_product_code": "AmazonEKS",
+                                "line_item_usage_type": "EUC1-EKS-EC2-vCPU-Hours",
+                                "line_item_resource_id": f"arn:aws:eks:eu-central-1:REDACTED:pod/stream-{s_name}/vc-{s_name}-0",
+                                "split_line_item_parent_resource_id": parent_id,
+                                "split_line_item_split_usage": "1.5",
+                                "split_line_item_split_cost": "0.09",
+                                "split_line_item_unused_cost": "0.045",
+                                "eks_namespace": f"stream-{s_name}",
+                            }
+                        )
+                        rows_37.append(cpu_row)
+
+                        mem_row = _empty_37(f"s-mem-{idx}", inst_name, factory, start_ts, end_ts)
+                        mem_row.update(
+                            {
+                                "line_item_product_code": "AmazonEKS",
+                                "line_item_usage_type": "EUC1-EKS-EC2-GB-Hours",
+                                "line_item_resource_id": f"arn:aws:eks:eu-central-1:REDACTED:pod/stream-{s_name}/vc-{s_name}-0",
+                                "split_line_item_parent_resource_id": parent_id,
+                                "split_line_item_split_usage": "3.0",
+                                "split_line_item_split_cost": "0.04",
+                                "split_line_item_unused_cost": "0.025",
+                                "eks_namespace": f"stream-{s_name}",
+                            }
+                        )
+                        rows_37.append(mem_row)
+
+                        k3_rows.extend(
+                            [
+                                {
+                                    "idempotency_key": f"host-usage.{factory}.{s_name}.{hour_short}.{usage_kinds['cpu']['name']}",
+                                    "factory": factory,
+                                    "stream": s_name,
+                                    "task": f"betrieb/{s_name}",
+                                    "hour_utc": hour_short,
+                                    "usage_kind": usage_kinds["cpu"]["name"],
+                                    "quantity": _k3_expected_int("cpu", 1.5, usage_kinds["cpu"]["unit"]),
+                                },
+                                {
+                                    "idempotency_key": f"host-usage.{factory}.{s_name}.{hour_short}.{usage_kinds['memory']['name']}",
+                                    "factory": factory,
+                                    "stream": s_name,
+                                    "task": f"betrieb/{s_name}",
+                                    "hour_utc": hour_short,
+                                    "usage_kind": usage_kinds["memory"]["name"],
+                                    "quantity": _k3_expected_int("memory", 3.0, usage_kinds["memory"]["unit"]),
+                                },
+                            ]
+                        )
+
+                k3_parsed = CUR_RECONCILE.parse_k3_records(k3_rows, inst)
+
+                # Verify JSON export
+                json_items = CUR_RECONCILE.parse_cur_json_text(json.dumps({"records": rows_37}))
+                rep_json = CUR_RECONCILE.reconcile_cur_with_k3(
+                    inst, streams, json_items, k3_parsed, tombstones=tombstones
+                )
+                self.assertTrue(rep_json.passed, f"{fixture_name} 37-col JSON anomalies: {rep_json.anomalies}")
+                self.assertEqual(rep_json.tag_coverage_ratio, 1.0)
+                self.assertEqual(rep_json.excluded_installation_lines, 7)
+                self.assertEqual(rep_json.not_covered_spec_lines, 1)
+                self.assertEqual(rep_json.scad_deduplicated_child_lines, 2)
+
+                # Verify own-pool cost equals EC2 (0.21) + PVC storage (0.02) + own-pool root vol (0.015) = 0.245
+                # (zero double-count of split or unused, and PVC storage quantity parity remains 5.0 GiB-h!)
+                own_awake = [s for s in rep_json.per_stream if s.pool == "own" and s.lifecycle == "active"]
+                self.assertEqual(len(own_awake), 1)
+                self.assertAlmostEqual(own_awake[0].cur_storage_usage, 5.0, places=6)
+                self.assertAlmostEqual(own_awake[0].cur_storage_cost, 0.035, places=6)
+                self.assertAlmostEqual(own_awake[0].cur_net_attributed_cost, 0.245, places=6)
+                # Verify shared-pool cost includes ONLY split_cost (0.09+0.04=0.13) + storage (0.02) = 0.15 (NEVER unused_cost!)
+                shared_awake = [s for s in rep_json.per_stream if s.pool == "shared" and s.lifecycle == "active"]
+                self.assertTrue(shared_awake)
+                for sh in shared_awake:
+                    self.assertAlmostEqual(sh.cur_pod_compute_cost, 0.13, places=6)
+                    self.assertAlmostEqual(sh.cur_net_attributed_cost, 0.15, places=6)
+
+                # Verify CSV export produces identical reconciliation report
+                buf = io.StringIO()
+                writer = csv.DictWriter(buf, fieldnames=bcm_37_columns)
+                writer.writeheader()
+                writer.writerows(rows_37)
+                csv_items = CUR_RECONCILE.parse_cur_csv_text(buf.getvalue())
+                rep_csv = CUR_RECONCILE.reconcile_cur_with_k3(
+                    inst, streams, csv_items, k3_parsed, tombstones=tombstones
+                )
+                self.assertTrue(rep_csv.passed, f"{fixture_name} 37-col CSV anomalies: {rep_csv.anomalies}")
+                self.assertEqual(rep_csv.per_stream, rep_json.per_stream)
+                self.assertEqual(rep_csv.scad_deduplicated_child_lines, 2)
+
+                # Planted fault: SCAD parent residual > 5% on own-pool node fails closed (SPEC.md §9.2 scad_parent)
+                bad_resid_rows = copy.deepcopy(rows_37)
+                for r in bad_resid_rows:
+                    if r["identity_line_item_id"].startswith("s-cpu-") and r["split_line_item_parent_resource_id"].startswith("i-own"):
+                        r["split_line_item_unused_cost"] = "0.01"  # total 0.175 vs parent 0.21 -> 16.7% > 5%
+                rep_resid = CUR_RECONCILE.reconcile_cur_with_k3(
+                    inst, streams, CUR_RECONCILE.parse_cur_json_text(json.dumps(bad_resid_rows)), k3_parsed, tombstones=tombstones
+                )
+                self.assertFalse(rep_resid.passed)
+                self.assertTrue(any("SCAD_PARENT_RESIDUAL_EXCEEDED" in a for a in rep_resid.anomalies))
+
+                # Planted fault: SavingsPlanNegation / commitment line types fail closed (matching cur_integrity.sql, SPEC.md §9.7)
+                sp_neg_rows = copy.deepcopy(rows_37)
+                sp_neg = _empty_37("spec-sp-neg-1", inst_name, factory, start_ts, end_ts)
+                sp_neg.update(
+                    {
+                        "line_item_line_item_type": "SavingsPlanNegation",
+                        "line_item_product_code": "AmazonEC2",
+                        "line_item_usage_type": "EUC1-BoxUsage:t3a.micro",
+                        "line_item_usage_amount": "1.0",
+                        "line_item_unblended_cost": "-0.10",
+                        "karpenter_nodepool": "shared",
+                    }
+                )
+                sp_neg_rows.append(sp_neg)
+                rep_sp = CUR_RECONCILE.reconcile_cur_with_k3(
+                    inst, streams, CUR_RECONCILE.parse_cur_json_text(json.dumps(sp_neg_rows)), k3_parsed, tombstones=tombstones
+                )
+                self.assertFalse(rep_sp.passed)
+                self.assertTrue(any("UNSUPPORTED_COMMITMENT_ALLOCATION" in a for a in rep_sp.anomalies))
+
+    def test_installation_pvc_tag_forms_system_exclusion_and_fail_closed_rejections(self) -> None:
+        inst, streams, tombstones, cur_rows, k3_rows = _build_sanitized_cur_and_k3_for_fixture("nordwerk")
+        inst_name = inst["name"]
+        prefix = inst["labelPrefix"]
+        tel_ns = inst["core"]["telemetry"]["service"].split("/", 1)[0]
+        k3_parsed = CUR_RECONCILE.parse_k3_records(k3_rows, inst)
+        prefix_pvc_flat = f"resource_tags_user_{CUR_RECONCILE._sanitize_cur_tag_key(f'{prefix}/installation-pvc')}"
+
+        # (a) All supported raw & flat installation-pvc tag forms resolve storage cleanly and exclude system PVCs
+        for form_name, tag_builder in (
+            (
+                "fabrik.example.org/installation-pvc in resource_tags",
+                lambda ns, pvc: {"resource_tags": {"fabrik.example.org/installation-pvc": f"{inst_name}/{ns}/{pvc}"}},
+            ),
+            (
+                "user:fabrik.example.org/installation-pvc in resource_tags",
+                lambda ns, pvc: {"resource_tags": {"user:fabrik.example.org/installation-pvc": f"{inst_name}/{ns}/{pvc}"}},
+            ),
+            (
+                "<labelPrefix>/installation-pvc in resource_tags",
+                lambda ns, pvc: {"resource_tags": {f"{prefix}/installation-pvc": f"{inst_name}/{ns}/{pvc}"}},
+            ),
+            (
+                "flat resource_tags_user_fabrik_example_org_installation_pvc",
+                lambda ns, pvc: {
+                    "resource_tags": {},
+                    "resource_tags_user_fabrik_example_org_installation_pvc": f"{inst_name}/{ns}/{pvc}",
+                },
+            ),
+            (
+                "flat resource_tags_user_<prefix>_installation_pvc",
+                lambda ns, pvc: {"resource_tags": {}, prefix_pvc_flat: f"{inst_name}/{ns}/{pvc}"},
+            ),
+        ):
+            with self.subTest(pvc_tag_form=form_name):
+                rows = copy.deepcopy(cur_rows)
+                for row in rows:
+                    if row["identity_line_item_id"] == "sys-telemetry-vol":
+                        row.update(tag_builder(tel_ns, "mimir-data-0"))
+                    elif row["identity_line_item_id"].startswith("ws-vol-"):
+                        s_name = row["resource_tags"][f"{prefix}/stream"]
+                        row.update(tag_builder(f"stream-{s_name}", f"data-vc-{s_name}-0"))
+                items = CUR_RECONCILE.parse_cur_json_text(json.dumps(rows))
+                rep = CUR_RECONCILE.reconcile_cur_with_k3(inst, streams, items, k3_parsed, tombstones=tombstones)
+                self.assertTrue(rep.passed, f"{form_name} failed: {rep.anomalies}")
+                self.assertEqual(rep.excluded_installation_lines, 3)
+
+        # (b) Fail-closed rejections: foreign installation, malformed PVC strings, non-stream namespace,
+        # conflicting PVC namespace / eks_namespace / stream tag / duplicate installation-pvc keys,
+        # foreign cell row, and cross-stream own-pool parent.
+        def _replace_vol_tags(rows_in: list[dict[str, Any]], updates: dict[str, Any]) -> list[dict[str, Any]]:
+            mut = copy.deepcopy(rows_in)
+            for r in mut:
+                if r["resource_tags"].get("kubernetes.io/created-for/pvc/namespace") == "stream-werkstatt":
+                    r["resource_tags"] = {}
+                    r.update(updates)
+                    break
+            return mut
+
+        failure_cases = (
+            (
+                "foreign installation in installation_pvc",
+                _replace_vol_tags(cur_rows, {"installation_pvc": "other-install/stream-werkstatt/data-vc-werkstatt-0"}),
+                "FOREIGN_INSTALLATION_PVC",
+            ),
+            (
+                "malformed 2-segment installation_pvc",
+                _replace_vol_tags(cur_rows, {"installation_pvc": f"{inst_name}/stream-werkstatt"}),
+                "INVALID_INSTALLATION_PVC",
+            ),
+            (
+                "malformed 4-segment installation_pvc",
+                _replace_vol_tags(cur_rows, {"installation_pvc": f"{inst_name}/stream-werkstatt/data/extra"}),
+                "INVALID_INSTALLATION_PVC",
+            ),
+            (
+                "malformed empty segment installation_pvc",
+                _replace_vol_tags(cur_rows, {"installation_pvc": f"{inst_name}//data-vc-werkstatt-0"}),
+                "INVALID_INSTALLATION_PVC",
+            ),
+            (
+                "non-stream non-system namespace in installation_pvc",
+                _replace_vol_tags(cur_rows, {"installation_pvc": f"{inst_name}/unrecognized-ns/data-0"}),
+                "UNTAGGED_STREAM_RESOURCE",
+            ),
+            (
+                "installation_pvc conflicts with kubernetes.io/created-for/pvc/namespace",
+                _replace_vol_tags(
+                    cur_rows,
+                    {
+                        "installation_pvc": f"{inst_name}/stream-werkstatt/data-vc-werkstatt-0",
+                        "resource_tags": {"kubernetes.io/created-for/pvc/namespace": "stream-versand"},
+                    },
+                ),
+                "TAG_CONFLICT",
+            ),
+            (
+                "installation_pvc conflicts with <labelPrefix>/stream",
+                _replace_vol_tags(
+                    cur_rows,
+                    {
+                        "installation_pvc": f"{inst_name}/stream-werkstatt/data-vc-werkstatt-0",
+                        "resource_tags": {f"{prefix}/stream": "versand"},
+                    },
+                ),
+                "TAG_CONFLICT",
+            ),
+            (
+                "system-namespace installation_pvc conflicts with <labelPrefix>/stream",
+                _replace_vol_tags(
+                    cur_rows,
+                    {
+                        "installation_pvc": f"{inst_name}/{tel_ns}/mimir-data-0",
+                        "resource_tags": {f"{prefix}/stream": "werkstatt"},
+                    },
+                ),
+                "TAG_CONFLICT",
+            ),
+            (
+                "conflicting fabrik.example.org/installation-pvc vs <labelPrefix>/installation-pvc",
+                _replace_vol_tags(
+                    cur_rows,
+                    {
+                        "resource_tags": {
+                            "fabrik.example.org/installation-pvc": f"{inst_name}/stream-werkstatt/data-vc-werkstatt-0",
+                            f"{prefix}/installation-pvc": f"{inst_name}/stream-versand/data-vc-versand-0",
+                        }
+                    },
+                ),
+                "TAG_CONFLICT",
+            ),
+            (
+                "foreign installation in projected cell column",
+                _replace_vol_tags(
+                    cur_rows,
+                    {
+                        "cell": "other-install",
+                        "installation_pvc": f"{inst_name}/stream-werkstatt/data-vc-werkstatt-0",
+                    },
+                ),
+                "FOREIGN_INSTALLATION_ROW",
+            ),
+            (
+                "foreign installation in projected eks_cluster column on pod compute row",
+                [
+                    {**r, "eks_cluster": "other-install"}
+                    if r["resource_tags"].get("aws:eks:namespace") == "stream-lagerplanung"
+                    else r
+                    for r in copy.deepcopy(cur_rows)
+                ],
+                "FOREIGN_INSTALLATION_ROW",
+            ),
+            (
+                "foreign factory in projected factory column",
+                [
+                    {**r, "factory": "other-factory"}
+                    if r["resource_tags"].get("aws:eks:namespace") == "stream-lagerplanung"
+                    else r
+                    for r in copy.deepcopy(cur_rows)
+                ],
+                "FOREIGN_FACTORY_ROW",
+            ),
+            (
+                "bare stream column alone does not attribute storage (SPEC.md §9.5 B4 never reads fabrik.example.org/stream)",
+                _replace_vol_tags(cur_rows, {"stream": "werkstatt"}),
+                "UNTAGGED_STREAM_RESOURCE",
+            ),
+            (
+                "conflicting resource_tags aws:eks:namespace vs flat resource_tags_aws_eks_namespace",
+                [
+                    {
+                        **r,
+                        "resource_tags_aws_eks_namespace": "stream-versand",
+                    }
+                    if r["resource_tags"].get("aws:eks:namespace") == "stream-lagerplanung"
+                    else r
+                    for r in copy.deepcopy(cur_rows)
+                ],
+                "TAG_CONFLICT",
+            ),
+            (
+                "conflicting resource_tags karpenter.sh/nodepool vs projected karpenter_nodepool",
+                [
+                    {
+                        **r,
+                        "karpenter_nodepool": "workspace-own-lagerplanung",
+                    }
+                    if r["resource_tags"].get("karpenter.sh/nodepool") == "workspace-own-versand"
+                    else r
+                    for r in copy.deepcopy(cur_rows)
+                ],
+                "TAG_CONFLICT",
+            ),
+            (
+                "malformed workspace-own-* nodepool tag fails closed instead of silent exclusion",
+                [
+                    {
+                        **r,
+                        "resource_tags": {"karpenter.sh/nodepool": "workspace-own-INVALID_UPPER"},
+                    }
+                    if r["resource_tags"].get("karpenter.sh/nodepool") == "workspace-own-versand"
+                    else r
+                    for r in copy.deepcopy(cur_rows)
+                ],
+                "INVALID_OWN_NODEPOOL",
+            ),
+            (
+                "malformed workspace-own-* nodepool tag on storage volume fails closed",
+                _replace_vol_tags(cur_rows, {"karpenter_nodepool": "workspace-own-INVALID_UPPER"}),
+                "INVALID_OWN_NODEPOOL",
+            ),
+            (
+                "own-pool root volume conflicts with <labelPrefix>/stream",
+                _replace_vol_tags(
+                    cur_rows,
+                    {
+                        "karpenter_nodepool": "workspace-own-versand",
+                        "resource_tags": {f"{prefix}/stream": "werkstatt"},
+                    },
+                ),
+                "TAG_CONFLICT",
+            ),
+            (
+                "shared nodepool root volume conflicts with <labelPrefix>/stream",
+                _replace_vol_tags(
+                    cur_rows,
+                    {
+                        "karpenter_nodepool": "shared",
+                        "resource_tags": {f"{prefix}/stream": "werkstatt"},
+                    },
+                ),
+                "TAG_CONFLICT",
+            ),
+            (
+                "installation_pvc conflicts with karpenter.sh/nodepool",
+                _replace_vol_tags(
+                    cur_rows,
+                    {
+                        "installation_pvc": f"{inst_name}/stream-werkstatt/data-vc-werkstatt-0",
+                        "karpenter_nodepool": "workspace-own-versand",
+                    },
+                ),
+                "TAG_CONFLICT",
+            ),
+            (
+                "legacy pvc namespace conflicts with karpenter.sh/nodepool",
+                _replace_vol_tags(
+                    cur_rows,
+                    {
+                        "resource_tags": {"kubernetes.io/created-for/pvc/namespace": "stream-werkstatt"},
+                        "karpenter_nodepool": "workspace-own-versand",
+                    },
+                ),
+                "TAG_CONFLICT",
+            ),
+            (
+                "same EC2 instance ID attributed to two own-pool Streams fails closed",
+                copy.deepcopy(cur_rows)
+                + [
+                    {
+                        "identity_line_item_id": "ws-own-dup-instance",
+                        "line_item_usage_start_date": "2026-11-24T01:00:00Z",
+                        "line_item_product_code": "AmazonEC2",
+                        "line_item_usage_type": "EUC1-BoxUsage:m6i.xlarge",
+                        "line_item_usage_amount": "1.0",
+                        "line_item_unblended_cost": "0.21",
+                        "line_item_resource_id": next(
+                            r["line_item_resource_id"]
+                            for r in cur_rows
+                            if r["resource_tags"].get("karpenter.sh/nodepool") == "workspace-own-versand"
+                        ),
+                        "karpenter_nodepool": "workspace-own-lagerplanung",
+                    }
+                ],
+                "OWN_POOL_INSTANCE_CONFLICT",
+            ),
+        )
+        for label, bad_rows, expected_code in failure_cases:
+            with self.subTest(rejection=label):
+                items = CUR_RECONCILE.parse_cur_json_text(json.dumps(bad_rows))
+                rep = CUR_RECONCILE.reconcile_cur_with_k3(inst, streams, items, k3_parsed, tombstones=tombstones)
+                self.assertFalse(rep.passed, f"{label} unexpectedly passed")
+                self.assertTrue(
+                    any(expected_code in a for a in rep.anomalies),
+                    f"{label}: expected {expected_code}, got {rep.anomalies}",
+                )
+
+        # (c) Cross-stream SCAD child on another Stream's own-pool EC2 instance fails closed (W22)
+        cross_rows = copy.deepcopy(cur_rows)
+        own_id = next(
+            r["line_item_resource_id"]
+            for r in cross_rows
+            if r["resource_tags"].get("karpenter.sh/nodepool") == "workspace-own-versand"
+        )
+        for r in cross_rows:
+            if r["resource_tags"].get("aws:eks:namespace") == "stream-lagerplanung":
+                r["split_line_item_parent_resource_id"] = own_id
+                break
+        rep_cross = CUR_RECONCILE.reconcile_cur_with_k3(
+            inst, streams, CUR_RECONCILE.parse_cur_json_text(json.dumps(cross_rows)), k3_parsed, tombstones=tombstones
+        )
+        self.assertFalse(rep_cross.passed)
+        self.assertTrue(any("OWN_POOL_CROSS_STREAM_PARENT" in a for a in rep_cross.anomalies))
+
+        # (d) Adapter (`core.adapters.declared`, plus retired `adapter-*`) and scheduler (`core.schedulers`,
+        # plus retired `scheduler-*`) namespaces excluded as overhead (SPEC.md §9.1/§9.7)
+        inst_with_ext = copy.deepcopy(inst)
+        inst_with_ext["core"]["adapters"] = {"declared": [{"name": "ledger-sync"}]}
+        inst_with_ext["core"]["schedulers"] = [{"name": "hourly-takt"}]
+        ext_rows = copy.deepcopy(cur_rows)
+        for ext_ns in ("adapter-ledger-sync", "adapter-retired-old", "scheduler-hourly-takt"):
+            ext_rows.append(
+                {
+                    "identity_line_item_id": f"sys-{ext_ns}-pod",
+                    "line_item_usage_start_date": "2026-11-24T01:00:00Z",
+                    "line_item_line_item_type": "Usage",
+                    "line_item_product_code": "AmazonEKS",
+                    "line_item_usage_type": "EUC1-EKS-EC2-vCPU-Hours",
+                    "split_line_item_split_usage": "0.25",
+                    "split_line_item_split_cost": "0.01",
+                    "eks_namespace": ext_ns,
+                }
+            )
+        rep_ext = CUR_RECONCILE.reconcile_cur_with_k3(
+            inst_with_ext, streams, CUR_RECONCILE.parse_cur_json_text(json.dumps(ext_rows)), k3_parsed, tombstones=tombstones
+        )
+        self.assertTrue(rep_ext.passed, f"adapter/scheduler exclusion failed: {rep_ext.anomalies}")
+        self.assertEqual(rep_ext.excluded_installation_lines, 6)
+
+        # (e) When labelPrefix == fabrik.example.org, fabrik.example.org/stream is NEVER read as a Stream key (SPEC.md §9.5 B4)
+        base_prefix_inst = copy.deepcopy(inst)
+        base_prefix_inst["labelPrefix"] = "fabrik.example.org"
+        base_vol_rows = _replace_vol_tags(
+            cur_rows,
+            {"resource_tags": {"fabrik.example.org/stream": "werkstatt"}},
+        )
+        rep_base_prefix = CUR_RECONCILE.reconcile_cur_with_k3(
+            base_prefix_inst,
+            streams,
+            CUR_RECONCILE.parse_cur_json_text(json.dumps(base_vol_rows)),
+            k3_parsed,
+            tombstones=tombstones,
+        )
+        self.assertFalse(rep_base_prefix.passed)
+        self.assertTrue(any("UNTAGGED_STREAM_RESOURCE" in a for a in rep_base_prefix.anomalies))
+
+        # (f) Pandas NaN optional string fields (e.g. split_line_item_parent_resource_id = float('nan')) are treated as absent,
+        # never turned into "nan" (which would misclassify an EC2 node as a pod line).
+        nan_row = {
+            "identity_line_item_id": "nan-parent-ec2",
+            "line_item_usage_start_date": "2026-11-24T01:00:00Z",
+            "line_item_product_code": "AmazonEC2",
+            "line_item_usage_type": "EUC1-BoxUsage:t4g.large",
+            "line_item_usage_amount": 1.0,
+            "line_item_unblended_cost": 0.08,
+            "split_line_item_parent_resource_id": float("nan"),
+            "eks_namespace": float("nan"),
+            "eks_cluster": inst_name,
+        }
+        nan_item = CUR_RECONCILE._row_to_cur_line(nan_row, 0)
+        self.assertIsNone(nan_item.parent_resource_id)
+        self.assertEqual(CUR_RECONCILE._classify_line_category(nan_item), "own_node")
 
     def test_cur_reconcile_cli_pass_reject_and_missing_tombstones_error(self) -> None:
         inst, _streams, _tb, cur_rows, k3_rows = _build_sanitized_cur_and_k3_for_fixture("suedlicht")

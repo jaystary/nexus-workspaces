@@ -336,6 +336,139 @@ class InstallationAlertsChartTests(unittest.TestCase):
                     f"WorkspaceHostCeilingMetricsAbsent failed to fire when {unlabelled_metric} lacks node label",
                 )
 
+    def test_zero_stream_signal_guard_allowlist_and_refreshed_verified_annotations(self) -> None:
+        inst = self.nordwerk_doc["installation"]
+        rules = {r["alert"]: r for r in self.nordwerk_rule["spec"]["groups"][0]["rules"]}
+        sig_expr = rules[ALERT_EVAL.SIGNAL_HEALTH_ALERT_NAME]["expr"]
+        prom_prefix = ALERT_EVAL.sanitize_prom_label_prefix(inst["labelPrefix"])
+        lbl_life = f"label_{prom_prefix}_lifecycle"
+
+        # (a) Healthy 0-Stream installation (kube_namespace_labels present for delivery.namespace, zero stream-* series):
+        # EVERY alert rule — including WorkspaceHostCeilingMetricsAbsent — MUST stay silent!
+        zero_ds = ALERT_EVAL.build_healthy_zero_stream_dataset(inst)
+        for alert_name, rule in rules.items():
+            with self.subTest(zero_stream_alert=alert_name):
+                self.assertEqual(
+                    ALERT_EVAL.evaluate_promql(rule["expr"], zero_ds),
+                    [],
+                    f"{alert_name} false-positived on healthy 0-Stream installation",
+                )
+
+        # (b) N >= 1 Streams missing ANY allowlisted label (stream, pool, or lifecycle — partial or broken
+        # --metric-labels-allowlist) -> FIRES!
+        for dropped_ns_label in (
+            f"label_{prom_prefix}_stream",
+            f"label_{prom_prefix}_pool",
+            lbl_life,
+        ):
+            with self.subTest(dropped_allowlist_label=dropped_ns_label):
+                ds_missing_allowlist = [
+                    ALERT_EVAL.TimeSeries(ts.metric, {k: v for k, v in ts.labels.items() if k != dropped_ns_label}, ts.samples)
+                    if ts.metric == "kube_namespace_labels" and ts.labels.get("namespace", "").startswith("stream-")
+                    else ts
+                    for ts in ALERT_EVAL.build_healthy_dataset(inst)
+                ]
+                res_allowlist = ALERT_EVAL.evaluate_promql(sig_expr, ds_missing_allowlist)
+                self.assertTrue(
+                    res_allowlist,
+                    f"WorkspaceHostCeilingMetricsAbsent failed to fire when {dropped_ns_label} is missing",
+                )
+
+        # Stream namespaces with unexpected lifecycle value also fire!
+        ds_bad_lifecycle = [
+            ALERT_EVAL.TimeSeries(ts.metric, {**ts.labels, lbl_life: "unknown"}, ts.samples)
+            if ts.metric == "kube_namespace_labels" and ts.labels.get("namespace", "").startswith("stream-")
+            else ts
+            for ts in ALERT_EVAL.build_healthy_dataset(inst)
+        ]
+        self.assertTrue(ALERT_EVAL.evaluate_promql(sig_expr, ds_bad_lifecycle))
+
+        # (c) Missing kube_namespace_labels entirely (KSM down / unscraped) MUST fire at BOTH N = 0 and N >= 1!
+        ds_no_ns_zero = [ts for ts in zero_ds if ts.metric != "kube_namespace_labels"]
+        self.assertTrue(
+            ALERT_EVAL.evaluate_promql(sig_expr, ds_no_ns_zero),
+            "WorkspaceHostCeilingMetricsAbsent failed to fire when kube_namespace_labels is absent at N=0",
+        )
+        ds_no_ns_active = [ts for ts in ALERT_EVAL.build_healthy_dataset(inst) if ts.metric != "kube_namespace_labels"]
+        self.assertTrue(
+            ALERT_EVAL.evaluate_promql(sig_expr, ds_no_ns_active),
+            "WorkspaceHostCeilingMetricsAbsent failed to fire when kube_namespace_labels is absent at N>=1",
+        )
+
+        # Planted faults on WorkspaceHostCeilingMetricsAbsent:
+        # 1) Legacy ungated stream-* absent() regresses to 0-Stream false-positive.
+        mutated_legacy = copy.deepcopy(self.nordwerk_rule)
+        for rule in mutated_legacy["spec"]["groups"][0]["rules"]:
+            if rule["alert"] == ALERT_EVAL.SIGNAL_HEALTH_ALERT_NAME:
+                rule["expr"] = (
+                    '(absent(container_memory_working_set_bytes{namespace="argocd-sys"}) '
+                    'or absent(argocd_app_reconcile_bucket{namespace="argocd-sys"}) '
+                    "or absent(apiserver_watch_cache_read_wait_seconds_bucket) "
+                    'or absent(kube_node_status_allocatable{resource="cpu"}) '
+                    'or absent(awscni_assigned_ip_addresses{node!=""}) '
+                    'or absent(awscni_ip_max{node!=""}) '
+                    'or absent(awscni_no_available_ip_addresses{node!=""}) '
+                    f'or absent(kube_namespace_labels{{namespace=~"stream-.*",label_{prom_prefix}_stream!="",label_{prom_prefix}_pool!="",{lbl_life}=~"active|draining|sleeping|detached"}})) == 1'
+                )
+        rep_legacy = ALERT_EVAL.evaluate_seeded_alerts(mutated_legacy, inst)
+        self.assertFalse(rep_legacy.passed)
+        self.assertTrue(any("SIGNAL_GUARD_ZERO_STREAM_FALSE_POSITIVE" in v for v in rep_legacy.violations))
+        self.assertTrue(any("SIGNAL_GUARD_DELIVERY_NS_MISSING" in v for v in rep_legacy.violations))
+
+        # 2) Partial allowlist guard dropping label_<prefix>_pool!="" fails SIGNAL_GUARD_ALLOWLIST_MISSING.
+        mutated_partial = copy.deepcopy(self.nordwerk_rule)
+        for rule in mutated_partial["spec"]["groups"][0]["rules"]:
+            if rule["alert"] == ALERT_EVAL.SIGNAL_HEALTH_ALERT_NAME:
+                rule["expr"] = rule["expr"].replace(f'label_{prom_prefix}_pool!="",', "")
+        rep_partial = ALERT_EVAL.evaluate_seeded_alerts(mutated_partial, inst)
+        self.assertFalse(rep_partial.passed)
+        self.assertTrue(any("SIGNAL_GUARD_ALLOWLIST_MISSING" in v for v in rep_partial.violations))
+        self.assertTrue(any("SIGNAL_GUARD_ALLOWLIST_EXPR_MISSING" in v for v in rep_partial.violations))
+
+        # 3) Dropping the stream-* allowlist guard completely fails SIGNAL_GUARD_ALLOWLIST_MISSING.
+        mutated_no_allow = copy.deepcopy(self.nordwerk_rule)
+        for rule in mutated_no_allow["spec"]["groups"][0]["rules"]:
+            if rule["alert"] == ALERT_EVAL.SIGNAL_HEALTH_ALERT_NAME:
+                rule["expr"] = (
+                    '(absent(container_memory_working_set_bytes{namespace="argocd-sys"}) '
+                    'or absent(argocd_app_reconcile_bucket{namespace="argocd-sys"}) '
+                    "or absent(apiserver_watch_cache_read_wait_seconds_bucket) "
+                    'or absent(kube_node_status_allocatable{resource="cpu"}) '
+                    'or absent(awscni_assigned_ip_addresses{node!=""}) '
+                    'or absent(awscni_ip_max{node!=""}) '
+                    'or absent(awscni_no_available_ip_addresses{node!=""}) '
+                    'or absent(kube_namespace_labels{namespace="argocd-sys"})) == 1'
+                )
+        rep_no_allow = ALERT_EVAL.evaluate_seeded_alerts(mutated_no_allow, inst)
+        self.assertFalse(rep_no_allow.passed)
+        self.assertTrue(any("SIGNAL_GUARD_ALLOWLIST_MISSING" in v for v in rep_no_allow.violations))
+        self.assertTrue(any("SIGNAL_GUARD_ALLOWLIST_EXPR_MISSING" in v for v in rep_no_allow.violations))
+
+        # 4) Dropping absent(kube_namespace_labels{namespace=del_ns}) fails N=0 KSM-absent check.
+        mutated_no_del = copy.deepcopy(self.nordwerk_rule)
+        for rule in mutated_no_del["spec"]["groups"][0]["rules"]:
+            if rule["alert"] == ALERT_EVAL.SIGNAL_HEALTH_ALERT_NAME:
+                rule["expr"] = rule["expr"].replace('or absent(kube_namespace_labels{namespace="argocd-sys"}) ', "")
+        rep_no_del = ALERT_EVAL.evaluate_seeded_alerts(mutated_no_del, inst)
+        self.assertFalse(rep_no_del.passed)
+        self.assertTrue(any("SIGNAL_GUARD_KSM_NAMESPACE_MISSING_ZERO_STREAM" in v for v in rep_no_del.violations))
+        self.assertTrue(any("SIGNAL_GUARD_DELIVERY_NS_MISSING" in v for v in rep_no_del.violations))
+
+        # Refreshed annotations (Ceiling 2 & Ceiling 4a/4b verified live on AWS EKS 1.36.5 in #164):
+        # stale "unverified" wording removed while keeping Vorschlag threshold_status until GO-2 completes;
+        # Ceiling 1b (Argo CD workqueue lag) retains "unverified" until GO-2 load measurements complete.
+        for verified_alert in (
+            "WorkspaceHostApiserverWatchLatencyHigh",
+            "WorkspaceHostNodePodIpUtilizationHigh",
+            "WorkspaceHostPodIpExhausted",
+        ):
+            with self.subTest(verified_annotations=verified_alert):
+                ann = rules[verified_alert]["annotations"]
+                self.assertNotIn("unverified", ann["description"].lower())
+                self.assertNotIn("unverified", ann["threshold_status"].lower())
+                self.assertIn("Vorschlag", ann["threshold_status"])
+        self.assertIn("unverified", rules["WorkspaceDeliverySyncLagHigh"]["annotations"]["threshold_status"].lower())
+
     def test_exact_threshold_boundaries_for_all_nine_threshold_rules(self) -> None:
         inst = self.nordwerk_doc["installation"]
         rules = {r["alert"]: r for r in self.nordwerk_rule["spec"]["groups"][0]["rules"]}

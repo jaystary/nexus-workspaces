@@ -1169,6 +1169,11 @@ def validate_prometheus_rule(
                 )
         if alert_name == SIGNAL_HEALTH_ALERT_NAME:
             absent_awscni_metrics: set[str] = set()
+            has_delivery_ns_absent = False
+            has_stream_allowlist_absent = False
+            expected_stream_label = f"label_{prom_prefix}_stream"
+            expected_pool_label = f"label_{prom_prefix}_pool"
+            expected_life_label = f"label_{prom_prefix}_lifecycle"
             for node in ast_nodes:
                 if node[0] == "call" and node[1] == "absent" and len(node[2]) == 1:
                     arg = node[2][0]
@@ -1179,6 +1184,17 @@ def validate_prometheus_rule(
                         "awscni_no_available_ip_addresses",
                     } and _selector_has_nonempty_node_matcher(arg):
                         absent_awscni_metrics.add(mname)
+                    elif mname == "kube_namespace_labels" and arg[0] in {"vector", "matrix"}:
+                        matchers = arg[2]
+                        if any(k == "namespace" and op == "=" and v == expected_del_ns for k, op, v in matchers):
+                            has_delivery_ns_absent = True
+                        if (
+                            any(k == "namespace" and op == "=~" and v == "stream-.*" for k, op, v in matchers)
+                            and any(k == expected_stream_label and op == "!=" and v == "" for k, op, v in matchers)
+                            and any(k == expected_pool_label and op == "!=" and v == "" for k, op, v in matchers)
+                            and any(k == expected_life_label and op == "=~" for k, op, _v in matchers)
+                        ):
+                            has_stream_allowlist_absent = True
             for req_metric in (
                 "awscni_assigned_ip_addresses",
                 "awscni_ip_max",
@@ -1188,6 +1204,16 @@ def validate_prometheus_rule(
                     violations.append(
                         f"CEILING4_SIGNAL_GUARD_MISSING: {SIGNAL_HEALTH_ALERT_NAME} must check absent({req_metric}{{node!=\"\"}})"
                     )
+            if not has_delivery_ns_absent:
+                violations.append(
+                    f"SIGNAL_GUARD_DELIVERY_NS_MISSING: {SIGNAL_HEALTH_ALERT_NAME} must check "
+                    f'absent(kube_namespace_labels{{namespace="{expected_del_ns}"}})'
+                )
+            if not has_stream_allowlist_absent:
+                violations.append(
+                    f"SIGNAL_GUARD_ALLOWLIST_EXPR_MISSING: {SIGNAL_HEALTH_ALERT_NAME} must guard "
+                    f"stream-* ({expected_stream_label}, {expected_pool_label}, {expected_life_label}) allowlist"
+                )
         if alert_name in REQUIRED_CEILINGS["ceiling-4-host-node-pod-ips"]:
             ann_text = " ".join(
                 str(annotations.get(k, "")) for k in ("description", "runbook") if isinstance(annotations.get(k), str)
@@ -1416,6 +1442,17 @@ def build_healthy_dataset(installation: dict[str, Any], *, eval_time: float = 10
             )
         )
 
+    # kube-state-metrics exports kube_namespace_labels for system/delivery namespaces even at 0 Streams,
+    # allowing WorkspaceHostCeilingMetricsAbsent to stay silent on healthy 0-Stream clusters while
+    # still firing whenever kube-state-metrics stops exporting kube_namespace_labels.
+    ds.append(
+        TimeSeries(
+            metric="kube_namespace_labels",
+            labels={"namespace": del_ns},
+            samples=((eval_time, 1.0),),
+        )
+    )
+
     # Ceiling 3 & 6: 6 active/draining Streams + 1 sleeping + 1 detached.
     active_streams = [
         ("alpha", "shared", "active"),
@@ -1534,6 +1571,16 @@ def build_healthy_dataset(installation: dict[str, Any], *, eval_time: float = 10
         )
 
     return ds
+
+
+def build_healthy_zero_stream_dataset(installation: dict[str, Any], *, eval_time: float = 1000.0) -> list[TimeSeries]:
+    """Builds a healthy 0-Stream installation dataset (KSM exports delivery.namespace, zero stream-* series)."""
+    return [
+        ts
+        for ts in build_healthy_dataset(installation, eval_time=eval_time)
+        if not ts.labels.get("namespace", "").startswith("stream-")
+        and not ts.labels.get("node", "").startswith("own-node-")
+    ]
 
 
 def build_breach_dataset(
@@ -1805,7 +1852,8 @@ def evaluate_seeded_alerts(
         )
 
     # Extra semantic edge-case proofs for Ceiling 4 & absent() guard so CLI `--rules` catches
-    # subtle PromQL regressions (e.g. `and` instead of `or` in absent(), missing `> 0` ip_max guard,
+    # subtle PromQL regressions (e.g. `and` instead of `or` in absent(), 0-Stream false positives,
+    # broken KSM allowlist or missing kube_namespace_labels, missing `> 0` ip_max guard,
     # missing `node!=""` guard, or counter-reset false positives).
     if SIGNAL_HEALTH_ALERT_NAME in parsed_asts:
         sig_ast = parsed_asts[SIGNAL_HEALTH_ALERT_NAME]
@@ -1826,6 +1874,44 @@ def evaluate_seeded_alerts(
                 violations.append(
                     f"CEILING4_SIGNAL_GUARD_UNLABELLED: {SIGNAL_HEALTH_ALERT_NAME} failed to fire when {awscni_metric} lacks node label"
                 )
+
+        # (a) Healthy 0-Stream installation must stay silent (no empty-cluster false positive).
+        zero_stream_ds = build_healthy_zero_stream_dataset(installation, eval_time=eval_time)
+        if evaluate_promql(sig_ast, zero_stream_ds, eval_time=eval_time):
+            violations.append(
+                f"SIGNAL_GUARD_ZERO_STREAM_FALSE_POSITIVE: {SIGNAL_HEALTH_ALERT_NAME} fired on healthy 0-Stream installation"
+            )
+
+        # (b) N >= 1 Streams without ANY ONE of the allowlisted stream/pool/lifecycle labels must fire
+        # (catches both completely broken and partial --metric-labels-allowlist configurations).
+        prom_prefix = sanitize_prom_label_prefix(installation["labelPrefix"])
+        for req_ns_label in (
+            f"label_{prom_prefix}_stream",
+            f"label_{prom_prefix}_pool",
+            f"label_{prom_prefix}_lifecycle",
+        ):
+            ds_broken_allowlist = [
+                TimeSeries(ts.metric, {k: v for k, v in ts.labels.items() if k != req_ns_label}, ts.samples)
+                if ts.metric == "kube_namespace_labels" and ts.labels.get("namespace", "").startswith("stream-")
+                else ts
+                for ts in healthy_ds
+            ]
+            if not evaluate_promql(sig_ast, ds_broken_allowlist, eval_time=eval_time):
+                violations.append(
+                    f"SIGNAL_GUARD_ALLOWLIST_MISSING: {SIGNAL_HEALTH_ALERT_NAME} failed to fire when stream-* namespaces lack {req_ns_label}"
+                )
+
+        # (c) Missing kube_namespace_labels entirely must fire at both N >= 1 and N = 0.
+        ds_no_ksm_ns_active = [ts for ts in healthy_ds if ts.metric != "kube_namespace_labels"]
+        if not evaluate_promql(sig_ast, ds_no_ksm_ns_active, eval_time=eval_time):
+            violations.append(
+                f"SIGNAL_GUARD_KSM_NAMESPACE_MISSING: {SIGNAL_HEALTH_ALERT_NAME} failed to fire when kube_namespace_labels is absent (N>=1)"
+            )
+        ds_no_ksm_ns_zero = [ts for ts in zero_stream_ds if ts.metric != "kube_namespace_labels"]
+        if not evaluate_promql(sig_ast, ds_no_ksm_ns_zero, eval_time=eval_time):
+            violations.append(
+                f"SIGNAL_GUARD_KSM_NAMESPACE_MISSING_ZERO_STREAM: {SIGNAL_HEALTH_ALERT_NAME} failed to fire when kube_namespace_labels is absent (N=0)"
+            )
 
     if "WorkspaceHostNodePodIpUtilizationHigh" in parsed_asts:
         util_ast = parsed_asts["WorkspaceHostNodePodIpUtilizationHigh"]
