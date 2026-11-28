@@ -1908,6 +1908,7 @@ async fn connect_server_displays_budget_status_without_person_names_or_js() {
         uses_kernel: true,
         applications: Vec::new(),
         application_roles: Vec::new(),
+        terminal: None,
     };
     let cache = BudgetStatusCache::new();
     cache.insert(

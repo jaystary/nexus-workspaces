@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Feature: WS1d
+# Feature: WS1d, WS-UX-3a
 """Strict recursive parity and PodSecurity restricted:latest tests between charts/installation ApplicationSet and charts/vcluster-values."""
 
 from __future__ import annotations
@@ -882,6 +882,133 @@ class ApplicationSetVClusterParityTests(unittest.TestCase):
                 with self.assertRaises((RuntimeError, AssertionError)) as ctx_vc:
                     render_vcluster_values_from_dicts(nw_inst, bad_mcp)
                 self.assertIn(expected_err, str(ctx_vc.exception))
+
+    def test_ws_ux3a_stream_terminal_applicationset_vcluster_values_exact_parity(self) -> None:
+        nw_inst = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "installation.yaml").read_text(encoding="utf-8"))
+        nw_inst["installation"]["entry"]["appDomain"] = "apps.nordwerk.example.org"
+        s_doc = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "streams" / "lagerplanung.yaml").read_text(encoding="utf-8"))
+        appset = render_appset_from_inst_dict(nw_inst, "par-terminal")
+
+        # 1. Terminal-only Stream (no applications) + exact recursive parity.
+        term_only = copy.deepcopy(s_doc)
+        term_only["stream"]["offers"] = []
+        term_only["stream"]["terminal"] = {
+            "namespace": "terminal-wb",
+            "service": "terminal-broker",
+            "port": 7681,
+            "roles": ["dev"],
+        }
+        vc_only = self._assert_exact_parity(
+            case_label="nordwerk/terminal-only",
+            appset=appset,
+            inst_doc=nw_inst,
+            stream_doc=term_only,
+            stream_filename="lagerplanung.yaml",
+            run_boundary_audit=False,
+        )
+        self.assertEqual(
+            vc_only["networking"]["replicateServices"]["toHost"],
+            [{"from": "terminal-wb/terminal-broker", "to": "app-terminal-broker"}],
+        )
+
+        # 2. Applications + terminal together -> both replicated in exact order with parity.
+        term_combo = copy.deepcopy(s_doc)
+        term_combo["stream"].update(
+            {
+                "applicationRoles": ["planung"],
+                "applications": [
+                    {"namespace": "ui-app", "service": "ui-http", "port": 8080, "path": "/"}
+                ],
+                "terminal": {
+                    "namespace": "terminal-wb",
+                    "service": "terminal-broker",
+                    "port": 7681,
+                    "path": "/terminal/",
+                    "roles": ["dev"],
+                },
+            }
+        )
+        vc_combo = self._assert_exact_parity(
+            case_label="nordwerk/terminal-with-apps",
+            appset=appset,
+            inst_doc=nw_inst,
+            stream_doc=term_combo,
+            stream_filename="lagerplanung.yaml",
+            run_boundary_audit=False,
+        )
+        to_host = vc_combo["networking"]["replicateServices"]["toHost"]
+        self.assertIn({"from": "ui-app/ui-http", "to": "app-ui-http"}, to_host)
+        self.assertIn({"from": "terminal-wb/terminal-broker", "to": "app-terminal-broker"}, to_host)
+
+        # 3. Detached Stream omits terminal from replicateServices.toHost in BOTH charts with exact parity.
+        det_term = copy.deepcopy(term_only)
+        det_term["stream"]["lifecycle"] = "detached"
+        vc_det = self._assert_exact_parity(
+            case_label="nordwerk/terminal-detached",
+            appset=appset,
+            inst_doc=nw_inst,
+            stream_doc=det_term,
+            stream_filename="lagerplanung.yaml",
+            run_boundary_audit=False,
+        )
+        self.assertEqual(vc_det["networking"]["replicateServices"]["toHost"], [])
+
+        # 4. Fail-closed across BOTH ApplicationSet templatePatch and charts/vcluster-values.
+        td = nw_inst["installation"]["core"]["trustDomain"]
+        for label, base, mutate, expected_err in (
+            ("kube-system", term_only, lambda d: d["stream"]["terminal"].__setitem__("namespace", "kube-system"), "kube-system"),
+            ("mcp-ingress", term_only, lambda d: d["stream"]["terminal"].__setitem__("service", "mcp-ingress"), "mcp-ingress"),
+            ("isolated-origin", term_combo, lambda d: d["stream"].__setitem__("isolatedConfirmationOrigin", True), "isolatedConfirmationOrigin"),
+            ("app-svc-collision", term_combo, lambda d: d["stream"]["terminal"].__setitem__("service", "ui-http"), "applications[].service"),
+            ("app-ns-collision", term_combo, lambda d: d["stream"]["terminal"].__setitem__("namespace", "ui-app"), "applications[].namespace"),
+            (
+                "offer-ns-collision",
+                s_doc,
+                lambda d: d["stream"].__setitem__(
+                    "terminal",
+                    {"namespace": d["stream"]["offers"][0]["namespace"], "service": "terminal-broker", "port": 7681, "roles": ["dev"]},
+                ),
+                "offers[].namespace",
+            ),
+            (
+                "push-broker",
+                term_only,
+                lambda d: d["stream"].update(
+                    {
+                        "runtime": "sandboxed",
+                        "pool": "own",
+                        "usesKernel": False,
+                        "modelTokensPerDay": 0,
+                        "offers": [],
+                        "reaches": [],
+                        "pushBroker": {
+                            "zeroEgress": True,
+                            "ingressPort": 8443,
+                            "allowedCallerNamespace": "adapter-doc",
+                            "allowedCallerPodSelector": {"app": "a"},
+                            "allowedCallerSpiffeIds": [f"spiffe://{td}/adapter/doc"],
+                        },
+                    }
+                ),
+                "terminal",
+            ),
+        ):
+            with self.subTest(bad_terminal_parity=label):
+                bad = copy.deepcopy(base)
+                mutate(bad)
+                with self.assertRaises(RuntimeError) as ctx_as:
+                    INSTALL.render_generated_application(appset, nw_inst, bad, "lagerplanung.yaml")
+                self.assertIn(expected_err, str(ctx_as.exception))
+                with self.assertRaises((RuntimeError, AssertionError)) as ctx_vc:
+                    render_vcluster_values_from_dicts(nw_inst, bad)
+                self.assertIn(expected_err, str(ctx_vc.exception))
+
+        # Explicit `terminal: null` fails closed in ApplicationSet templatePatch.
+        bad_null = copy.deepcopy(term_only)
+        bad_null["stream"]["terminal"] = None
+        with self.assertRaises(RuntimeError) as ctx_null:
+            INSTALL.render_generated_application(appset, nw_inst, bad_null, "lagerplanung.yaml")
+        self.assertIn("must be a non-empty mapping", str(ctx_null.exception))
 
 
 if __name__ == "__main__":

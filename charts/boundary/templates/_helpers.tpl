@@ -1,5 +1,5 @@
-{{/* Feature: WS1c */}}
-{{/* Helper templates for charts/boundary (SPEC.md sections 4.2-4.6, 5.1-5.4). */}}
+{{/* Feature: WS1c, WS-UX-3a */}}
+{{/* Helper templates for charts/boundary (SPEC.md sections 4.2-4.6, 5.1-5.4, 5.10). */}}
 
 {{- define "boundary.hasCore" -}}
 {{- $inst := .Values.installation -}}
@@ -476,6 +476,9 @@ false
   {{- if hasKey $stream "applications" -}}
     {{- fail "stream.pushBroker zero-egress profile forbids stream.applications (SPEC.md section 8.7)" -}}
   {{- end -}}
+  {{- if hasKey $stream "terminal" -}}
+    {{- fail "stream.pushBroker zero-egress profile forbids stream.terminal (SPEC.md sections 5.10, 8.7)" -}}
+  {{- end -}}
   {{- if not (hasKey $rawPb "ingressPort") -}}
     {{- fail "stream.pushBroker.ingressPort is required (SPEC.md section 8.7)" -}}
   {{- end -}}
@@ -548,4 +551,213 @@ false
   {{- end -}}
 true
 {{- end -}}
+{{- end -}}
+
+{{- /*
+Feature: WS-UX-3a
+Shared fail-closed validator for optional `stream.terminal` interactive per-person TUI workbench contract
+(SPEC.md sections 4.3, 5.8, 5.9, 5.10). Enforces closed keys, numeric bounds, defaults-aware cross-field
+constraints (`maxTotalSessions >= maxSessionsPerUser`, `warmPoolSize <= maxTotalSessions`), mutual
+exclusions (`isolatedConfirmationOrigin: true` and `pushBroker`), required `installation.entry.appDomain`,
+and non-collision with `applications[]`, `mcp`, `offers[]`, `kube-system`, `mcp-ingress`, and `/oauth2/`.
+Returns "true" when a valid `stream.terminal` mapping is present, "false" when omitted.
+*/ -}}
+{{- define "boundary.validateTerminal" -}}
+{{- $inst := .Values.installation -}}
+{{- $stream := .Values.stream -}}
+{{- if not (hasKey $stream "terminal") -}}
+false
+{{- else -}}
+  {{- $rawTerm := index $stream "terminal" -}}
+  {{- if or (not (kindIs "map" $rawTerm)) (empty $rawTerm) -}}
+    {{- fail "stream.terminal must be a non-empty mapping when present (SPEC.md section 5.10)" -}}
+  {{- end -}}
+  {{- if hasKey $stream "pushBroker" -}}
+    {{- fail "stream.pushBroker zero-egress profile forbids stream.terminal (SPEC.md sections 5.10, 8.7)" -}}
+  {{- end -}}
+  {{- if and (hasKey $stream "isolatedConfirmationOrigin") (eq (index $stream "isolatedConfirmationOrigin") true) -}}
+    {{- fail "stream.terminal is forbidden when stream.isolatedConfirmationOrigin is true (W5, SPEC.md section 5.10)" -}}
+  {{- end -}}
+  {{- range $tk, $_ := $rawTerm -}}
+    {{- if not (has $tk (list "namespace" "service" "port" "path" "roles" "maxSessionsPerUser" "maxTotalSessions" "warmPoolSize" "idleTimeoutMinutes" "allowNativeAttach" "cockpitSplitPane")) -}}
+      {{- fail (printf "stream.terminal contains unexpected property %q (SPEC.md section 5.10)" $tk) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if or (not (hasKey $inst "entry")) (not (kindIs "map" $inst.entry)) (not (hasKey $inst.entry "appDomain")) (empty (index $inst.entry "appDomain")) -}}
+    {{- fail "installation.entry.appDomain is required when stream.terminal is declared (SPEC.md section 5.10)" -}}
+  {{- end -}}
+  {{- if not (hasKey $rawTerm "namespace") -}}
+    {{- fail "stream.terminal.namespace is required (SPEC.md section 5.10)" -}}
+  {{- end -}}
+  {{- $termNs := index $rawTerm "namespace" -}}
+  {{- include "boundary.validateDnsLabel" (dict "name" "stream.terminal.namespace" "value" $termNs) -}}
+  {{- if eq $termNs "kube-system" -}}
+    {{- fail "stream.terminal.namespace must not be \"kube-system\" (SPEC.md section 5.10)" -}}
+  {{- end -}}
+  {{- if not (hasKey $rawTerm "service") -}}
+    {{- fail "stream.terminal.service is required (SPEC.md section 5.10)" -}}
+  {{- end -}}
+  {{- $termSvc := index $rawTerm "service" -}}
+  {{- if or (not (kindIs "string" $termSvc)) (not (regexMatch "^[a-z]([a-z0-9-]{0,57}[a-z0-9])?$" $termSvc)) -}}
+    {{- fail (printf "stream.terminal.service %v must be an RFC 1035 label of 1..=59 characters (SPEC.md section 5.10)" $termSvc) -}}
+  {{- end -}}
+  {{- if eq $termSvc "mcp-ingress" -}}
+    {{- fail "stream.terminal.service \"mcp-ingress\" is reserved (SPEC.md section 5.10)" -}}
+  {{- end -}}
+  {{- if not (hasKey $rawTerm "port") -}}
+    {{- fail "stream.terminal.port is required (SPEC.md section 5.10)" -}}
+  {{- end -}}
+  {{- $rawPort := index $rawTerm "port" -}}
+  {{- if not (or (kindIs "int" $rawPort) (kindIs "int64" $rawPort) (kindIs "float64" $rawPort)) -}}
+    {{- fail (printf "stream.terminal.port must be an integer in 1..65535, got %v" $rawPort) -}}
+  {{- end -}}
+  {{- $termPort := int64 $rawPort -}}
+  {{- if or (ne (float64 $termPort) (float64 $rawPort)) (lt $termPort 1) (gt $termPort 65535) -}}
+    {{- fail (printf "stream.terminal.port must be in 1..65535, got %v" $rawPort) -}}
+  {{- end -}}
+  {{- $termPath := "/terminal/" -}}
+  {{- if hasKey $rawTerm "path" -}}
+    {{- $rawPath := index $rawTerm "path" -}}
+    {{- if or (not (kindIs "string" $rawPath)) (lt (len $rawPath) 1) (gt (len $rawPath) 128) (not (regexMatch "^/([A-Za-z0-9_~-][A-Za-z0-9._~-]*/)*$" $rawPath)) -}}
+      {{- fail (printf "stream.terminal.path %v must start and end with / and hold only URL-safe segments (1..=128 chars)" $rawPath) -}}
+    {{- end -}}
+    {{- if hasPrefix "/oauth2/" $rawPath -}}
+      {{- fail (printf "stream.terminal.path %q must not be under /oauth2/, which the login proxy serves" $rawPath) -}}
+    {{- end -}}
+    {{- $termPath = $rawPath -}}
+  {{- end -}}
+  {{- if not (hasKey $rawTerm "roles") -}}
+    {{- fail "stream.terminal.roles is required (SPEC.md section 5.10)" -}}
+  {{- end -}}
+  {{- $rawRoles := index $rawTerm "roles" -}}
+  {{- if or (not (kindIs "slice" $rawRoles)) (lt (len $rawRoles) 1) (gt (len $rawRoles) 32) -}}
+    {{- fail "stream.terminal.roles must contain 1..=32 unique DNS-label roles (SPEC.md section 5.10)" -}}
+  {{- end -}}
+  {{- $seenRoles := dict -}}
+  {{- range $idx, $role := $rawRoles -}}
+    {{- include "boundary.validateDnsLabel" (dict "name" (printf "stream.terminal.roles[%d]" $idx) "value" $role) -}}
+    {{- if hasKey $seenRoles $role -}}
+      {{- fail (printf "stream.terminal.roles contains duplicate role %q" $role) -}}
+    {{- end -}}
+    {{- $_ := set $seenRoles $role true -}}
+  {{- end -}}
+  {{- $maxPerUser := int64 4 -}}
+  {{- if hasKey $rawTerm "maxSessionsPerUser" -}}
+    {{- $rawVal := index $rawTerm "maxSessionsPerUser" -}}
+    {{- if not (or (kindIs "int" $rawVal) (kindIs "int64" $rawVal) (kindIs "float64" $rawVal)) -}}
+      {{- fail (printf "stream.terminal.maxSessionsPerUser must be an integer in 1..8, got %v" $rawVal) -}}
+    {{- end -}}
+    {{- $maxPerUser = int64 $rawVal -}}
+    {{- if or (ne (float64 $maxPerUser) (float64 $rawVal)) (lt $maxPerUser 1) (gt $maxPerUser 8) -}}
+      {{- fail (printf "stream.terminal.maxSessionsPerUser must be in 1..8, got %v" $rawVal) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $maxTotal := int64 16 -}}
+  {{- if hasKey $rawTerm "maxTotalSessions" -}}
+    {{- $rawVal := index $rawTerm "maxTotalSessions" -}}
+    {{- if not (or (kindIs "int" $rawVal) (kindIs "int64" $rawVal) (kindIs "float64" $rawVal)) -}}
+      {{- fail (printf "stream.terminal.maxTotalSessions must be an integer in 1..64, got %v" $rawVal) -}}
+    {{- end -}}
+    {{- $maxTotal = int64 $rawVal -}}
+    {{- if or (ne (float64 $maxTotal) (float64 $rawVal)) (lt $maxTotal 1) (gt $maxTotal 64) -}}
+      {{- fail (printf "stream.terminal.maxTotalSessions must be in 1..64, got %v" $rawVal) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $warmPool := int64 3 -}}
+  {{- if hasKey $rawTerm "warmPoolSize" -}}
+    {{- $rawVal := index $rawTerm "warmPoolSize" -}}
+    {{- if not (or (kindIs "int" $rawVal) (kindIs "int64" $rawVal) (kindIs "float64" $rawVal)) -}}
+      {{- fail (printf "stream.terminal.warmPoolSize must be an integer in 0..8, got %v" $rawVal) -}}
+    {{- end -}}
+    {{- $warmPool = int64 $rawVal -}}
+    {{- if or (ne (float64 $warmPool) (float64 $rawVal)) (lt $warmPool 0) (gt $warmPool 8) -}}
+      {{- fail (printf "stream.terminal.warmPoolSize must be in 0..8, got %v" $rawVal) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $idleMin := int64 60 -}}
+  {{- if hasKey $rawTerm "idleTimeoutMinutes" -}}
+    {{- $rawVal := index $rawTerm "idleTimeoutMinutes" -}}
+    {{- if not (or (kindIs "int" $rawVal) (kindIs "int64" $rawVal) (kindIs "float64" $rawVal)) -}}
+      {{- fail (printf "stream.terminal.idleTimeoutMinutes must be an integer in 5..1440, got %v" $rawVal) -}}
+    {{- end -}}
+    {{- $idleMin = int64 $rawVal -}}
+    {{- if or (ne (float64 $idleMin) (float64 $rawVal)) (lt $idleMin 5) (gt $idleMin 1440) -}}
+      {{- fail (printf "stream.terminal.idleTimeoutMinutes must be in 5..1440, got %v" $rawVal) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if lt $maxTotal $maxPerUser -}}
+    {{- fail (printf "stream.terminal.maxTotalSessions (%d) must be >= maxSessionsPerUser (%d)" $maxTotal $maxPerUser) -}}
+  {{- end -}}
+  {{- if gt $warmPool $maxTotal -}}
+    {{- fail (printf "stream.terminal.warmPoolSize (%d) must be <= maxTotalSessions (%d)" $warmPool $maxTotal) -}}
+  {{- end -}}
+  {{- if hasKey $rawTerm "allowNativeAttach" -}}
+    {{- if not (kindIs "bool" (index $rawTerm "allowNativeAttach")) -}}
+      {{- fail (printf "stream.terminal.allowNativeAttach must be a boolean, got %v" (index $rawTerm "allowNativeAttach")) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if hasKey $rawTerm "cockpitSplitPane" -}}
+    {{- if not (kindIs "bool" (index $rawTerm "cockpitSplitPane")) -}}
+      {{- fail (printf "stream.terminal.cockpitSplitPane must be a boolean, got %v" (index $rawTerm "cockpitSplitPane")) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $apps := index $stream "applications" | default list -}}
+  {{- range $app := $apps -}}
+    {{- if eq (toString $app.service) $termSvc -}}
+      {{- fail (printf "stream.terminal.service %q collides with stream.applications[].service (host Service app-%s)" $termSvc $termSvc) -}}
+    {{- end -}}
+    {{- if eq (toString $app.namespace) $termNs -}}
+      {{- fail (printf "stream.terminal.namespace %q must be distinct from stream.applications[].namespace (SPEC.md section 5.10)" $termNs) -}}
+    {{- end -}}
+    {{- $appPath := toString $app.path -}}
+    {{- if or (eq $appPath $termPath) (eq $termPath "/") (and (ne $appPath "/") (or (hasPrefix $appPath $termPath) (hasPrefix $termPath $appPath))) -}}
+      {{- fail (printf "stream.terminal.path %q collides or overlaps with stream.applications[].path %q (SPEC.md section 5.10)" $termPath $appPath) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if and (hasKey $stream "mcp") (kindIs "map" (index $stream "mcp")) (not (empty (index $stream "mcp"))) -}}
+    {{- $mcp := index $stream "mcp" -}}
+    {{- if eq (toString (index $mcp "service" | default "")) $termSvc -}}
+      {{- fail (printf "stream.terminal.service %q collides with stream.mcp.service (host Service app-%s)" $termSvc $termSvc) -}}
+    {{- end -}}
+    {{- if eq (toString (index $mcp "namespace" | default "")) $termNs -}}
+      {{- fail (printf "stream.terminal.namespace %q must be distinct from stream.mcp.namespace (SPEC.md section 5.10)" $termNs) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- range $offer := ($stream.offers | default list) -}}
+    {{- if eq (toString $offer.namespace) $termNs -}}
+      {{- fail (printf "stream.terminal.namespace %q must be distinct from stream.offers[].namespace (SPEC.md section 5.10)" $termNs) -}}
+    {{- end -}}
+  {{- end -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{- /* Emits deterministic JSON for the read-only <labelPrefix>/terminal-json namespace annotation (SPEC.md sections 5.8, 5.10). */ -}}
+{{- define "boundary.terminalPortalJson" -}}
+{{- $term := index .Values.stream "terminal" -}}
+{{- $path := "/terminal/" -}}
+{{- if hasKey $term "path" -}}{{- $path = toString (index $term "path") -}}{{- end -}}
+{{- $maxPerUser := int64 4 -}}
+{{- if hasKey $term "maxSessionsPerUser" -}}{{- $maxPerUser = int64 (index $term "maxSessionsPerUser") -}}{{- end -}}
+{{- $maxTotal := int64 16 -}}
+{{- if hasKey $term "maxTotalSessions" -}}{{- $maxTotal = int64 (index $term "maxTotalSessions") -}}{{- end -}}
+{{- $warmPool := int64 3 -}}
+{{- if hasKey $term "warmPoolSize" -}}{{- $warmPool = int64 (index $term "warmPoolSize") -}}{{- end -}}
+{{- $idleMin := int64 60 -}}
+{{- if hasKey $term "idleTimeoutMinutes" -}}{{- $idleMin = int64 (index $term "idleTimeoutMinutes") -}}{{- end -}}
+{{- $allowNative := true -}}
+{{- if hasKey $term "allowNativeAttach" -}}{{- $allowNative = index $term "allowNativeAttach" -}}{{- end -}}
+{{- $splitPane := true -}}
+{{- if hasKey $term "cockpitSplitPane" -}}{{- $splitPane = index $term "cockpitSplitPane" -}}{{- end -}}
+{{- dict
+  "allowNativeAttach" $allowNative
+  "cockpitSplitPane" $splitPane
+  "idleTimeoutMinutes" $idleMin
+  "maxSessionsPerUser" $maxPerUser
+  "maxTotalSessions" $maxTotal
+  "path" $path
+  "roles" (index $term "roles")
+  "service" (toString (index $term "service"))
+  "warmPoolSize" $warmPool
+  | toJson -}}
 {{- end -}}

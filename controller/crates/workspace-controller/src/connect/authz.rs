@@ -1,7 +1,7 @@
 //! Verified caller identity and per-Stream group authorization for the read-only connect endpoint
-//! (`SPEC.md` §5.8, `WS-UX-1`).
+//! (`SPEC.md` §§5.8, 5.10, `WS-UX-1`, `WS-UX-3a`).
 //!
-//! Feature: WS-UX-1
+//! Feature: WS-UX-1, WS-UX-3a
 //!
 //! Parses caller identity strictly from headers stripped and injected by the co-located
 //! `oauth2-proxy` sidecar over pod loopback (`X-Forwarded-User`, `X-Forwarded-Groups`,
@@ -399,6 +399,30 @@ pub fn is_stream_app_authorized(
         return false;
     }
     application_roles.iter().any(|role| {
+        is_dns_label(role)
+            && caller
+                .groups
+                .contains(&render_stream_group(group_scheme, factory, stream, role))
+    })
+}
+
+/// Returns `true` iff `caller`'s verified `X-Forwarded-Groups` match at least one declared role in
+/// `terminal_roles` for `(factory, stream)` (`SPEC.md` §§5.8, 5.10, `WS-UX-3a`).
+///
+/// Detached Streams and empty `terminal_roles` always fail closed (`false`).
+#[must_use]
+pub fn is_stream_terminal_authorized(
+    group_scheme: &str,
+    factory: &str,
+    caller: &CallerIdentity,
+    stream: &StreamName,
+    lifecycle: Lifecycle,
+    terminal_roles: &[String],
+) -> bool {
+    if lifecycle == Lifecycle::Detached || terminal_roles.is_empty() {
+        return false;
+    }
+    terminal_roles.iter().any(|role| {
         is_dns_label(role)
             && caller
                 .groups

@@ -1,9 +1,10 @@
-{{- /* Feature: WS1c, WS-COST-6, WS-ENT-4 */ -}}
-{{- /* SPEC.md sections 4.4 (item 1), 5.3, 9.8, and W1/W3/W37: single host Namespace per Stream. */ -}}
+{{- /* Feature: WS1c, WS-COST-6, WS-ENT-4, WS-UX-3a */ -}}
+{{- /* SPEC.md sections 4.4 (item 1), 5.3, 5.8, 5.10, 9.8, and W1/W3/W37: single host Namespace per Stream. */ -}}
 {{- include "boundary.requireInputs" . -}}
 {{- if eq (include "boundary.includeStream" .) "true" }}
 {{- $ns := include "boundary.namespace" . -}}
 {{- $prefix := include "boundary.labelPrefix" . -}}
+{{- $hasTerminal := eq (include "boundary.validateTerminal" .) "true" -}}
 {{- $access := required "stream.access is required" .Values.stream.access -}}
 {{- if and (ne $access "gitops") (ne $access "admin") -}}
 {{- fail (printf "invalid stream.access %q (expected gitops or admin)" $access) -}}
@@ -47,6 +48,9 @@ metadata:
     {{ $prefix }}/mcp-config-json: {{ (index .Values.stream "mcp") | toJson | quote }}
     {{ $prefix }}/data-class: {{ .Values.stream.dataClass | quote }}
     {{- end }}
+    {{- if and $hasTerminal (ne .Values.stream.lifecycle "detached") }}
+    {{ $prefix }}/terminal-json: {{ include "boundary.terminalPortalJson" . | quote }}
+    {{- end }}
   labels:
     {{- include "boundary.commonLabels" . | nindent 4 }}
     {{ $prefix }}/installation: {{ required "installation.name is required" .Values.installation.name | quote }}
@@ -66,6 +70,9 @@ metadata:
     {{- end }}
     {{- if and $hasMcp (ne .Values.stream.lifecycle "detached") }}
     {{ $prefix }}/mcp: "true"
+    {{- end }}
+    {{- if and $hasTerminal (ne .Values.stream.lifecycle "detached") }}
+    {{ $prefix }}/terminal: "true"
     {{- end }}
     {{- if and (hasKey .Values.stream "pushBroker") (kindIs "map" (index .Values.stream "pushBroker")) (not (empty (index .Values.stream "pushBroker"))) }}
     {{ $prefix }}/isolation-profile: zero-egress-push-broker

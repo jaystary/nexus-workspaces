@@ -1,6 +1,6 @@
-//! Bounded, strictly read-only HTTP/1.1 connect server (`SPEC.md` §5.8, `WS-UX-1`).
+//! Bounded, strictly read-only HTTP/1.1 connect server (`SPEC.md` §§5.8, 5.10, `WS-UX-1`, `WS-UX-3a`).
 //!
-//! Feature: WS-UX-1, WS-COST-6
+//! Feature: WS-UX-1, WS-COST-6, WS-UX-3a
 //!
 //! Binds strictly to pod loopback (`127.0.0.1:<connect.controllerPort>`, default `8082`) so only
 //! the co-located `oauth2-proxy` sidecar container inside the same pod network namespace can
@@ -31,7 +31,7 @@ use workspace_model::domain::{AccessMode, StreamName};
 use crate::budget::BudgetStatusCache;
 use crate::connect::authz::{
     extract_caller_identity, is_stream_app_authorized, is_stream_authorized,
-    match_stream_from_group_token, render_stream_group,
+    is_stream_terminal_authorized, match_stream_from_group_token, render_stream_group,
 };
 use crate::connect::html::{
     CONNECT_HTML_CSP, ConnectPageView, StreamConnectCard, render_connect_page_html,
@@ -41,8 +41,8 @@ use crate::connect::kubeconfig::{
     stream_entry_host, stream_kubeconfig_filename, stream_login_client_id, stream_server_url,
 };
 use crate::connect::links::{
-    AppLaunchLink, build_account_console_url, build_app_launch_url, build_identity_group_url,
-    build_rights_file_link, build_sign_out_url,
+    AppLaunchLink, TerminalLaunchLink, build_account_console_url, build_app_launch_url,
+    build_identity_group_url, build_rights_file_link, build_sign_out_url,
 };
 use crate::connect::store::ConnectStreamStore;
 use crate::connect::{ConnectConfig, ConnectError};
@@ -397,8 +397,19 @@ async fn handle_index<S: ConnectStreamStore>(
                             rec.lifecycle,
                             &rec.application_roles,
                         );
-                    if has_kubectl || has_apps {
-                        authorized_streams.push((rec, has_kubectl, has_apps));
+                    let has_terminal = config.app_domain().is_some()
+                        && rec.terminal.as_ref().is_some_and(|term| {
+                            is_stream_terminal_authorized(
+                                config.group_scheme(),
+                                config.factory_name().as_str(),
+                                caller,
+                                &rec.name,
+                                rec.lifecycle,
+                                &term.roles,
+                            )
+                        });
+                    if has_kubectl || has_apps || has_terminal {
+                        authorized_streams.push((rec, has_kubectl, has_apps, has_terminal));
                     }
                 }
                 Ok(None) => {}
@@ -422,7 +433,7 @@ async fn handle_index<S: ConnectStreamStore>(
 
     let authorized_names: std::collections::BTreeSet<StreamName> = authorized_streams
         .iter()
-        .map(|(rec, _, _)| rec.name.clone())
+        .map(|(rec, _, _, _)| rec.name.clone())
         .collect();
     let caller_groups: Vec<String> = caller
         .groups
@@ -439,7 +450,7 @@ async fn handle_index<S: ConnectStreamStore>(
         .collect();
 
     let mut cards = Vec::with_capacity(authorized_streams.len());
-    for (rec, has_kubectl, has_apps) in authorized_streams {
+    for (rec, has_kubectl, has_apps, has_terminal) in authorized_streams {
         let access_group = render_stream_group(
             config.group_scheme(),
             config.factory_name().as_str(),
@@ -469,10 +480,15 @@ async fn handle_index<S: ConnectStreamStore>(
         } else {
             None
         };
-        let (app_host, applications) = if has_apps && let Some(app_domain) = config.app_domain() {
-            let host = format!("{}.{app_domain}", rec.name.as_str());
-            let links = rec
-                .applications
+        let app_host = if (has_apps || has_terminal)
+            && let Some(app_domain) = config.app_domain()
+        {
+            Some(format!("{}.{app_domain}", rec.name.as_str()))
+        } else {
+            None
+        };
+        let applications = if has_apps && let Some(app_domain) = config.app_domain() {
+            rec.applications
                 .iter()
                 .filter_map(|app| {
                     let url = build_app_launch_url(
@@ -487,10 +503,25 @@ async fn handle_index<S: ConnectStreamStore>(
                         url,
                     })
                 })
-                .collect();
-            (Some(host), links)
+                .collect()
         } else {
-            (None, Vec::new())
+            Vec::new()
+        };
+        let terminal = if has_terminal
+            && let Some(app_domain) = config.app_domain()
+            && let Some(ref term) = rec.terminal
+        {
+            build_app_launch_url(&rec.name, app_domain, config.entry_port(), &term.path).map(
+                |url| TerminalLaunchLink {
+                    service: term.service.clone(),
+                    path: term.path.clone(),
+                    url,
+                    allow_native_attach: term.allow_native_attach,
+                    cockpit_split_pane: term.cockpit_split_pane,
+                },
+            )
+        } else {
+            None
         };
         cards.push(StreamConnectCard {
             name: rec.name.as_str().to_owned(),
@@ -509,6 +540,7 @@ async fn handle_index<S: ConnectStreamStore>(
             identity_group_url,
             rights_file_link,
             applications,
+            terminal,
             budget: budget_cache.get(&rec.name),
         });
     }

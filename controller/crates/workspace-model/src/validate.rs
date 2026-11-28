@@ -1,6 +1,6 @@
-//! Deterministic cross-file and PR-diff declaration validator (`SPEC.md` §§4.1–4.3, 4.6, 5.7, 8.4–8.7, 10.3, 12).
+//! Deterministic cross-file and PR-diff declaration validator (`SPEC.md` §§4.1–4.3, 4.6, 5.7, 5.10, 8.4–8.7, 10.3, 12).
 //!
-//! Feature: WS4b, WS-ENT-2, WS-ENT-1, WS-ENT-3, WS-ENT-4, WS-COST-6
+//! Feature: WS4b, WS-ENT-2, WS-ENT-1, WS-ENT-3, WS-ENT-4, WS-COST-6, WS-UX-3a
 //!
 //! Pure offline validation over `base` and `head` declaration snapshots with zero Kubernetes,
 //! filesystem, or network dependencies. Enforces `W2`, `W6`, `W10`, `W15`, `W31`, `W34`, `W35`,
@@ -360,6 +360,107 @@ fn check_applications(head: &DeclarationSet, findings: &mut Vec<ValidationFindin
                 );
             }
         }
+        if let Some(ref terminal) = s.terminal {
+            if s.isolated_confirmation_origin {
+                push_head(
+                    findings,
+                    &entry.loaded,
+                    "/stream/terminal",
+                    "terminal-forbidden-with-isolated-origin",
+                    "W5",
+                    format!(
+                        "Stream `{}` cannot declare `terminal` when `isolatedConfirmationOrigin: true` (`SPEC.md` §§4.3, 5.10)",
+                        s.name
+                    ),
+                );
+            }
+            for (idx, offer) in s.offers.iter().enumerate() {
+                if offer.namespace == terminal.namespace {
+                    let ptr = join_pointer(&join_index("/stream/offers", idx), "namespace");
+                    push_head(
+                        findings,
+                        &entry.loaded,
+                        &ptr,
+                        "terminal-offer-collision",
+                        "W5",
+                        format!(
+                            "Stream `{}` offer `{}` targets terminal namespace `{}` (`SPEC.md` §5.10)",
+                            s.name, offer.service, offer.namespace
+                        ),
+                    );
+                }
+            }
+            for app in &s.applications {
+                if app.service == terminal.service {
+                    push_head(
+                        findings,
+                        &entry.loaded,
+                        "/stream/terminal/service",
+                        "terminal-application-service-collision",
+                        "W6",
+                        format!(
+                            "Stream `{}` `terminal.service` `{}` collides with `applications[].service` on host Service `app-{}` (`SPEC.md` §5.10)",
+                            s.name, terminal.service, terminal.service
+                        ),
+                    );
+                }
+                if app.namespace == terminal.namespace {
+                    push_head(
+                        findings,
+                        &entry.loaded,
+                        "/stream/terminal/namespace",
+                        "terminal-application-namespace-collision",
+                        "W5",
+                        format!(
+                            "Stream `{}` `terminal.namespace` `{}` must be distinct from `applications[].namespace` (`SPEC.md` §5.10)",
+                            s.name, terminal.namespace
+                        ),
+                    );
+                }
+                if crate::declarations::is_terminal_path_overlapping_app(&app.path, &terminal.path)
+                {
+                    push_head(
+                        findings,
+                        &entry.loaded,
+                        "/stream/terminal/path",
+                        "terminal-application-path-collision",
+                        "W6",
+                        format!(
+                            "Stream `{}` `terminal.path` `{}` collides or overlaps with `applications[].path` `{}` (`SPEC.md` §5.10)",
+                            s.name, terminal.path, app.path
+                        ),
+                    );
+                }
+            }
+            if let Some(ref mcp) = s.mcp {
+                if mcp.service == terminal.service {
+                    push_head(
+                        findings,
+                        &entry.loaded,
+                        "/stream/terminal/service",
+                        "terminal-mcp-service-collision",
+                        "W6",
+                        format!(
+                            "Stream `{}` `terminal.service` `{}` collides with `mcp.service` on host Service `app-{}` (`SPEC.md` §5.10)",
+                            s.name, terminal.service, terminal.service
+                        ),
+                    );
+                }
+                if mcp.namespace == terminal.namespace {
+                    push_head(
+                        findings,
+                        &entry.loaded,
+                        "/stream/terminal/namespace",
+                        "terminal-mcp-namespace-collision",
+                        "W5",
+                        format!(
+                            "Stream `{}` `terminal.namespace` `{}` must be distinct from `mcp.namespace` (`SPEC.md` §5.10)",
+                            s.name, terminal.namespace
+                        ),
+                    );
+                }
+            }
+        }
         for other in &head.streams {
             let o = &other.loaded.doc.stream;
             if o.name == s.name {
@@ -370,6 +471,11 @@ fn check_applications(head: &DeclarationSet, findings: &mut Vec<ValidationFindin
                 let collides = ["admin", "gitops", "lead"]
                     .into_iter()
                     .chain(o.application_roles.iter().map(String::as_str))
+                    .chain(
+                        o.terminal
+                            .iter()
+                            .flat_map(|t| t.roles.iter().map(String::as_str)),
+                    )
                     .any(|r| group(&o.name, r) == g);
                 if collides {
                     push_head(
@@ -383,6 +489,33 @@ fn check_applications(head: &DeclarationSet, findings: &mut Vec<ValidationFindin
                             s.name, o.name
                         ),
                     );
+                }
+            }
+            if let Some(ref terminal) = s.terminal {
+                for role in &terminal.roles {
+                    let g = group(&s.name, role);
+                    let collides = ["admin", "gitops", "lead"]
+                        .into_iter()
+                        .chain(o.application_roles.iter().map(String::as_str))
+                        .chain(
+                            o.terminal
+                                .iter()
+                                .flat_map(|t| t.roles.iter().map(String::as_str)),
+                        )
+                        .any(|r| group(&o.name, r) == g);
+                    if collides {
+                        push_head(
+                            findings,
+                            &entry.loaded,
+                            "/stream/terminal/roles",
+                            "terminal-role-group-collision",
+                            "W15",
+                            format!(
+                                "terminal role `{role}` of Stream `{}` renders group `{g}`, which is also a group of Stream `{}` under `identity.groupScheme` (`SPEC.md` §5.10)",
+                                s.name, o.name
+                            ),
+                        );
+                    }
                 }
             }
         }
@@ -899,11 +1032,14 @@ fn check_names_and_tombstones(head: &DeclarationSet, findings: &mut Vec<Validati
         .filter(|entry| entry.loaded.doc.stream.uses_kernel)
         .map(|entry| entry.loaded.doc.stream.name.as_str())
         .collect();
-    // SPEC.md §5.9: Streams with `stream-<name>-apps` (applications declared).
+    // SPEC.md §§5.9, 5.10: Streams with `stream-<name>-apps` (applications or interactive terminal declared).
     let apps_names: BTreeSet<&str> = head
         .streams
         .iter()
-        .filter(|entry| !entry.loaded.doc.stream.applications.is_empty())
+        .filter(|entry| {
+            !entry.loaded.doc.stream.applications.is_empty()
+                || entry.loaded.doc.stream.terminal.is_some()
+        })
         .map(|entry| entry.loaded.doc.stream.name.as_str())
         .collect();
     // UX-1a / SPEC.md §§5.7, 5.9: Full cross-Stream derived OIDC client-ID collision check across
@@ -927,11 +1063,16 @@ fn check_names_and_tombstones(head: &DeclarationSet, findings: &mut Vec<Validati
                 .or_default()
                 .push((entry, "/stream/name".to_owned(), false));
         }
-        if !s.applications.is_empty() {
+        if !s.applications.is_empty() || s.terminal.is_some() {
+            let ptr = if !s.applications.is_empty() {
+                "/stream/applications"
+            } else {
+                "/stream/terminal"
+            };
             derived_clients
                 .entry(format!("stream-{name}-apps"))
                 .or_default()
-                .push((entry, "/stream/applications".to_owned(), false));
+                .push((entry, ptr.to_owned(), false));
         }
         if let Some(ref mcp) = s.mcp {
             derived_clients
@@ -1754,6 +1895,19 @@ fn check_rings_and_u18(
                 "schema",
                 format!(
                     "Stream `{}` declares `mcp`, but `installation.entry.appDomain` is not set (`SPEC.md` §§4.3, 5.9)",
+                    hs.name
+                ),
+            );
+        }
+        if hs.terminal.is_some() && head_inst.doc.installation.entry.app_domain.is_none() {
+            push_head(
+                findings,
+                &h_entry.loaded,
+                "/stream/terminal",
+                "terminal-without-app-domain",
+                "schema",
+                format!(
+                    "Stream `{}` declares `terminal`, but `installation.entry.appDomain` is not set (`SPEC.md` §§4.3, 5.10)",
                     hs.name
                 ),
             );
@@ -3397,6 +3551,19 @@ fn check_stream_push_broker(head: &DeclarationSet, findings: &mut Vec<Validation
                 "W26",
                 format!(
                     "Stream `{}` declares `pushBroker` zero-egress profile and must not declare `mcp` (`SPEC.md` §8.7)",
+                    s.name
+                ),
+            );
+        }
+        if s.terminal.is_some() {
+            push_head(
+                findings,
+                &entry.loaded,
+                "/stream/terminal",
+                "push-broker-forbids-terminal",
+                "W26",
+                format!(
+                    "Stream `{}` declares `pushBroker` zero-egress profile and must not declare `terminal` (`SPEC.md` §§5.10, 8.7)",
                     s.name
                 ),
             );
@@ -6444,6 +6611,394 @@ stream:
         assert!(
             rdoc.is_none() && !rfindings.is_empty(),
             "applications[].service == mcp-ingress must fail closed"
+        );
+    }
+
+    #[test]
+    fn ws_ux3a_stream_terminal_validation_and_exclusions() {
+        use crate::declarations::{
+            ApplicationSpec, OfferSpec, PushBrokerSpec, StreamMcpSpec, StreamTerminalSpec,
+            validate_stream_value,
+        };
+        use crate::strict_yaml::parse_strict_yaml_with_spans;
+
+        // 1. Minimal terminal-only YAML parses with canonical defaults and requires no applicationRoles.
+        let minimal_yaml = "\
+schema: workspaces/v1
+stream:
+  name: alpha
+  lifecycle: active
+  size: small
+  pool: shared
+  runtime: default
+  access: gitops
+  usesKernel: false
+  dataClass: normal
+  modelTokensPerDay: 1000
+  offers: []
+  reaches: []
+  terminal:
+    namespace: terminal-wb
+    service: terminal-broker
+    port: 7681
+    roles: [dev, ops]
+  ring: 0
+  boardItem: 1
+";
+        let (mval, mspans) = parse_strict_yaml_with_spans(minimal_yaml).unwrap();
+        let (mdoc, mfindings) =
+            validate_stream_value(&mval, &mspans, "streams/alpha.yaml", TreeSide::Head);
+        assert!(
+            mfindings.is_empty(),
+            "expected clean minimal terminal parse: {mfindings:?}"
+        );
+        let term = mdoc.unwrap().stream.terminal.unwrap();
+        assert_eq!(term.path, "/terminal/");
+        assert_eq!(term.max_sessions_per_user, 4);
+        assert_eq!(term.max_total_sessions, 16);
+        assert_eq!(term.warm_pool_size, 3);
+        assert_eq!(term.idle_timeout_minutes, 60);
+        assert!(term.allow_native_attach);
+        assert!(term.cockpit_split_pane);
+
+        // 2. Schema-level bounds and invalid format failures.
+        for (label, snippet, expected_code) in [
+            (
+                "total-below-per-user",
+                "    maxSessionsPerUser: 6\n    maxTotalSessions: 4\n",
+                "terminal-max-total-below-per-user",
+            ),
+            (
+                "default-per-user-exceeds-total",
+                "    maxTotalSessions: 2\n    warmPoolSize: 1\n",
+                "terminal-max-total-below-per-user",
+            ),
+            (
+                "warm-exceeds-total",
+                "    maxSessionsPerUser: 2\n    maxTotalSessions: 3\n    warmPoolSize: 4\n",
+                "terminal-warm-pool-exceeds-max-total",
+            ),
+            (
+                "default-warm-exceeds-total",
+                "    maxSessionsPerUser: 2\n    maxTotalSessions: 2\n",
+                "terminal-warm-pool-exceeds-max-total",
+            ),
+            (
+                "oauth2-path",
+                "    path: /oauth2/term/\n",
+                "schema-invalid-format",
+            ),
+            (
+                "kube-system-ns",
+                "    namespace: kube-system\n",
+                "schema-invalid-format",
+            ),
+            (
+                "mcp-ingress-svc",
+                "    service: mcp-ingress\n",
+                "schema-invalid-format",
+            ),
+            (
+                "unknown-key",
+                "    extraKey: true\n",
+                "schema-unknown-field",
+            ),
+        ] {
+            let mut mutated = minimal_yaml.to_owned();
+            if snippet.contains("namespace:") {
+                mutated = mutated.replace("    namespace: terminal-wb\n", snippet);
+            } else if snippet.contains("service:") {
+                mutated = mutated.replace("    service: terminal-broker\n", snippet);
+            } else {
+                mutated = mutated.replace(
+                    "    roles: [dev, ops]\n",
+                    &format!("    roles: [dev, ops]\n{snippet}"),
+                );
+            }
+            let (v, sp) = parse_strict_yaml_with_spans(&mutated).unwrap();
+            let (doc, findings) =
+                validate_stream_value(&v, &sp, "streams/alpha.yaml", TreeSide::Head);
+            assert!(
+                doc.is_none() && findings.iter().any(|f| f.code == expected_code),
+                "case `{label}` expected `{expected_code}`, got {findings:?}"
+            );
+        }
+
+        // 3. Cross-file PR validation: valid terminal-only & root-app+terminal pass cleanly.
+        let opts = ValidationOptions::default();
+        let base = make_set(&[], &[]);
+        let mk_term = || StreamTerminalSpec {
+            namespace: "terminal-wb".to_owned(),
+            service: "terminal-broker".to_owned(),
+            port: 7681,
+            path: "/terminal/".to_owned(),
+            roles: vec!["dev".to_owned()],
+            max_sessions_per_user: 4,
+            max_total_sessions: 16,
+            warm_pool_size: 3,
+            idle_timeout_minutes: 60,
+            allow_native_attach: true,
+            cockpit_split_pane: true,
+        };
+
+        let mut valid_head = make_set(
+            &[],
+            &[(
+                "alpha",
+                Lifecycle::Active,
+                AccessMode::Gitops,
+                false,
+                "small",
+                0,
+            )],
+        );
+        valid_head
+            .installation
+            .as_mut()
+            .unwrap()
+            .doc
+            .installation
+            .entry
+            .app_domain = Some("apps.example.org".to_owned());
+        valid_head.streams[0].loaded.doc.stream.application_roles = vec!["operator".to_owned()];
+        valid_head.streams[0].loaded.doc.stream.applications = vec![ApplicationSpec {
+            namespace: "ui-app".to_owned(),
+            service: "ui-http".to_owned(),
+            port: 8080,
+            path: "/".to_owned(),
+        }];
+        valid_head.streams[0].loaded.doc.stream.terminal = Some(mk_term());
+        let ok_findings = validate_declaration_pr(&base, &valid_head, &opts);
+        assert!(
+            ok_findings.is_empty(),
+            "root app + non-root terminal should pass cleanly: {ok_findings:?}"
+        );
+
+        // 4. Missing appDomain -> terminal-without-app-domain.
+        let mut no_domain = valid_head.clone();
+        no_domain
+            .installation
+            .as_mut()
+            .unwrap()
+            .doc
+            .installation
+            .entry
+            .app_domain = None;
+        no_domain.streams[0].loaded.doc.stream.applications.clear();
+        no_domain.streams[0]
+            .loaded
+            .doc
+            .stream
+            .application_roles
+            .clear();
+        let no_domain_f = validate_declaration_pr(&base, &no_domain, &opts);
+        assert!(
+            no_domain_f
+                .iter()
+                .any(|f| f.code == "terminal-without-app-domain"),
+            "expected terminal-without-app-domain, got {no_domain_f:?}"
+        );
+
+        // 5. Mutual exclusions: isolatedConfirmationOrigin: true (W5) and pushBroker (W26).
+        let mut iso_bad = valid_head.clone();
+        iso_bad.streams[0]
+            .loaded
+            .doc
+            .stream
+            .isolated_confirmation_origin = true;
+        let iso_f = validate_declaration_pr(&base, &iso_bad, &opts);
+        assert!(
+            iso_f
+                .iter()
+                .any(|f| f.code == "terminal-forbidden-with-isolated-origin" && f.rule_ref == "W5"),
+            "expected W5 terminal-forbidden-with-isolated-origin, got {iso_f:?}"
+        );
+
+        let mut pb_bad = valid_head.clone();
+        pb_bad.streams[0].loaded.doc.stream.applications.clear();
+        pb_bad.streams[0]
+            .loaded
+            .doc
+            .stream
+            .application_roles
+            .clear();
+        pb_bad.streams[0].loaded.doc.stream.runtime = RuntimeKind::Sandboxed;
+        pb_bad.streams[0].loaded.doc.stream.model_tokens_per_day = 0;
+        pb_bad.streams[0].loaded.doc.stream.push_broker = Some(PushBrokerSpec {
+            zero_egress: true,
+            ingress_port: 8443,
+            allowed_caller_namespace: "adapter-doc".to_owned(),
+            allowed_caller_pod_selector: BTreeMap::from([("app".to_owned(), "a".to_owned())]),
+            allowed_caller_spiffe_ids: vec!["spiffe://example.org/adapter/doc".to_owned()],
+        });
+        let pb_f = validate_declaration_pr(&base, &pb_bad, &opts);
+        assert!(
+            pb_f.iter()
+                .any(|f| f.code == "push-broker-forbids-terminal" && f.rule_ref == "W26"),
+            "expected W26 push-broker-forbids-terminal, got {pb_f:?}"
+        );
+
+        // 6. Collisions with applications[], mcp, and offers[].
+        let mut app_svc_coll = valid_head.clone();
+        app_svc_coll.streams[0]
+            .loaded
+            .doc
+            .stream
+            .terminal
+            .as_mut()
+            .unwrap()
+            .service = "ui-http".to_owned();
+        assert!(
+            validate_declaration_pr(&base, &app_svc_coll, &opts)
+                .iter()
+                .any(|f| f.code == "terminal-application-service-collision")
+        );
+
+        let mut app_ns_coll = valid_head.clone();
+        app_ns_coll.streams[0]
+            .loaded
+            .doc
+            .stream
+            .terminal
+            .as_mut()
+            .unwrap()
+            .namespace = "ui-app".to_owned();
+        assert!(
+            validate_declaration_pr(&base, &app_ns_coll, &opts)
+                .iter()
+                .any(|f| f.code == "terminal-application-namespace-collision")
+        );
+
+        for bad_term_path in ["/", "/api/", "/api/sub/"] {
+            let mut path_coll = valid_head.clone();
+            path_coll.streams[0].loaded.doc.stream.applications[0].path = "/api/".to_owned();
+            path_coll.streams[0]
+                .loaded
+                .doc
+                .stream
+                .terminal
+                .as_mut()
+                .unwrap()
+                .path = bad_term_path.to_owned();
+            let pf = validate_declaration_pr(&base, &path_coll, &opts);
+            assert!(
+                pf.iter()
+                    .any(|f| f.code == "terminal-application-path-collision"),
+                "expected path collision for {bad_term_path}, got {pf:?}"
+            );
+        }
+
+        let mut mcp_coll = valid_head.clone();
+        mcp_coll.streams[0].loaded.doc.stream.mcp = Some(StreamMcpSpec {
+            namespace: "terminal-wb".to_owned(),
+            service: "terminal-broker".to_owned(),
+            port: 8443,
+            allowed_scopes: None,
+            managed_client: None,
+            cloud_connectors: Vec::new(),
+        });
+        let mcp_f = validate_declaration_pr(&base, &mcp_coll, &opts);
+        assert!(
+            mcp_f
+                .iter()
+                .any(|f| f.code == "terminal-mcp-service-collision")
+        );
+        assert!(
+            mcp_f
+                .iter()
+                .any(|f| f.code == "terminal-mcp-namespace-collision")
+        );
+
+        let mut offer_coll = valid_head.clone();
+        offer_coll.streams[0]
+            .loaded
+            .doc
+            .stream
+            .offers
+            .push(OfferSpec {
+                namespace: "terminal-wb".to_owned(),
+                service: "shared-svc".to_owned(),
+                port: 9000,
+                output_data_class: None,
+            });
+        assert!(
+            validate_declaration_pr(&base, &offer_coll, &opts)
+                .iter()
+                .any(|f| f.code == "terminal-offer-collision")
+        );
+
+        // 7. Cross-Stream role-group collision (W15) and `<name>-apps` derived client-ID collision.
+        let mut two_streams = make_set(
+            &[],
+            &[
+                (
+                    "alpha",
+                    Lifecycle::Active,
+                    AccessMode::Gitops,
+                    false,
+                    "small",
+                    0,
+                ),
+                (
+                    "alpha-apps",
+                    Lifecycle::Active,
+                    AccessMode::Gitops,
+                    false,
+                    "small",
+                    0,
+                ),
+            ],
+        );
+        two_streams
+            .installation
+            .as_mut()
+            .unwrap()
+            .doc
+            .installation
+            .entry
+            .app_domain = Some("apps.example.org".to_owned());
+        two_streams.streams[0].loaded.doc.stream.terminal = Some(mk_term());
+        let client_f = validate_declaration_pr(&base, &two_streams, &opts);
+        assert!(
+            client_f
+                .iter()
+                .any(|f| f.code == "stream-apps-client-id-collision"),
+            "terminal-only Stream alpha must reserve stream-alpha-apps, got {client_f:?}"
+        );
+
+        let mut flat_scheme = make_set(
+            &[],
+            &[
+                (
+                    "foo",
+                    Lifecycle::Active,
+                    AccessMode::Gitops,
+                    false,
+                    "small",
+                    0,
+                ),
+                (
+                    "foo-bar",
+                    Lifecycle::Active,
+                    AccessMode::Gitops,
+                    false,
+                    "small",
+                    0,
+                ),
+            ],
+        );
+        let inst = &mut flat_scheme.installation.as_mut().unwrap().doc.installation;
+        inst.entry.app_domain = Some("apps.example.org".to_owned());
+        inst.identity.group_scheme = "{factory}-{stream}-{role}".to_owned();
+        let mut t_coll = mk_term();
+        t_coll.roles = vec!["bar-admin".to_owned()];
+        flat_scheme.streams[0].loaded.doc.stream.terminal = Some(t_coll);
+        let grp_f = validate_declaration_pr(&base, &flat_scheme, &opts);
+        assert!(
+            grp_f
+                .iter()
+                .any(|f| f.code == "terminal-role-group-collision" && f.rule_ref == "W15"),
+            "expected W15 terminal-role-group-collision, got {grp_f:?}"
         );
     }
 }

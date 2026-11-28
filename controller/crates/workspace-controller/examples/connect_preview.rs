@@ -103,6 +103,7 @@ fn add_stream(
             uses_kernel,
             applications,
             application_roles,
+            terminal: None,
         },
     );
     Ok(())

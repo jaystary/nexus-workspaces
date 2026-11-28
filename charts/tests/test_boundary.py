@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Feature: WS1c
+# Feature: WS1c, WS-UX-3a
 """Offline Helm render tests for charts/boundary and charts/vcluster-values (W1, W3, W7, W18, W20, W21, W23, W24, W32, W37)."""
 
 from __future__ import annotations
@@ -2618,6 +2618,328 @@ class ApplicationsRenderTests(unittest.TestCase):
         )
         rendered_services = {n for k, n in keys if k == "Service"}
         self.assertEqual(rendered_services & {t["to"] for t in vals["networking"]["replicateServices"]["toHost"]}, set())
+
+    def test_stream_terminal_apps_login_websocket_isolation_and_fail_closed(self) -> None:
+        # 1. Bit-identical regression: Streams without `stream.terminal` emit zero WebSocket flags,
+        #    zero terminal NetworkPolicies, zero `<prefix>/terminal*` metadata, and zero session CP exclusion.
+        apps_only_docs, _ = self._render_apps([APP_UI])
+        apps_only_k = self._by_key(apps_only_docs)
+        apps_only_args = apps_only_k[("Deployment", "apps-login")]["spec"]["template"]["spec"]["containers"][0]["args"]
+        self.assertFalse(any(a.startswith("--proxy-websockets") for a in apps_only_args))
+        self.assertFalse(any(a.startswith("--flush-interval") for a in apps_only_args))
+        self.assertFalse(any(a.startswith("--upstream-timeout") for a in apps_only_args))
+        self.assertNotIn(("NetworkPolicy", "allow-terminal-session-ingress"), apps_only_k)
+        self.assertNotIn(("NetworkPolicy", "allow-terminal-broker-to-sessions"), apps_only_k)
+        self.assertNotIn(f"{NORDWERK_PREFIX}/terminal", apps_only_k[("Namespace", "stream-lagerplanung")]["metadata"]["labels"])
+        self.assertNotIn(f"{NORDWERK_PREFIX}/terminal-json", apps_only_k[("Namespace", "stream-lagerplanung")]["metadata"]["annotations"])
+        self.assertNotIn("matchExpressions", apps_only_k[("NetworkPolicy", "allow-workload-to-control-plane")]["spec"]["podSelector"])
+
+        # 2. Terminal-only Stream (no `applications` / `applicationRoles`): full apps-login WebSocket wiring,
+        #    host-CNI pod isolation, virtual K8s API exclusion for session pods, quota bump, annotations, and toHost.
+        term_cfg: dict[str, Any] = {
+            "namespace": "terminal-wb",
+            "service": "terminal-broker",
+            "port": 7681,
+            "roles": ["dev", "ops"],
+        }
+        base_docs, _ = self._render_apps([])
+        base_hard = self._by_key(base_docs)[("ResourceQuota", "control-plane-quota")]["spec"]["hard"]
+
+        inst_doc, stream_doc = self._docs([])
+        stream_doc["stream"]["terminal"] = copy.deepcopy(term_cfg)
+        term_docs, term_vals = self._render(inst_doc, stream_doc)
+        got = self._by_key(term_docs)
+
+        ns_meta = got[("Namespace", "stream-lagerplanung")]["metadata"]
+        self.assertEqual(ns_meta["labels"][f"{NORDWERK_PREFIX}/terminal"], "true")
+        self.assertNotIn(f"{NORDWERK_PREFIX}/applications", ns_meta["labels"])
+        self.assertEqual(
+            json.loads(ns_meta["annotations"][f"{NORDWERK_PREFIX}/terminal-json"]),
+            {
+                "allowNativeAttach": True,
+                "cockpitSplitPane": True,
+                "idleTimeoutMinutes": 60,
+                "maxSessionsPerUser": 4,
+                "maxTotalSessions": 16,
+                "path": "/terminal/",
+                "roles": ["dev", "ops"],
+                "service": "terminal-broker",
+                "warmPoolSize": 3,
+            },
+        )
+
+        # Control-plane quota bumps to 5 pods, +25m CPU, +64Mi memory.
+        term_hard = got[("ResourceQuota", "control-plane-quota")]["spec"]["hard"]
+        self.assertEqual(term_hard["pods"], "5")
+        for kind in ("requests", "limits"):
+            self.assertEqual(_cpu_milli(term_hard[f"{kind}.cpu"]), _cpu_milli(base_hard[f"{kind}.cpu"]) + 25)
+            self.assertEqual(
+                _parse_byte_quantity(term_hard[f"{kind}.memory"]),
+                _parse_byte_quantity(base_hard[f"{kind}.memory"]) + 64 * 1024 * 1024,
+            )
+
+        # Deployment/apps-login enables explicit WebSocket flags + terminal upstream + allowed groups.
+        dep = got[("Deployment", "apps-login")]["spec"]
+        self.assertEqual(dep["replicas"], 1)
+        args = dep["template"]["spec"]["containers"][0]["args"]
+        self.assertIn("--proxy-websockets=true", args)
+        self.assertIn("--flush-interval=100ms", args)
+        self.assertIn("--upstream-timeout=60s", args)
+        self.assertIn("--allowed-group=/nordwerk/lagerplanung/dev", args)
+        self.assertIn("--allowed-group=/nordwerk/lagerplanung/ops", args)
+        self.assertIn(
+            "--upstream=http://app-terminal-broker.stream-lagerplanung.svc.cluster.local.:7681/terminal/",
+            args,
+        )
+
+        # HTTPRoute and CiliumNetworkPolicy DNS matchName include /terminal/ and app-terminal-broker.
+        route_paths = [
+            r["matches"][0]["path"]["value"]
+            for r in got[("HTTPRoute", "apps-login")]["spec"]["rules"]
+        ]
+        self.assertEqual(route_paths, ["/oauth2/", "/terminal/"])
+        cni_dns = [
+            entry["matchName"]
+            for entry in got[("CiliumNetworkPolicy", "allow-apps-login-cni-egress")]["spec"]["egress"][0]["toPorts"][0]["rules"]["dns"]
+        ]
+        self.assertIn("app-terminal-broker.stream-lagerplanung.svc.cluster.local", cni_dns)
+
+        # allow-apps-login-egress and allow-app-terminal-broker target component: terminal-broker strictly.
+        proxy_egress = got[("NetworkPolicy", "allow-apps-login-egress")]["spec"]["egress"]
+        self.assertIn(
+            {
+                "to": [
+                    {
+                        "podSelector": {
+                            "matchLabels": {
+                                "vcluster.loft.sh/managed-by": "vc-lagerplanung",
+                                "vcluster.loft.sh/namespace": "terminal-wb",
+                                "component": "terminal-broker",
+                            }
+                        }
+                    }
+                ],
+                "ports": [{"protocol": "TCP", "port": 7681}],
+            },
+            proxy_egress,
+        )
+        self.assertEqual(
+            got[("NetworkPolicy", "allow-app-terminal-broker")]["spec"],
+            {
+                "podSelector": {
+                    "matchLabels": {
+                        "vcluster.loft.sh/managed-by": "vc-lagerplanung",
+                        "vcluster.loft.sh/namespace": "terminal-wb",
+                        "component": "terminal-broker",
+                    }
+                },
+                "policyTypes": ["Ingress"],
+                "ingress": [
+                    {
+                        "from": [
+                            {
+                                "podSelector": {
+                                    "matchLabels": APP_PROXY_LABELS,
+                                    "matchExpressions": [
+                                        {"key": "vcluster.loft.sh/managed-by", "operator": "DoesNotExist"}
+                                    ],
+                                }
+                            }
+                        ],
+                        "ports": [{"protocol": "TCP", "port": 7681}],
+                    }
+                ],
+            },
+        )
+
+        # Session pod isolation: zero cross-session lateral ingress; broker-only PTY TCP 7682.
+        self.assertEqual(
+            got[("NetworkPolicy", "allow-terminal-session-ingress")]["spec"],
+            {
+                "podSelector": {
+                    "matchLabels": {
+                        "vcluster.loft.sh/managed-by": "vc-lagerplanung",
+                        "vcluster.loft.sh/namespace": "terminal-wb",
+                        "component": "terminal-session",
+                    }
+                },
+                "policyTypes": ["Ingress"],
+                "ingress": [
+                    {
+                        "from": [
+                            {
+                                "podSelector": {
+                                    "matchLabels": {
+                                        "vcluster.loft.sh/managed-by": "vc-lagerplanung",
+                                        "vcluster.loft.sh/namespace": "terminal-wb",
+                                        "component": "terminal-broker",
+                                    }
+                                }
+                            }
+                        ],
+                        "ports": [{"protocol": "TCP", "port": 7682}],
+                    }
+                ],
+            },
+        )
+        self.assertEqual(
+            got[("NetworkPolicy", "allow-terminal-broker-to-sessions")]["spec"],
+            {
+                "podSelector": {
+                    "matchLabels": {
+                        "vcluster.loft.sh/managed-by": "vc-lagerplanung",
+                        "vcluster.loft.sh/namespace": "terminal-wb",
+                        "component": "terminal-broker",
+                    }
+                },
+                "policyTypes": ["Egress"],
+                "egress": [
+                    {
+                        "to": [
+                            {
+                                "podSelector": {
+                                    "matchLabels": {
+                                        "vcluster.loft.sh/managed-by": "vc-lagerplanung",
+                                        "vcluster.loft.sh/namespace": "terminal-wb",
+                                        "component": "terminal-session",
+                                    }
+                                }
+                            }
+                        ],
+                        "ports": [{"protocol": "TCP", "port": 7682}],
+                    }
+                ],
+            },
+        )
+
+        # terminal-wb excluded from intra-stream & control-plane-to-workload; terminal-session excluded from virtual K8s API.
+        intra = got[("NetworkPolicy", "allow-workload-intra-stream")]["spec"]
+        expected_ns_excl = [{"key": "vcluster.loft.sh/namespace", "operator": "NotIn", "values": ["terminal-wb"]}]
+        self.assertEqual(intra["podSelector"]["matchExpressions"], expected_ns_excl)
+        self.assertEqual(intra["ingress"][0]["from"][0]["podSelector"]["matchExpressions"], expected_ns_excl)
+        self.assertEqual(intra["egress"][0]["to"][0]["podSelector"]["matchExpressions"], expected_ns_excl)
+        self.assertEqual(
+            got[("NetworkPolicy", "allow-workload-from-control-plane")]["spec"]["podSelector"]["matchExpressions"],
+            expected_ns_excl,
+        )
+        expected_sess_excl = [{"key": "component", "operator": "NotIn", "values": ["terminal-session"]}]
+        self.assertEqual(
+            got[("NetworkPolicy", "allow-workload-to-control-plane")]["spec"]["podSelector"]["matchExpressions"],
+            expected_sess_excl,
+        )
+        self.assertEqual(
+            got[("NetworkPolicy", "allow-control-plane-ingress")]["spec"]["ingress"][0]["from"][0]["podSelector"]["matchExpressions"],
+            expected_sess_excl,
+        )
+
+        # vcluster-values toHost replication includes terminal-wb/terminal-broker -> app-terminal-broker.
+        self.assertIn(
+            {"from": "terminal-wb/terminal-broker", "to": "app-terminal-broker"},
+            term_vals["networking"]["replicateServices"]["toHost"],
+        )
+
+        # 3. Combined applications (/) + terminal (/workbench/) unions & deduplicates roles and preserves falsy overrides.
+        combo_inst, combo_stream = self._docs([APP_UI])
+        combo_stream["stream"]["terminal"] = {
+            "namespace": "terminal-wb",
+            "service": "terminal-broker",
+            "port": 7681,
+            "path": "/workbench/",
+            "roles": ["planung", "dev"],
+            "warmPoolSize": 0,
+            "allowNativeAttach": False,
+            "cockpitSplitPane": False,
+        }
+        combo_docs, combo_vals = self._render(combo_inst, combo_stream)
+        combo_k = self._by_key(combo_docs)
+        combo_args = combo_k[("Deployment", "apps-login")]["spec"]["template"]["spec"]["containers"][0]["args"]
+        self.assertEqual(
+            [a for a in combo_args if a.startswith("--allowed-group=")],
+            [
+                "--allowed-group=/nordwerk/lagerplanung/planung",
+                "--allowed-group=/nordwerk/lagerplanung/dev",
+            ],
+        )
+        self.assertEqual(
+            [r["matches"][0]["path"]["value"] for r in combo_k[("HTTPRoute", "apps-login")]["spec"]["rules"]],
+            ["/oauth2/", "/", "/workbench/"],
+        )
+        self.assertEqual(combo_k[("ResourceQuota", "control-plane-quota")]["spec"]["hard"]["pods"], "5")
+        combo_term_json = json.loads(
+            combo_k[("Namespace", "stream-lagerplanung")]["metadata"]["annotations"][f"{NORDWERK_PREFIX}/terminal-json"]
+        )
+        self.assertEqual(combo_term_json["warmPoolSize"], 0)
+        self.assertIs(combo_term_json["allowNativeAttach"], False)
+        self.assertIs(combo_term_json["cockpitSplitPane"], False)
+        self.assertIn({"from": "lager/lager-ui", "to": "app-lager-ui"}, combo_vals["networking"]["replicateServices"]["toHost"])
+        self.assertIn({"from": "terminal-wb/terminal-broker", "to": "app-terminal-broker"}, combo_vals["networking"]["replicateServices"]["toHost"])
+
+        # 4. Lifecycle: sleeping keeps metadata and scales apps-login to 0; detached removes everything cleanly.
+        sleep_inst, sleep_stream = self._docs([])
+        sleep_stream["stream"]["lifecycle"] = "sleeping"
+        sleep_stream["stream"]["terminal"] = copy.deepcopy(term_cfg)
+        sleep_docs, _ = self._render(sleep_inst, sleep_stream)
+        sleep_k = self._by_key(sleep_docs)
+        self.assertEqual(sleep_k[("Deployment", "apps-login")]["spec"]["replicas"], 0)
+        self.assertEqual(sleep_k[("Namespace", "stream-lagerplanung")]["metadata"]["labels"][f"{NORDWERK_PREFIX}/terminal"], "true")
+
+        det_inst, det_stream = self._docs([])
+        det_stream["stream"]["lifecycle"] = "detached"
+        det_stream["stream"]["terminal"] = copy.deepcopy(term_cfg)
+        det_docs, det_vals = self._render(det_inst, det_stream)
+        det_k = self._by_key(det_docs)
+        self.assertNotIn(("Deployment", "apps-login"), det_k)
+        self.assertNotIn(("NetworkPolicy", "allow-app-terminal-broker"), det_k)
+        self.assertNotIn(("NetworkPolicy", "allow-terminal-session-ingress"), det_k)
+        self.assertNotIn(("NetworkPolicy", "allow-terminal-broker-to-sessions"), det_k)
+        self.assertNotIn(f"{NORDWERK_PREFIX}/terminal", det_k[("Namespace", "stream-lagerplanung")]["metadata"]["labels"])
+        self.assertNotIn(f"{NORDWERK_PREFIX}/terminal-json", det_k[("Namespace", "stream-lagerplanung")]["metadata"]["annotations"])
+        self.assertEqual(det_k[("ResourceQuota", "control-plane-quota")]["spec"]["hard"]["pods"], "4")
+        self.assertNotIn(
+            {"from": "terminal-wb/terminal-broker", "to": "app-terminal-broker"},
+            det_vals["networking"]["replicateServices"]["toHost"],
+        )
+
+        # 5. Fail-closed negative matrix.
+        def must_fail_term(mutate: Any, needle: str, apps: list[dict[str, Any]] | None = None) -> None:
+            i_doc, s_doc = self._docs(apps or [])
+            s_doc["stream"]["terminal"] = copy.deepcopy(term_cfg)
+            mutate(i_doc["installation"], s_doc["stream"])
+            with self.assertRaises(AssertionError) as ctx:
+                self._render(i_doc, s_doc)
+            self.assertIn(needle, str(ctx.exception))
+
+        must_fail_term(lambda i, s: i["entry"].pop("appDomain"), "appDomain")
+        must_fail_term(lambda i, s: s.__setitem__("isolatedConfirmationOrigin", True), "isolatedConfirmationOrigin", apps=[APP_UI])
+        must_fail_term(
+            lambda i, s: s.update(
+                runtime="sandboxed",
+                usesKernel=False,
+                modelTokensPerDay=0,
+                offers=[],
+                reaches=[],
+                pushBroker={
+                    "zeroEgress": True,
+                    "ingressPort": 8443,
+                    "allowedCallerNamespace": "adapter-doc",
+                    "allowedCallerPodSelector": {"app": "a"},
+                    "allowedCallerSpiffeIds": ["spiffe://nordwerk.example.org/adapter/doc"],
+                },
+            ),
+            "pushBroker",
+        )
+        must_fail_term(lambda i, s: s["terminal"].__setitem__("namespace", "kube-system"), "kube-system")
+        must_fail_term(lambda i, s: s["terminal"].__setitem__("service", "mcp-ingress"), "mcp-ingress")
+        must_fail_term(lambda i, s: s["terminal"].__setitem__("path", "/oauth2/t/"), "/oauth2/")
+        must_fail_term(lambda i, s: s["terminal"].__setitem__("service", APP_UI["service"]), "collides with stream.applications", apps=[APP_UI])
+        must_fail_term(lambda i, s: s["terminal"].__setitem__("namespace", APP_UI["namespace"]), "distinct from stream.applications", apps=[APP_UI])
+        must_fail_term(lambda i, s: s["terminal"].__setitem__("path", "/"), "collides or overlaps", apps=[APP_UI])
+        must_fail_term(lambda i, s: s["terminal"].__setitem__("path", "/api/term/"), "collides or overlaps", apps=[APP_BFF])
+        must_fail_term(lambda i, s: s["terminal"].__setitem__("namespace", s["offers"][0]["namespace"]), "offers")
+        must_fail_term(lambda i, s: s["terminal"].update({"maxSessionsPerUser": 6, "maxTotalSessions": 4}), "maxTotalSessions")
+        must_fail_term(lambda i, s: s["terminal"].update({"maxSessionsPerUser": 2, "maxTotalSessions": 2, "warmPoolSize": 3}), "warmPoolSize")
+        must_fail_term(lambda i, s: s["terminal"].__setitem__("roles", ["dev", "dev"]), "duplicate role")
+        must_fail_term(lambda i, s: s["terminal"].__setitem__("extra", 1), "unexpected property")
 
 
 class NW1AdapterBoundaryTests(unittest.TestCase):

@@ -1,6 +1,6 @@
-//! Virtual ServiceAccount JWKS reconciliation loop (`SPEC.md` §§4.6, 5.7, 7.1, 10.4).
+//! Virtual ServiceAccount JWKS reconciliation loop (`SPEC.md` §§4.6, 5.7, 5.10, 7.1, 10.4).
 //!
-//! Feature: WS6
+//! Feature: WS6, WS-UX-3a
 //!
 //! Reconciles Stream identity registrations across all four lifecycle states:
 //! - `active` / `draining`: fetches `/openid/v1/jwks` from the virtual API server via
@@ -234,6 +234,7 @@ pub struct KubeStreamNamespaceSource {
     lifecycle_label_key: String,
     uses_kernel_label_key: String,
     applications_label_key: String,
+    terminal_label_key: String,
     isolated_confirmation_origin_label_key: String,
     mcp_label_key: String,
     mcp_config_ann_key: String,
@@ -257,6 +258,7 @@ impl KubeStreamNamespaceSource {
             lifecycle_label_key: format!("{label_prefix}/lifecycle"),
             uses_kernel_label_key: format!("{label_prefix}/uses-kernel"),
             applications_label_key: format!("{label_prefix}/applications"),
+            terminal_label_key: format!("{label_prefix}/terminal"),
             isolated_confirmation_origin_label_key: format!(
                 "{label_prefix}/isolated-confirmation-origin"
             ),
@@ -275,6 +277,7 @@ impl fmt::Debug for KubeStreamNamespaceSource {
             .field("lifecycle_label_key", &self.lifecycle_label_key)
             .field("uses_kernel_label_key", &self.uses_kernel_label_key)
             .field("applications_label_key", &self.applications_label_key)
+            .field("terminal_label_key", &self.terminal_label_key)
             .field(
                 "isolated_confirmation_origin_label_key",
                 &self.isolated_confirmation_origin_label_key,
@@ -318,6 +321,267 @@ pub(crate) fn access_observation(
     Some(format!("{secret_revision}/{}", pods.join(",")))
 }
 
+impl KubeStreamNamespaceSource {
+    fn parse_namespace_target(&self, ns: &Namespace) -> Option<StreamIdentityTarget> {
+        parse_stream_namespace_target_with_keys(
+            ns,
+            &self.stream_label_key,
+            &self.lifecycle_label_key,
+            &self.uses_kernel_label_key,
+            &self.applications_label_key,
+            &self.terminal_label_key,
+            &self.isolated_confirmation_origin_label_key,
+            &self.mcp_label_key,
+            &self.mcp_config_ann_key,
+            &self.application_roles_ann_key,
+            &self.data_class_ann_key,
+        )
+    }
+}
+
+#[cfg(test)]
+fn parse_stream_namespace_target_for_prefix(
+    label_prefix: &str,
+    ns: &Namespace,
+) -> Option<StreamIdentityTarget> {
+    parse_stream_namespace_target_with_keys(
+        ns,
+        &format!("{label_prefix}/stream"),
+        &format!("{label_prefix}/lifecycle"),
+        &format!("{label_prefix}/uses-kernel"),
+        &format!("{label_prefix}/applications"),
+        &format!("{label_prefix}/terminal"),
+        &format!("{label_prefix}/isolated-confirmation-origin"),
+        &format!("{label_prefix}/mcp"),
+        &format!("{label_prefix}/mcp-config-json"),
+        &format!("{label_prefix}/application-roles-json"),
+        &format!("{label_prefix}/data-class"),
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "pure helper mirrors KubeStreamNamespaceSource precomputed label and annotation keys"
+)]
+fn parse_stream_namespace_target_with_keys(
+    ns: &Namespace,
+    stream_label_key: &str,
+    lifecycle_label_key: &str,
+    uses_kernel_label_key: &str,
+    applications_label_key: &str,
+    terminal_label_key: &str,
+    isolated_confirmation_origin_label_key: &str,
+    mcp_label_key: &str,
+    mcp_config_ann_key: &str,
+    application_roles_ann_key: &str,
+    data_class_ann_key: &str,
+) -> Option<StreamIdentityTarget> {
+    let ns_name = ns.metadata.name.as_deref()?;
+    let labels = ns.metadata.labels.as_ref()?;
+    let raw_stream = labels.get(stream_label_key)?;
+    let Ok(stream) = StreamName::parse(raw_stream) else {
+        tracing::warn!(
+            event = "identity_stream_namespace_skipped",
+            task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+            reason = "invalid_stream_label",
+            namespace = %ns_name,
+        );
+        return None;
+    };
+    if ns_name != stream.namespace() {
+        tracing::warn!(
+            event = "identity_stream_namespace_skipped",
+            task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+            reason = "namespace_name_mismatch",
+            namespace = %ns_name,
+            stream = %stream,
+        );
+        return None;
+    }
+    let Some(raw_lifecycle) = labels.get(lifecycle_label_key) else {
+        tracing::warn!(
+            event = "identity_stream_namespace_skipped",
+            task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+            reason = "missing_lifecycle_label",
+            namespace = %ns_name,
+            stream = %stream,
+        );
+        return None;
+    };
+    let Ok(lifecycle) = raw_lifecycle.parse::<Lifecycle>() else {
+        tracing::warn!(
+            event = "identity_stream_namespace_skipped",
+            task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+            reason = "invalid_lifecycle_label",
+            namespace = %ns_name,
+            stream = %stream,
+        );
+        return None;
+    };
+    let uses_kernel = match labels.get(uses_kernel_label_key).map(String::as_str) {
+        Some("true") => true,
+        Some("false") | None => false,
+        Some(_) => {
+            tracing::warn!(
+                event = "identity_stream_namespace_skipped",
+                task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                reason = "invalid_uses_kernel_label",
+                namespace = %ns_name,
+                stream = %stream,
+            );
+            return None;
+        }
+    };
+    let applications = match labels.get(applications_label_key).map(String::as_str) {
+        Some("true") => true,
+        Some("false") | None => false,
+        Some(_) => {
+            tracing::warn!(
+                event = "identity_stream_namespace_skipped",
+                task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                reason = "invalid_applications_label",
+                namespace = %ns_name,
+                stream = %stream,
+            );
+            return None;
+        }
+    };
+    let terminal = match labels.get(terminal_label_key).map(String::as_str) {
+        Some("true") => true,
+        Some("false") | None => false,
+        Some(_) => {
+            tracing::warn!(
+                event = "identity_stream_namespace_skipped",
+                task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                reason = "invalid_terminal_label",
+                namespace = %ns_name,
+                stream = %stream,
+            );
+            return None;
+        }
+    };
+    let isolated_confirmation_origin = match labels
+        .get(isolated_confirmation_origin_label_key)
+        .map(String::as_str)
+    {
+        Some("true") => true,
+        Some("false") | None => false,
+        Some(_) => {
+            tracing::warn!(
+                event = "identity_stream_namespace_skipped",
+                task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                reason = "invalid_isolated_confirmation_origin_label",
+                namespace = %ns_name,
+                stream = %stream,
+            );
+            return None;
+        }
+    };
+    let mcp = match labels.get(mcp_label_key).map(String::as_str) {
+        Some("true") => {
+            let annotations = ns.metadata.annotations.as_ref();
+            let Some(raw_mcp) = annotations.and_then(|a| a.get(mcp_config_ann_key)) else {
+                tracing::warn!(
+                    event = "identity_stream_namespace_skipped",
+                    task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                    reason = "missing_mcp_config_annotation",
+                    namespace = %ns_name,
+                    stream = %stream,
+                );
+                return None;
+            };
+            let Ok(parsed_mcp) = parse_stream_mcp_json(raw_mcp) else {
+                tracing::warn!(
+                    event = "identity_stream_namespace_skipped",
+                    task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                    reason = "invalid_mcp_config_annotation",
+                    namespace = %ns_name,
+                    stream = %stream,
+                );
+                return None;
+            };
+            let Some(raw_roles) = annotations.and_then(|a| a.get(application_roles_ann_key)) else {
+                tracing::warn!(
+                    event = "identity_stream_namespace_skipped",
+                    task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                    reason = "missing_application_roles_annotation",
+                    namespace = %ns_name,
+                    stream = %stream,
+                );
+                return None;
+            };
+            let Ok(parsed_roles) = serde_json::from_str::<Vec<String>>(raw_roles) else {
+                tracing::warn!(
+                    event = "identity_stream_namespace_skipped",
+                    task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                    reason = "invalid_application_roles_annotation",
+                    namespace = %ns_name,
+                    stream = %stream,
+                );
+                return None;
+            };
+            let unique_roles: BTreeSet<&str> = parsed_roles.iter().map(String::as_str).collect();
+            if parsed_roles.is_empty()
+                || unique_roles.len() != parsed_roles.len()
+                || !parsed_roles.iter().all(|r| is_dns_label(r))
+            {
+                tracing::warn!(
+                    event = "identity_stream_namespace_skipped",
+                    task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                    reason = "invalid_application_roles_annotation",
+                    namespace = %ns_name,
+                    stream = %stream,
+                );
+                return None;
+            }
+            let Some(data_class) = annotations
+                .and_then(|a| a.get(data_class_ann_key))
+                .filter(|dc| is_dns_label(dc))
+            else {
+                tracing::warn!(
+                    event = "identity_stream_namespace_skipped",
+                    task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                    reason = "invalid_data_class_annotation",
+                    namespace = %ns_name,
+                    stream = %stream,
+                );
+                return None;
+            };
+            let allowed_scopes = parsed_mcp.allowed_scopes.unwrap_or_else(|| {
+                workspace_model::MCP_ALLOWED_SCOPES
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect()
+            });
+            Some(StreamMcpRegistration {
+                application_roles: parsed_roles,
+                data_class: data_class.clone(),
+                allowed_scopes,
+                managed_client: parsed_mcp.managed_client,
+                cloud_connectors: parsed_mcp.cloud_connectors,
+            })
+        }
+        Some("false") | None => None,
+        Some(_) => {
+            tracing::warn!(
+                event = "identity_stream_namespace_skipped",
+                task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                reason = "invalid_mcp_label",
+                namespace = %ns_name,
+                stream = %stream,
+            );
+            return None;
+        }
+    };
+    Some(
+        StreamIdentityTarget::new(stream, lifecycle)
+            .with_uses_kernel(uses_kernel)
+            .with_applications(applications || terminal)
+            .with_isolated_confirmation_origin(isolated_confirmation_origin)
+            .with_mcp(mcp),
+    )
+}
+
 impl StreamIdentitySource for KubeStreamNamespaceSource {
     async fn list_streams(&self) -> Result<Vec<StreamIdentityTarget>, IdentityError> {
         let lp = ListParams::default().labels(&self.stream_label_key);
@@ -330,207 +594,10 @@ impl StreamIdentitySource for KubeStreamNamespaceSource {
         })?;
 
         let mut targets = Vec::new();
-        for ns in list.items {
-            let Some(ns_name) = ns.metadata.name.as_deref() else {
-                continue;
-            };
-            let Some(labels) = ns.metadata.labels.as_ref() else {
-                continue;
-            };
-            let Some(raw_stream) = labels.get(&self.stream_label_key) else {
-                continue;
-            };
-            let Ok(stream) = StreamName::parse(raw_stream) else {
-                tracing::warn!(
-                    event = "identity_stream_namespace_skipped",
-                    task_id = LOCAL_OPERATIONAL_TASK_LABEL,
-                    reason = "invalid_stream_label",
-                    namespace = %ns_name,
-                );
-                continue;
-            };
-            if ns_name != stream.namespace() {
-                tracing::warn!(
-                    event = "identity_stream_namespace_skipped",
-                    task_id = LOCAL_OPERATIONAL_TASK_LABEL,
-                    reason = "namespace_name_mismatch",
-                    namespace = %ns_name,
-                    stream = %stream,
-                );
-                continue;
+        for ns in &list.items {
+            if let Some(target) = self.parse_namespace_target(ns) {
+                targets.push(target);
             }
-            let Some(raw_lifecycle) = labels.get(&self.lifecycle_label_key) else {
-                tracing::warn!(
-                    event = "identity_stream_namespace_skipped",
-                    task_id = LOCAL_OPERATIONAL_TASK_LABEL,
-                    reason = "missing_lifecycle_label",
-                    namespace = %ns_name,
-                    stream = %stream,
-                );
-                continue;
-            };
-            let Ok(lifecycle) = raw_lifecycle.parse::<Lifecycle>() else {
-                tracing::warn!(
-                    event = "identity_stream_namespace_skipped",
-                    task_id = LOCAL_OPERATIONAL_TASK_LABEL,
-                    reason = "invalid_lifecycle_label",
-                    namespace = %ns_name,
-                    stream = %stream,
-                );
-                continue;
-            };
-            let uses_kernel = match labels.get(&self.uses_kernel_label_key).map(String::as_str) {
-                Some("true") => true,
-                Some("false") | None => false,
-                Some(_) => {
-                    tracing::warn!(
-                        event = "identity_stream_namespace_skipped",
-                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
-                        reason = "invalid_uses_kernel_label",
-                        namespace = %ns_name,
-                        stream = %stream,
-                    );
-                    continue;
-                }
-            };
-            let applications = match labels.get(&self.applications_label_key).map(String::as_str) {
-                Some("true") => true,
-                Some("false") | None => false,
-                Some(_) => {
-                    tracing::warn!(
-                        event = "identity_stream_namespace_skipped",
-                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
-                        reason = "invalid_applications_label",
-                        namespace = %ns_name,
-                        stream = %stream,
-                    );
-                    continue;
-                }
-            };
-            let isolated_confirmation_origin = match labels
-                .get(&self.isolated_confirmation_origin_label_key)
-                .map(String::as_str)
-            {
-                Some("true") => true,
-                Some("false") | None => false,
-                Some(_) => {
-                    tracing::warn!(
-                        event = "identity_stream_namespace_skipped",
-                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
-                        reason = "invalid_isolated_confirmation_origin_label",
-                        namespace = %ns_name,
-                        stream = %stream,
-                    );
-                    continue;
-                }
-            };
-            let mcp = match labels.get(&self.mcp_label_key).map(String::as_str) {
-                Some("true") => {
-                    let annotations = ns.metadata.annotations.as_ref();
-                    let Some(raw_mcp) = annotations.and_then(|a| a.get(&self.mcp_config_ann_key))
-                    else {
-                        tracing::warn!(
-                            event = "identity_stream_namespace_skipped",
-                            task_id = LOCAL_OPERATIONAL_TASK_LABEL,
-                            reason = "missing_mcp_config_annotation",
-                            namespace = %ns_name,
-                            stream = %stream,
-                        );
-                        continue;
-                    };
-                    let Ok(parsed_mcp) = parse_stream_mcp_json(raw_mcp) else {
-                        tracing::warn!(
-                            event = "identity_stream_namespace_skipped",
-                            task_id = LOCAL_OPERATIONAL_TASK_LABEL,
-                            reason = "invalid_mcp_config_annotation",
-                            namespace = %ns_name,
-                            stream = %stream,
-                        );
-                        continue;
-                    };
-                    let Some(raw_roles) =
-                        annotations.and_then(|a| a.get(&self.application_roles_ann_key))
-                    else {
-                        tracing::warn!(
-                            event = "identity_stream_namespace_skipped",
-                            task_id = LOCAL_OPERATIONAL_TASK_LABEL,
-                            reason = "missing_application_roles_annotation",
-                            namespace = %ns_name,
-                            stream = %stream,
-                        );
-                        continue;
-                    };
-                    let Ok(parsed_roles) = serde_json::from_str::<Vec<String>>(raw_roles) else {
-                        tracing::warn!(
-                            event = "identity_stream_namespace_skipped",
-                            task_id = LOCAL_OPERATIONAL_TASK_LABEL,
-                            reason = "invalid_application_roles_annotation",
-                            namespace = %ns_name,
-                            stream = %stream,
-                        );
-                        continue;
-                    };
-                    let unique_roles: BTreeSet<&str> =
-                        parsed_roles.iter().map(String::as_str).collect();
-                    if parsed_roles.is_empty()
-                        || unique_roles.len() != parsed_roles.len()
-                        || !parsed_roles.iter().all(|r| is_dns_label(r))
-                    {
-                        tracing::warn!(
-                            event = "identity_stream_namespace_skipped",
-                            task_id = LOCAL_OPERATIONAL_TASK_LABEL,
-                            reason = "invalid_application_roles_annotation",
-                            namespace = %ns_name,
-                            stream = %stream,
-                        );
-                        continue;
-                    }
-                    let Some(data_class) = annotations
-                        .and_then(|a| a.get(&self.data_class_ann_key))
-                        .filter(|dc| is_dns_label(dc))
-                    else {
-                        tracing::warn!(
-                            event = "identity_stream_namespace_skipped",
-                            task_id = LOCAL_OPERATIONAL_TASK_LABEL,
-                            reason = "invalid_data_class_annotation",
-                            namespace = %ns_name,
-                            stream = %stream,
-                        );
-                        continue;
-                    };
-                    let allowed_scopes = parsed_mcp.allowed_scopes.unwrap_or_else(|| {
-                        workspace_model::MCP_ALLOWED_SCOPES
-                            .iter()
-                            .map(|s| (*s).to_owned())
-                            .collect()
-                    });
-                    Some(StreamMcpRegistration {
-                        application_roles: parsed_roles,
-                        data_class: data_class.clone(),
-                        allowed_scopes,
-                        managed_client: parsed_mcp.managed_client,
-                        cloud_connectors: parsed_mcp.cloud_connectors,
-                    })
-                }
-                Some("false") | None => None,
-                Some(_) => {
-                    tracing::warn!(
-                        event = "identity_stream_namespace_skipped",
-                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
-                        reason = "invalid_mcp_label",
-                        namespace = %ns_name,
-                        stream = %stream,
-                    );
-                    continue;
-                }
-            };
-            targets.push(
-                StreamIdentityTarget::new(stream, lifecycle)
-                    .with_uses_kernel(uses_kernel)
-                    .with_applications(applications)
-                    .with_isolated_confirmation_origin(isolated_confirmation_origin)
-                    .with_mcp(mcp),
-            );
         }
 
         targets.sort_by(|a, b| a.stream.cmp(&b.stream));
@@ -1828,5 +1895,39 @@ mod tests {
         );
         assert_eq!(access_observation(None, &[&pod("u2", "True", 0)]), None);
         assert_eq!(access_observation(Some("8"), &[]).as_deref(), Some("8/"));
+    }
+
+    #[test]
+    fn terminal_label_enables_apps_login_client_reconciliation() {
+        let mut labels = BTreeMap::new();
+        labels.insert("ws.kestrel.example/stream".to_owned(), "orchard".to_owned());
+        labels.insert(
+            "ws.kestrel.example/lifecycle".to_owned(),
+            "active".to_owned(),
+        );
+        labels.insert("ws.kestrel.example/terminal".to_owned(), "true".to_owned());
+        let ns = Namespace {
+            metadata: ObjectMeta {
+                name: Some("stream-orchard".to_owned()),
+                labels: Some(labels.clone()),
+                ..ObjectMeta::default()
+            },
+            ..Namespace::default()
+        };
+        let target = parse_stream_namespace_target_for_prefix("ws.kestrel.example", &ns).unwrap();
+        assert!(target.applications);
+        assert_eq!(target.stream.as_str(), "orchard");
+
+        let mut bad_labels = labels;
+        bad_labels.insert("ws.kestrel.example/terminal".to_owned(), "bogus".to_owned());
+        let bad_ns = Namespace {
+            metadata: ObjectMeta {
+                name: Some("stream-orchard".to_owned()),
+                labels: Some(bad_labels),
+                ..ObjectMeta::default()
+            },
+            ..Namespace::default()
+        };
+        assert!(parse_stream_namespace_target_for_prefix("ws.kestrel.example", &bad_ns).is_none());
     }
 }

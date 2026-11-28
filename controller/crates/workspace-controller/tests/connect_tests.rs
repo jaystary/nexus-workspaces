@@ -1,4 +1,4 @@
-//! Feature: WS-UX-1
+//! Feature: WS-UX-1, WS-UX-3a
 //!
 //! Offline integration test suite for the self-service read-only Stream connect page
 //! (`SPEC.md` §5.8, `D19`, `W7`, `W15`, `W31`, owner decision 2026-11-25).
@@ -245,6 +245,7 @@ fn sample_record(
         uses_kernel,
         applications: Vec::new(),
         application_roles: Vec::new(),
+        terminal: None,
     }
 }
 
@@ -1297,4 +1298,246 @@ async fn unified_portal_renders_role_gated_app_links_and_handles_paused_states()
     .unwrap();
     assert!(parsed.applications.is_empty());
     assert!(parsed.application_roles.is_empty());
+}
+
+#[tokio::test]
+async fn connect_server_ws_ux3a_terminal_portal_launch_links_badges_and_isolation() {
+    use workspace_controller::budget::{BudgetStatusCache, StreamBudgetCard};
+    use workspace_controller::connect::{ConnectStreamTerminal, parse_connect_stream_namespace};
+    use workspace_model::budgets::{BudgetCurrency, BudgetState};
+
+    let mk_terminal = |path: &str| ConnectStreamTerminal {
+        service: "terminal-broker".to_owned(),
+        path: path.to_owned(),
+        roles: vec!["dev".to_owned()],
+        allow_native_attach: true,
+        cockpit_split_pane: true,
+    };
+
+    let mut orchard = sample_record("orchard", Lifecycle::Active, AccessMode::Gitops, true);
+    orchard.terminal = Some(mk_terminal("/terminal/"));
+
+    let mut cedar = sample_record("cedar", Lifecycle::Sleeping, AccessMode::Admin, false);
+    cedar.terminal = Some(mk_terminal("/terminal/"));
+
+    let mut birch = sample_record("birch", Lifecycle::Active, AccessMode::Gitops, true);
+    birch.terminal = Some(mk_terminal("/workbench/"));
+
+    let store = Arc::new(MockConnectStore {
+        streams: vec![orchard, cedar, birch],
+        secrets: BTreeMap::new(),
+        fail_get: false,
+        get_stream_calls: AtomicU64::new(0),
+        get_ca_calls: AtomicU64::new(0),
+    });
+    let budget_cache = BudgetStatusCache::new();
+    budget_cache.insert(
+        StreamName::parse("birch").unwrap(),
+        StreamBudgetCard {
+            board_item: 55,
+            allocation_key: "ALLOC-55".to_owned(),
+            currency: Some(BudgetCurrency::Eur),
+            month: "2026-11".to_owned(),
+            monthly_budget_cents: Some(100_000),
+            spent_cents: Some(100_000),
+            provisional: false,
+            state: BudgetState::Suspended,
+        },
+    );
+
+    let cfg = loopback_config(None, None, 443)
+        .with_app_domain(Some("apps.kestrel.example.org".to_owned()))
+        .unwrap();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let server = ConnectServer::start_with_budget_cache(cfg, store, budget_cache, stop_rx)
+        .await
+        .unwrap();
+    let addr = server.local_addr();
+
+    // 1. Authorized terminal caller across active (clickable), sleeping (paused badge),
+    //    and budget-suspended (suspended badge).
+    let resp_auth = send_raw_http(
+        addr,
+        "GET / HTTP/1.1\r\nHost: connect.streams.kestrel.example.org\r\nX-Forwarded-User: dev-1\r\nX-Forwarded-Groups: /kestrel/orchard/gitops,/kestrel/orchard/dev,/kestrel/cedar/dev,/kestrel/birch/dev\r\n\r\n",
+    )
+    .await;
+    assert_eq!(resp_auth.status, 200);
+    assert_security_headers(&resp_auth);
+    assert!(
+        resp_auth
+            .body
+            .contains("href=\"https://orchard.apps.kestrel.example.org/terminal/\"")
+    );
+    assert!(resp_auth.body.contains("Open Terminal"));
+    assert!(resp_auth.body.contains("rel=\"noopener noreferrer\""));
+    assert!(resp_auth.body.contains("paused (sleeping)"));
+    assert!(
+        !resp_auth
+            .body
+            .contains("href=\"https://cedar.apps.kestrel.example.org/terminal/\"")
+    );
+    assert!(resp_auth.body.contains("suspended (budget)"));
+    assert!(
+        !resp_auth
+            .body
+            .contains("href=\"https://birch.apps.kestrel.example.org/workbench/\"")
+    );
+    assert!(!resp_auth.body.contains("<script"));
+
+    // 2. Caller with ONLY kubectl group (`gitops`), NOT `terminal.roles`, sees ZERO terminal link.
+    let resp_no_term_role = send_raw_http(
+        addr,
+        "GET / HTTP/1.1\r\nHost: connect.streams.kestrel.example.org\r\nX-Forwarded-User: ops-2\r\nX-Forwarded-Groups: /kestrel/orchard/gitops\r\n\r\n",
+    )
+    .await;
+    assert_eq!(resp_no_term_role.status, 200);
+    assert!(
+        resp_no_term_role
+            .body
+            .contains("href=\"/kubeconfig/orchard\"")
+    );
+    assert!(!resp_no_term_role.body.contains("Open Terminal"));
+    assert!(!resp_no_term_role.body.contains("Interactive Terminal"));
+
+    // 3. Terminal-only caller (NO admin/gitops) sees terminal launch link, ZERO kubeconfig, and 404 on /kubeconfig/.
+    let resp_term_only = send_raw_http(
+        addr,
+        "GET / HTTP/1.1\r\nHost: connect.streams.kestrel.example.org\r\nX-Forwarded-User: dev-3\r\nX-Forwarded-Groups: /kestrel/orchard/dev\r\n\r\n",
+    )
+    .await;
+    assert_eq!(resp_term_only.status, 200);
+    assert_security_headers(&resp_term_only);
+    assert!(
+        resp_term_only
+            .body
+            .contains("href=\"https://orchard.apps.kestrel.example.org/terminal/\"")
+    );
+    assert!(resp_term_only.body.contains("Open Terminal"));
+    assert!(
+        resp_term_only
+            .body
+            .contains("<span class=\"fx-chip\">terminal</span>")
+    );
+    assert!(!resp_term_only.body.contains("Download kubeconfig"));
+    assert!(!resp_term_only.body.contains("/kubeconfig/orchard"));
+
+    let resp_kube_404 = send_raw_http(
+        addr,
+        "GET /kubeconfig/orchard HTTP/1.1\r\nHost: connect.streams.kestrel.example.org\r\nX-Forwarded-User: dev-3\r\nX-Forwarded-Groups: /kestrel/orchard/dev\r\n\r\n",
+    )
+    .await;
+    assert_eq!(resp_kube_404.status, 404);
+
+    let _ = stop_tx.send(true);
+    server.join(Duration::from_secs(2)).await;
+
+    // 4. Non-443 entryPort includes explicit `:8443` on terminal launch URL.
+    let store_port = Arc::new(MockConnectStore {
+        streams: vec![{
+            let mut s = sample_record("orchard", Lifecycle::Active, AccessMode::Gitops, false);
+            s.terminal = Some(mk_terminal("/terminal/"));
+            s
+        }],
+        secrets: BTreeMap::new(),
+        fail_get: false,
+        get_stream_calls: AtomicU64::new(0),
+        get_ca_calls: AtomicU64::new(0),
+    });
+    let cfg_port = loopback_config(None, None, 8443)
+        .with_app_domain(Some("apps.kestrel.example.org".to_owned()))
+        .unwrap();
+    let (stop_tx2, stop_rx2) = watch::channel(false);
+    let server2 = ConnectServer::start(cfg_port, store_port, stop_rx2)
+        .await
+        .unwrap();
+    let resp_port = send_raw_http(
+        server2.local_addr(),
+        "GET / HTTP/1.1\r\nHost: connect.streams.kestrel.example.org\r\nX-Forwarded-User: dev-4\r\nX-Forwarded-Groups: /kestrel/orchard/dev\r\n\r\n",
+    )
+    .await;
+    assert_eq!(resp_port.status, 200);
+    assert!(
+        resp_port
+            .body
+            .contains("href=\"https://orchard.apps.kestrel.example.org:8443/terminal/\"")
+    );
+    let _ = stop_tx2.send(true);
+    server2.join(Duration::from_secs(2)).await;
+
+    // 5. Namespace annotation parser parses valid terminal-json and fails closed on tampered payloads.
+    let mut base_labels = std::collections::BTreeMap::new();
+    base_labels.insert("ws.kestrel.example/stream".to_owned(), "orchard".to_owned());
+    base_labels.insert(
+        "ws.kestrel.example/installation".to_owned(),
+        "kestrel-eu".to_owned(),
+    );
+    base_labels.insert(
+        "ws.kestrel.example/lifecycle".to_owned(),
+        "active".to_owned(),
+    );
+    base_labels.insert("ws.kestrel.example/access".to_owned(), "gitops".to_owned());
+    base_labels.insert(
+        "ws.kestrel.example/uses-kernel".to_owned(),
+        "false".to_owned(),
+    );
+    base_labels.insert("ws.kestrel.example/terminal".to_owned(), "true".to_owned());
+
+    let valid_json = r#"{"allowNativeAttach":true,"cockpitSplitPane":false,"idleTimeoutMinutes":60,"maxSessionsPerUser":4,"maxTotalSessions":16,"path":"/terminal/","roles":["dev","ops"],"service":"terminal-broker","warmPoolSize":3}"#;
+    let mk_ns = |labels: BTreeMap<String, String>, term_json: &str| {
+        let mut anns = BTreeMap::new();
+        anns.insert(
+            "ws.kestrel.example/terminal-json".to_owned(),
+            term_json.to_owned(),
+        );
+        k8s_openapi::api::core::v1::Namespace {
+            metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+                name: Some("stream-orchard".to_owned()),
+                labels: Some(labels),
+                annotations: Some(anns),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    };
+
+    let parsed_ok = parse_connect_stream_namespace(
+        "kestrel-eu",
+        "ws.kestrel.example/stream",
+        "ws.kestrel.example/installation",
+        "ws.kestrel.example/lifecycle",
+        "ws.kestrel.example/access",
+        "ws.kestrel.example/uses-kernel",
+        &mk_ns(base_labels.clone(), valid_json),
+    )
+    .unwrap();
+    let parsed_term = parsed_ok.terminal.unwrap();
+    assert_eq!(parsed_term.service, "terminal-broker");
+    assert_eq!(parsed_term.path, "/terminal/");
+    assert_eq!(parsed_term.roles, vec!["dev".to_owned(), "ops".to_owned()]);
+    assert!(parsed_term.allow_native_attach);
+    assert!(!parsed_term.cockpit_split_pane);
+
+    for bad_json in [
+        r#"{"allowNativeAttach":true,"cockpitSplitPane":true,"idleTimeoutMinutes":60,"maxSessionsPerUser":4,"maxTotalSessions":16,"path":"/oauth2/evil/","roles":["dev"],"service":"terminal-broker","warmPoolSize":3}"#,
+        r#"{"allowNativeAttach":true,"cockpitSplitPane":true,"idleTimeoutMinutes":60,"maxSessionsPerUser":4,"maxTotalSessions":16,"path":"/../","roles":["dev"],"service":"terminal-broker","warmPoolSize":3}"#,
+        r#"{"allowNativeAttach":true,"cockpitSplitPane":true,"idleTimeoutMinutes":60,"maxSessionsPerUser":4,"maxTotalSessions":16,"path":"/terminal/","roles":["dev"],"service":"mcp-ingress","warmPoolSize":3}"#,
+        r#"{"allowNativeAttach":true,"cockpitSplitPane":true,"idleTimeoutMinutes":60,"maxSessionsPerUser":4,"maxTotalSessions":2,"path":"/terminal/","roles":["dev"],"service":"terminal-broker","warmPoolSize":1}"#,
+        r#"{"allowNativeAttach":true,"cockpitSplitPane":true,"idleTimeoutMinutes":60,"maxSessionsPerUser":2,"maxTotalSessions":2,"path":"/terminal/","roles":["dev"],"service":"terminal-broker","warmPoolSize":3}"#,
+        r#"{"allowNativeAttach":true,"cockpitSplitPane":true,"idleTimeoutMinutes":60,"maxSessionsPerUser":4,"maxTotalSessions":16,"path":"/terminal/","roles":["dev"],"service":"terminal-broker","warmPoolSize":3,"extra":1}"#,
+    ] {
+        let parsed_bad = parse_connect_stream_namespace(
+            "kestrel-eu",
+            "ws.kestrel.example/stream",
+            "ws.kestrel.example/installation",
+            "ws.kestrel.example/lifecycle",
+            "ws.kestrel.example/access",
+            "ws.kestrel.example/uses-kernel",
+            &mk_ns(base_labels.clone(), bad_json),
+        )
+        .unwrap();
+        assert!(
+            parsed_bad.terminal.is_none(),
+            "tampered terminal-json must fail closed: {bad_json}"
+        );
+    }
 }
