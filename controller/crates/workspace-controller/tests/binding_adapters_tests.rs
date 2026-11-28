@@ -952,7 +952,8 @@ fn w1_refusal_matrix_catches_every_spec_violation_with_webhook_parity() {
         assert_has_code(&fx.run_with_webhook_parity(), code);
     }
 
-    // `keys.json` carrying `rule-release` keys (`nexus_v2#238`) beside a `gate` key passes cleanly.
+    // `keys.json` carrying `rule-release`, `witness`, and `revokedAfter >= from` (`nexus_v2#238`, `#279`)
+    // beside a `gate` key passes cleanly.
     let fx_rr_keys = W1Fixture::from_vocab("nordwerk");
     fx_rr_keys.write_both("installation.yaml", &inst_ok);
     fx_rr_keys.write_base("adapters/bestand-pg/adapter.yaml", &ad_disabled);
@@ -975,7 +976,16 @@ fn w1_refusal_matrix_catches_every_spec_violation_with_webhook_parity() {
       "public": "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
       "kinds": ["rule-release"],
       "from": "2026-01-01T00:00:00Z",
-      "until": "2028-01-01T00:00:00Z"
+      "until": "2028-01-01T00:00:00Z",
+      "revokedAfter": "2026-06-01T00:00:00Z"
+    },
+    {
+      "id": "key:witness/tsa-1",
+      "scheme": "ed25519",
+      "public": "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+      "kinds": ["witness"],
+      "from": "2026-01-01T00:00:00Z",
+      "revokedAfter": "2026-01-01T00:00:00Z"
     }
   ]
 }"#;
@@ -983,9 +993,46 @@ fn w1_refusal_matrix_catches_every_spec_violation_with_webhook_parity() {
     let rep_rr = fx_rr_keys.run_with_webhook_parity();
     assert!(
         rep_rr.is_ok(),
-        "keys.json with rule-release key must pass: {:?}",
+        "keys.json with rule-release, witness, and revokedAfter must pass: {:?}",
         rep_rr.findings
     );
+
+    // Negative: `revokedAfter < from`, `"revokedAfter": null`, malformed `revokedAfter`, and
+    // unknown kind `"witnes"` fail closed in `keys.json`.
+    for (bad_revoked, expected_code) in [
+        (
+            keys_with_rr.replace(
+                "\"revokedAfter\": \"2026-06-01T00:00:00Z\"",
+                "\"revokedAfter\": \"2025-12-31T23:59:59Z\"",
+            ),
+            "adapter-keys-invalid-window",
+        ),
+        (
+            keys_with_rr.replace(
+                "\"revokedAfter\": \"2026-06-01T00:00:00Z\"",
+                "\"revokedAfter\": null",
+            ),
+            "adapter-keys-null-forbidden",
+        ),
+        (
+            keys_with_rr.replace(
+                "\"revokedAfter\": \"2026-06-01T00:00:00Z\"",
+                "\"revokedAfter\": \"not-a-timestamp\"",
+            ),
+            "adapter-keys-invalid-timestamp",
+        ),
+        (
+            keys_with_rr.replace("\"witness\"", "\"witnes\""),
+            "adapter-keys-invalid-kind",
+        ),
+    ] {
+        let fx_bad_rev = W1Fixture::from_vocab("nordwerk");
+        fx_bad_rev.write_both("installation.yaml", &inst_ok);
+        fx_bad_rev.write_head("adapters/bestand-pg/adapter.yaml", &ad_active);
+        fx_bad_rev.write_head("adapters/bestand-pg/binding.json", &bind_ok);
+        fx_bad_rev.write_head("adapters/bestand-pg/keys.json", &bad_revoked);
+        assert_has_code(&fx_bad_rev.run_with_webhook_parity(), expected_code);
+    }
 
     // Oversized `keys.json` (> 256 KiB) refused fail-closed in BOTH offline check and webhook!
     let fx_big_keys = W1Fixture::from_vocab("nordwerk");
