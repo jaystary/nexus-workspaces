@@ -1,8 +1,30 @@
-# Feature: WS-ONT-1
+# Feature: WS-ONT-1, WS-UX-3a, WS-UX-4a, WS-NC-5
 # Tier-2 Platform SHACL 1.0 Shapes (SPEC.md section 4.7, O7).
 #
 # Strictly conforms to ontology/shacl-profile.ttl (zero out-of-profile SHACL
-# terms, zero implicit class targets, IRI-only paths).
+# terms, zero implicit class targets, IRI or single sh:inversePath paths).
+#
+# shortcut: Cross-object and installation-context invariants outside the shared
+# SHACL 1.0 profile remain enforced by `workspace-controller check` and
+# `charts/boundary` (replace only if Tier 2 models full Installation/Application
+# graphs and the shared SHACL profile permits cross-node path comparisons):
+#   - terminal.namespace distinct from applications[].namespace, mcp.namespace, offers[].namespace
+#   - terminal.service distinct from applications[].service and mcp.service
+#   - terminal.path and desktop.path distinct and non-overlapping with applications[].path
+#     (and desktop.path distinct/non-overlapping with terminal.path)
+#   - terminal.roles subset of stream.applicationRoles when applications is non-empty (W15)
+#   - stream.isolatedConfirmationOrigin requires stream.applications (dependentRequired)
+#   - storageMode browser-cache clearance vs installation.hostedModelClearance (W10)
+#   - routingJudge gateway-systemone requires installation.core (W20)
+#   - pushBroker allowedCallerSpiffeIds under installation.core.trustDomain (W31),
+#     and empty offers/reaches with absent applications/mcp (W26)
+#   - duplicate callerLabelKey uniqueness across distinct PushBrokerCallerLabel nodes
+#     within one PushBrokerProfile (JSON object map semantics)
+#
+# shortcut: Vendored read-only Tier-1 `fixtures/kernel-contract/kernel.ttl` uses
+# `$`-anchored patterns evaluated under Python `re.search` in `pyshacl` (where `$`
+# admits a trailing LF); Tier 2 must never patch Tier-1 `k:` shapes locally
+# (replace when upstream `nexus_v2/kernel/vocabulary/kernel.ttl` hardens its patterns).
 
 @prefix fleet: <https://fabrik.example.org/ontologie/fleet#> .
 @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
@@ -23,6 +45,7 @@ fleet:FactoryShape a sh:NodeShape ;
         sh:minLength 1 ;
         sh:maxLength 30 ;
         sh:pattern "^[a-z0-9](?:[a-z0-9-]{0,28}[a-z0-9])?$" ;
+        sh:not [ sh:pattern "[\\r\\n]" ] ;
     ] .
 
 fleet:StreamShape a sh:NodeShape ;
@@ -37,6 +60,7 @@ fleet:StreamShape a sh:NodeShape ;
         sh:minLength 1 ;
         sh:maxLength 35 ;
         sh:pattern "^[a-z](?:[a-z0-9-]{0,33}[a-z0-9])?$" ;
+        sh:not [ sh:pattern "[\\r\\n]" ] ;
     ] ;
     sh:property [
         sh:path fleet:streamLifecycle ;
@@ -103,6 +127,473 @@ fleet:StreamShape a sh:NodeShape ;
         sh:maxCount 1 ;
         sh:nodeKind sh:IRI ;
         sh:class fleet:Factory ;
+    ] ;
+    sh:property [
+        sh:path fleet:streamModelTokensPerDay ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:integer ;
+        sh:minInclusive 0 ;
+        sh:maxInclusive 9007199254740991 ;
+    ] ;
+    sh:property [
+        sh:path fleet:streamIsolatedConfirmationOrigin ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:boolean ;
+        sh:defaultValue false ;
+    ] ;
+    sh:property [
+        sh:path fleet:streamTerminal ;
+        sh:maxCount 1 ;
+        sh:nodeKind sh:IRI ;
+        sh:class fleet:StreamTerminal ;
+    ] ;
+    sh:property [
+        sh:path fleet:streamPushBroker ;
+        sh:maxCount 1 ;
+        sh:nodeKind sh:IRI ;
+        sh:class fleet:PushBrokerProfile ;
+    ] ;
+    # W26: stream.terminal and stream.pushBroker are mutually exclusive.
+    sh:or (
+        [ sh:property [ sh:path fleet:streamTerminal ; sh:maxCount 0 ] ]
+        [ sh:property [ sh:path fleet:streamPushBroker ; sh:maxCount 0 ] ]
+    ) ;
+    # W5: stream.isolatedConfirmationOrigin: true forbids stream.terminal.
+    sh:or (
+        [ sh:property [ sh:path fleet:streamTerminal ; sh:maxCount 0 ] ]
+        [
+            sh:not [
+                sh:property [
+                    sh:path fleet:streamIsolatedConfirmationOrigin ;
+                    sh:hasValue true ;
+                ] ;
+            ] ;
+        ]
+    ) ;
+    # W26 / SPEC.md section 8.7: stream.pushBroker requires runtime: sandboxed,
+    # usesKernel: false, modelTokensPerDay: 0, and forbids isolatedConfirmationOrigin: true.
+    sh:or (
+        [ sh:property [ sh:path fleet:streamPushBroker ; sh:maxCount 0 ] ]
+        [
+            sh:property [
+                sh:path fleet:streamRuntime ;
+                sh:hasValue fleet:StreamRuntime-sandboxed ;
+            ] ;
+            sh:property [
+                sh:path fleet:streamUsesKernel ;
+                sh:hasValue false ;
+            ] ;
+            sh:property [
+                sh:path fleet:streamModelTokensPerDay ;
+                sh:minCount 1 ;
+                sh:hasValue 0 ;
+            ] ;
+            sh:not [
+                sh:property [
+                    sh:path fleet:streamIsolatedConfirmationOrigin ;
+                    sh:hasValue true ;
+                ] ;
+            ] ;
+        ]
+    ) .
+
+fleet:StreamTerminalShape a sh:NodeShape ;
+    sh:targetClass fleet:StreamTerminal ;
+    sh:closed true ;
+    sh:ignoredProperties ( rdf:type rdfs:label rdfs:comment skos:definition ) ;
+    sh:property [
+        sh:path [ sh:inversePath fleet:streamTerminal ] ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:class fleet:Stream ;
+    ] ;
+    sh:property [
+        sh:path fleet:terminalNamespace ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:string ;
+        sh:minLength 1 ;
+        sh:maxLength 63 ;
+        sh:pattern "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$" ;
+        sh:not [ sh:pattern "[\\r\\n]" ] ;
+        sh:not [ sh:pattern "^kube-system$" ] ;
+    ] ;
+    sh:property [
+        sh:path fleet:terminalService ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:string ;
+        sh:minLength 1 ;
+        sh:maxLength 59 ;
+        sh:pattern "^[a-z](?:[a-z0-9-]{0,57}[a-z0-9])?$" ;
+        sh:not [ sh:pattern "[\\r\\n]" ] ;
+        sh:not [ sh:pattern "^mcp-ingress$" ] ;
+    ] ;
+    sh:property [
+        sh:path fleet:terminalPort ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:integer ;
+        sh:minInclusive 1 ;
+        sh:maxInclusive 65535 ;
+    ] ;
+    sh:property [
+        sh:path fleet:terminalPath ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:string ;
+        sh:defaultValue "/terminal/" ;
+        sh:minLength 1 ;
+        sh:maxLength 256 ;
+        sh:pattern "^/(?:[A-Za-z0-9_~-][A-Za-z0-9._~-]*/)*$" ;
+        sh:not [ sh:pattern "[\\r\\n]" ] ;
+        sh:not [ sh:pattern "^/oauth2/" ] ;
+    ] ;
+    sh:property [
+        sh:path fleet:terminalRole ;
+        sh:minCount 1 ;
+        sh:maxCount 32 ;
+        sh:datatype xsd:string ;
+        sh:minLength 1 ;
+        sh:maxLength 63 ;
+        sh:pattern "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$" ;
+        sh:not [ sh:pattern "[\\r\\n]" ] ;
+    ] ;
+    sh:property [
+        sh:path fleet:terminalMaxSessionsPerUser ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:integer ;
+        sh:defaultValue 4 ;
+        sh:minInclusive 1 ;
+        sh:maxInclusive 8 ;
+    ] ;
+    sh:property [
+        sh:path fleet:terminalMaxTotalSessions ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:integer ;
+        sh:defaultValue 16 ;
+        sh:minInclusive 1 ;
+        sh:maxInclusive 64 ;
+    ] ;
+    sh:property [
+        sh:path fleet:terminalWarmPoolSize ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:integer ;
+        sh:defaultValue 3 ;
+        sh:minInclusive 0 ;
+        sh:maxInclusive 8 ;
+    ] ;
+    sh:property [
+        sh:path fleet:terminalIdleTimeoutMinutes ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:integer ;
+        sh:defaultValue 60 ;
+        sh:minInclusive 5 ;
+        sh:maxInclusive 1440 ;
+    ] ;
+    sh:property [
+        sh:path fleet:terminalAllowNativeAttach ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:boolean ;
+        sh:defaultValue true ;
+    ] ;
+    sh:property [
+        sh:path fleet:terminalCockpitSplitPane ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:boolean ;
+        sh:defaultValue true ;
+    ] ;
+    sh:property [
+        sh:path fleet:terminalDesktop ;
+        sh:maxCount 1 ;
+        sh:nodeKind sh:IRI ;
+        sh:class fleet:StreamDesktop ;
+    ] ;
+    # WS-UX-4a: declaring stream.terminal.desktop forbids root terminal.path "/".
+    sh:or (
+        [ sh:property [ sh:path fleet:terminalDesktop ; sh:maxCount 0 ] ]
+        [
+            sh:not [
+                sh:property [
+                    sh:path fleet:terminalPath ;
+                    sh:minCount 1 ;
+                    sh:pattern "^/$" ;
+                ] ;
+            ] ;
+        ]
+    ) ;
+    # WS-UX-3a: maxTotalSessions >= effective maxSessionsPerUser (default 4, bounded 1..8).
+    sh:or (
+        [ sh:property [ sh:path fleet:terminalMaxSessionsPerUser ; sh:minCount 1 ] ]
+        [ sh:property [ sh:path fleet:terminalMaxTotalSessions ; sh:minInclusive 4 ] ]
+    ) ;
+    sh:or (
+        [ sh:property [ sh:path fleet:terminalMaxSessionsPerUser ; sh:maxInclusive 1 ] ]
+        [ sh:property [ sh:path fleet:terminalMaxTotalSessions ; sh:minInclusive 2 ] ]
+    ) ;
+    sh:or (
+        [ sh:property [ sh:path fleet:terminalMaxSessionsPerUser ; sh:maxInclusive 2 ] ]
+        [ sh:property [ sh:path fleet:terminalMaxTotalSessions ; sh:minInclusive 3 ] ]
+    ) ;
+    sh:or (
+        [ sh:property [ sh:path fleet:terminalMaxSessionsPerUser ; sh:maxInclusive 3 ] ]
+        [ sh:property [ sh:path fleet:terminalMaxTotalSessions ; sh:minInclusive 4 ] ]
+    ) ;
+    sh:or (
+        [ sh:property [ sh:path fleet:terminalMaxSessionsPerUser ; sh:maxInclusive 4 ] ]
+        [ sh:property [ sh:path fleet:terminalMaxTotalSessions ; sh:minInclusive 5 ] ]
+    ) ;
+    sh:or (
+        [ sh:property [ sh:path fleet:terminalMaxSessionsPerUser ; sh:maxInclusive 5 ] ]
+        [ sh:property [ sh:path fleet:terminalMaxTotalSessions ; sh:minInclusive 6 ] ]
+    ) ;
+    sh:or (
+        [ sh:property [ sh:path fleet:terminalMaxSessionsPerUser ; sh:maxInclusive 6 ] ]
+        [ sh:property [ sh:path fleet:terminalMaxTotalSessions ; sh:minInclusive 7 ] ]
+    ) ;
+    sh:or (
+        [ sh:property [ sh:path fleet:terminalMaxSessionsPerUser ; sh:maxInclusive 7 ] ]
+        [ sh:property [ sh:path fleet:terminalMaxTotalSessions ; sh:minInclusive 8 ] ]
+    ) ;
+    # WS-UX-3a: maxTotalSessions >= effective warmPoolSize (default 3, bounded 0..8).
+    sh:or (
+        [ sh:property [ sh:path fleet:terminalWarmPoolSize ; sh:minCount 1 ] ]
+        [ sh:property [ sh:path fleet:terminalMaxTotalSessions ; sh:minInclusive 3 ] ]
+    ) ;
+    sh:or (
+        [ sh:property [ sh:path fleet:terminalWarmPoolSize ; sh:maxInclusive 1 ] ]
+        [ sh:property [ sh:path fleet:terminalMaxTotalSessions ; sh:minInclusive 2 ] ]
+    ) ;
+    sh:or (
+        [ sh:property [ sh:path fleet:terminalWarmPoolSize ; sh:maxInclusive 2 ] ]
+        [ sh:property [ sh:path fleet:terminalMaxTotalSessions ; sh:minInclusive 3 ] ]
+    ) ;
+    sh:or (
+        [ sh:property [ sh:path fleet:terminalWarmPoolSize ; sh:maxInclusive 3 ] ]
+        [ sh:property [ sh:path fleet:terminalMaxTotalSessions ; sh:minInclusive 4 ] ]
+    ) ;
+    sh:or (
+        [ sh:property [ sh:path fleet:terminalWarmPoolSize ; sh:maxInclusive 4 ] ]
+        [ sh:property [ sh:path fleet:terminalMaxTotalSessions ; sh:minInclusive 5 ] ]
+    ) ;
+    sh:or (
+        [ sh:property [ sh:path fleet:terminalWarmPoolSize ; sh:maxInclusive 5 ] ]
+        [ sh:property [ sh:path fleet:terminalMaxTotalSessions ; sh:minInclusive 6 ] ]
+    ) ;
+    sh:or (
+        [ sh:property [ sh:path fleet:terminalWarmPoolSize ; sh:maxInclusive 6 ] ]
+        [ sh:property [ sh:path fleet:terminalMaxTotalSessions ; sh:minInclusive 7 ] ]
+    ) ;
+    sh:or (
+        [ sh:property [ sh:path fleet:terminalWarmPoolSize ; sh:maxInclusive 7 ] ]
+        [ sh:property [ sh:path fleet:terminalMaxTotalSessions ; sh:minInclusive 8 ] ]
+    ) .
+
+fleet:StreamDesktopShape a sh:NodeShape ;
+    sh:targetClass fleet:StreamDesktop ;
+    sh:closed true ;
+    sh:ignoredProperties ( rdf:type rdfs:label rdfs:comment skos:definition ) ;
+    sh:property [
+        sh:path [ sh:inversePath fleet:terminalDesktop ] ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:class fleet:StreamTerminal ;
+    ] ;
+    sh:property [
+        sh:path fleet:desktopEnabled ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:boolean ;
+        sh:defaultValue false ;
+    ] ;
+    sh:property [
+        sh:path fleet:desktopPath ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:string ;
+        sh:defaultValue "/desktop/" ;
+        sh:minLength 3 ;
+        sh:maxLength 256 ;
+        sh:pattern "^/(?:[A-Za-z0-9_~-][A-Za-z0-9._~-]*/)+$" ;
+        sh:not [ sh:pattern "[\\r\\n]" ] ;
+        sh:not [ sh:pattern "^/oauth2/" ] ;
+    ] ;
+    sh:property [
+        sh:path fleet:desktopCodexMode ;
+        sh:maxCount 1 ;
+        sh:nodeKind sh:IRI ;
+        sh:class fleet:DesktopCodexMode ;
+        sh:defaultValue fleet:DesktopCodexMode-pod ;
+        sh:in (
+            fleet:DesktopCodexMode-pod
+            fleet:DesktopCodexMode-tab
+        ) ;
+    ] ;
+    sh:property [
+        sh:path fleet:desktopStorageMode ;
+        sh:maxCount 1 ;
+        sh:nodeKind sh:IRI ;
+        sh:class fleet:DesktopStorageMode ;
+        sh:defaultValue fleet:DesktopStorageMode-ephemeral ;
+        sh:in (
+            fleet:DesktopStorageMode-ephemeral
+            fleet:DesktopStorageMode-browser-cache
+        ) ;
+    ] ;
+    sh:property [
+        sh:path fleet:desktopRoutingJudge ;
+        sh:maxCount 1 ;
+        sh:nodeKind sh:IRI ;
+        sh:class fleet:DesktopRoutingJudge ;
+        sh:defaultValue fleet:DesktopRoutingJudge-table-only ;
+        sh:in (
+            fleet:DesktopRoutingJudge-table-only
+            fleet:DesktopRoutingJudge-gateway-systemone
+        ) ;
+    ] ;
+    sh:property [
+        sh:path fleet:desktopWorkVolume ;
+        sh:maxCount 1 ;
+        sh:nodeKind sh:IRI ;
+        sh:class fleet:DesktopWorkVolume ;
+    ] .
+
+fleet:DesktopWorkVolumeShape a sh:NodeShape ;
+    sh:targetClass fleet:DesktopWorkVolume ;
+    sh:closed true ;
+    sh:ignoredProperties ( rdf:type rdfs:label rdfs:comment skos:definition ) ;
+    sh:property [
+        sh:path [ sh:inversePath fleet:desktopWorkVolume ] ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:class fleet:StreamDesktop ;
+    ] ;
+    sh:property [
+        sh:path fleet:workVolumeMode ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:nodeKind sh:IRI ;
+        sh:class fleet:DesktopWorkVolumeMode ;
+        sh:defaultValue fleet:DesktopWorkVolumeMode-ephemeral ;
+        sh:in (
+            fleet:DesktopWorkVolumeMode-ephemeral
+            fleet:DesktopWorkVolumeMode-persistent-per-user
+        ) ;
+    ] ;
+    sh:property [
+        sh:path fleet:workVolumeSize ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:string ;
+        sh:minLength 2 ;
+        sh:maxLength 32 ;
+        sh:pattern "^(?:(?:[1-9][0-9]?(?:\\.[0-9]+)?|100(?:\\.0+)?)Gi|(?:102[4-9]|10[3-9][0-9]|1[1-9][0-9]{2}|[2-9][0-9]{3}|[1-9][0-9]{4}|10[01][0-9]{3}|102[0-3][0-9]{2}|102400)Mi|(?:[2-9]|[1-9][0-9]|10[0-7])G)$" ;
+        sh:not [ sh:pattern "[\\r\\n]" ] ;
+    ] ;
+    # WS-UX-4a: ephemeral forbids size; persistent-per-user requires size (1Gi..100Gi).
+    sh:xone (
+        [
+            sh:property [
+                sh:path fleet:workVolumeMode ;
+                sh:hasValue fleet:DesktopWorkVolumeMode-ephemeral ;
+            ] ;
+            sh:property [
+                sh:path fleet:workVolumeSize ;
+                sh:maxCount 0 ;
+            ] ;
+        ]
+        [
+            sh:property [
+                sh:path fleet:workVolumeMode ;
+                sh:hasValue fleet:DesktopWorkVolumeMode-persistent-per-user ;
+            ] ;
+            sh:property [
+                sh:path fleet:workVolumeSize ;
+                sh:minCount 1 ;
+            ] ;
+        ]
+    ) .
+
+fleet:PushBrokerProfileShape a sh:NodeShape ;
+    sh:targetClass fleet:PushBrokerProfile ;
+    sh:closed true ;
+    sh:ignoredProperties ( rdf:type rdfs:label rdfs:comment skos:definition ) ;
+    sh:property [
+        sh:path [ sh:inversePath fleet:streamPushBroker ] ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:class fleet:Stream ;
+    ] ;
+    sh:property [
+        sh:path fleet:pushBrokerZeroEgress ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:boolean ;
+        sh:hasValue true ;
+    ] ;
+    sh:property [
+        sh:path fleet:pushBrokerIngressPort ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:integer ;
+        sh:minInclusive 1 ;
+        sh:maxInclusive 65535 ;
+    ] ;
+    sh:property [
+        sh:path fleet:pushBrokerAllowedCallerNamespace ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:string ;
+        sh:minLength 1 ;
+        sh:maxLength 63 ;
+        sh:pattern "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$" ;
+        sh:not [ sh:pattern "[\\r\\n]" ] ;
+        sh:not [ sh:pattern "^stream-" ] ;
+    ] ;
+    sh:property [
+        sh:path fleet:pushBrokerAllowedCallerPodSelector ;
+        sh:minCount 1 ;
+        sh:nodeKind sh:IRI ;
+        sh:class fleet:PushBrokerCallerLabel ;
+    ] ;
+    sh:property [
+        sh:path fleet:pushBrokerAllowedCallerSpiffeId ;
+        sh:minCount 1 ;
+        sh:maxCount 16 ;
+        sh:datatype xsd:string ;
+        sh:minLength 12 ;
+        sh:maxLength 2048 ;
+        sh:pattern "^spiffe://[a-z0-9](?:[a-z0-9._-]{0,253}[a-z0-9])?(?:/(?:[A-Za-z0-9_-][A-Za-z0-9._-]*|\\.[A-Za-z0-9_-][A-Za-z0-9._-]*))+$" ;
+        sh:not [ sh:pattern "[\\r\\n]" ] ;
+        sh:not [ sh:pattern "^spiffe://[^/]+/[Ss][Tt][Rr][Ee][Aa][Mm](?:/|$)" ] ;
+    ] .
+
+fleet:PushBrokerCallerLabelShape a sh:NodeShape ;
+    sh:targetClass fleet:PushBrokerCallerLabel ;
+    sh:closed true ;
+    sh:ignoredProperties ( rdf:type rdfs:label rdfs:comment skos:definition ) ;
+    sh:property [
+        sh:path [ sh:inversePath fleet:pushBrokerAllowedCallerPodSelector ] ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:class fleet:PushBrokerProfile ;
+    ] ;
+    sh:property [
+        sh:path fleet:callerLabelKey ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:string ;
+        sh:minLength 1 ;
+        sh:maxLength 317 ;
+        sh:pattern "^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*/)?[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$" ;
+        sh:not [ sh:pattern "[\\r\\n]" ] ;
+        sh:not [ sh:pattern "^(?:io\\.kubernetes\\.|io\\.cilium\\.)" ] ;
+    ] ;
+    sh:property [
+        sh:path fleet:callerLabelValue ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:string ;
+        sh:maxLength 63 ;
+        sh:pattern "^(?:[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?)?$" ;
+        sh:not [ sh:pattern "[\\r\\n]" ] ;
     ] .
 
 fleet:TaskShape a sh:NodeShape ;
@@ -117,6 +608,7 @@ fleet:TaskShape a sh:NodeShape ;
         sh:minLength 1 ;
         sh:maxLength 128 ;
         sh:pattern "^[A-Za-z0-9._:/-]+$" ;
+        sh:not [ sh:pattern "[\\r\\n]" ] ;
     ] ;
     sh:property [
         sh:path fleet:belongsToStream ;
@@ -138,6 +630,7 @@ fleet:BindingAdapterShape a sh:NodeShape ;
         sh:minLength 1 ;
         sh:maxLength 45 ;
         sh:pattern "^[a-z](?:[a-z0-9-]{0,43}[a-z0-9])?$" ;
+        sh:not [ sh:pattern "[\\r\\n]" ] ;
     ] ;
     sh:property [
         sh:path fleet:adapterLifecycle ;
@@ -184,6 +677,7 @@ fleet:DataClassShape a sh:NodeShape ;
         sh:minLength 1 ;
         sh:maxLength 63 ;
         sh:pattern "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$" ;
+        sh:not [ sh:pattern "[\\r\\n]" ] ;
     ] ;
     sh:property [
         sh:path fleet:dataClassOrder ;

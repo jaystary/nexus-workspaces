@@ -269,8 +269,10 @@
     "values_schema_sha256": "0509a7f959e80bfe8bd4dd6f73aafed72872e3f7977823fc440e5e4b8e4b075d"
   },
   "vocabulary": {
+    "commit": "4b87c62d24df44d2def8cdbe96811c3697bd18d3",
+    "short_commit": "4b87c62",
     "source_path": "kernel/vocabulary/kernel.ttl",
     "vendored_path": "fixtures/kernel-contract/kernel.ttl",
-    "sha256": "2298b765dd42bee0a428061cef8bcbbe20143a3226431de702e3012cb2c2d141"
+    "sha256": "aff9de46b009684833114a1e8b90e6abed652b77c78883514f1deb42b80e0bd4"
   }
 }

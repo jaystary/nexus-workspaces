@@ -1,4 +1,4 @@
-# Feature: WS-ONT-1
+# Feature: WS-ONT-1, WS-UX-3a, WS-UX-4a, WS-NC-5
 # Tier-2 Platform Ontology (SPEC.md section 4.7, O7).
 #
 # Owns active, Cell-free platform concepts shared across the workspace layer and
@@ -16,9 +16,9 @@
 @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
 
 <https://fabrik.example.org/ontologie/plattform> a owl:Ontology ;
-    owl:versionInfo "1.0.0" ;
+    owl:versionInfo "1.1.0" ;
     rdfs:label "Nexus Tier-2 Platform Ontology"@en ;
-    rdfs:comment "Active, Cell-free Tier-2 platform concepts, schema-aligned value sets, Tier-3 annotation marks, and the five platform authority actions (SPEC.md section 4.7, WS-ONT-1)."@en .
+    rdfs:comment "Active, Cell-free Tier-2 platform concepts, Stream terminal/desktop/push-broker contracts, schema-aligned value sets, Tier-3 annotation marks, and the five platform authority actions (SPEC.md section 4.7, WS-ONT-1)."@en .
 
 # ---- Tier-2 Platform Classes -------------------------------------------------
 
@@ -29,6 +29,26 @@ fleet:Factory a owl:Class ;
 fleet:Stream a owl:Class ;
     rdfs:label "Stream"@en ;
     rdfs:comment "A team's unit of work and runtime: one open-source vCluster virtual cluster in one host namespace stream-<name> declared in streams/<name>.yaml (D1, W1)."@en .
+
+fleet:StreamTerminal a owl:Class ;
+    rdfs:label "Stream Terminal Workbench"@en ;
+    rdfs:comment "Opt-in per-Stream per-person isolated interactive TUI and coding-agent workbench contract declared under stream.terminal (SPEC.md sections 4.3 and 5.10, WS-UX-3a)."@en .
+
+fleet:StreamDesktop a owl:Class ;
+    rdfs:label "Stream Hybrid Desktop"@en ;
+    rdfs:comment "Opt-in hybrid in-browser Linux desktop contract declared under stream.terminal.desktop behind the per-Stream login proxy (SPEC.md sections 4.3 and 5.10, WS-UX-4a)."@en .
+
+fleet:DesktopWorkVolume a owl:Class ;
+    rdfs:label "Desktop Work Volume"@en ;
+    rdfs:comment "Session work-volume persistence specification declared under stream.terminal.desktop.workVolume (SPEC.md sections 4.3 and 5.10, WS-UX-4a)."@en .
+
+fleet:PushBrokerProfile a owl:Class ;
+    rdfs:label "Push-Broker Isolation Profile"@en ;
+    rdfs:comment "Opt-in zero-egress, ingress-only sandboxed push-broker isolation profile declared under stream.pushBroker (SPEC.md sections 4.3 and 8.7, WS-NC-5)."@en .
+
+fleet:PushBrokerCallerLabel a owl:Class ;
+    rdfs:label "Push-Broker Caller Label Entry"@en ;
+    rdfs:comment "Reified key/value map entry representing one property of the JSON object stream.pushBroker.allowedCallerPodSelector, forbidding reserved Kubernetes and Cilium identity prefixes (SPEC.md section 8.7, WS-NC-5)."@en .
 
 fleet:Task a owl:Class ;
     rdfs:label "Task"@en ;
@@ -125,6 +145,66 @@ fleet:StreamRuntime-sandboxed a fleet:StreamRuntime ;
     skos:inScheme fleet:StreamRuntime ;
     skos:notation "sandboxed" ;
     skos:prefLabel "sandboxed"@en .
+
+fleet:DesktopCodexMode a owl:Class, skos:ConceptScheme ;
+    rdfs:subClassOf skos:Concept ;
+    rdfs:label "Desktop Coding-Agent Execution Mode"@en ;
+    skos:definition "Declared coding-agent execution placement for hybrid desktop sessions aligned 1-to-1 with schemas/stream.schema.json streamTerminalDesktop.codexMode (SPEC.md section 5.10, WS-UX-4a)."@en .
+
+fleet:DesktopCodexMode-pod a fleet:DesktopCodexMode ;
+    skos:inScheme fleet:DesktopCodexMode ;
+    skos:notation "pod" ;
+    skos:prefLabel "pod"@en .
+
+fleet:DesktopCodexMode-tab a fleet:DesktopCodexMode ;
+    skos:inScheme fleet:DesktopCodexMode ;
+    skos:notation "tab" ;
+    skos:prefLabel "tab"@en .
+
+fleet:DesktopStorageMode a owl:Class, skos:ConceptScheme ;
+    rdfs:subClassOf skos:Concept ;
+    rdfs:label "Desktop Browser Storage Mode"@en ;
+    skos:definition "Declared browser-side storage mode for hybrid desktop sessions aligned 1-to-1 with schemas/stream.schema.json streamTerminalDesktop.storageMode (SPEC.md section 5.10, WS-UX-4a)."@en .
+
+fleet:DesktopStorageMode-ephemeral a fleet:DesktopStorageMode ;
+    skos:inScheme fleet:DesktopStorageMode ;
+    skos:notation "ephemeral" ;
+    skos:prefLabel "ephemeral"@en .
+
+fleet:DesktopStorageMode-browser-cache a fleet:DesktopStorageMode ;
+    skos:inScheme fleet:DesktopStorageMode ;
+    skos:notation "browser-cache" ;
+    skos:prefLabel "browser-cache"@en .
+
+fleet:DesktopRoutingJudge a owl:Class, skos:ConceptScheme ;
+    rdfs:subClassOf skos:Concept ;
+    rdfs:label "Desktop Command Routing Judge"@en ;
+    skos:definition "Declared command routing mode for hybrid desktop sessions aligned 1-to-1 with schemas/stream.schema.json streamTerminalDesktop.routingJudge (SPEC.md section 5.10, WS-UX-4a)."@en .
+
+fleet:DesktopRoutingJudge-table-only a fleet:DesktopRoutingJudge ;
+    skos:inScheme fleet:DesktopRoutingJudge ;
+    skos:notation "table-only" ;
+    skos:prefLabel "table-only"@en .
+
+fleet:DesktopRoutingJudge-gateway-systemone a fleet:DesktopRoutingJudge ;
+    skos:inScheme fleet:DesktopRoutingJudge ;
+    skos:notation "gateway-systemone" ;
+    skos:prefLabel "gateway-systemone"@en .
+
+fleet:DesktopWorkVolumeMode a owl:Class, skos:ConceptScheme ;
+    rdfs:subClassOf skos:Concept ;
+    rdfs:label "Desktop Work-Volume Mode"@en ;
+    skos:definition "Declared session work-volume persistence mode aligned 1-to-1 with schemas/stream.schema.json streamTerminalDesktopWorkVolume.mode (SPEC.md section 5.10, WS-UX-4a)."@en .
+
+fleet:DesktopWorkVolumeMode-ephemeral a fleet:DesktopWorkVolumeMode ;
+    skos:inScheme fleet:DesktopWorkVolumeMode ;
+    skos:notation "ephemeral" ;
+    skos:prefLabel "ephemeral"@en .
+
+fleet:DesktopWorkVolumeMode-persistent-per-user a fleet:DesktopWorkVolumeMode ;
+    skos:inScheme fleet:DesktopWorkVolumeMode ;
+    skos:notation "persistent-per-user" ;
+    skos:prefLabel "persistent-per-user"@en .
 
 fleet:BindingAdapterLifecycle a owl:Class, skos:ConceptScheme ;
     rdfs:subClassOf skos:Concept ;
@@ -432,6 +512,198 @@ fleet:streamDataClass a owl:ObjectProperty ;
     rdfs:domain fleet:Stream ;
     rdfs:range fleet:DataClass ;
     fleet:feld "dataClass" .
+
+fleet:streamModelTokensPerDay a owl:DatatypeProperty ;
+    rdfs:label "stream daily model token cap"@en ;
+    rdfs:domain fleet:Stream ;
+    rdfs:range xsd:integer ;
+    fleet:feld "modelTokensPerDay" .
+
+fleet:streamIsolatedConfirmationOrigin a owl:DatatypeProperty ;
+    rdfs:label "stream isolated confirmation origin"@en ;
+    rdfs:domain fleet:Stream ;
+    rdfs:range xsd:boolean ;
+    fleet:feld "isolatedConfirmationOrigin" .
+
+fleet:streamTerminal a owl:ObjectProperty ;
+    rdfs:label "stream terminal workbench"@en ;
+    rdfs:domain fleet:Stream ;
+    rdfs:range fleet:StreamTerminal ;
+    fleet:feld "terminal" .
+
+fleet:streamPushBroker a owl:ObjectProperty ;
+    rdfs:label "stream push-broker profile"@en ;
+    rdfs:domain fleet:Stream ;
+    rdfs:range fleet:PushBrokerProfile ;
+    fleet:feld "pushBroker" .
+
+fleet:terminalNamespace a owl:DatatypeProperty ;
+    rdfs:label "terminal virtual namespace"@en ;
+    rdfs:domain fleet:StreamTerminal ;
+    rdfs:range xsd:string ;
+    fleet:feld "namespace" .
+
+fleet:terminalService a owl:DatatypeProperty ;
+    rdfs:label "terminal broker service"@en ;
+    rdfs:domain fleet:StreamTerminal ;
+    rdfs:range xsd:string ;
+    fleet:feld "service" .
+
+fleet:terminalPort a owl:DatatypeProperty ;
+    rdfs:label "terminal broker port"@en ;
+    rdfs:domain fleet:StreamTerminal ;
+    rdfs:range xsd:integer ;
+    fleet:feld "port" .
+
+fleet:terminalPath a owl:DatatypeProperty ;
+    rdfs:label "terminal URL path prefix"@en ;
+    rdfs:domain fleet:StreamTerminal ;
+    rdfs:range xsd:string ;
+    fleet:feld "path" .
+
+fleet:terminalRole a owl:DatatypeProperty ;
+    rdfs:label "terminal authorized role"@en ;
+    rdfs:domain fleet:StreamTerminal ;
+    rdfs:range xsd:string ;
+    fleet:feld "roles" ;
+    fleet:liste true ;
+    fleet:pflicht true ;
+    fleet:minEintraege 1 .
+
+fleet:terminalMaxSessionsPerUser a owl:DatatypeProperty ;
+    rdfs:label "terminal max sessions per user"@en ;
+    rdfs:domain fleet:StreamTerminal ;
+    rdfs:range xsd:integer ;
+    fleet:feld "maxSessionsPerUser" .
+
+fleet:terminalMaxTotalSessions a owl:DatatypeProperty ;
+    rdfs:label "terminal max total sessions"@en ;
+    rdfs:domain fleet:StreamTerminal ;
+    rdfs:range xsd:integer ;
+    fleet:feld "maxTotalSessions" .
+
+fleet:terminalWarmPoolSize a owl:DatatypeProperty ;
+    rdfs:label "terminal warm pool size"@en ;
+    rdfs:domain fleet:StreamTerminal ;
+    rdfs:range xsd:integer ;
+    fleet:feld "warmPoolSize" .
+
+fleet:terminalIdleTimeoutMinutes a owl:DatatypeProperty ;
+    rdfs:label "terminal idle timeout minutes"@en ;
+    rdfs:domain fleet:StreamTerminal ;
+    rdfs:range xsd:integer ;
+    fleet:feld "idleTimeoutMinutes" .
+
+fleet:terminalAllowNativeAttach a owl:DatatypeProperty ;
+    rdfs:label "terminal allow native attach"@en ;
+    rdfs:domain fleet:StreamTerminal ;
+    rdfs:range xsd:boolean ;
+    fleet:feld "allowNativeAttach" .
+
+fleet:terminalCockpitSplitPane a owl:DatatypeProperty ;
+    rdfs:label "terminal cockpit split pane"@en ;
+    rdfs:domain fleet:StreamTerminal ;
+    rdfs:range xsd:boolean ;
+    fleet:feld "cockpitSplitPane" .
+
+fleet:terminalDesktop a owl:ObjectProperty ;
+    rdfs:label "terminal hybrid desktop"@en ;
+    rdfs:domain fleet:StreamTerminal ;
+    rdfs:range fleet:StreamDesktop ;
+    fleet:feld "desktop" .
+
+fleet:desktopEnabled a owl:DatatypeProperty ;
+    rdfs:label "desktop enabled"@en ;
+    rdfs:domain fleet:StreamDesktop ;
+    rdfs:range xsd:boolean ;
+    fleet:feld "enabled" .
+
+fleet:desktopPath a owl:DatatypeProperty ;
+    rdfs:label "desktop URL path prefix"@en ;
+    rdfs:domain fleet:StreamDesktop ;
+    rdfs:range xsd:string ;
+    fleet:feld "path" .
+
+fleet:desktopCodexMode a owl:ObjectProperty ;
+    rdfs:label "desktop coding-agent execution mode"@en ;
+    rdfs:domain fleet:StreamDesktop ;
+    rdfs:range fleet:DesktopCodexMode ;
+    fleet:feld "codexMode" .
+
+fleet:desktopStorageMode a owl:ObjectProperty ;
+    rdfs:label "desktop browser storage mode"@en ;
+    rdfs:domain fleet:StreamDesktop ;
+    rdfs:range fleet:DesktopStorageMode ;
+    fleet:feld "storageMode" .
+
+fleet:desktopRoutingJudge a owl:ObjectProperty ;
+    rdfs:label "desktop command routing judge"@en ;
+    rdfs:domain fleet:StreamDesktop ;
+    rdfs:range fleet:DesktopRoutingJudge ;
+    fleet:feld "routingJudge" .
+
+fleet:desktopWorkVolume a owl:ObjectProperty ;
+    rdfs:label "desktop work volume"@en ;
+    rdfs:domain fleet:StreamDesktop ;
+    rdfs:range fleet:DesktopWorkVolume ;
+    fleet:feld "workVolume" .
+
+fleet:workVolumeMode a owl:ObjectProperty ;
+    rdfs:label "desktop work-volume mode"@en ;
+    rdfs:domain fleet:DesktopWorkVolume ;
+    rdfs:range fleet:DesktopWorkVolumeMode ;
+    fleet:feld "mode" .
+
+fleet:workVolumeSize a owl:DatatypeProperty ;
+    rdfs:label "desktop work-volume size"@en ;
+    rdfs:domain fleet:DesktopWorkVolume ;
+    rdfs:range xsd:string ;
+    fleet:feld "size" .
+
+fleet:pushBrokerZeroEgress a owl:DatatypeProperty ;
+    rdfs:label "push-broker zero egress"@en ;
+    rdfs:domain fleet:PushBrokerProfile ;
+    rdfs:range xsd:boolean ;
+    fleet:feld "zeroEgress" .
+
+fleet:pushBrokerIngressPort a owl:DatatypeProperty ;
+    rdfs:label "push-broker ingress port"@en ;
+    rdfs:domain fleet:PushBrokerProfile ;
+    rdfs:range xsd:integer ;
+    fleet:feld "ingressPort" .
+
+fleet:pushBrokerAllowedCallerNamespace a owl:DatatypeProperty ;
+    rdfs:label "push-broker allowed caller namespace"@en ;
+    rdfs:domain fleet:PushBrokerProfile ;
+    rdfs:range xsd:string ;
+    fleet:feld "allowedCallerNamespace" .
+
+fleet:pushBrokerAllowedCallerPodSelector a owl:ObjectProperty ;
+    rdfs:label "push-broker allowed caller pod selector"@en ;
+    rdfs:domain fleet:PushBrokerProfile ;
+    rdfs:range fleet:PushBrokerCallerLabel ;
+    fleet:feld "allowedCallerPodSelector" .
+
+fleet:pushBrokerAllowedCallerSpiffeId a owl:DatatypeProperty ;
+    rdfs:label "push-broker allowed caller SPIFFE ID"@en ;
+    rdfs:domain fleet:PushBrokerProfile ;
+    rdfs:range xsd:string ;
+    fleet:feld "allowedCallerSpiffeIds" ;
+    fleet:liste true ;
+    fleet:pflicht true ;
+    fleet:minEintraege 1 .
+
+fleet:callerLabelKey a owl:DatatypeProperty ;
+    rdfs:label "caller pod-selector label key"@en ;
+    rdfs:domain fleet:PushBrokerCallerLabel ;
+    rdfs:range xsd:string ;
+    rdfs:comment "Reified map property name of one entry in stream.pushBroker.allowedCallerPodSelector (not a nested JSON field name)."@en .
+
+fleet:callerLabelValue a owl:DatatypeProperty ;
+    rdfs:label "caller pod-selector label value"@en ;
+    rdfs:domain fleet:PushBrokerCallerLabel ;
+    rdfs:range xsd:string ;
+    rdfs:comment "Reified map property value of one entry in stream.pushBroker.allowedCallerPodSelector (not a nested JSON field name)."@en .
 
 fleet:taskId a owl:DatatypeProperty ;
     rdfs:label "task identifier"@en ;

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Feature: WS-ONT-1
+# Feature: WS-ONT-1, WS-UX-3a, WS-UX-4a, WS-NC-5
 """Deterministic offline validator for the Tier-2 Platform Ontology and four-tier contract."""
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ import sys
 from typing import Any
 
 from pyshacl import validate as shacl_validate
-from rdflib import Graph, Literal, Namespace, OWL, RDF, RDFS, URIRef
+from rdflib import Graph, Literal, Namespace, OWL, RDF, RDFS, URIRef, XSD
 from rdflib.collection import Collection
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -59,6 +59,11 @@ REQUIRED_PLATFORM_ACTIONS: tuple[str, ...] = (
 REQUIRED_NODE_SHAPE_TARGETS: tuple[URIRef, ...] = (
     FLEET.Factory,
     FLEET.Stream,
+    FLEET.StreamTerminal,
+    FLEET.StreamDesktop,
+    FLEET.DesktopWorkVolume,
+    FLEET.PushBrokerProfile,
+    FLEET.PushBrokerCallerLabel,
     FLEET.Task,
     FLEET.BindingAdapter,
     FLEET.DataClass,
@@ -71,6 +76,11 @@ FORBIDDEN_TIER2_INSTANCE_CLASSES: frozenset[URIRef] = frozenset(
     {
         FLEET.Factory,
         FLEET.Stream,
+        FLEET.StreamTerminal,
+        FLEET.StreamDesktop,
+        FLEET.DesktopWorkVolume,
+        FLEET.PushBrokerProfile,
+        FLEET.PushBrokerCallerLabel,
         FLEET.Task,
         FLEET.BindingAdapter,
         FLEET.DataClass,
@@ -160,6 +170,11 @@ ex:agreementDigest a owl:DatatypeProperty ;
     rdfs:range xsd:string ;
     fleet:feld "digest" .
 
+ex:agreementDisposition a owl:DatatypeProperty ;
+    rdfs:domain ex:Agreement ;
+    rdfs:range xsd:string ;
+    fleet:feld "disposition" .
+
 ex:AgreementShape a sh:NodeShape ;
     sh:targetClass ex:Agreement ;
     sh:closed true ;
@@ -177,11 +192,17 @@ ex:AgreementShape a sh:NodeShape ;
         sh:minCount 1 ;
         sh:maxCount 1 ;
         sh:node k:Reference ;
+    ] ;
+    sh:property [
+        sh:path ex:agreementDisposition ;
+        sh:maxCount 1 ;
+        sh:node k:HoldDisposition ;
     ] .
 
 ex:agreement-001 a ex:Agreement ;
     ex:agreementCode "agr-001" ;
-    ex:agreementDigest "sha256:0000000000000000000000000000000000000000000000000000000000000001" .
+    ex:agreementDigest "sha256:0000000000000000000000000000000000000000000000000000000000000001" ;
+    ex:agreementDisposition "CONFIRM_WITNESS" .
 """
 
 # Synthetic Tier-3 Enterprise B (disjoint namespace) proving multi-enterprise reuse (§5.3)
@@ -242,6 +263,7 @@ inst:stream-core a fleet:Stream ;
     fleet:streamPool fleet:StreamPool-shared ;
     fleet:streamRuntime fleet:StreamRuntime-default ;
     fleet:streamUsesKernel true ;
+    fleet:streamModelTokensPerDay 2000000 ;
     fleet:streamDataClass inst:class-normal ;
     fleet:belongsToFactory inst:factory-alpha .
 
@@ -259,6 +281,98 @@ inst:rec-ref-1 a fleet:DatensatzVerweis ;
     fleet:decideName "rec-001" ;
     fleet:decideRevision "rev-1" ;
     fleet:decideDigest "sha256:0000000000000000000000000000000000000000000000000000000000000001" .
+
+inst:workvol-workbench a fleet:DesktopWorkVolume ;
+    fleet:workVolumeMode fleet:DesktopWorkVolumeMode-persistent-per-user ;
+    fleet:workVolumeSize "20Gi" .
+
+inst:desktop-workbench a fleet:StreamDesktop ;
+    fleet:desktopEnabled true ;
+    fleet:desktopPath "/desktop/" ;
+    fleet:desktopCodexMode fleet:DesktopCodexMode-pod ;
+    fleet:desktopStorageMode fleet:DesktopStorageMode-ephemeral ;
+    fleet:desktopRoutingJudge fleet:DesktopRoutingJudge-table-only ;
+    fleet:desktopWorkVolume inst:workvol-workbench .
+
+inst:terminal-workbench a fleet:StreamTerminal ;
+    fleet:terminalNamespace "workbench" ;
+    fleet:terminalService "terminal-broker" ;
+    fleet:terminalPort 7681 ;
+    fleet:terminalPath "/terminal/" ;
+    fleet:terminalRole "developer" ;
+    fleet:terminalMaxSessionsPerUser 4 ;
+    fleet:terminalMaxTotalSessions 16 ;
+    fleet:terminalWarmPoolSize 3 ;
+    fleet:terminalIdleTimeoutMinutes 60 ;
+    fleet:terminalAllowNativeAttach true ;
+    fleet:terminalCockpitSplitPane true ;
+    fleet:terminalDesktop inst:desktop-workbench .
+
+inst:stream-workbench a fleet:Stream ;
+    fleet:streamName "workbench" ;
+    fleet:streamLifecycle fleet:StreamLifecycle-active ;
+    fleet:streamAccess fleet:StreamAccess-gitops ;
+    fleet:streamPool fleet:StreamPool-shared ;
+    fleet:streamRuntime fleet:StreamRuntime-sandboxed ;
+    fleet:streamUsesKernel true ;
+    fleet:streamModelTokensPerDay 2000000 ;
+    fleet:streamDataClass inst:class-normal ;
+    fleet:belongsToFactory inst:factory-alpha ;
+    fleet:streamTerminal inst:terminal-workbench .
+
+inst:workvol-ephemeral a fleet:DesktopWorkVolume ;
+    fleet:workVolumeMode fleet:DesktopWorkVolumeMode-ephemeral .
+
+inst:desktop-ephemeral a fleet:StreamDesktop ;
+    fleet:desktopEnabled true ;
+    fleet:desktopPath "/desktop-eph/" ;
+    fleet:desktopCodexMode fleet:DesktopCodexMode-pod ;
+    fleet:desktopStorageMode fleet:DesktopStorageMode-ephemeral ;
+    fleet:desktopRoutingJudge fleet:DesktopRoutingJudge-table-only ;
+    fleet:desktopWorkVolume inst:workvol-ephemeral .
+
+inst:terminal-ephemeral a fleet:StreamTerminal ;
+    fleet:terminalNamespace "workbench-eph" ;
+    fleet:terminalService "terminal-broker-eph" ;
+    fleet:terminalPort 7681 ;
+    fleet:terminalPath "/terminal-eph/" ;
+    fleet:terminalRole "developer" ;
+    fleet:terminalDesktop inst:desktop-ephemeral .
+
+inst:stream-ephemeral a fleet:Stream ;
+    fleet:streamName "ephemeral-wb" ;
+    fleet:streamLifecycle fleet:StreamLifecycle-active ;
+    fleet:streamAccess fleet:StreamAccess-gitops ;
+    fleet:streamPool fleet:StreamPool-shared ;
+    fleet:streamRuntime fleet:StreamRuntime-default ;
+    fleet:streamUsesKernel false ;
+    fleet:streamModelTokensPerDay 1000000 ;
+    fleet:streamDataClass inst:class-normal ;
+    fleet:belongsToFactory inst:factory-alpha ;
+    fleet:streamTerminal inst:terminal-ephemeral .
+
+inst:caller-label-app a fleet:PushBrokerCallerLabel ;
+    fleet:callerLabelKey "app.kubernetes.io/name" ;
+    fleet:callerLabelValue "intake-broker" .
+
+inst:pushbroker-ingest a fleet:PushBrokerProfile ;
+    fleet:pushBrokerZeroEgress true ;
+    fleet:pushBrokerIngressPort 8080 ;
+    fleet:pushBrokerAllowedCallerNamespace "intake-gateway" ;
+    fleet:pushBrokerAllowedCallerPodSelector inst:caller-label-app ;
+    fleet:pushBrokerAllowedCallerSpiffeId "spiffe://example.org/adapter/intake-broker" .
+
+inst:stream-ingest a fleet:Stream ;
+    fleet:streamName "ingest" ;
+    fleet:streamLifecycle fleet:StreamLifecycle-active ;
+    fleet:streamAccess fleet:StreamAccess-gitops ;
+    fleet:streamPool fleet:StreamPool-shared ;
+    fleet:streamRuntime fleet:StreamRuntime-sandboxed ;
+    fleet:streamUsesKernel false ;
+    fleet:streamModelTokensPerDay 0 ;
+    fleet:streamDataClass inst:class-normal ;
+    fleet:belongsToFactory inst:factory-alpha ;
+    fleet:streamPushBroker inst:pushbroker-ingest .
 """
 
 
@@ -357,6 +471,13 @@ def _parse_turtle_file(path: Path, rel: str, findings: list[OntologyFinding]) ->
     return graph
 
 
+HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+SHORT_HEX_RE = re.compile(r"^[0-9a-f]{7,12}$")
+EXPECTED_TIER1_SOURCE_PATH = "kernel/vocabulary/kernel.ttl"
+EXPECTED_TIER1_VENDORED_PATH = "fixtures/kernel-contract/kernel.ttl"
+
+
 def check_tier1_pin(root: Path) -> tuple[Graph | None, list[OntologyFinding]]:
     findings: list[OntologyFinding] = []
     pin_rel = "fixtures/kernel-contract/kernel-pin.json"
@@ -373,16 +494,64 @@ def check_tier1_pin(root: Path) -> tuple[Graph | None, list[OntologyFinding]]:
     if not isinstance(vocab, dict):
         findings.append(OntologyFinding("ONT_TIER1_PIN_MISSING", pin_rel, "missing `vocabulary` pin entry"))
         return None, findings
+    vocab_commit = vocab.get("commit")
+    vocab_short = vocab.get("short_commit")
+    source_rel = vocab.get("source_path")
     vendored_rel = vocab.get("vendored_path")
     expected_sha = vocab.get("sha256")
-    if not isinstance(vendored_rel, str) or not isinstance(expected_sha, str):
+    if (
+        not isinstance(vocab_commit, str)
+        or not isinstance(vocab_short, str)
+        or not isinstance(source_rel, str)
+        or not isinstance(vendored_rel, str)
+        or not isinstance(expected_sha, str)
+    ):
         findings.append(OntologyFinding("ONT_TIER1_PIN_MISSING", pin_rel, "incomplete `vocabulary` pin entry"))
         return None, findings
-    vendored_path = root / vendored_rel
-    if not vendored_path.is_file() or vendored_path.is_symlink():
+    if source_rel != EXPECTED_TIER1_SOURCE_PATH or vendored_rel != EXPECTED_TIER1_VENDORED_PATH:
+        findings.append(
+            OntologyFinding(
+                "ONT_TIER1_PIN_INVALID",
+                pin_rel,
+                f"unexpected `vocabulary` paths: source_path={source_rel!r}, vendored_path={vendored_rel!r}",
+            )
+        )
+        return None, findings
+    if not HEX40_RE.fullmatch(vocab_commit) or not SHORT_HEX_RE.fullmatch(vocab_short) or not vocab_commit.startswith(vocab_short):
+        findings.append(
+            OntologyFinding(
+                "ONT_TIER1_PIN_INVALID",
+                pin_rel,
+                f"invalid `vocabulary` commit pin: commit={vocab_commit!r}, short_commit={vocab_short!r}",
+            )
+        )
+        return None, findings
+    if not HEX64_RE.fullmatch(expected_sha):
+        findings.append(
+            OntologyFinding(
+                "ONT_TIER1_PIN_INVALID",
+                pin_rel,
+                f"invalid `vocabulary.sha256`: expected 64 lowercase hex chars, got {expected_sha!r}",
+            )
+        )
+        return None, findings
+    vendored_path = (root / vendored_rel).resolve()
+    try:
+        vendored_path.relative_to(root.resolve())
+    except ValueError:
+        findings.append(
+            OntologyFinding(
+                "ONT_TIER1_PIN_INVALID",
+                pin_rel,
+                f"`vocabulary.vendored_path` escapes repository root: {vendored_rel!r}",
+            )
+        )
+        return None, findings
+    raw_vendored = root / vendored_rel
+    if not raw_vendored.is_file() or raw_vendored.is_symlink():
         findings.append(OntologyFinding("ONT_TIER1_PIN_MISSING", vendored_rel, "missing vendored Tier-1 kernel.ttl"))
         return None, findings
-    actual_sha = hashlib.sha256(vendored_path.read_bytes()).hexdigest()
+    actual_sha = hashlib.sha256(raw_vendored.read_bytes()).hexdigest()
     if actual_sha != expected_sha:
         findings.append(
             OntologyFinding(
@@ -392,7 +561,7 @@ def check_tier1_pin(root: Path) -> tuple[Graph | None, list[OntologyFinding]]:
             )
         )
         return None, findings
-    graph = _parse_turtle_file(vendored_path, vendored_rel, findings)
+    graph = _parse_turtle_file(raw_vendored, vendored_rel, findings)
     return graph, findings
 
 
@@ -525,6 +694,19 @@ def check_tier2_boundaries(
                     )
                 )
 
+            if isinstance(o, Literal):
+                lit_text = str(o)
+                m_lit = w7_re.search(lit_text)
+                matched_lit = m_lit.group(0) if m_lit else _find_w7_token_match(lit_text, w7_patterns)
+                if matched_lit:
+                    findings.append(
+                        OntologyFinding(
+                            "ONT_W7_FORBIDDEN_NAME",
+                            rel,
+                            f"RDF literal on `{s}` `{p}` embeds forbidden installation/Factory/Stream name `{matched_lit}` (W7)",
+                        )
+                    )
+
         # 2. Inspect raw non-comment text for forbidden W7 proper names (fixtures/*/names.txt + legacy).
         for line_no, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
             stripped = raw_line.strip()
@@ -556,6 +738,713 @@ def _property_shape_in_list(shapes_graph: Graph, target_cls: URIRef, prop_iri: U
     return None
 
 
+SCHEMA_TYPE_TO_XSD: dict[str, URIRef] = {
+    "string": XSD.string,
+    "integer": XSD.integer,
+    "boolean": XSD.boolean,
+}
+NEWLINE_GUARD_PATTERN = r"[\r\n]"
+STANDARD_IGNORED_PROPERTIES: frozenset[URIRef] = frozenset({RDF.type, RDFS.label, RDFS.comment, SKOS.definition})
+EXPECTED_STREAM_SHAPE_PATHS: frozenset[URIRef] = frozenset(
+    {
+        FLEET.streamName,
+        FLEET.streamLifecycle,
+        FLEET.streamAccess,
+        FLEET.streamPool,
+        FLEET.streamRuntime,
+        FLEET.streamUsesKernel,
+        FLEET.streamDataClass,
+        FLEET.belongsToFactory,
+        FLEET.streamModelTokensPerDay,
+        FLEET.streamIsolatedConfirmationOrigin,
+        FLEET.streamTerminal,
+        FLEET.streamPushBroker,
+    }
+)
+
+
+def _closed_node_shapes(shapes_graph: Graph, target_cls: URIRef) -> list[Any]:
+    out: list[Any] = []
+    for node_shape in shapes_graph.subjects(SH.targetClass, target_cls):
+        if (node_shape, RDF.type, SH.NodeShape) not in shapes_graph:
+            continue
+        is_closed = any(isinstance(v, Literal) and v.toPython() is True for v in shapes_graph.objects(node_shape, SH.closed))
+        if is_closed:
+            out.append(node_shape)
+    return sorted(out, key=str)
+
+
+def _direct_property_shapes(shapes_graph: Graph, target_cls: URIRef) -> dict[URIRef, Any]:
+    props: dict[URIRef, Any] = {}
+    for node_shape in _closed_node_shapes(shapes_graph, target_cls):
+        for prop_shape in shapes_graph.objects(node_shape, SH.property):
+            path_val = shapes_graph.value(prop_shape, SH.path)
+            if isinstance(path_val, URIRef):
+                props[path_val] = prop_shape
+    return props
+
+
+def _inverse_property_shapes(shapes_graph: Graph, target_cls: URIRef) -> dict[URIRef, Any]:
+    props: dict[URIRef, Any] = {}
+    for node_shape in _closed_node_shapes(shapes_graph, target_cls):
+        for prop_shape in shapes_graph.objects(node_shape, SH.property):
+            path_val = shapes_graph.value(prop_shape, SH.path)
+            if path_val is not None and not isinstance(path_val, URIRef):
+                inv = shapes_graph.value(path_val, SH.inversePath)
+                if isinstance(inv, URIRef):
+                    props[inv] = prop_shape
+    return props
+
+
+def _resolve_schema_node(schema_doc: dict[str, Any], node: dict[str, Any], depth: int = 0) -> dict[str, Any]:
+    if depth > 8:
+        raise ValueError("JSON Schema $ref nesting exceeded maximum depth")
+    if "$ref" not in node:
+        return dict(node)
+    ref = node["$ref"]
+    if not isinstance(ref, str) or not ref.startswith("#/$defs/"):
+        raise ValueError(f"unsupported local $ref in schema parity check: {ref!r}")
+    def_name = ref[len("#/$defs/") :]
+    target = schema_doc.get("$defs", {}).get(def_name)
+    if not isinstance(target, dict):
+        raise ValueError(f"unresolved local $ref target: {ref!r}")
+    base = _resolve_schema_node(schema_doc, target, depth + 1)
+    merged = dict(base)
+    not_clauses: list[dict[str, Any]] = []
+    if isinstance(base.get("not"), dict):
+        not_clauses.append(base["not"])
+    for k, v in node.items():
+        if k == "$ref":
+            continue
+        if k == "not" and isinstance(v, dict):
+            not_clauses.append(v)
+        elif k == "propertyNames" and isinstance(v, dict) and isinstance(merged.get("propertyNames"), dict):
+            pn = dict(merged["propertyNames"])
+            pn.update(v)
+            merged["propertyNames"] = pn
+        else:
+            merged[k] = v
+    if len(not_clauses) == 1:
+        merged["not"] = not_clauses[0]
+    elif len(not_clauses) > 1:
+        merged["_not_all"] = not_clauses
+    return merged
+
+
+def _literal_value(graph: Graph, node: Any, pred: URIRef) -> Any:
+    val = graph.value(node, pred)
+    if isinstance(val, Literal):
+        return val.toPython()
+    return None
+
+
+def _not_has_values(shapes_graph: Graph, prop_shape: Any) -> set[Any]:
+    out: set[Any] = set()
+    for neg in shapes_graph.objects(prop_shape, SH["not"]):
+        for hv in shapes_graph.objects(neg, SH.hasValue):
+            if isinstance(hv, Literal):
+                out.add(hv.toPython())
+            else:
+                out.add(hv)
+    return out
+
+
+REGEX_META_RE = re.compile(r"([.^$*+?{}\[\]\\|()])")
+
+
+def _exact_const_regex(value: str) -> str:
+    return "^" + REGEX_META_RE.sub(r"\\\1", value) + "$"
+
+
+def _not_patterns(shapes_graph: Graph, prop_shape: Any) -> set[str]:
+    out: set[str] = set()
+    for neg in shapes_graph.objects(prop_shape, SH["not"]):
+        # Only recognize pure `sh:not [ sh:pattern "..." ]` nodes with zero extra constraints
+        # so an extra predicate like `sh:minLength 99` can never neutralize a guard (L2).
+        preds = set(shapes_graph.predicates(neg, None))
+        if preds != {SH.pattern}:
+            continue
+        pats = list(shapes_graph.objects(neg, SH.pattern))
+        if len(pats) == 1 and isinstance(pats[0], Literal):
+            out.add(str(pats[0]))
+    return out
+
+
+def _check_object_schema_parity(
+    label: str,
+    target_cls: URIRef,
+    schema_doc: dict[str, Any],
+    schema_obj: dict[str, Any],
+    platform_graph: Graph,
+    shapes_graph: Graph,
+    findings: list[OntologyFinding],
+    *,
+    object_ranges: dict[str, URIRef] | None = None,
+    map_fields: frozenset[str] = frozenset(),
+) -> None:
+    expected_props = schema_obj["properties"]
+    required_fields = set(schema_obj.get("required", []))
+    object_ranges = object_ranges or {}
+
+    # 1. Exact 1-to-1 field bijection between platform.ttl rdfs:domain properties (`fleet:feld`)
+    #    and schemas/stream.schema.json properties.
+    domain_props = sorted(platform_graph.subjects(RDFS.domain, target_cls), key=str)
+    feld_to_prop: dict[str, URIRef] = {}
+    duplicate_feld = False
+    for prop in domain_props:
+        felds = [str(lit) for lit in platform_graph.objects(prop, FLEET.feld)]
+        if len(felds) != 1:
+            findings.append(
+                OntologyFinding(
+                    "ONT_SCHEMA_PARITY_MISMATCH",
+                    "ontology/platform.ttl",
+                    f"property `{prop}` on `{target_cls}` must declare exactly 1 fleet:feld, found {felds}",
+                )
+            )
+            continue
+        feld = felds[0]
+        if feld in feld_to_prop:
+            duplicate_feld = True
+        feld_to_prop[feld] = prop
+
+    if duplicate_feld or set(feld_to_prop.keys()) != set(expected_props.keys()):
+        findings.append(
+            OntologyFinding(
+                "ONT_SCHEMA_PARITY_MISMATCH",
+                "ontology/platform.ttl",
+                f"`{target_cls}` fields {sorted(feld_to_prop.keys())} != schema `{label}` fields {sorted(expected_props.keys())}",
+            )
+        )
+        return
+
+    prop_shapes = _direct_property_shapes(shapes_graph, target_cls)
+    if set(prop_shapes.keys()) != set(feld_to_prop.values()):
+        findings.append(
+            OntologyFinding(
+                "ONT_SCHEMA_PARITY_MISMATCH",
+                "ontology/shapes/platform.ttl",
+                f"closed NodeShape for `{target_cls}` paths {sorted(str(x) for x in prop_shapes)} != domain properties {sorted(str(x) for x in feld_to_prop.values())}",
+            )
+        )
+
+    for field_name, raw_field_schema in expected_props.items():
+        prop_iri = feld_to_prop[field_name]
+        ps = prop_shapes.get(prop_iri)
+        if ps is None:
+            findings.append(
+                OntologyFinding(
+                    "ONT_SCHEMA_PARITY_MISMATCH",
+                    "ontology/shapes/platform.ttl",
+                    f"closed NodeShape for `{target_cls}` missing sh:property for `{prop_iri}` (`{label}.{field_name}`)",
+                )
+            )
+            continue
+
+        resolved = _resolve_schema_node(schema_doc, raw_field_schema)
+        is_array = resolved.get("type") == "array"
+        is_map = field_name in map_fields
+        val_schema = _resolve_schema_node(schema_doc, resolved["items"]) if is_array else resolved
+
+        # Requiredness and minCount / maxCount parity.
+        expected_min: int | None = None
+        if field_name in required_fields:
+            if is_array:
+                expected_min = int(resolved.get("minItems", 1))
+            elif is_map:
+                expected_min = int(resolved.get("minProperties", 1))
+            else:
+                expected_min = 1
+        actual_min = _literal_value(shapes_graph, ps, SH.minCount)
+        if actual_min != expected_min:
+            findings.append(
+                OntologyFinding(
+                    "ONT_SCHEMA_PARITY_MISMATCH",
+                    "ontology/shapes/platform.ttl",
+                    f"`{label}.{field_name}` ({prop_iri}) sh:minCount {actual_min!r} != expected {expected_min!r}",
+                )
+            )
+
+        expected_max: int | None
+        if is_array:
+            expected_max = int(resolved["maxItems"]) if "maxItems" in resolved else None
+        elif is_map:
+            expected_max = None
+        else:
+            expected_max = 1
+        actual_max = _literal_value(shapes_graph, ps, SH.maxCount)
+        if actual_max != expected_max:
+            findings.append(
+                OntologyFinding(
+                    "ONT_SCHEMA_PARITY_MISMATCH",
+                    "ontology/shapes/platform.ttl",
+                    f"`{label}.{field_name}` ({prop_iri}) sh:maxCount {actual_max!r} != expected {expected_max!r}",
+                )
+            )
+
+        # Value type parity: sh:nodeKind sh:IRI + sh:class for object/enum fields, sh:datatype for scalars.
+        if field_name in object_ranges:
+            expected_cls = object_ranges[field_name]
+            if shapes_graph.value(ps, SH.nodeKind) != SH.IRI:
+                findings.append(
+                    OntologyFinding(
+                        "ONT_SCHEMA_PARITY_MISMATCH",
+                        "ontology/shapes/platform.ttl",
+                        f"`{label}.{field_name}` ({prop_iri}) sh:nodeKind {shapes_graph.value(ps, SH.nodeKind)!r} != {SH.IRI}",
+                    )
+                )
+            if shapes_graph.value(ps, SH["class"]) != expected_cls:
+                findings.append(
+                    OntologyFinding(
+                        "ONT_SCHEMA_PARITY_MISMATCH",
+                        "ontology/shapes/platform.ttl",
+                        f"`{label}.{field_name}` ({prop_iri}) sh:class {shapes_graph.value(ps, SH['class'])!r} != {expected_cls}",
+                    )
+                )
+        elif val_schema.get("type") in SCHEMA_TYPE_TO_XSD:
+            expected_xsd = SCHEMA_TYPE_TO_XSD[val_schema["type"]]
+            if shapes_graph.value(ps, SH.datatype) != expected_xsd:
+                findings.append(
+                    OntologyFinding(
+                        "ONT_SCHEMA_PARITY_MISMATCH",
+                        "ontology/shapes/platform.ttl",
+                        f"`{label}.{field_name}` ({prop_iri}) sh:datatype {shapes_graph.value(ps, SH.datatype)!r} != {expected_xsd}",
+                    )
+                )
+
+        # Integer bounds parity.
+        if "minimum" in val_schema:
+            actual_min_inc = _literal_value(shapes_graph, ps, SH.minInclusive)
+            if actual_min_inc != val_schema["minimum"]:
+                findings.append(
+                    OntologyFinding(
+                        "ONT_SCHEMA_PARITY_MISMATCH",
+                        "ontology/shapes/platform.ttl",
+                        f"`{label}.{field_name}` ({prop_iri}) sh:minInclusive {actual_min_inc!r} != {val_schema['minimum']!r}",
+                    )
+                )
+        if "maximum" in val_schema:
+            actual_max_inc = _literal_value(shapes_graph, ps, SH.maxInclusive)
+            if actual_max_inc != val_schema["maximum"]:
+                findings.append(
+                    OntologyFinding(
+                        "ONT_SCHEMA_PARITY_MISMATCH",
+                        "ontology/shapes/platform.ttl",
+                        f"`{label}.{field_name}` ({prop_iri}) sh:maxInclusive {actual_max_inc!r} != {val_schema['maximum']!r}",
+                    )
+                )
+
+        # String bounds and regex parity.
+        if "minLength" in val_schema:
+            actual_min_len = _literal_value(shapes_graph, ps, SH.minLength)
+            if actual_min_len != val_schema["minLength"]:
+                findings.append(
+                    OntologyFinding(
+                        "ONT_SCHEMA_PARITY_MISMATCH",
+                        "ontology/shapes/platform.ttl",
+                        f"`{label}.{field_name}` ({prop_iri}) sh:minLength {actual_min_len!r} != {val_schema['minLength']!r}",
+                    )
+                )
+        if "maxLength" in val_schema:
+            actual_max_len = _literal_value(shapes_graph, ps, SH.maxLength)
+            if actual_max_len != val_schema["maxLength"]:
+                findings.append(
+                    OntologyFinding(
+                        "ONT_SCHEMA_PARITY_MISMATCH",
+                        "ontology/shapes/platform.ttl",
+                        f"`{label}.{field_name}` ({prop_iri}) sh:maxLength {actual_max_len!r} != {val_schema['maxLength']!r}",
+                    )
+                )
+        if "pattern" in val_schema:
+            actual_pat = _literal_value(shapes_graph, ps, SH.pattern)
+            if actual_pat != val_schema["pattern"]:
+                findings.append(
+                    OntologyFinding(
+                        "ONT_SCHEMA_PARITY_MISMATCH",
+                        "ontology/shapes/platform.ttl",
+                        f"`{label}.{field_name}` ({prop_iri}) sh:pattern {actual_pat!r} != {val_schema['pattern']!r}",
+                    )
+                )
+
+        # Exact const parity (e.g., pushBroker.zeroEgress == true).
+        if "const" in resolved:
+            actual_hv = _literal_value(shapes_graph, ps, SH.hasValue)
+            if actual_hv != resolved["const"] or type(actual_hv) is not type(resolved["const"]):
+                findings.append(
+                    OntologyFinding(
+                        "ONT_SCHEMA_PARITY_MISMATCH",
+                        "ontology/shapes/platform.ttl",
+                        f"`{label}.{field_name}` ({prop_iri}) sh:hasValue {actual_hv!r} != const {resolved['const']!r}",
+                    )
+                )
+
+        # Exact defaultValue parity (scalar or SKOS concept notation).
+        if "default" in resolved:
+            expected_def = resolved["default"]
+            actual_def_node = shapes_graph.value(ps, SH.defaultValue)
+            if "enum" in resolved:
+                def_notation = (
+                    str(platform_graph.value(actual_def_node, SKOS.notation))
+                    if isinstance(actual_def_node, URIRef)
+                    and platform_graph.value(actual_def_node, SKOS.notation) is not None
+                    else None
+                )
+                if def_notation != expected_def:
+                    findings.append(
+                        OntologyFinding(
+                            "ONT_SCHEMA_PARITY_MISMATCH",
+                            "ontology/shapes/platform.ttl",
+                            f"`{label}.{field_name}` ({prop_iri}) sh:defaultValue notation {def_notation!r} != {expected_def!r}",
+                        )
+                    )
+            else:
+                actual_def = actual_def_node.toPython() if isinstance(actual_def_node, Literal) else None
+                if actual_def != expected_def or type(actual_def) is not type(expected_def):
+                    findings.append(
+                        OntologyFinding(
+                            "ONT_SCHEMA_PARITY_MISMATCH",
+                            "ontology/shapes/platform.ttl",
+                            f"`{label}.{field_name}` ({prop_iri}) sh:defaultValue {actual_def!r} != {expected_def!r}",
+                        )
+                    )
+
+        # Negative `not` const/pattern parity (string const bans must use lexical `sh:pattern "^<escaped>$"`
+        # rather than `sh:hasValue`, preventing rdflib `^^xsd:string` literal-equality bypasses).
+        not_clauses = resolved.get("_not_all") or ([resolved["not"]] if isinstance(resolved.get("not"), dict) else [])
+        for clause in not_clauses:
+            if "const" in clause:
+                if isinstance(clause["const"], str):
+                    expected_pat = _exact_const_regex(clause["const"])
+                    if expected_pat not in _not_patterns(shapes_graph, ps):
+                        findings.append(
+                            OntologyFinding(
+                                "ONT_SCHEMA_PARITY_MISMATCH",
+                                "ontology/shapes/platform.ttl",
+                                f"`{label}.{field_name}` ({prop_iri}) missing lexical sh:not [ sh:pattern {expected_pat!r} ]",
+                            )
+                        )
+                elif clause["const"] not in _not_has_values(shapes_graph, ps):
+                    findings.append(
+                        OntologyFinding(
+                            "ONT_SCHEMA_PARITY_MISMATCH",
+                            "ontology/shapes/platform.ttl",
+                            f"`{label}.{field_name}` ({prop_iri}) missing sh:not [ sh:hasValue {clause['const']!r} ]",
+                        )
+                    )
+            if "pattern" in clause:
+                if clause["pattern"] not in _not_patterns(shapes_graph, ps):
+                    findings.append(
+                        OntologyFinding(
+                            "ONT_SCHEMA_PARITY_MISMATCH",
+                            "ontology/shapes/platform.ttl",
+                            f"`{label}.{field_name}` ({prop_iri}) missing sh:not [ sh:pattern {clause['pattern']!r} ]",
+                        )
+                    )
+
+
+ALLOWED_BRANCH_PREDICATES: frozenset[URIRef] = frozenset({SH.property, SH["not"]})
+ALLOWED_BRANCH_PROP_PREDICATES: frozenset[URIRef] = frozenset(
+    {SH.path, SH.minCount, SH.maxCount, SH.minInclusive, SH.maxInclusive, SH.pattern, SH.hasValue}
+)
+
+
+def _extract_branch_signature(shapes_graph: Graph, branch_node: Any) -> frozenset[tuple[Any, ...]]:
+    """Extracts an exact structural signature for one SHACL branch inside sh:or / sh:xone."""
+    atoms: set[tuple[Any, ...]] = set()
+    for pred in set(shapes_graph.predicates(branch_node, None)):
+        if pred not in ALLOWED_BRANCH_PREDICATES:
+            atoms.add(("unexpected-branch-pred", pred))
+    for ps in shapes_graph.objects(branch_node, SH.property):
+        for pred in set(shapes_graph.predicates(ps, None)):
+            if pred not in ALLOWED_BRANCH_PROP_PREDICATES:
+                atoms.add(("unexpected-prop-pred", pred))
+        path_val = shapes_graph.value(ps, SH.path)
+        for pred, tag in (
+            (SH.minCount, "minCount"),
+            (SH.maxCount, "maxCount"),
+            (SH.minInclusive, "minInclusive"),
+            (SH.maxInclusive, "maxInclusive"),
+            (SH.pattern, "pattern"),
+        ):
+            for obj in shapes_graph.objects(ps, pred):
+                val = obj.toPython() if isinstance(obj, Literal) else obj
+                atoms.add(("prop", path_val, tag, val))
+        for hv in shapes_graph.objects(ps, SH.hasValue):
+            hv_val = (type(hv.toPython()).__name__, hv.toPython()) if isinstance(hv, Literal) else ("iri", hv)
+            atoms.add(("prop", path_val, "hasValue", hv_val))
+    for neg in shapes_graph.objects(branch_node, SH["not"]):
+        atoms.add(("not", _extract_branch_signature(shapes_graph, neg)))
+    return frozenset(atoms)
+
+
+def _node_shape_logic_sets(shapes_graph: Graph, target_cls: URIRef, logic_pred: URIRef) -> set[frozenset[frozenset[tuple[Any, ...]]]]:
+    out: set[frozenset[frozenset[tuple[Any, ...]]]] = set()
+    for node_shape in _closed_node_shapes(shapes_graph, target_cls):
+        for head in shapes_graph.objects(node_shape, logic_pred):
+            branches = frozenset(_extract_branch_signature(shapes_graph, b) for b in Collection(shapes_graph, head))
+            out.add(branches)
+    return out
+
+
+def _check_cross_field_shape_parity(
+    stream_obj_schema: dict[str, Any],
+    terminal_def: dict[str, Any],
+    work_volume_def: dict[str, Any],
+    shapes_graph: Graph,
+    findings: list[OntologyFinding],
+) -> None:
+    # 1. StreamShape cross-field rules: W26 (terminal XOR pushBroker), W5 (isolatedConfirmationOrigin -> no terminal),
+    #    and WS-NC-5 / SPEC.md section 8.7 pushBroker invariants (exact set equality, zero silent skips).
+    stream_ors = _node_shape_logic_sets(shapes_graph, FLEET.Stream, SH["or"])
+    dep_schemas = stream_obj_schema.get("dependentSchemas", {})
+    expected_stream_ors: set[frozenset[frozenset[tuple[Any, ...]]]] = set()
+    if "pushBroker" not in dep_schemas.get("terminal", {}).get("not", {}).get("required", []):
+        findings.append(
+            OntologyFinding(
+                "ONT_SCHEMA_PARITY_MISMATCH",
+                "schemas/stream.schema.json",
+                "missing expected W26 dependentSchemas.terminal.not.required=['pushBroker'] in stream.schema.json",
+            )
+        )
+    else:
+        w26_expected = frozenset(
+            {
+                frozenset({("prop", FLEET.streamTerminal, "maxCount", 0)}),
+                frozenset({("prop", FLEET.streamPushBroker, "maxCount", 0)}),
+            }
+        )
+        expected_stream_ors.add(w26_expected)
+        if w26_expected not in stream_ors:
+            findings.append(
+                OntologyFinding(
+                    "ONT_SCHEMA_PARITY_MISMATCH",
+                    "ontology/shapes/platform.ttl",
+                    "fleet:StreamShape missing W26 sh:or mutual exclusion between streamTerminal and streamPushBroker",
+                )
+            )
+    has_w5_schema = any(
+        clause.get("if", {}).get("properties", {}).get("isolatedConfirmationOrigin", {}).get("const") is True
+        and "terminal" in clause.get("then", {}).get("not", {}).get("required", [])
+        for clause in stream_obj_schema.get("allOf", [])
+    )
+    if not has_w5_schema:
+        findings.append(
+            OntologyFinding(
+                "ONT_SCHEMA_PARITY_MISMATCH",
+                "schemas/stream.schema.json",
+                "missing expected W5 allOf isolatedConfirmationOrigin->not(terminal) rule in stream.schema.json",
+            )
+        )
+    else:
+        w5_expected = frozenset(
+            {
+                frozenset({("prop", FLEET.streamTerminal, "maxCount", 0)}),
+                frozenset(
+                    {
+                        (
+                            "not",
+                            frozenset({("prop", FLEET.streamIsolatedConfirmationOrigin, "hasValue", ("bool", True))}),
+                        )
+                    }
+                ),
+            }
+        )
+        expected_stream_ors.add(w5_expected)
+        if w5_expected not in stream_ors:
+            findings.append(
+                OntologyFinding(
+                    "ONT_SCHEMA_PARITY_MISMATCH",
+                    "ontology/shapes/platform.ttl",
+                    "fleet:StreamShape missing W5 sh:or exclusion forbidding streamTerminal with isolatedConfirmationOrigin=true",
+                )
+            )
+    pb_expected = frozenset(
+        {
+            frozenset({("prop", FLEET.streamPushBroker, "maxCount", 0)}),
+            frozenset(
+                {
+                    ("prop", FLEET.streamRuntime, "hasValue", ("iri", FLEET["StreamRuntime-sandboxed"])),
+                    ("prop", FLEET.streamUsesKernel, "hasValue", ("bool", False)),
+                    ("prop", FLEET.streamModelTokensPerDay, "minCount", 1),
+                    ("prop", FLEET.streamModelTokensPerDay, "hasValue", ("int", 0)),
+                    (
+                        "not",
+                        frozenset({("prop", FLEET.streamIsolatedConfirmationOrigin, "hasValue", ("bool", True))}),
+                    ),
+                }
+            ),
+        }
+    )
+    expected_stream_ors.add(pb_expected)
+    if pb_expected not in stream_ors:
+        findings.append(
+            OntologyFinding(
+                "ONT_SCHEMA_PARITY_MISMATCH",
+                "ontology/shapes/platform.ttl",
+                "fleet:StreamShape missing SPEC.md section 8.7 sh:or invariants for streamPushBroker",
+            )
+        )
+    if stream_ors != expected_stream_ors:
+        findings.append(
+            OntologyFinding(
+                "ONT_SCHEMA_PARITY_MISMATCH",
+                "ontology/shapes/platform.ttl",
+                f"fleet:StreamShape sh:or rule count ({len(stream_ors)}) does not match exact expected cross-field set ({len(expected_stream_ors)})",
+            )
+        )
+
+    # 2. StreamTerminalShape cross-field rules derived bidirectionally from streamTerminal.allOf (exact set).
+    term_ors = _node_shape_logic_sets(shapes_graph, FLEET.StreamTerminal, SH["or"])
+    expected_term_ors: set[frozenset[frozenset[tuple[Any, ...]]]] = set()
+    field_to_prop = {
+        "maxSessionsPerUser": FLEET.terminalMaxSessionsPerUser,
+        "warmPoolSize": FLEET.terminalWarmPoolSize,
+    }
+    for idx, clause in enumerate(terminal_def.get("allOf", [])):
+        if_block = clause.get("if", {})
+        then_block = clause.get("then", {})
+        # (a) desktop declared -> terminal.path != "/"
+        if if_block.get("required") == ["desktop"] and then_block.get("properties", {}).get("path", {}).get("not", {}).get("const") == "/":
+            desk_root_expected = frozenset(
+                {
+                    frozenset({("prop", FLEET.terminalDesktop, "maxCount", 0)}),
+                    frozenset(
+                        {
+                            (
+                                "not",
+                                frozenset(
+                                    {
+                                        ("prop", FLEET.terminalPath, "minCount", 1),
+                                        ("prop", FLEET.terminalPath, "pattern", "^/$"),
+                                    }
+                                ),
+                            )
+                        }
+                    ),
+                }
+            )
+            expected_term_ors.add(desk_root_expected)
+            if desk_root_expected not in term_ors:
+                findings.append(
+                    OntologyFinding(
+                        "ONT_SCHEMA_PARITY_MISMATCH",
+                        "ontology/shapes/platform.ttl",
+                        "fleet:StreamTerminalShape missing sh:or forbidding root terminalPath '/' when terminalDesktop is present",
+                    )
+                )
+        # (b) omitted default bound: not required [field] -> maxTotalSessions >= min_total
+        elif (
+            isinstance(if_block.get("not"), dict)
+            and len(if_block["not"].get("required", [])) == 1
+            and if_block["not"]["required"][0] in field_to_prop
+            and isinstance(then_block.get("properties", {}).get("maxTotalSessions", {}).get("minimum"), int)
+        ):
+            fname = if_block["not"]["required"][0]
+            min_total = then_block["properties"]["maxTotalSessions"]["minimum"]
+            exp = frozenset(
+                {
+                    frozenset({("prop", field_to_prop[fname], "minCount", 1)}),
+                    frozenset({("prop", FLEET.terminalMaxTotalSessions, "minInclusive", min_total)}),
+                }
+            )
+            expected_term_ors.add(exp)
+            if exp not in term_ors:
+                findings.append(
+                    OntologyFinding(
+                        "ONT_SCHEMA_PARITY_MISMATCH",
+                        "ontology/shapes/platform.ttl",
+                        f"fleet:StreamTerminalShape missing default session-bound sh:or for omitted {fname} -> maxTotalSessions >= {min_total}",
+                    )
+                )
+        # (c) threshold bound: required [field] with minimum k -> maxTotalSessions >= k
+        elif (
+            len(if_block.get("required", [])) == 1
+            and if_block["required"][0] in field_to_prop
+            and isinstance(if_block.get("properties", {}).get(if_block["required"][0], {}).get("minimum"), int)
+            and isinstance(then_block.get("properties", {}).get("maxTotalSessions", {}).get("minimum"), int)
+        ):
+            fname = if_block["required"][0]
+            k = if_block["properties"][fname]["minimum"]
+            min_total = then_block["properties"]["maxTotalSessions"]["minimum"]
+            exp = frozenset(
+                {
+                    frozenset({("prop", field_to_prop[fname], "maxInclusive", k - 1)}),
+                    frozenset({("prop", FLEET.terminalMaxTotalSessions, "minInclusive", min_total)}),
+                }
+            )
+            expected_term_ors.add(exp)
+            if exp not in term_ors:
+                findings.append(
+                    OntologyFinding(
+                        "ONT_SCHEMA_PARITY_MISMATCH",
+                        "ontology/shapes/platform.ttl",
+                        f"fleet:StreamTerminalShape missing session-bound sh:or for {fname} >= {k} -> maxTotalSessions >= {min_total}",
+                    )
+                )
+        else:
+            findings.append(
+                OntologyFinding(
+                    "ONT_SCHEMA_PARITY_MISMATCH",
+                    "schemas/stream.schema.json",
+                    f"unrecognized streamTerminal.allOf[{idx}] cross-field clause has no ontology parity handler",
+                )
+            )
+    if term_ors != expected_term_ors:
+        findings.append(
+            OntologyFinding(
+                "ONT_SCHEMA_PARITY_MISMATCH",
+                "ontology/shapes/platform.ttl",
+                f"fleet:StreamTerminalShape sh:or rule count ({len(term_ors)}) does not match exact expected allOf set ({len(expected_term_ors)})",
+            )
+        )
+
+    # 3. DesktopWorkVolumeShape cross-field sh:xone derived from streamTerminalDesktopWorkVolume.allOf (exact set).
+    wv_xones = _node_shape_logic_sets(shapes_graph, FLEET.DesktopWorkVolume, SH.xone)
+    wv_allof = work_volume_def.get("allOf", [])
+    has_ephemeral_no_size = any(
+        c.get("if", {}).get("properties", {}).get("mode", {}).get("const") == "ephemeral"
+        and "size" in c.get("then", {}).get("not", {}).get("required", [])
+        for c in wv_allof
+    )
+    has_persistent_req_size = any(
+        c.get("if", {}).get("properties", {}).get("mode", {}).get("const") == "persistent-per-user"
+        and "size" in c.get("then", {}).get("required", [])
+        for c in wv_allof
+    )
+    if len(wv_allof) != 2 or not (has_ephemeral_no_size and has_persistent_req_size):
+        findings.append(
+            OntologyFinding(
+                "ONT_SCHEMA_PARITY_MISMATCH",
+                "schemas/stream.schema.json",
+                "unexpected streamTerminalDesktopWorkVolume.allOf structure for ontology parity",
+            )
+        )
+    else:
+        wv_expected = frozenset(
+            {
+                frozenset(
+                    {
+                        ("prop", FLEET.workVolumeMode, "hasValue", ("iri", FLEET["DesktopWorkVolumeMode-ephemeral"])),
+                        ("prop", FLEET.workVolumeSize, "maxCount", 0),
+                    }
+                ),
+                frozenset(
+                    {
+                        ("prop", FLEET.workVolumeMode, "hasValue", ("iri", FLEET["DesktopWorkVolumeMode-persistent-per-user"])),
+                        ("prop", FLEET.workVolumeSize, "minCount", 1),
+                    }
+                ),
+            }
+        )
+        if wv_xones != {wv_expected}:
+            findings.append(
+                OntologyFinding(
+                    "ONT_SCHEMA_PARITY_MISMATCH",
+                    "ontology/shapes/platform.ttl",
+                    "fleet:DesktopWorkVolumeShape sh:xone must match exact ephemeral/no-size vs persistent-per-user/required-size pairing",
+                )
+            )
+
+
 def check_schema_parity(
     root: Path,
     platform_graph: Graph,
@@ -568,6 +1457,14 @@ def check_schema_parity(
         adapter_schema = _load_json(root / "schemas" / "adapter.schema.json")
 
         stream_props = stream_schema["properties"]["stream"]["properties"]
+        stream_defs = stream_schema["$defs"]
+        terminal_def = stream_defs["streamTerminal"]
+        desktop_def = stream_defs["streamTerminalDesktop"]
+        desktop_props = desktop_def["properties"]
+        work_volume_def = stream_defs["streamTerminalDesktopWorkVolume"]
+        work_volume_props = work_volume_def["properties"]
+        push_broker_def = stream_defs["pushBrokerProfile"]
+        k8s_label_map_def = stream_defs["k8sLabelMap"]
         adapter_props = adapter_schema["properties"]["adapter"]["properties"]
         usage_props = inst_schema["properties"]["installation"]["properties"]["core"]["properties"]["usageKinds"][
             "properties"
@@ -606,6 +1503,34 @@ def check_schema_parity(
                 FLEET.StreamRuntime,
                 FLEET.streamRuntime,
                 set(stream_props["runtime"]["enum"]),
+            ),
+            (
+                "stream.terminal.desktop.codexMode",
+                FLEET.StreamDesktop,
+                FLEET.DesktopCodexMode,
+                FLEET.desktopCodexMode,
+                set(desktop_props["codexMode"]["enum"]),
+            ),
+            (
+                "stream.terminal.desktop.storageMode",
+                FLEET.StreamDesktop,
+                FLEET.DesktopStorageMode,
+                FLEET.desktopStorageMode,
+                set(desktop_props["storageMode"]["enum"]),
+            ),
+            (
+                "stream.terminal.desktop.routingJudge",
+                FLEET.StreamDesktop,
+                FLEET.DesktopRoutingJudge,
+                FLEET.desktopRoutingJudge,
+                set(desktop_props["routingJudge"]["enum"]),
+            ),
+            (
+                "stream.terminal.desktop.workVolume.mode",
+                FLEET.DesktopWorkVolume,
+                FLEET.DesktopWorkVolumeMode,
+                FLEET.workVolumeMode,
+                set(work_volume_props["mode"]["enum"]),
             ),
             (
                 "adapter.lifecycle",
@@ -859,6 +1784,274 @@ def check_schema_parity(
             )
         )
 
+    # Verify exact sh:ignoredProperties on every closed required NodeShape, and verify the
+    # trailing-newline regex guard on EVERY Tier-2 sh:NodeShape (except frozen DatensatzVerweisShape).
+    for target_cls in REQUIRED_NODE_SHAPE_TARGETS:
+        expected_ignored = frozenset({RDF.type}) if target_cls == FLEET.DatensatzVerweis else STANDARD_IGNORED_PROPERTIES
+        for node_shape in _closed_node_shapes(shapes_graph, target_cls):
+            ign_head = shapes_graph.value(node_shape, SH.ignoredProperties)
+            actual_ignored = frozenset(Collection(shapes_graph, ign_head)) if ign_head is not None else frozenset()
+            if actual_ignored != expected_ignored:
+                findings.append(
+                    OntologyFinding(
+                        "ONT_SCHEMA_PARITY_MISMATCH",
+                        "ontology/shapes/platform.ttl",
+                        f"closed NodeShape `{node_shape}` sh:ignoredProperties {sorted(str(x) for x in actual_ignored)} != {sorted(str(x) for x in expected_ignored)}",
+                    )
+                )
+    for node_shape in sorted(shapes_graph.subjects(RDF.type, SH.NodeShape), key=str):
+        if node_shape == FLEET.DatensatzVerweisShape:
+            continue
+        for prop_shape in shapes_graph.objects(node_shape, SH.property):
+            pat = _literal_value(shapes_graph, prop_shape, SH.pattern)
+            if isinstance(pat, str) and pat.endswith("$") and NEWLINE_GUARD_PATTERN not in _not_patterns(shapes_graph, prop_shape):
+                findings.append(
+                    OntologyFinding(
+                        "ONT_SCHEMA_PARITY_MISMATCH",
+                        "ontology/shapes/platform.ttl",
+                        f"property shape `{shapes_graph.value(prop_shape, SH.path)}` on `{node_shape}` with `$`-anchored sh:pattern must include pure sh:not [ sh:pattern {NEWLINE_GUARD_PATTERN!r} ]",
+                    )
+                )
+
+    # Verify 1-to-1 structural, field-name, requiredness, bound, default, const, negative-pattern,
+    # single-parent inversePath, and cross-field parity for WS-UX-3a (`StreamTerminal`),
+    # WS-UX-4a (`StreamDesktop`, `DesktopWorkVolume`), and WS-NC-5 (`PushBrokerProfile`,
+    # `PushBrokerCallerLabel`, plus Stream extension links).
+    try:
+        stream_obj_schema = stream_schema["properties"]["stream"]
+        stream_required = set(stream_obj_schema.get("required", []))
+
+        _check_object_schema_parity(
+            "stream.terminal",
+            FLEET.StreamTerminal,
+            stream_schema,
+            terminal_def,
+            platform_graph,
+            shapes_graph,
+            findings,
+            object_ranges={"desktop": FLEET.StreamDesktop},
+        )
+        _check_object_schema_parity(
+            "stream.terminal.desktop",
+            FLEET.StreamDesktop,
+            stream_schema,
+            desktop_def,
+            platform_graph,
+            shapes_graph,
+            findings,
+            object_ranges={
+                "codexMode": FLEET.DesktopCodexMode,
+                "storageMode": FLEET.DesktopStorageMode,
+                "routingJudge": FLEET.DesktopRoutingJudge,
+                "workVolume": FLEET.DesktopWorkVolume,
+            },
+        )
+        _check_object_schema_parity(
+            "stream.terminal.desktop.workVolume",
+            FLEET.DesktopWorkVolume,
+            stream_schema,
+            work_volume_def,
+            platform_graph,
+            shapes_graph,
+            findings,
+            object_ranges={"mode": FLEET.DesktopWorkVolumeMode},
+        )
+        _check_object_schema_parity(
+            "stream.pushBroker",
+            FLEET.PushBrokerProfile,
+            stream_schema,
+            push_broker_def,
+            platform_graph,
+            shapes_graph,
+            findings,
+            object_ranges={"allowedCallerPodSelector": FLEET.PushBrokerCallerLabel},
+            map_fields=frozenset({"allowedCallerPodSelector"}),
+        )
+
+        # Stream-level extension linkage parity (`terminal`, `pushBroker`, `isolatedConfirmationOrigin`, `modelTokensPerDay`).
+        stream_prop_shapes = _direct_property_shapes(shapes_graph, FLEET.Stream)
+        if set(stream_prop_shapes.keys()) != EXPECTED_STREAM_SHAPE_PATHS:
+            findings.append(
+                OntologyFinding(
+                    "ONT_SCHEMA_PARITY_MISMATCH",
+                    "ontology/shapes/platform.ttl",
+                    f"fleet:StreamShape paths {sorted(str(x) for x in stream_prop_shapes)} != expected {sorted(str(x) for x in EXPECTED_STREAM_SHAPE_PATHS)}",
+                )
+            )
+        for field_name, prop_iri, expected_cls in (
+            ("terminal", FLEET.streamTerminal, FLEET.StreamTerminal),
+            ("pushBroker", FLEET.streamPushBroker, FLEET.PushBrokerProfile),
+            ("isolatedConfirmationOrigin", FLEET.streamIsolatedConfirmationOrigin, None),
+            ("modelTokensPerDay", FLEET.streamModelTokensPerDay, None),
+        ):
+            if field_name not in stream_props:
+                findings.append(
+                    OntologyFinding(
+                        "ONT_SCHEMA_PARITY_MISMATCH",
+                        "schemas/stream.schema.json",
+                        f"missing expected stream.{field_name} property in schemas/stream.schema.json",
+                    )
+                )
+                continue
+            felds = [str(lit) for lit in platform_graph.objects(prop_iri, FLEET.feld)]
+            if (prop_iri, RDFS.domain, FLEET.Stream) not in platform_graph or felds != [field_name]:
+                findings.append(
+                    OntologyFinding(
+                        "ONT_SCHEMA_PARITY_MISMATCH",
+                        "ontology/platform.ttl",
+                        f"`{prop_iri}` must declare rdfs:domain fleet:Stream and fleet:feld {field_name!r}",
+                    )
+                )
+            ps = stream_prop_shapes.get(prop_iri)
+            if ps is None:
+                findings.append(
+                    OntologyFinding(
+                        "ONT_SCHEMA_PARITY_MISMATCH",
+                        "ontology/shapes/platform.ttl",
+                        f"fleet:StreamShape missing sh:property for `{prop_iri}` (`stream.{field_name}`)",
+                    )
+                )
+                continue
+            expected_min = 1 if field_name in stream_required else None
+            if _literal_value(shapes_graph, ps, SH.minCount) != expected_min:
+                findings.append(
+                    OntologyFinding(
+                        "ONT_SCHEMA_PARITY_MISMATCH",
+                        "ontology/shapes/platform.ttl",
+                        f"fleet:StreamShape property `{prop_iri}` sh:minCount {_literal_value(shapes_graph, ps, SH.minCount)!r} != expected {expected_min!r}",
+                    )
+                )
+            if _literal_value(shapes_graph, ps, SH.maxCount) != 1:
+                findings.append(
+                    OntologyFinding(
+                        "ONT_SCHEMA_PARITY_MISMATCH",
+                        "ontology/shapes/platform.ttl",
+                        f"fleet:StreamShape property `{prop_iri}` must enforce sh:maxCount 1",
+                    )
+                )
+            if expected_cls is not None:
+                if shapes_graph.value(ps, SH.nodeKind) != SH.IRI or shapes_graph.value(ps, SH["class"]) != expected_cls:
+                    findings.append(
+                        OntologyFinding(
+                            "ONT_SCHEMA_PARITY_MISMATCH",
+                            "ontology/shapes/platform.ttl",
+                            f"fleet:StreamShape property `{prop_iri}` must enforce sh:nodeKind sh:IRI and sh:class `{expected_cls}`",
+                        )
+                    )
+            else:
+                expected_xsd = SCHEMA_TYPE_TO_XSD.get(stream_props[field_name].get("type"))
+                if expected_xsd is not None and shapes_graph.value(ps, SH.datatype) != expected_xsd:
+                    findings.append(
+                        OntologyFinding(
+                            "ONT_SCHEMA_PARITY_MISMATCH",
+                            "ontology/shapes/platform.ttl",
+                            f"fleet:StreamShape property `{prop_iri}` sh:datatype {shapes_graph.value(ps, SH.datatype)!r} != {expected_xsd}",
+                        )
+                    )
+            if field_name == "modelTokensPerDay":
+                mt_schema = stream_props[field_name]
+                if _literal_value(shapes_graph, ps, SH.minInclusive) != mt_schema["minimum"] or _literal_value(
+                    shapes_graph, ps, SH.maxInclusive
+                ) != mt_schema["maximum"]:
+                    findings.append(
+                        OntologyFinding(
+                            "ONT_SCHEMA_PARITY_MISMATCH",
+                            "ontology/shapes/platform.ttl",
+                            f"fleet:StreamShape property `{prop_iri}` integer bounds drifted from stream.modelTokensPerDay",
+                        )
+                    )
+
+        # PushBrokerCallerLabel parity against k8sLabelMap + allowedCallerPodSelector reserved-key ban.
+        label_shapes = _direct_property_shapes(shapes_graph, FLEET.PushBrokerCallerLabel)
+        if set(label_shapes.keys()) != {FLEET.callerLabelKey, FLEET.callerLabelValue}:
+            findings.append(
+                OntologyFinding(
+                    "ONT_SCHEMA_PARITY_MISMATCH",
+                    "ontology/shapes/platform.ttl",
+                    f"fleet:PushBrokerCallerLabelShape paths {sorted(str(x) for x in label_shapes)} != exact callerLabelKey/callerLabelValue",
+                )
+            )
+        key_ps = label_shapes.get(FLEET.callerLabelKey)
+        val_ps = label_shapes.get(FLEET.callerLabelValue)
+        pat_props = k8s_label_map_def["patternProperties"]
+        if len(pat_props) != 1:
+            raise ValueError("expected exactly 1 patternProperties entry in $defs.k8sLabelMap")
+        (key_pattern, val_def) = next(iter(pat_props.items()))
+        reserved_key_pat = push_broker_def["properties"]["allowedCallerPodSelector"]["propertyNames"]["not"]["pattern"]
+        if (
+            key_ps is None
+            or _literal_value(shapes_graph, key_ps, SH.minCount) != 1
+            or _literal_value(shapes_graph, key_ps, SH.maxCount) != 1
+            or shapes_graph.value(key_ps, SH.datatype) != XSD.string
+            or _literal_value(shapes_graph, key_ps, SH.minLength) != 1
+            or _literal_value(shapes_graph, key_ps, SH.maxLength) != k8s_label_map_def["propertyNames"]["maxLength"]
+            or _literal_value(shapes_graph, key_ps, SH.pattern) != key_pattern
+            or reserved_key_pat not in _not_patterns(shapes_graph, key_ps)
+        ):
+            findings.append(
+                OntologyFinding(
+                    "ONT_SCHEMA_PARITY_MISMATCH",
+                    "ontology/shapes/platform.ttl",
+                    "fleet:PushBrokerCallerLabelShape callerLabelKey drifted from k8sLabelMap cardinality, bounds, or reserved-key ban",
+                )
+            )
+        if (
+            val_ps is None
+            or _literal_value(shapes_graph, val_ps, SH.minCount) != 1
+            or _literal_value(shapes_graph, val_ps, SH.maxCount) != 1
+            or shapes_graph.value(val_ps, SH.datatype) != XSD.string
+            or _literal_value(shapes_graph, val_ps, SH.maxLength) != val_def["maxLength"]
+            or _literal_value(shapes_graph, val_ps, SH.pattern) != val_def["pattern"]
+        ):
+            findings.append(
+                OntologyFinding(
+                    "ONT_SCHEMA_PARITY_MISMATCH",
+                    "ontology/shapes/platform.ttl",
+                    "fleet:PushBrokerCallerLabelShape callerLabelValue drifted from k8sLabelMap cardinality or value constraints",
+                )
+            )
+
+        # Single-parent ownership parity (`sh:inversePath`, minCount 1, maxCount 1, sh:class) on sub-objects.
+        for child_cls, parent_pred, parent_cls in (
+            (FLEET.StreamTerminal, FLEET.streamTerminal, FLEET.Stream),
+            (FLEET.StreamDesktop, FLEET.terminalDesktop, FLEET.StreamTerminal),
+            (FLEET.DesktopWorkVolume, FLEET.desktopWorkVolume, FLEET.StreamDesktop),
+            (FLEET.PushBrokerProfile, FLEET.streamPushBroker, FLEET.Stream),
+            (FLEET.PushBrokerCallerLabel, FLEET.pushBrokerAllowedCallerPodSelector, FLEET.PushBrokerProfile),
+        ):
+            inv_shapes = _inverse_property_shapes(shapes_graph, child_cls)
+            inv_ps = inv_shapes.get(parent_pred)
+            if (
+                inv_ps is None
+                or _literal_value(shapes_graph, inv_ps, SH.minCount) != 1
+                or _literal_value(shapes_graph, inv_ps, SH.maxCount) != 1
+                or shapes_graph.value(inv_ps, SH["class"]) != parent_cls
+            ):
+                findings.append(
+                    OntologyFinding(
+                        "ONT_SCHEMA_PARITY_MISMATCH",
+                        "ontology/shapes/platform.ttl",
+                        f"closed NodeShape for `{child_cls}` must enforce single-parent sh:inversePath `{parent_pred}` with sh:minCount 1, sh:maxCount 1, sh:class `{parent_cls}`",
+                    )
+                )
+
+        # Cross-field sh:or / sh:xone parity against stream.schema.json + SPEC.md section 8.7.
+        _check_cross_field_shape_parity(
+            stream_obj_schema,
+            terminal_def,
+            work_volume_def,
+            shapes_graph,
+            findings,
+        )
+    except (ValueError, KeyError, TypeError) as exc:
+        findings.append(
+            OntologyFinding(
+                "ONT_SCHEMA_INVALID",
+                "schemas/stream.schema.json",
+                f"failed to inspect stream schema extension definitions for ontology parity: {exc}",
+            )
+        )
+
     return findings
 
 
@@ -1077,7 +2270,10 @@ def validate_repository(root: Path) -> list[OntologyFinding]:
     if profile is None or platform_graph is None or shapes_graph is None:
         return sorted(findings, key=lambda f: (f.path, f.code, f.message))
 
-    # 1. Shared SHACL profile conformance (per-file and merged Tier 2).
+    # 1. Shared SHACL profile conformance (pinned Tier 1, per-file Tier 2, and merged Tier 2).
+    if tier1_graph is not None:
+        for msg in _run_shacl(profile, tier1_graph, data_half=False):
+            findings.append(OntologyFinding("ONT_SHACL_PROFILE", "fixtures/kernel-contract/kernel.ttl", msg))
     merged_tier2 = Graph()
     for rel, _, g in tier2_files:
         for msg in _run_shacl(profile, g, data_half=False):
@@ -1087,6 +2283,18 @@ def validate_repository(root: Path) -> list[OntologyFinding]:
     for msg in _run_shacl(profile, merged_tier2, data_half=False):
         if msg not in seen_profile_msgs:
             findings.append(OntologyFinding("ONT_SHACL_PROFILE", "ontology/ (merged)", msg))
+
+    if tier1_graph is not None:
+        t1_subjects = {str(s) for s in tier1_graph.subjects() if isinstance(s, URIRef)}
+        t2_subjects = {str(s) for s in merged_tier2.subjects() if isinstance(s, URIRef)}
+        if t1_subjects & t2_subjects:
+            findings.append(
+                OntologyFinding(
+                    "ONT_TIER_OVERLAP",
+                    "ontology/ (merged)",
+                    f"Tier-1 and Tier-2 overlap on IRIs: {sorted(t1_subjects & t2_subjects)}",
+                )
+            )
 
     # 2. Tier-2 data conforms to Tier-2 SHACL shapes.
     if not any(f.code == "ONT_SHACL_PROFILE" for f in findings):
