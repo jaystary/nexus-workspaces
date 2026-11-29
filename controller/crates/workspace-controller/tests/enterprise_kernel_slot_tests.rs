@@ -3479,3 +3479,136 @@ fn stage2_object_views_view_calls_and_person_subjects_parity() {
         );
     }
 }
+
+#[test]
+fn n11d_factory_staging_and_staging_read_calls_admit_and_fail_closed() {
+    let clean_ent_yaml = concat!(
+        "schema: enterprise/v1\n",
+        "enterprise:\n",
+        "  capabilities:\n",
+        "    invoicing:\n",
+        "      stream: versand\n",
+        "  roles:\n",
+        "    lead:\n",
+        "      stream: versand\n",
+    );
+
+    // Positive: Factory-scoped (`capability: ""`, `object_type: <factory>`, zero `tasks`)
+    // `staging` and `staging-read` admitted across `group:`, `bearbeitung:`, `beteiligte:`,
+    // and `person:<declared-cap>` subjects.
+    let fx_ok = W2Fixture::from_vocab("nordwerk");
+    fx_ok.write_head("enterprise/nordwerk-ent.yaml", clean_ent_yaml);
+    fx_ok.write_head(
+        KERNEL_GENERATED_REPO_PATH,
+        concat!(
+            "declarations:\n",
+            "  authority:\n",
+            "    capabilities: []\n",
+            "    units:\n",
+            "      - id: \"dept-north\"\n",
+            "    rows: []\n",
+            "  capabilities:\n",
+            "    - name: invoicing\n",
+            "      version: \"1.0.0\"\n",
+            "      carrier: \"wasm-core/1\"\n",
+            "      module: \"/var/run/nexus/modules/invoicing-1.0.0.wasm\"\n",
+            "  calls:\n",
+            "    - {subject: \"group:/nordwerk/versand/lead\", call: \"staging\", capability: \"\", object_type: \"nordwerk\"}\n",
+            "    - {subject: \"group:/nordwerk/versand/lead\", call: \"staging-read\", capability: \"\", object_type: \"nordwerk\"}\n",
+            "    - {subject: \"bearbeitung:invoicing\", call: \"staging\", capability: \"\", object_type: \"nordwerk\"}\n",
+            "    - {subject: \"bearbeitung:invoicing\", call: \"staging-read\", capability: \"\", object_type: \"nordwerk\"}\n",
+            "    - {subject: \"beteiligte:reviewer@dept-north\", call: \"staging\", capability: \"\", object_type: \"nordwerk\"}\n",
+            "    - {subject: \"beteiligte:reviewer@dept-north\", call: \"staging-read\", capability: \"\", object_type: \"nordwerk\"}\n",
+            "    - {subject: \"person:invoicing\", call: \"staging\", capability: \"\", object_type: \"nordwerk\"}\n",
+            "    - {subject: \"person:invoicing\", call: \"staging-read\", capability: \"\", object_type: \"nordwerk\"}\n",
+        ),
+    );
+    let ok_res = fx_ok.run_with_webhook_parity();
+    assert_eq!(
+        ok_res.status,
+        CheckStatus::Ok,
+        "valid Factory-scoped N11d staging/staging-read calls must pass: {:?}",
+        ok_res.findings
+    );
+
+    // Negative fail-closed matrix for `staging` and `staging-read`.
+    let negative_cases: Vec<(&str, &str, &str)> = vec![
+        (
+            "staging-capability-scoped-forbidden",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  capabilities:\n    - {name: invoicing, version: \"1.0.0\", carrier: \"wasm-core/1\", module: \"/var/run/nexus/modules/invoicing-1.0.0.wasm\"}\n  calls:\n    - {subject: \"group:/nordwerk/versand/lead\", call: \"staging\", capability: \"invoicing\", object_type: \"\"}\n",
+            "kernel-call-forbidden",
+        ),
+        (
+            "staging-read-capability-scoped-forbidden",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  capabilities:\n    - {name: invoicing, version: \"1.0.0\", carrier: \"wasm-core/1\", module: \"/var/run/nexus/modules/invoicing-1.0.0.wasm\"}\n  calls:\n    - {subject: \"group:/nordwerk/versand/lead\", call: \"staging-read\", capability: \"invoicing\", object_type: \"\"}\n",
+            "kernel-call-forbidden",
+        ),
+        (
+            "staging-unscoped-empty-object-type-forbidden",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  calls:\n    - {subject: \"group:/nordwerk/versand/lead\", call: \"staging\", capability: \"\", object_type: \"\"}\n",
+            "kernel-call-forbidden",
+        ),
+        (
+            "staging-both-capability-and-object-type-forbidden",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  capabilities:\n    - {name: invoicing, version: \"1.0.0\", carrier: \"wasm-core/1\", module: \"/var/run/nexus/modules/invoicing-1.0.0.wasm\"}\n  calls:\n    - {subject: \"group:/nordwerk/versand/lead\", call: \"staging\", capability: \"invoicing\", object_type: \"nordwerk\"}\n",
+            "kernel-call-forbidden",
+        ),
+        (
+            "staging-foreign-factory-forbidden",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  calls:\n    - {subject: \"group:/nordwerk/versand/lead\", call: \"staging\", capability: \"\", object_type: \"other-factory\"}\n",
+            "kernel-call-foreign-factory",
+        ),
+        (
+            "staging-read-foreign-factory-forbidden",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  calls:\n    - {subject: \"bearbeitung:invoicing\", call: \"staging-read\", capability: \"\", object_type: \"other-factory\"}\n",
+            "kernel-call-foreign-factory",
+        ),
+        (
+            "staging-tasks-field-forbidden",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  calls:\n    - {subject: \"group:/nordwerk/versand/lead\", call: \"staging\", capability: \"\", object_type: \"nordwerk\", tasks: [\"c-invoicing\"]}\n",
+            "kernel-call-forbidden-field",
+        ),
+        (
+            "staging-read-tasks-field-forbidden",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  calls:\n    - {subject: \"group:/nordwerk/versand/lead\", call: \"staging-read\", capability: \"\", object_type: \"nordwerk\", tasks: [\"c-invoicing\"]}\n",
+            "kernel-call-forbidden-field",
+        ),
+        (
+            "staging-spiffe-subject-forbidden",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  calls:\n    - {subject: \"spiffe://nordwerk.example.org/stream/versand\", call: \"staging\", capability: \"\", object_type: \"nordwerk\"}\n",
+            "kernel-call-spiffe-subject-forbidden",
+        ),
+        (
+            "staging-read-spiffe-subject-forbidden-ci",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  calls:\n    - {subject: \"SPIFFE://nordwerk.example.org/stream/versand\", call: \"staging-read\", capability: \"\", object_type: \"nordwerk\"}\n",
+            "kernel-call-spiffe-subject-forbidden",
+        ),
+        (
+            "staging-person-undeclared-capability-forbidden",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  capabilities:\n    - {name: invoicing, version: \"1.0.0\", carrier: \"wasm-core/1\", module: \"/var/run/nexus/modules/invoicing-1.0.0.wasm\"}\n  calls:\n    - {subject: \"person:undeclared\", call: \"staging\", capability: \"\", object_type: \"nordwerk\"}\n",
+            "kernel-call-unknown-capability",
+        ),
+        (
+            "staging-bare-path-subject-forbidden",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  calls:\n    - {subject: \"/nordwerk/versand/lead\", call: \"staging\", capability: \"\", object_type: \"nordwerk\"}\n",
+            "kernel-call-invalid-subject",
+        ),
+    ];
+
+    for (label, doc, expected_code) in negative_cases {
+        let fx = W2Fixture::from_vocab("nordwerk");
+        fx.write_head("enterprise/nordwerk-ent.yaml", clean_ent_yaml);
+        fx.write_head(KERNEL_GENERATED_REPO_PATH, doc);
+        let res = fx.run_with_webhook_parity();
+        assert_eq!(
+            res.status,
+            CheckStatus::Failed,
+            "negative case `{label}` expected `{expected_code}`, but check passed!"
+        );
+        assert!(
+            res.findings.iter().any(|f| f.code == expected_code),
+            "negative case `{label}` expected `{expected_code}`, got {:?}",
+            res.findings
+        );
+    }
+}
