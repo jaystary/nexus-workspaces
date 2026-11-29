@@ -645,6 +645,10 @@ spec:
             - name: WORKSPACE_CONTROLLER_CONNECT_IDENTITY_GROUP_URL_TEMPLATE
               value: {{ . | quote }}
             {{- end }}
+            {{- if and (hasKey $inst.connect "components") (gt (len $inst.connect.components) 0) }}
+            - name: WORKSPACE_CONTROLLER_CONNECT_COMPONENTS_JSON
+              value: {{ include "installation.connectComponentsJson" . | quote }}
+            {{- end }}
             {{- end }}
             - name: OTEL_SERVICE_NAME
               value: workspace-controller

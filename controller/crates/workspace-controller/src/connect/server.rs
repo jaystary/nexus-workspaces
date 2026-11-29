@@ -588,6 +588,7 @@ async fn handle_index<S: ConnectStreamStore>(
         ),
         has_custom_identity_ca: config.identity_ca_b64().is_some(),
         streams: cards,
+        components: config.components().to_vec(),
     };
     let html = render_connect_page_html(&view);
     if contains_forbidden_secret_marker(&html) {

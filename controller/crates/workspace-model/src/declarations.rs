@@ -13,14 +13,16 @@ use serde_json::{Map, Value};
 
 use crate::domain::{AccessMode, Lifecycle, PoolKind, RuntimeKind, validate_rfc1035_label};
 use crate::quantities::{
-    CpuMillicores, ExactBytes, K8sVersion, MAX_BOARD_ITEM, MAX_CONTROL_PLANE_TOLERATIONS,
-    MAX_LOGIN_REDIRECT_URIS, MAX_SAFE_MODEL_TOKENS, MAX_SANDBOXED_INSTANCE_FAMILIES, UrlSchemeKind,
-    has_non_zero_sha256_digest, is_adapter_name, is_board_label, is_board_repo, is_cidr,
-    is_connect_rights_file, is_desktop_work_volume_size, is_dns_label, is_dns_subdomain,
-    is_ec2_instance_family, is_entry_domain, is_factory_name, is_git_revision, is_group_claim,
-    is_group_scheme, is_https_redirect_uri, is_identity_client_id, is_identity_group_url_template,
-    is_k8s_label_key, is_k8s_label_value, is_k8s_taint_value, is_kernel_audience,
-    is_login_redirect_uri, is_mcp_scope, is_mcp_subject_dn, is_mcp_vendor_name,
+    CpuMillicores, ExactBytes, K8sVersion, MAX_BOARD_ITEM, MAX_CONNECT_COMPONENT_CATEGORY_LEN,
+    MAX_CONNECT_COMPONENT_DESCRIPTION_LEN, MAX_CONNECT_COMPONENT_LABEL_LEN, MAX_CONNECT_COMPONENTS,
+    MAX_CONTROL_PLANE_TOLERATIONS, MAX_LOGIN_REDIRECT_URIS, MAX_SAFE_MODEL_TOKENS,
+    MAX_SANDBOXED_INSTANCE_FAMILIES, UrlSchemeKind, has_non_zero_sha256_digest, is_adapter_name,
+    is_board_label, is_board_repo, is_cidr, is_connect_component_id, is_connect_component_text,
+    is_connect_component_url_syntax, is_connect_rights_file, is_desktop_work_volume_size,
+    is_dns_label, is_dns_subdomain, is_ec2_instance_family, is_entry_domain, is_factory_name,
+    is_git_revision, is_group_claim, is_group_scheme, is_https_redirect_uri, is_identity_client_id,
+    is_identity_group_url_template, is_k8s_label_key, is_k8s_label_value, is_k8s_taint_value,
+    is_kernel_audience, is_login_redirect_uri, is_mcp_scope, is_mcp_subject_dn, is_mcp_vendor_name,
     is_namespaced_dns_label, is_namespaced_service_name, is_namespaced_subdomain, is_oci_chart_ref,
     is_offer_service_name, is_pinned_image_ref, is_pod_security_version, is_provider_name,
     is_qualified_dns_name, is_relative_repo_path, is_rfc1035_service_name, is_spiffe_id,
@@ -462,7 +464,18 @@ pub struct BoardSpec {
     pub task_label: Option<String>,
 }
 
-/// Validated `installation.connect` block (`SPEC.md` §§4.2, 5.8, `WS-UX-1`).
+/// Validated optional installation component entry declared under
+/// `installation.connect.components[]` (`SPEC.md` §§4.2, 5.8, `#194`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectComponentSpec {
+    pub id: String,
+    pub label: String,
+    pub url: String,
+    pub description: Option<String>,
+    pub category: Option<String>,
+}
+
+/// Validated `installation.connect` block (`SPEC.md` §§4.2, 5.8, `WS-UX-1`, `#194`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectSpec {
     pub client_id: String,
@@ -470,6 +483,7 @@ pub struct ConnectSpec {
     pub entry_port: Option<u16>,
     pub rights_file: Option<String>,
     pub identity_group_url_template: Option<String>,
+    pub components: Vec<ConnectComponentSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3094,6 +3108,7 @@ fn validate_connect(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<ConnectSp
             "entryPort",
             "rightsFile",
             "identityGroupUrlTemplate",
+            "components",
         ],
     );
     let client_id = ctx.require_formatted_string(
@@ -3190,13 +3205,164 @@ fn validate_connect(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<ConnectSp
         None => Some(None),
     };
 
+    let components = match obj.get("components") {
+        Some(v) => validate_connect_components(ctx, v),
+        None => Some(Vec::new()),
+    };
+
     Some(ConnectSpec {
         client_id: client_id?,
         hostname: hostname?,
         entry_port: entry_port?,
         rights_file: rights_file?,
         identity_group_url_template: identity_group_url_template?,
+        components: components?,
     })
+}
+
+fn validate_connect_components(
+    ctx: &mut ValidatorCtx<'_>,
+    val: &Value,
+) -> Option<Vec<ConnectComponentSpec>> {
+    let p = "/installation/connect/components";
+    let Some(arr) = val.as_array() else {
+        ctx.err_val(
+            p,
+            "schema-invalid-type",
+            "schema",
+            "`/installation/connect/components` must be an array",
+        );
+        return None;
+    };
+    if arr.len() > MAX_CONNECT_COMPONENTS {
+        ctx.err_val(
+            p,
+            "schema-max-items",
+            "schema",
+            format!(
+                "`/installation/connect/components` must contain at most {MAX_CONNECT_COMPONENTS} entries"
+            ),
+        );
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(arr.len());
+    let mut ok = true;
+    for (idx, item) in arr.iter().enumerate() {
+        let item_ptr = join_index(p, idx);
+        let Some(item_obj) = ctx.require_object(item, &item_ptr) else {
+            ok = false;
+            continue;
+        };
+        ctx.check_closed_keys(
+            item_obj,
+            &item_ptr,
+            &["id", "label", "url", "description", "category"],
+        );
+        let id = ctx.require_formatted_string(
+            item_obj,
+            &item_ptr,
+            "id",
+            is_connect_component_id,
+            "schema",
+            "must be a lowercase RFC 1035 label (1..=45 characters)",
+        );
+        let label = ctx.require_formatted_string(
+            item_obj,
+            &item_ptr,
+            "label",
+            |s| is_connect_component_text(s, MAX_CONNECT_COMPONENT_LABEL_LEN),
+            "schema",
+            "must be 1..=64 printable ASCII characters without leading or trailing space",
+        );
+        let url = ctx.require_formatted_string(
+            item_obj,
+            &item_ptr,
+            "url",
+            is_connect_component_url_syntax,
+            "schema",
+            "must be a valid multi-label DNS https:// URL without quotes, query, fragment, whitespace, or userinfo",
+        );
+        let description = match item_obj.get("description") {
+            Some(dv) => {
+                let dptr = join_pointer(&item_ptr, "description");
+                match dv.as_str() {
+                    Some(s)
+                        if is_connect_component_text(s, MAX_CONNECT_COMPONENT_DESCRIPTION_LEN) =>
+                    {
+                        Some(Some(s.to_owned()))
+                    }
+                    Some(_) => {
+                        ctx.err_val(
+                            &dptr,
+                            "schema-invalid-format",
+                            "schema",
+                            format!(
+                                "`{dptr}` must be 1..={MAX_CONNECT_COMPONENT_DESCRIPTION_LEN} printable ASCII characters without leading or trailing space"
+                            ),
+                        );
+                        None
+                    }
+                    None => {
+                        ctx.err_val(
+                            &dptr,
+                            "schema-invalid-type",
+                            "schema",
+                            format!("`{dptr}` must be a string"),
+                        );
+                        None
+                    }
+                }
+            }
+            None => Some(None),
+        };
+        let category = match item_obj.get("category") {
+            Some(cv) => {
+                let cptr = join_pointer(&item_ptr, "category");
+                match cv.as_str() {
+                    Some(s) if is_connect_component_text(s, MAX_CONNECT_COMPONENT_CATEGORY_LEN) => {
+                        Some(Some(s.to_owned()))
+                    }
+                    Some(_) => {
+                        ctx.err_val(
+                            &cptr,
+                            "schema-invalid-format",
+                            "schema",
+                            format!(
+                                "`{cptr}` must be 1..={MAX_CONNECT_COMPONENT_CATEGORY_LEN} printable ASCII characters without leading or trailing space"
+                            ),
+                        );
+                        None
+                    }
+                    None => {
+                        ctx.err_val(
+                            &cptr,
+                            "schema-invalid-type",
+                            "schema",
+                            format!("`{cptr}` must be a string"),
+                        );
+                        None
+                    }
+                }
+            }
+            None => Some(None),
+        };
+
+        if let (Some(id), Some(label), Some(url), Some(description), Some(category)) =
+            (id, label, url, description, category)
+        {
+            out.push(ConnectComponentSpec {
+                id,
+                label,
+                url,
+                description,
+                category,
+            });
+        } else {
+            ok = false;
+        }
+    }
+    if ok { Some(out) } else { None }
 }
 
 fn validate_capacity(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<CapacitySpec> {
