@@ -172,3 +172,9 @@ chart | cilium | 1.20.5 | 2026-11-17 | 21400 | cilium (org; CNCF) | Apache-2.0 |
 image | quay.io/cilium/cilium | v1.20.5@sha256:aa72499f075ad729947ea91b026218aceba24f1a8e4534bf36b8368c7c561526 | 2026-11-17 | 21400 | cilium (org; CNCF) | Apache-2.0 | pass | https://github.com/cilium/cilium/releases/tag/v1.20.5
 image | quay.io/cilium/operator-generic | v1.20.5@sha256:c6e7de6665aa9701db86c4fe46828a75a0d167afe084a9ffb5bce34b2c4fa8c4 | 2026-11-17 | 21400 | cilium (org; CNCF) | Apache-2.0 | pass | https://github.com/cilium/cilium/releases/tag/v1.20.5
 image | quay.io/cilium/cilium-envoy | v1.39.6-1794557904-dee711ff0e84b106edd0abcdd71961af1b870359@sha256:bdef13043ebaa7b9dcd8e3a86be41080bb5369e017cd759a12daf89e2b8fafe7 | 2026-11-13 | 21400 | cilium (org; CNCF) | Apache-2.0 | pass | https://github.com/cilium/cilium/releases/tag/v1.20.5
+
+# Feature: WS-UX-3 — Air-gapped coding-harness CLI (`Containerfile.harness`, `harness-package-lock.json`;
+# exact version + SHA-512 SRI lockfile, released 2026-11-20 >= 7 days old, MIT, earendil-works/pi).
+# Lockfile regenerated with 7-day release-age cutoff across all transitive packages:
+#   npm install --package-lock-only --ignore-scripts --omit=optional --before=2026-11-22 --no-audit --no-fund
+tool | @earendil-works/pi-coding-agent | 1.6.0 | 2026-11-20 | 124669 | earendil-works (org) | MIT | pass | https://github.com/earendil-works/pi/releases/tag/v1.6.0

@@ -506,6 +506,48 @@ def _render_dev_login_html(base_path: str, error_msg: str = "") -> bytes:
     return page.encode("utf-8")
 
 
+_CONNECT_URL_HOST_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$"
+)
+
+
+def _validate_connect_url(raw: str, *, allow_loopback_http: bool = False) -> str:
+    """Validates optional Connect Portal URL (`https://...`, safe relative `/...`, or loopback HTTP in dev)."""
+    val = (raw or "").strip()
+    if not val:
+        return ""
+    if len(val) > 512 or any(ord(c) <= 0x20 or ord(c) == 0x7F or c in "\"'<>\\?#" for c in val):
+        raise ValueError(f"invalid connect_url {raw!r}: contains control, whitespace, query, fragment, or unsafe characters")
+    if val.startswith("/"):
+        if val.startswith("//") or ".." in val.split("/"):
+            raise ValueError(f"invalid relative connect_url {raw!r}")
+        return val
+    parsed = urlsplit(val)
+    scheme = parsed.scheme.lower()
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"connect_url must not contain credentials: {raw!r}")
+    if parsed.query or parsed.fragment:
+        raise ValueError(f"connect_url must not contain query or fragment: {raw!r}")
+    if ".." in parsed.path.split("/"):
+        raise ValueError(f"connect_url path must not contain '..' segments: {raw!r}")
+    host = parsed.hostname
+    if not host:
+        raise ValueError(f"connect_url missing host: {raw!r}")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"invalid connect_url port: {raw!r}") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"connect_url port must be in 1..65535: {raw!r}")
+    if scheme == "https":
+        if len(host) > 253 or not _CONNECT_URL_HOST_RE.fullmatch(host):
+            raise ValueError(f"connect_url host must use valid RFC 1123 labels: {raw!r}")
+        return val
+    if scheme == "http" and allow_loopback_http and is_strict_loopback_host(host):
+        return val
+    raise ValueError(f"connect_url must use https:// or a safe relative path, got {raw!r}")
+
+
 class TerminalBroker:
     """Asyncio HTTP/1.1 + RFC 6455 WebSocket broker enforcing strict per-person terminal isolation."""
 
@@ -527,6 +569,7 @@ class TerminalBroker:
         base_path: str = "",
         label_prefix: str = "nexus.workspace",
         stream_name: str = "workbench",
+        connect_url: str = "",
         desktop_enabled: bool = False,
         desktop_path: str = "/desktop/",
         desktop_static_dir: Path | None = None,
@@ -582,6 +625,7 @@ class TerminalBroker:
         self.base_path = base_path.rstrip("/") if base_path and base_path != "/" else ""
         self.label_prefix = label_prefix
         self.stream_name = stream_name
+        self.connect_url = _validate_connect_url(connect_url, allow_loopback_http=authenticator.dev_login)
         self.desktop_enabled = bool(desktop_enabled)
         norm_desktop = (desktop_path or "/desktop").strip().rstrip("/")
         if not norm_desktop or not norm_desktop.startswith("/") or norm_desktop == "/":
@@ -1502,7 +1546,17 @@ class TerminalBroker:
                     await self._send_json(writer, exc.status, {"error": exc.message})
                     return
                 index_html = (UI_DIR / "index.html").read_text(encoding="utf-8")
-                rendered = index_html.replace("__BASE_PATH__", html.escape(self.base_path, quote=True))
+                desktop_href = f"{self.desktop_path}/" if self.desktop_enabled else ""
+                replacements = {
+                    "__BASE_PATH__": html.escape(self.base_path, quote=True),
+                    "__STREAM_NAME__": html.escape(self.stream_name, quote=True),
+                    "__FACTORY_NAME__": html.escape(self.auth.factory_name or "", quote=True),
+                    "__CONNECT_URL__": html.escape(self.connect_url, quote=True),
+                    "__DESKTOP_HREF__": html.escape(desktop_href, quote=True),
+                }
+                rendered = index_html
+                for tok, val in replacements.items():
+                    rendered = rendered.replace(tok, val)
                 await self._send_response(
                     writer,
                     200,
@@ -1568,6 +1622,8 @@ class TerminalBroker:
                     **identity.to_public_dict(),
                     "auth_mode": "dev-login" if self.auth.dev_login else "apps-login",
                     "stream_name": self.stream_name,
+                    "factory_name": self.auth.factory_name or None,
+                    "connect_url": self.connect_url or None,
                     "backend": self.backend.backend_name,
                     "base_path": self.base_path,
                     "capabilities": caps,
@@ -2060,15 +2116,17 @@ class TerminalBroker:
                 # M1: Native attach uses dedicated `/ws/attach/<session_id>` route.
                 ws_path = f"{self.base_path}/ws/attach/{sess.session_id}"
                 cli_cmd = (
-                    f"./tools/terminal-workbench/nexus-attach "
+                    f"nexus-attach "
                     f"--url {shlex.quote(base_url)} --session {shlex.quote(sess.session_id)} "
                     f"--token {shlex.quote(token)}"
                 )
                 cli_env_cmd = (
-                    f"NEXUS_ATTACH_TOKEN={shlex.quote(token)} ./tools/terminal-workbench/nexus-attach "
+                    f"NEXUS_ATTACH_TOKEN={shlex.quote(token)} nexus-attach "
                     f"--url {shlex.quote(base_url)} --session {shlex.quote(sess.session_id)} "
                     f"--token-env NEXUS_ATTACH_TOKEN"
                 )
+                cli_proxy_cmd = f"{cli_env_cmd} --proxy http://127.0.0.1:8888"
+                cli_connect_to_cmd = f"{cli_env_cmd} --connect-to 127.0.0.1:8443"
                 await _reply(
                     200,
                     {
@@ -2078,6 +2136,8 @@ class TerminalBroker:
                         "ws_path": ws_path,
                         "cli_command": cli_cmd,
                         "cli_env_command": cli_env_cmd,
+                        "cli_proxy_command": cli_proxy_cmd,
+                        "cli_connect_to_command": cli_connect_to_cmd,
                     },
                 )
                 return
@@ -2505,6 +2565,8 @@ class TerminalBroker:
             "__TERMINAL_HREF__": html.escape(terminal_href, quote=True),
             "__TERMINAL_LABEL__": html.escape(terminal_label, quote=True),
             "__STREAM_NAME__": html.escape(self.stream_name, quote=True),
+            "__FACTORY_NAME__": html.escape(self.auth.factory_name or "", quote=True),
+            "__CONNECT_URL__": html.escape(self.connect_url, quote=True),
             "__STORAGE_MODE__": html.escape(self.desktop_storage_mode, quote=True),
             "__ROUTING_JUDGE__": html.escape(self.desktop_routing_judge, quote=True),
             "__MAX_WS_LIFETIME__": str(self.max_ws_lifetime_seconds),
@@ -3001,6 +3063,7 @@ async def _run_broker(args: argparse.Namespace) -> int:
     group_scheme = str(cfg.get("groupScheme") or args.group_scheme or "").strip()
     factory_name = str(cfg.get("factoryName") or args.factory_name or "").strip()
     stream_name = str(cfg.get("streamName") or args.stream_name or "workbench").strip()
+    connect_url = str(cfg.get("connectUrl") or args.connect_url or "").strip()
     label_prefix = str(cfg.get("labelPrefix") or args.label_prefix or "nexus.workspace").strip()
     base_path = str(cfg.get("path") or args.base_path or "").rstrip("/")
     max_per_user = int(cfg.get("maxSessionsPerUser", args.max_sessions_per_user))
@@ -3078,6 +3141,7 @@ async def _run_broker(args: argparse.Namespace) -> int:
             base_path=base_path,
             label_prefix=label_prefix,
             stream_name=stream_name,
+            connect_url=connect_url,
             desktop_enabled=desktop_enabled,
             desktop_path=desktop_path,
             desktop_static_dir=desktop_static_dir,
@@ -3171,6 +3235,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--base-path", default=os.environ.get("NEXUS_BASE_PATH", ""))
     parser.add_argument("--label-prefix", default=os.environ.get("NEXUS_LABEL_PREFIX", "nexus.workspace"))
     parser.add_argument("--stream-name", default=os.environ.get("NEXUS_STREAM_NAME", "workbench"))
+    parser.add_argument("--connect-url", default=os.environ.get("NEXUS_CONNECT_URL", ""))
     # Kubernetes backend overrides (normally supplied via --config-file from ConfigMap/terminal-broker-config)
     parser.add_argument("--k8s-namespace", default=os.environ.get("NEXUS_TERMINAL_NAMESPACE", "terminal-workbench"))
     parser.add_argument(

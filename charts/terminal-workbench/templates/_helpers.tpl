@@ -13,6 +13,28 @@
 {{- if eq $stream "" -}}
 {{- fail "streamName is required for exact Stream group matching (H1)" -}}
 {{- end -}}
+{{- $connectUrl := trim (toString (.Values.connectUrl | default "")) -}}
+{{- if ne $connectUrl "" -}}
+{{- if or (gt (len $connectUrl) 512) (not (regexMatch "^https://[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$" $connectUrl)) -}}
+{{- fail (printf "connectUrl %q must be a safe https:// URL with RFC 1123 host labels and no credentials, query, fragment, or whitespace" $connectUrl) -}}
+{{- end -}}
+{{- $cuNoScheme := trimPrefix "https://" $connectUrl -}}
+{{- $cuAuthority := (splitList "/" $cuNoScheme) | first -}}
+{{- $cuPath := trimPrefix $cuAuthority $cuNoScheme -}}
+{{- if or (contains "/../" (printf "%s/" $cuPath)) (eq $cuPath "/..") -}}
+{{- fail (printf "connectUrl %q path must not contain '..' segments" $connectUrl) -}}
+{{- end -}}
+{{- $cuHostOnly := first (splitList ":" $cuAuthority) -}}
+{{- if gt (len $cuHostOnly) 253 -}}
+{{- fail (printf "connectUrl %q host exceeds 253 characters" $connectUrl) -}}
+{{- end -}}
+{{- if contains ":" $cuAuthority -}}
+{{- $cuPort := int ((splitList ":" $cuAuthority) | last) -}}
+{{- if or (lt $cuPort 1) (gt $cuPort 65535) -}}
+{{- fail (printf "connectUrl %q port must be in 1..65535" $connectUrl) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- $scheme := trim (toString (.Values.groupScheme | default "")) -}}
 {{- if not (and (contains "{factory}" $scheme) (contains "{stream}" $scheme) (contains "{role}" $scheme)) -}}
 {{- fail (printf "groupScheme %q must contain {factory}, {stream}, and {role} placeholders (H1)" $scheme) -}}

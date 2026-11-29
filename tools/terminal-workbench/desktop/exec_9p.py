@@ -26,6 +26,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import signal
 import stat
 import struct
@@ -479,7 +480,13 @@ def build_exec_env(
         "NEXUS_SLOT_ID": slot_id,
         "NEXUS_SANDBOX": "isolated",
         "NEXUS_WORK_DIR": str(work_root.resolve()),
+        "XDG_CONFIG_HOME": str(safe_home / ".config"),
+        "XDG_CACHE_HOME": str(safe_tmp / ".cache"),
+        "PI_CODING_AGENT_DIR": str(safe_home / ".pi"),
     }
+    node_opts = os.environ.get("NODE_OPTIONS", "").strip()
+    if node_opts and re.fullmatch(r"--max-old-space-size=[0-9]{2,5}", node_opts):
+        env["NODE_OPTIONS"] = node_opts
     if user_env:
         count = 0
         for raw_k, raw_v in user_env.items():

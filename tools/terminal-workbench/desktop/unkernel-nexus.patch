@@ -746,13 +746,15 @@ index 0000000..4b545e7
 +);
 diff --git a/web/src/apps/nexus/shell.ts b/web/src/apps/nexus/shell.ts
 new file mode 100644
-index 0000000..cdab5a3
+index 0000000..52a9650
 --- /dev/null
 +++ b/web/src/apps/nexus/shell.ts
-@@ -0,0 +1,196 @@
+@@ -0,0 +1,286 @@
 +// SPDX-License-Identifier: MIT
-+// Nexus Pod Shell: mounts the isolated Kata pod's /work over locked Wisp 9p2000.L (pod:5640)
-+// and starts an air-gapped deterministic hybrid routing shell using zero-SSH nexus-exec (pod:7682).
++// Nexus Pod Shell: mounts the isolated Kata pod's /work over locked Wisp 9p2000.L (pod:5640),
++// installs injection-safe PATH shims ($HOME/.nexus-route-bin) so bare heavy dev & coding-harness
++// commands auto-route to the Kata pod over zero-SSH nexus-exec (pod:7682), and preserves explicit
++// `tab`, `pod`, and `r` hybrid-routing overrides.
 +import type { TerminalApp } from "../types.ts";
 +
 +export const MOUNT_WORK_SH = `#!/bin/sh
@@ -777,14 +779,93 @@ index 0000000..cdab5a3
 +$SUDO mount -t 9p -o "trans=tcp,port=5640,version=9p2000.L,aname=/work,access=any\${UNAME_OPT},cache=readahead,noxattr,msize=65536" "$POD_IP" /work
 +`;
 +
++const SETUP_ROUTE_SHIMS_SH = `#!/bin/sh
++set -eu
++
++SHIM_DIR="\${HOME:-/root}/.nexus-route-bin"
++if [ -L "$SHIM_DIR" ]; then
++	printf '[nexus] refusing symlink shim dir: %s\\n' "$SHIM_DIR" >&2
++	exit 1
++fi
++mkdir -p "$SHIM_DIR"
++
++cat <<'DISPATCH' > "$SHIM_DIR/.nexus-route-exec"
++#!/bin/sh
++set -eu
++_cmd="\${0##*/}"
++case "$_cmd" in
++	""|[!A-Za-z0-9]*|*[!A-Za-z0-9._+-]*)
++		printf 'nexus-route: invalid command name: %s\\n' "$_cmd" >&2
++		exit 126
++		;;
++esac
++_cwd="\${PWD:-/work}"
++case "$_cwd" in
++	/work|/work/*) ;;
++	*) _cwd="/work" ;;
++esac
++exec "\${NEXUS_EXEC_BIN:-nexus-exec}" --cwd "$_cwd" -- "$_cmd" "$@"
++DISPATCH
++chmod 0755 "$SHIM_DIR/.nexus-route-exec"
++
++_RESERVED=" sh ash bash dash zsh env sudo mount umount timeout stty ls cat head tail pwd echo printf clear cd export unset alias which type true false wc cut tr sort uniq basename dirname date stat readlink realpath id uname mkdir rmdir touch cp mv rm ln chmod less more vi git-credential-nexus "
++_STATIC_CMDS="pi git rg python python3 pytest node npm pnpm yarn make cmake ninja cargo rustc go gcc g++ clang tmux kubectl helm tofu terraform"
++
++_install_shim() {
++	_name="$1"
++	case "$_name" in
++		""|[!A-Za-z0-9]*|nexus-*|*[!A-Za-z0-9._+-]*)
++			return 0
++			;;
++	esac
++	case "$_RESERVED" in
++		*" $_name "*)
++			return 0
++			;;
++	esac
++	ln -sf ".nexus-route-exec" "$SHIM_DIR/$_name"
++}
++
++# Dynamically discover pod-baked CLI binaries in /usr/local/bin (e.g. coding-harness images)
++# so bare invocations auto-route to the Kata pod without bloating the Alpine browser rootfs.
++# Prune stale symlinks only when discovery returned a non-empty list so transient timeouts
++# preserve previously installed dynamic shims (R2-L4).
++_DISCOVERED="$(timeout 4 "\${NEXUS_EXEC_BIN:-nexus-exec}" --cwd /work -- /bin/sh -c 'for p in /usr/local/bin/*; do [ -f "$p" ] && [ -x "$p" ] && basename -- "$p"; done' 2>/dev/null || true)"
++if [ -n "$_DISCOVERED" ]; then
++	for _old in "$SHIM_DIR"/* "$SHIM_DIR"/.*; do
++		case "$_old" in
++			"$SHIM_DIR/."|"$SHIM_DIR/..") continue ;;
++		esac
++		[ -L "$_old" ] && rm -f -- "$_old"
++	done
++fi
++set -f
++for _c in $_STATIC_CMDS; do
++	_install_shim "$_c"
++done
++printf '%s\\n' "$_DISCOVERED" | while IFS= read -r _c; do
++	[ -n "$_c" ] || continue
++	_install_shim "$_c"
++done
++`;
++
 +const ROUTING_SH = `# Air-gapped deterministic Nexus Hybrid Desktop router (zero sshd / zero SSH keys).
 +NEXUS_ROUTING_JUDGE="\${NEXUS_ROUTING_JUDGE:-table-only}"
 +NEXUS_VERDICTS_FILE="\${NEXUS_VERDICTS_FILE:-/work/.tabsplit/verdicts}"
 +NEXUS_CPU_DEMOTE_MS="\${NEXUS_CPU_DEMOTE_MS:-2000}"
 +NEXUS_EXEC_BIN="\${NEXUS_EXEC_BIN:-nexus-exec}"
++NEXUS_SHIM_DIR="\${HOME:-/root}/.nexus-route-bin"
++if [ -z "\${NEXUS_BASE_PATH:-}" ]; then
++	NEXUS_BASE_PATH="$PATH"
++fi
++case ":$PATH:" in
++	*":$NEXUS_SHIM_DIR:"*) ;;
++	*) [ -d "$NEXUS_SHIM_DIR" ] && PATH="$NEXUS_SHIM_DIR:$PATH" ;;
++esac
++export NEXUS_BASE_PATH PATH
 +
 +NEXUS_ROUTE_TAB_CMDS=" ls cat head tail pwd echo printf clear cd export unset alias which type true false wc cut tr sort uniq basename dirname date stat readlink realpath env id uname mkdir rmdir touch cp mv rm ln chmod less more vi "
-+NEXUS_ROUTE_POD_CMDS=" git cargo rustc go python python3 pytest node npm pnpm yarn make cmake ninja gcc g++ clang cc ld docker podman kubectl helm tofu terraform curl wget rsync tar gzip zstd xz find grep awk sed diff patch strace perf gdb lldb "
++NEXUS_ROUTE_POD_CMDS=" pi rg tmux git cargo rustc go python python3 pytest node npm pnpm yarn make cmake ninja gcc g++ clang cc ld docker podman kubectl helm tofu terraform curl wget rsync tar gzip zstd xz find grep awk sed diff patch strace perf gdb lldb "
 +
 +_nexus_now_ms() {
 +	if [ -r /proc/uptime ]; then
@@ -894,6 +975,7 @@ index 0000000..cdab5a3
 +		printf 'usage: tab <command> [args...]\\n' >&2
 +		return 2
 +	fi
++	local PATH="\$NEXUS_BASE_PATH"
 +	"\$@"
 +}
 +
@@ -902,7 +984,7 @@ index 0000000..cdab5a3
 +		printf 'usage: r <command> [args...]\\n' >&2
 +		return 2
 +	fi
-+	local _base _target _t0 _t1 _elapsed _rc
++	local _base _target _t0 _t1 _elapsed _rc=0
 +	_base="\$(basename -- "\$1" 2>/dev/null || printf '%s' "\$1")"
 +	_target="\$(nexus_route_decide "\$_base")"
 +	if [ "\$_target" = "pod" ]; then
@@ -910,8 +992,7 @@ index 0000000..cdab5a3
 +		return \$?
 +	fi
 +	_t0="\$(_nexus_now_ms)"
-+	"\$@"
-+	_rc=\$?
++	tab "\$@" || _rc=\$?
 +	_t1="\$(_nexus_now_ms)"
 +	_elapsed=\$((_t1 - _t0))
 +	nexus_route_record_timing "\$_base" "\$_elapsed"
@@ -920,13 +1001,21 @@ index 0000000..cdab5a3
 +
 +PS1='\\033[36mnexus\\033[0m:\\033[1m\${PWD}\\033[0m \$ '
 +printf '\\033[32m[nexus]\\033[0m /work mounted via 9p2000.L (pod:5640) · remote exec via nexus-exec (pod:7682)\\n'
-+printf '\\033[90mCommands: pod <cmd> (Kata pod) · tab <cmd> (browser tab) · r <cmd> (hybrid router) · nexus-info\\033[0m\\n'
++printf '\\033[90mAuto-routed to Kata pod: heavy dev & coding-harness tools · overrides: tab <cmd> · pod <cmd> · r <cmd> · nexus-info\\033[0m\\n'
 +`;
 +
 +const ENTER_SH = `#!/bin/sh
 +set -eu
 +APP_DIR="$PWD"
 +sh "$APP_DIR/mount-work.sh"
++sh "$APP_DIR/setup-route-shims.sh"
++NEXUS_BASE_PATH="$PATH"
++SHIM_DIR="\${HOME:-/root}/.nexus-route-bin"
++case ":$PATH:" in
++	*":$SHIM_DIR:"*) ;;
++	*) PATH="$SHIM_DIR:$PATH" ;;
++esac
++export NEXUS_BASE_PATH PATH
 +cd /work
 +ENV="$APP_DIR/routing-sh" exec /bin/sh -i
 +`;
@@ -934,13 +1023,14 @@ index 0000000..cdab5a3
 +export default {
 +	id: "pod-shell",
 +	title: "Pod shell",
-+	desc: "Hybrid shell on pod /work (9p2000.L pod:5640 + zero-SSH nexus-exec pod:7682)",
++	desc: "Hybrid shell on pod /work (9p2000.L pod:5640 + auto-routed zero-SSH nexus-exec pod:7682)",
 +	icon: { svg: '<path fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" d="m5 7 5 5-5 5m8 0h6"/>' },
 +	colors: ["#1b6f7a", "#0a2b30"],
 +	needs: { net: true },
 +	terminal: "window",
 +	files: {
 +		"mount-work.sh": { content: MOUNT_WORK_SH, mode: 0o755 },
++		"setup-route-shims.sh": { content: SETUP_ROUTE_SHIMS_SH, mode: 0o755 },
 +		"routing-sh": { content: ROUTING_SH, mode: 0o644 },
 +		"enter.sh": { content: ENTER_SH, mode: 0o755 },
 +	},

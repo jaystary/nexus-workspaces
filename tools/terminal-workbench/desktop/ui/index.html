@@ -3,103 +3,206 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Nexus Hybrid Desktop Workbench</title>
+  <title>Nexus Hybrid Desktop</title>
   <link rel="stylesheet" href="__DESKTOP_PATH__/assets/desktop.css">
 </head>
 <body
   data-desktop-path="__DESKTOP_PATH__"
   data-terminal-path="__TERMINAL_PATH__"
   data-stream-name="__STREAM_NAME__"
+  data-factory-name="__FACTORY_NAME__"
+  data-connect-url="__CONNECT_URL__"
   data-storage-mode="__STORAGE_MODE__"
   data-routing-judge="__ROUTING_JUDGE__"
   data-max-ws-lifetime="__MAX_WS_LIFETIME__"
   data-handover-at="__HANDOVER_AT__"
 >
-  <div class="desktop-shell">
-    <header class="topbar">
-      <div class="topbar-left">
-        <div class="brand">
-          <span class="brand-glyph" aria-hidden="true">[]</span>
-          <span class="brand-title">Nexus Hybrid Desktop</span>
-        </div>
-        <span class="pill" id="stream-pill">stream: __STREAM_NAME__</span>
-        <span class="pill" id="storage-pill">storage: __STORAGE_MODE__</span>
-        <span class="pill" id="judge-pill">routing: __ROUTING_JUDGE__</span>
+  <a class="fx-skip" href="#vm-stage">Skip to desktop</a>
+  <div class="fx-shell">
+    <nav class="fx-side" id="nexus-sidebar" data-rail="true" aria-label="Primary navigation">
+      <div class="fx-side-head">
+        <a class="fx-brand" href="__DESKTOP_PATH__/" title="Nexus Hybrid Desktop">
+          <svg viewBox="0 0 422 100" preserveAspectRatio="xMinYMid slice" role="img" aria-label="Nexus">
+            <g><rect x="0" y="0" width="20" height="14" rx="2" fill="var(--fx-brand-ink)"/><rect x="24" y="0" width="24" height="14" rx="2" fill="var(--fx-brand-red)"/><rect x="80" y="0" width="20" height="14" rx="2" fill="var(--fx-brand-ink)"/></g>
+            <g><rect x="0" y="21.5" width="20" height="14" rx="2" fill="var(--fx-brand-ink)"/><rect x="31" y="21.5" width="24" height="14" rx="2" fill="var(--fx-brand-red)"/><rect x="80" y="21.5" width="20" height="14" rx="2" fill="var(--fx-brand-ink)"/></g>
+            <g><rect x="0" y="43" width="20" height="14" rx="2" fill="var(--fx-brand-ink)"/><rect x="38" y="43" width="24" height="14" rx="2" fill="var(--fx-brand-red)"/><rect x="80" y="43" width="20" height="14" rx="2" fill="var(--fx-brand-ink)"/></g>
+            <g><rect x="0" y="64.5" width="20" height="14" rx="2" fill="var(--fx-brand-ink)"/><rect x="45" y="64.5" width="24" height="14" rx="2" fill="var(--fx-brand-red)"/><rect x="80" y="64.5" width="20" height="14" rx="2" fill="var(--fx-brand-ink)"/></g>
+            <g><rect x="0" y="86" width="20" height="14" rx="2" fill="var(--fx-brand-ink)"/><rect x="52" y="86" width="24" height="14" rx="2" fill="var(--fx-brand-red)"/><rect x="80" y="86" width="20" height="14" rx="2" fill="var(--fx-brand-ink)"/></g>
+            <g transform="translate(138.25 23.38) scale(0.619)">
+              <clipPath id="nx-desk-logo-clip"><rect x="-20" y="-7" width="104" height="100"/></clipPath>
+              <path fill="none" stroke="var(--fx-brand-ink)" stroke-width="14" stroke-linejoin="round" d="M0,93V-7M0,32A32,32 0 0 1 64,32V93"/>
+              <path fill="none" stroke="var(--fx-brand-ink)" stroke-width="14" stroke-linejoin="round" transform="translate(94 0)" d="M0,43H93M86,43A43,43 0 1 0 76,70.6"/>
+              <g transform="translate(207 0)" clip-path="url(#nx-desk-logo-clip)"><path fill="none" stroke="var(--fx-brand-ink)" stroke-width="14" stroke-linejoin="round" d="M-6.4,-17L70.4,103M70.4,-17L-6.4,103"/></g>
+              <path fill="none" stroke="var(--fx-brand-ink)" stroke-width="14" stroke-linejoin="round" transform="translate(300 0)" d="M0,-7V54A32,32 0 0 0 64,54M64,-7V93"/>
+              <path fill="none" stroke="var(--fx-brand-ink)" stroke-width="14" stroke-linejoin="round" transform="translate(396 0)" d="M51.5,12.4A27,21.5 0 1 0 27,43A27,21.5 0 1 1 2.5,73.6"/>
+            </g>
+          </svg>
+        </a>
+        <button
+          type="button"
+          class="fx-side-toggle"
+          id="btn-sidebar-toggle"
+          aria-expanded="false"
+          aria-controls="sidebar-nav-links"
+          aria-label="Expand sidebar"
+          title="Expand sidebar"
+        >
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+        </button>
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm fx-nav-toggle"
+          id="btn-mobile-nav-toggle"
+          aria-expanded="false"
+          aria-controls="sidebar-nav-links"
+        >
+          Navigation
+        </button>
       </div>
-      <div class="topbar-right">
-        <span class="pill" id="wisp-state-pill">
-          <span class="dot" id="wisp-dot"></span>
-          <span id="wisp-state-text">Checking browser capabilities…</span>
+
+      <div class="fx-switch" aria-label="Workspace scope">
+        <span class="fx-switch-head">
+          <b id="sidebar-stream-name">__STREAM_NAME__</b>
         </span>
-        <span class="pill" id="epoch-pill">epoch: 0</span>
-        <a class="btn btn-secondary btn-sm" id="btn-open-terminal" href="__TERMINAL_HREF__">Open Terminal (__TERMINAL_LABEL__)</a>
+        <span class="fx-ver hidden" id="sidebar-factory-row">
+          <span>Factory</span>
+          <span class="fx-code" id="sidebar-factory-name">__FACTORY_NAME__</span>
+        </span>
+        <span class="fx-ver">
+          <span>Stream</span>
+          <span class="fx-code" id="sidebar-stream-code">__STREAM_NAME__</span>
+        </span>
+        <a class="fx-switch-action hidden" id="sidebar-connect-switch" href="__CONNECT_URL__" rel="noopener noreferrer">
+          <span>Switch Workspace</span>
+          <span aria-hidden="true">&nearr;</span>
+        </a>
       </div>
-    </header>
 
-    <section class="fallback-banner hidden" id="fallback-banner" role="alert">
-      <div class="fallback-copy">
-        <strong>Browser Hybrid Desktop Unavailable</strong>
-        <p id="fallback-reason">
-          This browser session does not expose WebAssembly JSPI (<code>WebAssembly.Suspending</code>) or Cross-Origin Isolation (<code>self.crossOriginIsolated</code>), which can occur on older browsers or corporate Enhanced Security Mode policies.
-        </p>
-      </div>
-      <a class="btn btn-primary" id="btn-fallback-terminal" href="__TERMINAL_HREF__">Open Terminal (__TERMINAL_LABEL__)</a>
-    </section>
-
-    <section class="auth-banner hidden" id="auth-banner" role="alert">
-      <div class="fallback-copy">
-        <strong>Session Re-Authentication Required</strong>
-        <p id="auth-reason">Your identity session could not be refreshed before the 15-minute WebSocket lifetime cap.</p>
-      </div>
-      <button type="button" class="btn btn-primary" id="btn-reauth">Sign In Again</button>
-    </section>
-
-    <main class="desktop-main">
-      <section class="vm-stage" id="vm-stage" aria-label="Same-origin Unkernel desktop runtime">
-        <div class="stage-header">
-          <div class="stage-meta">
-            <span class="stage-title" id="vm-title">Isolated Unkernel Tab + Per-Person Kata Pod</span>
-            <code class="meta-code" id="session-id-code">session: —</code>
-            <code class="meta-code" id="conn-id-code">wisp: —</code>
-          </div>
-          <div class="stage-actions">
-            <button type="button" class="btn btn-ghost btn-sm" id="btn-handover-now" disabled>Trigger Pre-Expiry Handover</button>
-            <button type="button" class="btn btn-ghost btn-sm" id="btn-reconnect-wisp" disabled>Reconnect Wisp</button>
-            <button type="button" class="btn btn-ghost btn-sm hidden" id="btn-toggle-log" aria-pressed="false">Show Log</button>
-            <button type="button" class="btn btn-ghost btn-sm" id="btn-toggle-inspector" aria-pressed="true">Hide Inspector</button>
-          </div>
+      <div id="sidebar-nav-links" class="fx-nav-links">
+        <div class="fx-nav-group">
+          <div class="fx-navh">Workspace</div>
+          <a class="fx-nav" href="__DESKTOP_PATH__/" aria-current="page" title="Desktop">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+            <span>Desktop</span>
+          </a>
+          <a class="fx-nav" href="__TERMINAL_HREF__" title="Terminal">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+            <span>Terminal</span>
+          </a>
+          <a class="fx-nav" href="__TERMINAL_HREF__#cli" title="Local Terminal">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+            <span>Local Terminal</span>
+          </a>
         </div>
-        <div class="vm-canvas" id="vm-canvas" tabindex="0">
-          <div class="runtime-frame-host hidden" id="vm-frame-host"></div>
-          <div class="boot-log" id="boot-log" role="log" aria-live="polite"></div>
+
+        <div class="fx-side-portal hidden" id="sidebar-portal-wrap">
+          <a class="fx-nav fx-portal-link" id="sidebar-connect-link" href="__CONNECT_URL__" rel="noopener noreferrer" title="All Workspaces (Connect Portal)">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+            <span>All Workspaces</span>
+          </a>
         </div>
+      </div>
+    </nav>
+
+    <div class="desktop-shell">
+      <header class="topbar">
+        <div class="topbar-left">
+          <div class="brand">
+            <span class="brand-title">Nexus Hybrid Desktop</span>
+          </div>
+          <span class="pill pill-stream" id="stream-pill">__STREAM_NAME__</span>
+        </div>
+        <div class="topbar-right">
+          <div class="diag-menu">
+            <button
+              type="button"
+              class="pill pill-status"
+              id="wisp-state-pill"
+              popovertarget="connection-drawer"
+              aria-haspopup="dialog"
+              aria-controls="connection-drawer"
+              aria-label="Connection status and diagnostics"
+            >
+              <span class="dot" id="wisp-dot"></span>
+              <span id="wisp-state-text">Connecting…</span>
+              <span class="caret" aria-hidden="true">&#9662;</span>
+            </button>
+
+            <div id="connection-drawer" class="diag-popover" popover="auto" role="dialog" aria-label="Connection and diagnostics">
+              <div class="diag-head">Connection &amp; Diagnostics</div>
+              <dl class="diag-kv">
+                <dt>Session</dt><dd><code class="meta-code" id="session-id-code">session: —</code></dd>
+                <dt>Transport</dt><dd><code class="meta-code" id="conn-id-code">wisp: —</code></dd>
+                <dt>Epoch</dt><dd><span class="meta-code" id="epoch-pill">epoch: 0</span></dd>
+                <dt>Storage</dt><dd><span class="meta-code" id="storage-pill">storage: __STORAGE_MODE__</span></dd>
+                <dt>Routing</dt><dd><span class="meta-code" id="judge-pill">routing: __ROUTING_JUDGE__</span></dd>
+              </dl>
+              <div class="diag-divider"></div>
+              <div class="diag-actions">
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-handover-now" disabled>Trigger Pre-Expiry Handover</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-reconnect-wisp" disabled>Reconnect Wisp</button>
+                <button type="button" class="btn btn-ghost btn-sm hidden" id="btn-toggle-log" aria-pressed="false">Show Log</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-toggle-inspector" aria-pressed="false">Show Inspector</button>
+              </div>
+            </div>
+          </div>
+
+          <a class="btn btn-secondary btn-sm" id="btn-open-terminal" href="__TERMINAL_HREF__">Open Terminal</a>
+        </div>
+      </header>
+
+      <section class="fallback-banner hidden" id="fallback-banner" role="alert">
+        <div class="fallback-copy">
+          <strong>Browser Hybrid Desktop Unavailable</strong>
+          <p id="fallback-reason">
+            This browser session does not expose WebAssembly JSPI (<code>WebAssembly.Suspending</code>) or Cross-Origin Isolation (<code>self.crossOriginIsolated</code>), which can occur on older browsers or corporate Enhanced Security Mode policies.
+          </p>
+        </div>
+        <a class="btn btn-primary" id="btn-fallback-terminal" href="__TERMINAL_HREF__">Open Terminal (__TERMINAL_LABEL__)</a>
       </section>
 
-      <aside class="inspector" id="desktop-inspector" aria-label="Hybrid Desktop Security and Handover Status">
-        <div class="card">
-          <div class="card-title">Same-Origin Runtime Bundle</div>
-          <dl class="kv-list">
-            <dt>Asset Origin</dt><dd class="val-ok">100% same-origin (<code>__DESKTOP_PATH__/static/</code>)</dd>
-            <dt>Isolation Headers</dt><dd class="val-ok">COOP same-origin · COEP require-corp</dd>
-            <dt>Wasm JSPI</dt><dd id="cap-jspi">—</dd>
-            <dt>Cross-Origin Isolated</dt><dd id="cap-coi">—</dd>
-            <dt>Bundle Manifest</dt><dd id="bundle-status">Loading…</dd>
-            <dt>VM Runtime</dt><dd id="runtime-state">—</dd>
-          </dl>
+      <section class="auth-banner hidden" id="auth-banner" role="alert">
+        <div class="fallback-copy">
+          <strong>Session Re-Authentication Required</strong>
+          <p id="auth-reason">Your identity session could not be refreshed before the 15-minute WebSocket lifetime cap.</p>
         </div>
+        <button type="button" class="btn btn-primary" id="btn-reauth">Sign In Again</button>
+      </section>
 
-        <div class="card">
-          <div class="card-title">Locked Wisp Multiplexer</div>
-          <dl class="kv-list">
-            <dt>Allowed Targets</dt><dd><code>pod:7682</code> (exec) · <code>pod:5640</code> (9p /work)</dd>
-            <dt>Raw IPs / External</dt><dd class="val-ok">Refused fail-closed (Wisp CLOSE 0x47)</dd>
-            <dt>SSH / Root</dt><dd class="val-ok">Zero sshd · Zero SSH keys · UID 65532</dd>
-            <dt>Pre-Expiry Handover</dt><dd id="handover-countdown">T = __HANDOVER_AT__s / __MAX_WS_LIFETIME__s</dd>
-            <dt>Completed Handovers</dt><dd id="handover-count">0</dd>
-          </dl>
-        </div>
-      </aside>
-    </main>
+      <main class="desktop-main inspector-collapsed">
+        <section class="vm-stage" id="vm-stage" aria-label="Same-origin Unkernel desktop runtime">
+          <div class="vm-canvas" id="vm-canvas" tabindex="0">
+            <div class="runtime-frame-host hidden" id="vm-frame-host"></div>
+            <div class="boot-log" id="boot-log" role="log" aria-live="polite"></div>
+          </div>
+        </section>
+
+        <aside class="inspector" id="desktop-inspector" aria-label="Hybrid Desktop Security and Handover Status">
+          <div class="card">
+            <div class="card-title">Same-Origin Runtime Bundle</div>
+            <dl class="kv-list">
+              <dt>Asset Origin</dt><dd class="val-ok">100% same-origin (<code>__DESKTOP_PATH__/static/</code>)</dd>
+              <dt>Isolation Headers</dt><dd class="val-ok">COOP same-origin · COEP require-corp</dd>
+              <dt>Wasm JSPI</dt><dd id="cap-jspi">—</dd>
+              <dt>Cross-Origin Isolated</dt><dd id="cap-coi">—</dd>
+              <dt>Bundle Manifest</dt><dd id="bundle-status">Loading…</dd>
+              <dt>VM Runtime</dt><dd id="runtime-state">—</dd>
+            </dl>
+          </div>
+
+          <div class="card">
+            <div class="card-title">Locked Wisp Multiplexer</div>
+            <dl class="kv-list">
+              <dt>Allowed Targets</dt><dd><code>pod:7682</code> (exec) · <code>pod:5640</code> (9p /work)</dd>
+              <dt>Raw IPs / External</dt><dd class="val-ok">Refused fail-closed (Wisp CLOSE 0x47)</dd>
+              <dt>SSH / Root</dt><dd class="val-ok">Zero sshd · Zero SSH keys · UID 65532</dd>
+              <dt>Pre-Expiry Handover</dt><dd id="handover-countdown">T = __HANDOVER_AT__s / __MAX_WS_LIFETIME__s</dd>
+              <dt>Completed Handovers</dt><dd id="handover-count">0</dd>
+            </dl>
+          </div>
+        </aside>
+      </main>
+    </div>
   </div>
 
   <script src="__DESKTOP_PATH__/assets/desktop.js" defer></script>

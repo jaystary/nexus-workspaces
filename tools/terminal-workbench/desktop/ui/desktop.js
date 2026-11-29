@@ -41,6 +41,13 @@
     btnReconnect: document.getElementById("btn-reconnect-wisp"),
     btnToggleLog: document.getElementById("btn-toggle-log"),
     btnToggleInspector: document.getElementById("btn-toggle-inspector"),
+    sidebar: document.getElementById("nexus-sidebar"),
+    btnSidebarToggle: document.getElementById("btn-sidebar-toggle"),
+    btnMobileNavToggle: document.getElementById("btn-mobile-nav-toggle"),
+    connectionDrawer: document.getElementById("connection-drawer"),
+    sidebarFactoryRow: document.getElementById("sidebar-factory-row"),
+    sidebarConnectSwitch: document.getElementById("sidebar-connect-switch"),
+    sidebarPortalWrap: document.getElementById("sidebar-portal-wrap"),
   };
 
   function logLine(text) {
@@ -167,7 +174,7 @@
       if (els.epochPill) els.epochPill.textContent = `epoch: ${this.epoch}`;
       if (els.connCode) els.connCode.textContent = `wisp: ${this.connId}`;
       if (els.handoverCount) els.handoverCount.textContent = String(this.handoverCount);
-      setStatus("ok", `Connected (handover #${this.handoverCount})`);
+      setStatus("ok", "Connected");
       logLine(
         `seamless fenced HANDOVER complete -> conn=${this.connId} epoch=${this.epoch} migrated=${JSON.stringify(msg.migrated_streams || [])}`
       );
@@ -277,7 +284,7 @@
           }
           this.connectingWs = null;
           this.ws = sock;
-          setStatus("ok", "Connected (locked Wisp)");
+          setStatus("ok", "Connected");
           if (els.btnHandoverNow) els.btnHandoverNow.disabled = false;
           if (els.btnReconnect) els.btnReconnect.disabled = false;
         }
@@ -813,7 +820,133 @@
     return `${desktopPath}/static/${safeEntry}?${params.toString()}`;
   }
 
+  function isSafeConnectUrl(raw) {
+    const clean = (raw || "").trim();
+    if (!clean || clean.length > 512) return false;
+    if (/[\u0000-\u0020\u007f"'<>\\?#]/.test(clean)) return false;
+    if (clean.split("/").includes("..")) return false;
+    if (clean.startsWith("/")) {
+      if (clean.startsWith("//")) return false;
+      return true;
+    }
+    try {
+      const parsed = new URL(clean);
+      if (parsed.username || parsed.password || !parsed.hostname || parsed.search || parsed.hash) return false;
+      const host = parsed.hostname;
+      const isRfc1123 =
+        host.length <= 253 &&
+        /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/.test(host);
+      if (parsed.protocol === "https:") return isRfc1123;
+      if (parsed.protocol === "http:" && (host === "127.0.0.1" || host === "localhost" || host === "[::1]")) {
+        return true;
+      }
+    } catch (_err) {
+      return false;
+    }
+    return false;
+  }
+
+  function wireSidebarControls() {
+    const factoryName = (body.dataset.factoryName || "").trim();
+    if (factoryName && els.sidebarFactoryRow) {
+      els.sidebarFactoryRow.classList.remove("hidden");
+    }
+    const connectUrl = (body.dataset.connectUrl || "").trim();
+    if (isSafeConnectUrl(connectUrl)) {
+      if (els.sidebarConnectSwitch) els.sidebarConnectSwitch.classList.remove("hidden");
+      if (els.sidebarPortalWrap) els.sidebarPortalWrap.classList.remove("hidden");
+    }
+    if (els.btnSidebarToggle && els.sidebar) {
+      els.btnSidebarToggle.addEventListener("click", () => {
+        const isRail = els.sidebar.hasAttribute("data-rail");
+        if (isRail) {
+          els.sidebar.removeAttribute("data-rail");
+        } else {
+          els.sidebar.setAttribute("data-rail", "true");
+        }
+        const expanded = isRail;
+        els.btnSidebarToggle.setAttribute("aria-expanded", String(expanded));
+        const label = expanded ? "Collapse sidebar" : "Expand sidebar";
+        els.btnSidebarToggle.setAttribute("aria-label", label);
+        els.btnSidebarToggle.title = label;
+      });
+    }
+    if (els.btnMobileNavToggle && els.sidebar) {
+      els.btnMobileNavToggle.addEventListener("click", () => {
+        setMobileNavOpen(els.sidebar.getAttribute("data-mobile-open") !== "true");
+      });
+      document.addEventListener("click", (ev) => {
+        if (
+          els.sidebar.getAttribute("data-mobile-open") === "true" &&
+          ev.target instanceof Node &&
+          !els.sidebar.contains(ev.target)
+        ) {
+          setMobileNavOpen(false);
+        }
+      });
+      document.addEventListener("keydown", (ev) => {
+        if (ev.key === "Escape" && els.sidebar.getAttribute("data-mobile-open") === "true") {
+          setMobileNavOpen(false);
+          els.btnMobileNavToggle.focus();
+        }
+      });
+      if (typeof window.matchMedia === "function") {
+        const wideMq = window.matchMedia("(min-width: 901px)");
+        const onMedia = () => {
+          if (wideMq.matches) setMobileNavOpen(false);
+        };
+        if (wideMq.addEventListener) wideMq.addEventListener("change", onMedia);
+      }
+    }
+    // M2: Dismiss native popover="auto" diagnostics drawer when focus leaves the host window
+    // (e.g. clicking inside the Unkernel iframe or switching browser windows).
+    window.addEventListener("blur", dismissConnectionDrawer);
+  }
+
+  function setMobileNavOpen(open) {
+    if (!els.sidebar || !els.btnMobileNavToggle) return;
+    if (open) {
+      els.sidebar.setAttribute("data-mobile-open", "true");
+    } else {
+      els.sidebar.removeAttribute("data-mobile-open");
+    }
+    els.btnMobileNavToggle.setAttribute("aria-expanded", String(Boolean(open)));
+  }
+
+  function dismissConnectionDrawer() {
+    setMobileNavOpen(false);
+    const drawer = els.connectionDrawer || document.getElementById("connection-drawer");
+    if (drawer && typeof drawer.hidePopover === "function") {
+      try {
+        if (drawer.matches(":popover-open")) {
+          drawer.hidePopover();
+        }
+      } catch (_err) {
+        /* ignore */
+      }
+    }
+  }
+
+  function bindIframeDrawerDismiss(iframe) {
+    if (!iframe) return;
+    const attach = () => {
+      try {
+        const doc = iframe.contentDocument;
+        if (!doc) return;
+        doc.removeEventListener("pointerdown", dismissConnectionDrawer, true);
+        doc.removeEventListener("focusin", dismissConnectionDrawer, true);
+        doc.addEventListener("pointerdown", dismissConnectionDrawer, true);
+        doc.addEventListener("focusin", dismissConnectionDrawer, true);
+      } catch (_err) {
+        /* cross-origin fallback relies on window blur */
+      }
+    };
+    iframe.addEventListener("load", attach);
+    attach();
+  }
+
   function wireStageControls() {
+    wireSidebarControls();
     if (els.btnToggleInspector && els.desktopMain) {
       els.btnToggleInspector.addEventListener("click", () => {
         const collapsed = els.desktopMain.classList.toggle("inspector-collapsed");
@@ -849,6 +982,7 @@
     iframe.setAttribute("referrerpolicy", "no-referrer");
 
     bridge.attachIframe(iframe);
+    bindIframeDrawerDismiss(iframe);
 
     const frameUrl = buildUnkernelIframeUrl(safeEntry, manifest, desktopCfg);
     els.vmCanvas.classList.add("live-runtime");

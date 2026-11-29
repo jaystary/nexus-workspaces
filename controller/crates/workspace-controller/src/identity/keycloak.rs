@@ -22,7 +22,7 @@ use workspace_model::declarations::{InstallationSpec, McpManagedClientSpec};
 use workspace_model::domain::StreamName;
 use workspace_model::error::Redacted;
 use workspace_model::quantities::{
-    MAX_LOGIN_REDIRECT_URIS, is_dns_label, is_group_claim, is_https_redirect_uri,
+    MAX_LOGIN_REDIRECT_URIS, is_dns_label, is_factory_name, is_group_claim, is_https_redirect_uri,
     is_kernel_audience, is_login_redirect_uri, is_mcp_scope, is_mcp_subject_dn, is_mcp_vendor_name,
     parse_pem_ca_bundle_with_limit,
 };
@@ -36,6 +36,7 @@ use crate::identity::adapter::{
 };
 use crate::identity::jwks::{PublicJwks, is_valid_base64url};
 use crate::identity::{IdentityError, StreamSaIssuer};
+use crate::rbac::validate_group_scheme;
 
 /// Standard Kubernetes projected ServiceAccount token mount path.
 pub const DEFAULT_SA_TOKEN_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount/token";
@@ -334,6 +335,13 @@ pub const MAPPER_MCP_KERNEL_AUDIENCE: &str = "mcp-kernel-audience";
 pub const MAPPER_MCP_KERNEL_HUMAN: &str = "mcp-kernel-human";
 pub const MAPPER_MCP_KERNEL_CHANNEL: &str = "mcp-kernel-channel";
 pub const MAPPER_MCP_KERNEL_APPLICATION_ROLES: &str = "mcp-kernel-application-roles";
+/// Stream-scoped `oidc-usermodel-client-role-mapper` emitting `claims["roles"]` prefixed with
+/// `/<factory>/<stream>/` (derived from `groupScheme`, zero foreign-Stream realm group leakage).
+pub const MAPPER_MCP_KERNEL_ROLES: &str = "mcp-kernel-scoped-roles";
+
+/// Default `installation.identity.groupScheme` template used to prefix Stream-scoped `roles`
+/// claims on `stream-<name>-mcp-kernel`.
+pub const DEFAULT_GROUP_SCHEME: &str = "/{factory}/{stream}/{role}";
 
 /// Sole Keycloak default client scope permitted on `stream-<name>-login` and
 /// `stream-<name>-kernel` (`basic` emits the standard `sub` claim in Keycloak 25+/26 while
@@ -406,6 +414,13 @@ pub struct KeycloakAdapterConfig {
     /// OIDC claim name carrying group paths (`installation.identity.groupClaim`), mapped onto each
     /// Stream's public PKCE login client (`stream-<name>-login`).
     pub group_claim: String,
+    /// Optional installation Factory name (`installation.factory`) used together with
+    /// `group_scheme` to derive the Stream-scoped `rolePrefix` (e.g. `/<factory>/<stream>/`) for
+    /// `MAPPER_MCP_KERNEL_ROLES` on `stream-<name>-mcp-kernel` (zero foreign-Stream leakage).
+    pub factory_name: Option<String>,
+    /// Universal group path template (`installation.identity.groupScheme`, default
+    /// `"/{factory}/{stream}/{role}"`).
+    pub group_scheme: String,
     /// OAuth 2.0 redirect URIs configured on each Stream's public PKCE login client
     /// (`installation.identity.loginRedirectUris`, defaulting to [`DEFAULT_LOGIN_REDIRECT_URIS`]).
     pub login_redirect_uris: Vec<String>,
@@ -450,6 +465,8 @@ impl KeycloakAdapterConfig {
             lowest_data_class: DEFAULT_LOWEST_DATA_CLASS.to_owned(),
             hosted_model_clearance: DEFAULT_HOSTED_MODEL_CLEARANCE.to_owned(),
             group_claim: DEFAULT_GROUP_CLAIM.to_owned(),
+            factory_name: None,
+            group_scheme: DEFAULT_GROUP_SCHEME.to_owned(),
             login_redirect_uris: DEFAULT_LOGIN_REDIRECT_URIS
                 .iter()
                 .map(|uri| (*uri).to_owned())
@@ -489,6 +506,8 @@ impl KeycloakAdapterConfig {
             spec.controller.identity_client_id.clone(),
         );
         cfg.group_claim.clone_from(&spec.identity.group_claim);
+        cfg.factory_name = Some(spec.factory.clone());
+        cfg.group_scheme.clone_from(&spec.identity.group_scheme);
         if let Some(ref subject) = spec.identity.workload_subject {
             cfg.workload_subject.clone_from(subject);
         }
@@ -528,6 +547,20 @@ impl KeycloakAdapterConfig {
         validate_data_class_label(&self.lowest_data_class, "lowestDataClass")?;
         validate_data_class_label(&self.hosted_model_clearance, "hostedModelClearance")?;
         validate_group_claim(&self.group_claim)?;
+        if let Some(ref factory) = self.factory_name
+            && !is_factory_name(factory)
+        {
+            return Err(IdentityError::InvalidConfig {
+                field: "factoryName",
+                reason: "must be a valid RFC 1123 DNS label of at most 30 characters without dots",
+            });
+        }
+        validate_group_scheme(&self.group_scheme).map_err(|reason| {
+            IdentityError::InvalidConfig {
+                field: "groupScheme",
+                reason,
+            }
+        })?;
         validate_login_redirect_uris(&self.login_redirect_uris)?;
         validate_optional_kernel_audience(self.kernel_audience.as_deref())?;
         validate_optional_app_domain(self.app_domain.as_deref())?;
@@ -651,6 +684,8 @@ pub struct KeycloakIdentityAdapter {
     lowest_data_class: String,
     hosted_model_clearance: String,
     group_claim: String,
+    factory_name: Option<String>,
+    group_scheme: String,
     login_redirect_uris: Vec<String>,
     kernel_audience: Option<String>,
     app_domain: Option<String>,
@@ -685,6 +720,20 @@ impl KeycloakIdentityAdapter {
         validate_data_class_label(&config.lowest_data_class, "lowestDataClass")?;
         validate_data_class_label(&config.hosted_model_clearance, "hostedModelClearance")?;
         validate_group_claim(&config.group_claim)?;
+        if let Some(ref factory) = config.factory_name
+            && !is_factory_name(factory)
+        {
+            return Err(IdentityError::InvalidConfig {
+                field: "factoryName",
+                reason: "must be a valid RFC 1123 DNS label of at most 30 characters without dots",
+            });
+        }
+        validate_group_scheme(&config.group_scheme).map_err(|reason| {
+            IdentityError::InvalidConfig {
+                field: "groupScheme",
+                reason,
+            }
+        })?;
         validate_login_redirect_uris(&config.login_redirect_uris)?;
         validate_optional_kernel_audience(config.kernel_audience.as_deref())?;
         validate_optional_app_domain(config.app_domain.as_deref())?;
@@ -770,6 +819,8 @@ impl KeycloakIdentityAdapter {
             lowest_data_class: config.lowest_data_class,
             hosted_model_clearance: config.hosted_model_clearance,
             group_claim: config.group_claim,
+            factory_name: config.factory_name,
+            group_scheme: config.group_scheme,
             login_redirect_uris: config.login_redirect_uris,
             kernel_audience: config.kernel_audience,
             app_domain: config.app_domain,
@@ -785,6 +836,34 @@ impl KeycloakIdentityAdapter {
     #[must_use]
     pub fn stream_client_id(&self, stream: &StreamName) -> String {
         self.client_id_template.render(stream)
+    }
+
+    /// Renders the Stream-scoped `rolePrefix` (e.g. `"/<factory>/<stream>/"`) for
+    /// `MAPPER_MCP_KERNEL_ROLES` from `factory_name` and `group_scheme` when `factory_name` is
+    /// configured and `group_scheme` ends with a single `{role}` placeholder.
+    fn mcp_kernel_role_prefix(&self, stream: &StreamName) -> Option<String> {
+        let factory = self.factory_name.as_deref()?;
+        let Some(prefix_tpl) = self.group_scheme.strip_suffix("{role}") else {
+            tracing::warn!(
+                stream = %stream.as_str(),
+                group_scheme = %self.group_scheme,
+                "omitting mcp-kernel-scoped-roles mapper: groupScheme must end with a single {{role}} placeholder"
+            );
+            return None;
+        };
+        if prefix_tpl.contains("{role}") {
+            tracing::warn!(
+                stream = %stream.as_str(),
+                group_scheme = %self.group_scheme,
+                "omitting mcp-kernel-scoped-roles mapper: groupScheme contains repeated {{role}} placeholder"
+            );
+            return None;
+        }
+        Some(
+            prefix_tpl
+                .replace("{factory}", factory)
+                .replace("{stream}", stream.as_str()),
+        )
     }
 
     /// Renders the Keycloak public PKCE human login `clientId` (`stream-<name>-login`) bound
@@ -3030,8 +3109,12 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
             // 6d. Dedicated MCP RFC 8693 kernel token-exchange client (`stream-<name>-mcp-kernel`)
             match (desired_kernel_audience, reg.mcp_kernel_exchange_client) {
                 (Some(kernel_aud), existing) => {
-                    let desired_mcp_ke_mappers =
-                        desired_mcp_kernel_exchange_protocol_mappers(kernel_aud, &workload_name);
+                    let mcp_role_prefix = self.mcp_kernel_role_prefix(stream);
+                    let desired_mcp_ke_mappers = desired_mcp_kernel_exchange_protocol_mappers(
+                        kernel_aud,
+                        &workload_name,
+                        mcp_role_prefix.as_deref(),
+                    );
                     let existing_mcp_ke_uuid = existing
                         .as_ref()
                         .and_then(|o| o.get("id").and_then(Value::as_str).map(str::to_owned));
@@ -3737,15 +3820,18 @@ fn desired_kernel_exchange_protocol_mappers(
     mappers
 }
 
-/// Desired four protocol mappers for `stream-<name>-mcp-kernel` (`UX-1a`, `W5`, `D19`):
+/// Desired protocol mappers for `stream-<name>-mcp-kernel` (`UX-1a`, `W5`, `D19`):
 /// stamps `aud: <core.kernelAudience>`, `human: true`, `nexus_channel: "mcp"` (never
-/// `"first-party"`), and Stream-scoped bare `applicationRoles`. NEVER attaches
-/// `oidc-group-membership-mapper` so foreign-Stream group paths never leak onto exchanged tokens.
+/// `"first-party"`), Stream-scoped bare `applicationRoles`, and (when `role_prefix` is present)
+/// Stream-scoped `roles` (`/<factory>/<stream>/<role>`) via `oidc-usermodel-client-role-mapper`
+/// so `kernel-node` and `apps/bff` read `claims["roles"]` without EVER attaching
+/// `oidc-group-membership-mapper` (zero foreign-Stream realm group leakage).
 fn desired_mcp_kernel_exchange_protocol_mappers(
     kernel_audience: &str,
     workload_client_id: &str,
-) -> [DesiredProtocolMapper; 4] {
-    [
+    role_prefix: Option<&str>,
+) -> Vec<DesiredProtocolMapper> {
+    let mut mappers = vec![
         DesiredProtocolMapper {
             name: MAPPER_MCP_KERNEL_AUDIENCE,
             protocol: "openid-connect",
@@ -3800,7 +3886,28 @@ fn desired_mcp_kernel_exchange_protocol_mappers(
                 ("userinfo.token.claim", "false".to_owned()),
             ],
         },
-    ]
+    ];
+    if let Some(prefix) = role_prefix {
+        mappers.push(DesiredProtocolMapper {
+            name: MAPPER_MCP_KERNEL_ROLES,
+            protocol: "openid-connect",
+            protocol_mapper: "oidc-usermodel-client-role-mapper",
+            config: vec![
+                (
+                    "usermodel.clientRoleMapping.clientId",
+                    workload_client_id.to_owned(),
+                ),
+                ("usermodel.clientRoleMapping.rolePrefix", prefix.to_owned()),
+                ("claim.name", "roles".to_owned()),
+                ("jsonType.label", "String".to_owned()),
+                ("multivalued", "true".to_owned()),
+                ("id.token.claim", "false".to_owned()),
+                ("access.token.claim", "true".to_owned()),
+                ("userinfo.token.claim", "false".to_owned()),
+            ],
+        });
+    }
+    mappers
 }
 
 fn apply_managed_kernel_exchange_client_fields(
@@ -5330,6 +5437,41 @@ AiBxrNxUCO3Glx6iPwD/3li9HoZ+R75Y24Ijm/G+HCBhoQ==
         colliding.kernel_exchange_subject = colliding.workload_subject.clone();
         assert!(colliding.validate().is_err());
         assert!(KeycloakIdentityAdapter::new(colliding).is_err());
+    }
+
+    #[tokio::test]
+    async fn mcp_kernel_role_prefix_requires_single_trailing_role_and_enforces_30_char_factory() {
+        let mut cfg = KeycloakAdapterConfig::from_installation(
+            "https://id.example.org/admin/realms/kestrel",
+            "https://id.example.org/realms/kestrel",
+            "workspace-controller",
+        );
+        cfg.factory_name = Some("kestrel".to_owned());
+        cfg.group_scheme = "/{factory}/{stream}/{role}".to_owned();
+        let stream = StreamName::parse("orchard").unwrap();
+
+        // Standard trailing `{role}` derives exact Stream-scoped prefix.
+        let adapter = KeycloakIdentityAdapter::new(cfg.clone()).unwrap();
+        assert_eq!(
+            adapter.mcp_kernel_role_prefix(&stream).as_deref(),
+            Some("/kestrel/orchard/")
+        );
+
+        // Non-trailing `{role}` fails closed (returns None).
+        cfg.group_scheme = "{role}.{stream}.{factory}".to_owned();
+        let non_trailing = KeycloakIdentityAdapter::new(cfg.clone()).unwrap();
+        assert_eq!(non_trailing.mcp_kernel_role_prefix(&stream), None);
+
+        // Repeated `{role}` fails closed (returns None).
+        cfg.group_scheme = "/{factory}/{role}/{stream}/{role}".to_owned();
+        let repeated = KeycloakIdentityAdapter::new(cfg.clone()).unwrap();
+        assert_eq!(repeated.mcp_kernel_role_prefix(&stream), None);
+
+        // Factory length > 30 (model MAX_FACTORY_NAME_LEN) is rejected fail-closed.
+        cfg.group_scheme = "/{factory}/{stream}/{role}".to_owned();
+        cfg.factory_name = Some("a".repeat(31));
+        assert!(cfg.validate().is_err());
+        assert!(KeycloakIdentityAdapter::new(cfg).is_err());
     }
 
     #[test]

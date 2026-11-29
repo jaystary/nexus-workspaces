@@ -12,6 +12,7 @@ import fcntl
 import os
 from pathlib import Path
 import pty
+import re
 import secrets
 import shutil
 import signal
@@ -155,7 +156,7 @@ class RuntimeBackend(ABC):
         return None
 
 
-def _copy_clean_template(template_dir: Path | None, dest_workspace: Path) -> None:
+def _copy_clean_template(template_dir: Path | None, dest_workspace: Path, *, chmod_root: bool = True) -> None:
     """Copies clean template workspace files without following symlinks outside template_dir."""
     if template_dir is None or not template_dir.is_dir():
         return
@@ -166,7 +167,8 @@ def _copy_clean_template(template_dir: Path | None, dest_workspace: Path) -> Non
         rel = cur.relative_to(resolved_root)
         target_dir = dest_workspace / rel
         target_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(target_dir, 0o700)
+        if chmod_root or rel != Path("."):
+            os.chmod(target_dir, 0o700)
         for name in sorted(filenames):
             src = cur / name
             if src.is_symlink() or not src.is_file():
@@ -174,6 +176,33 @@ def _copy_clean_template(template_dir: Path | None, dest_workspace: Path) -> Non
             dst = target_dir / name
             shutil.copyfile(src, dst)
             os.chmod(dst, 0o600)
+
+
+def _resolve_writable_work_dir(work_dir: Path | None) -> Path | None:
+    """Returns resolved `work_dir` when it is an existing writable non-symlink directory, else None."""
+    if work_dir is None:
+        return None
+    try:
+        if os.path.lexists(work_dir) and work_dir.is_symlink():
+            return None
+        resolved = work_dir.resolve()
+        if not resolved.exists():
+            resolved.mkdir(parents=True, exist_ok=True)
+        if resolved.is_dir() and not resolved.is_symlink() and os.access(resolved, os.W_OK | os.X_OK):
+            return resolved
+    except OSError:
+        return None
+    return None
+
+
+def _ensure_workspace_symlink(home_dir: Path, work_dir: Path) -> None:
+    """Creates convenience `~/workspace -> <work_dir>` when `~/workspace` does not yet exist."""
+    link_path = home_dir / "workspace"
+    try:
+        if not os.path.lexists(link_path):
+            os.symlink(str(work_dir), str(link_path))
+    except OSError:
+        pass
 
 
 def _sanitized_sandbox_env(
@@ -194,11 +223,18 @@ def _sanitized_sandbox_env(
         "HOME": str(home_dir),
         "TMPDIR": str(tmp_dir),
         "PWD": str(workspace_dir),
+        "NEXUS_WORK_DIR": str(workspace_dir),
+        "XDG_CONFIG_HOME": str(home_dir / ".config"),
+        "XDG_CACHE_HOME": str(tmp_dir / ".cache"),
+        "PI_CODING_AGENT_DIR": str(home_dir / ".pi"),
         "PS1": "nexus:\\w$ ",
         "BASH_SILENCE_DEPRECATION_WARNING": "1",
         "NEXUS_SLOT_ID": slot_id,
         "NEXUS_SANDBOX": "isolated",
     }
+    node_opts = os.environ.get("NODE_OPTIONS", "").strip()
+    if node_opts and re.fullmatch(r"--max-old-space-size=[0-9]{2,5}", node_opts):
+        env["NODE_OPTIONS"] = node_opts
     if extra_env:
         for k, v in extra_env.items():
             ks, vs = str(k), str(v)
@@ -338,12 +374,14 @@ class LocalTmuxBackend(RuntimeBackend):
         warm_pool_size: int = 3,
         state_dir: Path | None = None,
         workspace_template: Path | None = None,
+        work_dir: Path | None = None,
     ) -> None:
         self._tmux_bin = shutil.which("tmux")
         if not self._tmux_bin:
             raise RuntimeError("tmux binary is required for local-tmux backend")
         self.warm_pool_size = max(0, int(warm_pool_size))
         self.workspace_template = workspace_template.resolve() if workspace_template else None
+        self.work_dir = _resolve_writable_work_dir(work_dir)
         self._owns_state_dir = state_dir is None
         if state_dir is None:
             self.state_dir = Path(tempfile.mkdtemp(prefix="nexus-wb-"))
@@ -376,11 +414,19 @@ class LocalTmuxBackend(RuntimeBackend):
         slot_id = secrets.token_hex(6)
         root_dir = self.state_dir / f"slot-{slot_id}"
         home_dir = root_dir / "home"
-        workspace_dir = home_dir / "workspace"
         tmp_dir = root_dir / "tmp"
-        for d in (root_dir, home_dir, workspace_dir, tmp_dir):
-            d.mkdir(parents=True, exist_ok=True)
-            os.chmod(d, 0o700)
+        shared_work = _resolve_writable_work_dir(self.work_dir)
+        if shared_work is not None:
+            workspace_dir = shared_work
+            for d in (root_dir, home_dir, tmp_dir):
+                d.mkdir(parents=True, exist_ok=True)
+                os.chmod(d, 0o700)
+            _ensure_workspace_symlink(home_dir, shared_work)
+        else:
+            workspace_dir = home_dir / "workspace"
+            for d in (root_dir, home_dir, workspace_dir, tmp_dir):
+                d.mkdir(parents=True, exist_ok=True)
+                os.chmod(d, 0o700)
 
         sock_path = self._sock_dir / f"s-{slot_id}.sock"
         env = _sanitized_sandbox_env(slot_id, home_dir, tmp_dir, workspace_dir, extra_env=extra_env)
@@ -466,7 +512,11 @@ class LocalTmuxBackend(RuntimeBackend):
         slot.owner_sub_hash = owner_sub_hash
         slot.session_id = session_id
         slot.claimed_at = time.time()
-        _copy_clean_template(self.workspace_template, slot.workspace_dir)
+        _copy_clean_template(
+            self.workspace_template,
+            slot.workspace_dir,
+            chmod_root=self.work_dir is None or slot.workspace_dir != self.work_dir,
+        )
         # Stamp non-sensitive session identity env inside tmux server (fast ~3-5 ms).
         assert self._tmux_bin is not None
         if slot.socket_path is not None:
@@ -748,9 +798,11 @@ class LocalPtyBackend(RuntimeBackend):
         warm_pool_size: int = 3,
         state_dir: Path | None = None,
         workspace_template: Path | None = None,
+        work_dir: Path | None = None,
     ) -> None:
         self.warm_pool_size = max(0, int(warm_pool_size))
         self.workspace_template = workspace_template.resolve() if workspace_template else None
+        self.work_dir = _resolve_writable_work_dir(work_dir)
         self._owns_state_dir = state_dir is None
         if state_dir is None:
             self.state_dir = Path(tempfile.mkdtemp(prefix="nexus-wb-pty-"))
@@ -813,11 +865,19 @@ class LocalPtyBackend(RuntimeBackend):
         slot_id = secrets.token_hex(6)
         root_dir = self.state_dir / f"slot-{slot_id}"
         home_dir = root_dir / "home"
-        workspace_dir = home_dir / "workspace"
         tmp_dir = root_dir / "tmp"
-        for d in (root_dir, home_dir, workspace_dir, tmp_dir):
-            d.mkdir(parents=True, exist_ok=True)
-            os.chmod(d, 0o700)
+        shared_work = _resolve_writable_work_dir(self.work_dir)
+        if shared_work is not None:
+            workspace_dir = shared_work
+            for d in (root_dir, home_dir, tmp_dir):
+                d.mkdir(parents=True, exist_ok=True)
+                os.chmod(d, 0o700)
+            _ensure_workspace_symlink(home_dir, shared_work)
+        else:
+            workspace_dir = home_dir / "workspace"
+            for d in (root_dir, home_dir, workspace_dir, tmp_dir):
+                d.mkdir(parents=True, exist_ok=True)
+                os.chmod(d, 0o700)
         master_fd, slave_fd = pty.openpty()
         try:
             _set_pty_winsize(slave_fd, DEFAULT_COLS, DEFAULT_ROWS)
@@ -930,7 +990,12 @@ class LocalPtyBackend(RuntimeBackend):
         slot.owner_sub_hash = owner_sub_hash
         slot.session_id = session_id
         slot.claimed_at = time.time()
-        await asyncio.to_thread(_copy_clean_template, self.workspace_template, slot.workspace_dir)
+        await asyncio.to_thread(
+            _copy_clean_template,
+            self.workspace_template,
+            slot.workspace_dir,
+            chmod_root=self.work_dir is None or slot.workspace_dir != self.work_dir,
+        )
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         self._claim_latencies_ms.append(latency_ms)
         self._schedule_replenish()
@@ -965,7 +1030,12 @@ class LocalPtyBackend(RuntimeBackend):
                 pass
             old_slot._loop_registered = False
         await asyncio.gather(
-            asyncio.to_thread(_copy_clean_template, self.workspace_template, new_slot.workspace_dir),
+            asyncio.to_thread(
+                _copy_clean_template,
+                self.workspace_template,
+                new_slot.workspace_dir,
+                chmod_root=self.work_dir is None or new_slot.workspace_dir != self.work_dir,
+            ),
             asyncio.to_thread(self._destroy_slot_sync, old_slot),
         )
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)

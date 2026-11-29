@@ -2,8 +2,9 @@
 # Feature: WS-UX-3 — Terminal Workbench & Hybrid Desktop Runtime (WS-UX-3b #173, WS-UX-4c #184)
 #
 # Builds the multi-arch (linux/amd64, linux/arm64) non-root OCI image from
-# `tools/terminal-workbench/Containerfile` (default) or `Containerfile.desktop`
-# (`--desktop` or `TERMINAL_WORKBENCH_FLAVOR=desktop`) using Docker BuildKit
+# `tools/terminal-workbench/Containerfile` (default), `Containerfile.desktop`
+# (`--desktop` or `TERMINAL_WORKBENCH_FLAVOR=desktop`), or `Containerfile.harness`
+# (`--harness` or `TERMINAL_WORKBENCH_FLAVOR=harness`) using Docker BuildKit
 # (`--no-cache`, `SOURCE_DATE_EPOCH`, `rewrite-timestamp=true`).
 #
 # Supports strictly offline SHA-256 verification of pre-baked desktop asset bundles via
@@ -24,6 +25,10 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --desktop)
             FLAVOR="desktop"
+            shift
+            ;;
+        --harness)
+            FLAVOR="harness"
             shift
             ;;
         --bundle-dir)
@@ -107,10 +112,18 @@ if [ "$FLAVOR" = "desktop" ]; then
     DEFAULT_OUT="target/desktop-workbench.oci.tar"
     EFFECTIVE_BUNDLE="${BUNDLE_DIR:-${SCRIPT_DIR}/desktop/static}"
     verify_desktop_bundle "$EFFECTIVE_BUNDLE"
-else
+elif [ "$FLAVOR" = "harness" ]; then
+    CONTAINERFILE="${SCRIPT_DIR}/Containerfile.harness"
+    DEFAULT_OUT="target/harness-workbench.oci.tar"
+    EFFECTIVE_BUNDLE="${BUNDLE_DIR:-${SCRIPT_DIR}/desktop/static}"
+    verify_desktop_bundle "$EFFECTIVE_BUNDLE"
+elif [ "$FLAVOR" = "terminal" ]; then
     CONTAINERFILE="${SCRIPT_DIR}/Containerfile"
     DEFAULT_OUT="target/terminal-workbench.oci.tar"
     EFFECTIVE_BUNDLE=""
+else
+    printf 'error: unsupported TERMINAL_WORKBENCH_FLAVOR: %s (expected terminal, desktop, or harness)\n' "$FLAVOR" >&2
+    exit 2
 fi
 
 if [ "$VERIFY_ONLY" -eq 1 ]; then
@@ -137,15 +150,17 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if [ "$FLAVOR" = "desktop" ] && [ -n "$BUNDLE_DIR" ]; then
-    # Stage external verified bundle into a clean temporary build context without mutating tracked files.
-    TMP_CTX="$(mktemp -d)"
-    cp -R "${SCRIPT_DIR}/." "$TMP_CTX/"
-    rm -rf "${TMP_CTX}/desktop/static"
-    mkdir -p "${TMP_CTX}/desktop/static"
-    cp -R "${BUNDLE_DIR}/." "${TMP_CTX}/desktop/static/"
-    verify_desktop_bundle "${TMP_CTX}/desktop/static"
-    BUILD_CONTEXT="$TMP_CTX"
+if [ "$FLAVOR" = "desktop" ] || [ "$FLAVOR" = "harness" ]; then
+    if [ -n "$BUNDLE_DIR" ]; then
+        # Stage external verified bundle into a clean temporary build context without mutating tracked files.
+        TMP_CTX="$(mktemp -d)"
+        cp -R "${SCRIPT_DIR}/." "$TMP_CTX/"
+        rm -rf "${TMP_CTX}/desktop/static"
+        mkdir -p "${TMP_CTX}/desktop/static"
+        cp -R "${BUNDLE_DIR}/." "${TMP_CTX}/desktop/static/"
+        verify_desktop_bundle "${TMP_CTX}/desktop/static"
+        BUILD_CONTEXT="$TMP_CTX"
+    fi
 fi
 
 set -- \
@@ -154,6 +169,16 @@ set -- \
     --provenance=false \
     --sbom=false \
     --build-arg "SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}"
+
+if [ "$FLAVOR" = "harness" ]; then
+    [ -n "${EXTRA_AGENT_TARBALL_URL:-}" ] && set -- "$@" --build-arg "EXTRA_AGENT_TARBALL_URL=${EXTRA_AGENT_TARBALL_URL}"
+    [ -n "${EXTRA_AGENT_TARBALL_URL_AMD64:-}" ] && set -- "$@" --build-arg "EXTRA_AGENT_TARBALL_URL_AMD64=${EXTRA_AGENT_TARBALL_URL_AMD64}"
+    [ -n "${EXTRA_AGENT_TARBALL_URL_ARM64:-}" ] && set -- "$@" --build-arg "EXTRA_AGENT_TARBALL_URL_ARM64=${EXTRA_AGENT_TARBALL_URL_ARM64}"
+    [ -n "${EXTRA_AGENT_TARBALL_SHA256:-}" ] && set -- "$@" --build-arg "EXTRA_AGENT_TARBALL_SHA256=${EXTRA_AGENT_TARBALL_SHA256}"
+    [ -n "${EXTRA_AGENT_TARBALL_SHA256_AMD64:-}" ] && set -- "$@" --build-arg "EXTRA_AGENT_TARBALL_SHA256_AMD64=${EXTRA_AGENT_TARBALL_SHA256_AMD64}"
+    [ -n "${EXTRA_AGENT_TARBALL_SHA256_ARM64:-}" ] && set -- "$@" --build-arg "EXTRA_AGENT_TARBALL_SHA256_ARM64=${EXTRA_AGENT_TARBALL_SHA256_ARM64}"
+    [ -n "${EXTRA_AGENT_BIN:-}" ] && set -- "$@" --build-arg "EXTRA_AGENT_BIN=${EXTRA_AGENT_BIN}"
+fi
 
 if [ -n "$METADATA_FILE" ]; then
     mkdir -p "$(dirname "$METADATA_FILE")"

@@ -8,12 +8,16 @@ W7 universality tests for charts/terminal-workbench.
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib.util
+import io
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 from typing import Any
 import unittest
@@ -646,6 +650,371 @@ class TestTerminalWorkbenchChart(unittest.TestCase):
             self.assertIn(required_file, text)
         for forbidden in ("apk add", "apt-get", "npm ", "pnpm ", "curl ", "wget ", "sshd"):
             self.assertNotIn(forbidden, text)
+
+    def test_connect_url_helm_validation_and_bit_identical_default(self) -> None:
+        base_vals = yaml.safe_load((CHART_DIR / "ci" / "default-values.yaml").read_text(encoding="utf-8"))
+        rc_default, docs_default, err_default = _helm_template(base_vals)
+        self.assertEqual(rc_default, 0, f"default template failed: {err_default}")
+        cfg_default = json.loads(
+            _by_kind_name(docs_default)[("ConfigMap", "terminal-broker-config")]["data"]["config.json"]
+        )
+        self.assertNotIn("connectUrl", cfg_default, "default config.json must omit connectUrl when unset")
+
+        # Explicit valid HTTPS connectUrl renders cleanly into config.json.
+        with_connect = copy.deepcopy(base_vals)
+        with_connect["connectUrl"] = "https://connect.example.invalid/"
+        rc_ok, docs_ok, err_ok = _helm_template(with_connect)
+        self.assertEqual(rc_ok, 0, f"valid connectUrl failed: {err_ok}")
+        cfg_ok = json.loads(
+            _by_kind_name(docs_ok)[("ConfigMap", "terminal-broker-config")]["data"]["config.json"]
+        )
+        self.assertEqual(cfg_ok["connectUrl"], "https://connect.example.invalid/")
+
+        # Invalid connectUrl schemes, credentials, query/fragment, degenerate hosts, traversal, or bad ports fail closed (M7).
+        for label, bad_url in (
+            ("http-scheme", "http://connect.example.invalid/"),
+            ("js-scheme", "javascript:alert(1)"),
+            ("proto-relative", "//evil.com"),
+            ("ctrl-tab", "/\t/x"),
+            ("degenerate-hyphen-host", "https://-/"),
+            ("degenerate-dots-host", "https://../"),
+            ("double-dot-host", "https://a..b.example.invalid/"),
+            ("path-traversal", "https://connect.example.invalid/../secret"),
+            ("path-traversal-end", "https://connect.example.invalid/a/.."),
+            ("userinfo", "https://user:pass@connect.example.invalid/"),
+            ("query", "https://connect.example.invalid/?foo=bar"),
+            ("fragment", "https://connect.example.invalid/#top"),
+            ("bad-port", "https://connect.example.invalid:70000/"),
+            ("whitespace", "https://connect.example.invalid/ bad"),
+        ):
+            cand = copy.deepcopy(base_vals)
+            cand["connectUrl"] = bad_url
+            rc_bad, _docs_bad, _err_bad = _helm_template(cand)
+            self.assertNotEqual(rc_bad, 0, f"charts/terminal-workbench unexpectedly admitted connectUrl {label}")
+
+    def _assert_valid_dockerfile_syntax(self, cf_path: Path) -> None:
+        """Validates Dockerfile/Containerfile instruction syntax and rejects post-heredoc continuations (C1)."""
+        valid_instructions = {
+            "ADD",
+            "ARG",
+            "CMD",
+            "COPY",
+            "ENTRYPOINT",
+            "ENV",
+            "EXPOSE",
+            "FROM",
+            "HEALTHCHECK",
+            "LABEL",
+            "MAINTAINER",
+            "ONBUILD",
+            "RUN",
+            "SHELL",
+            "STOPSIGNAL",
+            "USER",
+            "VOLUME",
+            "WORKDIR",
+        }
+        lines = cf_path.read_text(encoding="utf-8").splitlines()
+        i = 0
+        while i < len(lines):
+            raw = lines[i]
+            stripped = raw.strip()
+            if not stripped or stripped.startswith("#"):
+                i += 1
+                continue
+            # Assemble a logical instruction across trailing backslash continuations.
+            start_line = i + 1
+            logical = raw
+            heredoc_delim: str | None = None
+            while True:
+                m_hd = re.search(r"<<-?\s*(?:'([^']+)'|\"([^\"]+)\"|([A-Za-z_][A-Za-z0-9_]*))", logical)
+                if m_hd and heredoc_delim is None:
+                    heredoc_delim = m_hd.group(1) or m_hd.group(2) or m_hd.group(3)
+                if logical.rstrip().endswith("\\") and heredoc_delim is None:
+                    i += 1
+                    self.assertLess(
+                        i, len(lines), f"{cf_path.name}:{start_line}: dangling line continuation at EOF"
+                    )
+                    logical = logical.rstrip()[:-1] + " " + lines[i].lstrip()
+                else:
+                    break
+            first_tok = logical.strip().split(None, 1)[0].upper()
+            self.assertIn(
+                first_tok,
+                valid_instructions,
+                f"{cf_path.name}:{start_line}: unknown/invalid Dockerfile instruction {first_tok!r}",
+            )
+            if heredoc_delim is not None:
+                i += 1
+                found_end = False
+                while i < len(lines):
+                    if lines[i].strip() == heredoc_delim:
+                        found_end = True
+                        break
+                    i += 1
+                self.assertTrue(found_end, f"{cf_path.name}:{start_line}: unterminated heredoc {heredoc_delim!r}")
+                # Reject C1 bug: no continuation (`&&`, `||`, `;`, `\`) may follow a heredoc terminator.
+                next_idx = i + 1
+                while next_idx < len(lines) and (
+                    not lines[next_idx].strip() or lines[next_idx].strip().startswith("#")
+                ):
+                    next_idx += 1
+                if next_idx < len(lines):
+                    nxt_tok = lines[next_idx].strip().split(None, 1)[0].upper()
+                    self.assertIn(
+                        nxt_tok,
+                        valid_instructions,
+                        f"{cf_path.name}:{next_idx + 1}: invalid line after heredoc terminator {heredoc_delim!r}: {lines[next_idx]!r}",
+                    )
+            i += 1
+
+    def test_containerfile_harness_matches_deps_txt_pin_nonroot_and_integrity(self) -> None:
+        for cf_name in ("Containerfile", "Containerfile.desktop", "Containerfile.harness"):
+            self._assert_valid_dockerfile_syntax(WORKBENCH_DIR / cf_name)
+
+        harness_cf = WORKBENCH_DIR / "Containerfile.harness"
+        self.assertTrue(harness_cf.is_file(), "Containerfile.harness must exist")
+        text = harness_cf.read_text(encoding="utf-8")
+        deps_text = DEPS_PATH.read_text(encoding="utf-8")
+        from_matches = re.findall(r"^FROM\s+(\S+)(?:\s+AS\s+(\S+))?", text, flags=re.MULTILINE)
+        self.assertEqual(len(from_matches), 2, "Containerfile.harness must use a 2-stage multi-stage build (H1)")
+        self.assertEqual(from_matches[0][1], "harness-builder")
+        self.assertEqual(from_matches[1][1], "", "final runtime stage must be unnamed")
+        for base_img, _alias in from_matches:
+            self.assertRegex(base_img, r"@sha256:[0-9a-f]{64}$")
+            repo, pin = base_img.split(":", 1)
+            self.assertIn(f"image | {repo} | {pin}", deps_text)
+
+        # Split builder vs final runtime stages so we enforce zero curl/npm in final image (H1).
+        stage_parts = re.split(r"(?m)^FROM\s+", text)
+        self.assertEqual(len(stage_parts), 3)
+        builder_stage = "FROM " + stage_parts[1]
+        final_stage = "FROM " + stage_parts[2]
+
+        final_stage_code = "\n".join(
+            ln for ln in final_stage.splitlines() if not ln.lstrip().startswith("#")
+        )
+        self.assertIn("USER 65532:65532", final_stage_code)
+        self.assertIn("sha256sums.json", final_stage_code)
+        self.assertIn('command -v "$bname"', final_stage_code)
+        for forbidden_runtime in ("curl", "npm ", "npm=", "pnpm", "sshd", "OPENAI_API_KEY"):
+            self.assertNotIn(
+                forbidden_runtime,
+                final_stage_code,
+                f"final runtime stage instructions must not contain {forbidden_runtime!r}",
+            )
+
+        # Every `apk add` package across both stages must carry an explicit `=<version>` pin (H1).
+        for stage_label, stage_txt in (("builder", builder_stage), ("runtime", final_stage)):
+            joined = re.sub(r"\\\n\s*", " ", stage_txt)
+            apk_blocks = re.findall(r"apk add --no-cache\s+([^&\n;]+)", joined)
+            self.assertTrue(apk_blocks, f"expected pinned apk add block in {stage_label} stage")
+            for blk in apk_blocks:
+                pkgs = [tok for tok in blk.split() if not tok.startswith("-")]
+                self.assertTrue(pkgs)
+                for pkg in pkgs:
+                    self.assertRegex(
+                        pkg,
+                        r"^[A-Za-z0-9._+-]+=[0-9][A-Za-z0-9._+-]*$",
+                        f"{stage_label} stage apk package must be exact-version pinned, got {pkg!r}",
+                    )
+
+        # Verify locked harness-package.json + harness-package-lock.json with SRI hashes on every dep (H1).
+        pkg_json_path = WORKBENCH_DIR / "harness-package.json"
+        lock_json_path = WORKBENCH_DIR / "harness-package-lock.json"
+        self.assertTrue(pkg_json_path.is_file(), "harness-package.json must exist")
+        self.assertTrue(lock_json_path.is_file(), "harness-package-lock.json must exist")
+        pkg_doc = json.loads(pkg_json_path.read_text(encoding="utf-8"))
+        deps_map = pkg_doc.get("dependencies") or {}
+        self.assertEqual(deps_map.get("@earendil-works/pi-coding-agent"), "1.6.0")
+        self.assertIn("tool | @earendil-works/pi-coding-agent | 1.6.0 |", deps_text)
+        for dep_name, dep_ver in deps_map.items():
+            self.assertRegex(
+                str(dep_ver),
+                r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?$",
+                f"harness-package.json dependency {dep_name!r} must use an exact version pin, got {dep_ver!r}",
+            )
+        lock_doc = json.loads(lock_json_path.read_text(encoding="utf-8"))
+        self.assertEqual(lock_doc.get("lockfileVersion"), 3)
+        lock_pkgs = lock_doc.get("packages") or {}
+        self.assertGreater(len(lock_pkgs), 10)
+        self.assertIn("node_modules/@earendil-works/pi-coding-agent", lock_pkgs)
+        for pkg_key, meta in lock_pkgs.items():
+            if not pkg_key:
+                continue
+            integrity = str(meta.get("integrity") or "")
+            resolved = str(meta.get("resolved") or "")
+            self.assertRegex(integrity, r"^sha512-[A-Za-z0-9+/=]{40,}$", f"missing sha512 SRI on {pkg_key}")
+            self.assertTrue(resolved.startswith("https://registry.npmjs.org/"), f"unexpected registry on {pkg_key}: {resolved}")
+
+        for required_token in (
+            "NPM_CONFIG_CACHE=/tmp/.npm-cache npm ci",
+            "--omit=optional",
+            "--ignore-scripts",
+            "XDG_CACHE_HOME=/tmp/.cache",
+            "NEXUS_WORK_DIR=/work",
+            "/usr/local/bin/pi",
+            "install_extra_agent.py",
+            "EXTRA_AGENT_TARBALL_URL",
+            "EXTRA_AGENT_TARBALL_SHA256",
+            "EXTRA_AGENT_BIN",
+            "desktop/delegated_actor.py",
+            "desktop/gateway_bridge.py",
+            "desktop/git-credential-nexus",
+            "/usr/local/bin/nexus-exec",
+        ):
+            self.assertIn(required_token, text)
+        self.assertNotIn("sshd", text)
+        self.assertNotIn("OPENAI_API_KEY", text)
+
+        # Unit-test `install_extra_agent.py` fail-closed guards (H1).
+        import install_extra_agent as extra_mod  # noqa: E402
+
+        def _make_tar(tmp_path: Path, name: str, members: list[tuple[str, bytes, int, str]]) -> tuple[Path, str]:
+            archive = tmp_path / name
+            with tarfile.open(archive, "w:gz") as tf:
+                for mname, content, mode, kind in members:
+                    ti = tarfile.TarInfo(mname)
+                    ti.mode = mode
+                    if kind == "symlink":
+                        ti.type = tarfile.SYMTYPE
+                        ti.linkname = "/etc/passwd"
+                        tf.addfile(ti)
+                    else:
+                        ti.size = len(content)
+                        tf.addfile(ti, io.BytesIO(content))
+            return archive, hashlib.sha256(archive.read_bytes()).hexdigest()
+
+        with tempfile.TemporaryDirectory(prefix="nexus-extra-agent-test-") as td:
+            td_path = Path(td)
+            existing_dir = td_path / "usr-local-bin"
+            existing_dir.mkdir()
+            (existing_dir / "existing-tool").write_bytes(b"\x7fELFexisting")
+
+            # Valid ELF and `#!` binaries install with 0755 permissions.
+            elf_tar, elf_sha = _make_tar(td_path, "elf.tar.gz", [("bin/my-agent", b"\x7fELF\x02\x01\x01\x00test", 0o755, "file")])
+            out_dir = td_path / "out"
+            installed = extra_mod.install_from_archive(
+                elf_tar, bin_name="my-agent", expected_sha256=elf_sha, dest_dir=out_dir, existing_bin_dir=existing_dir
+            )
+            self.assertEqual(installed, out_dir / "my-agent")
+            self.assertEqual(installed.stat().st_mode & 0o777, 0o755)
+
+            sh_tar, sh_sha = _make_tar(td_path, "sh.tar.gz", [("helper-cli", b"#!/bin/sh\necho ok\n", 0o755, "file")])
+            installed_sh = extra_mod.install_from_archive(
+                sh_tar, bin_name="helper-cli", expected_sha256=sh_sha, dest_dir=out_dir, existing_bin_dir=existing_dir
+            )
+            self.assertTrue(installed_sh.is_file())
+
+            # Refuse overwriting existing `/usr/local/bin/<name>` or reserved harness binaries.
+            with self.assertRaises(FileExistsError):
+                extra_mod.install_from_archive(
+                    elf_tar, bin_name="existing-tool", expected_sha256=elf_sha, dest_dir=out_dir, existing_bin_dir=existing_dir
+                )
+            with self.assertRaises(FileExistsError):
+                extra_mod.install_from_archive(
+                    elf_tar, bin_name="pi", expected_sha256=elf_sha, dest_dir=out_dir, existing_bin_dir=existing_dir
+                )
+
+            # Refuse SHA-256 mismatch.
+            with self.assertRaises(ValueError):
+                extra_mod.install_from_archive(
+                    elf_tar, bin_name="other-agent", expected_sha256="0" * 64, dest_dir=out_dir, existing_bin_dir=existing_dir
+                )
+
+            # Refuse non-ELF / non-shebang payloads.
+            txt_tar, txt_sha = _make_tar(td_path, "txt.tar.gz", [("plain-tool", b"just plain text", 0o755, "file")])
+            with self.assertRaises(ValueError):
+                extra_mod.install_from_archive(
+                    txt_tar, bin_name="plain-tool", expected_sha256=txt_sha, dest_dir=out_dir, existing_bin_dir=existing_dir
+                )
+
+            # Refuse shadowing standard runtime /usr/bin tools via RESERVED_BIN_NAMES (R2-L5).
+            for shadow_name in ("git", "node", "sh", "zsh", "tmux", "rg"):
+                with self.assertRaises(FileExistsError):
+                    extra_mod.install_from_archive(
+                        elf_tar,
+                        bin_name=shadow_name,
+                        expected_sha256=elf_sha,
+                        dest_dir=out_dir,
+                        existing_bin_dir=existing_dir,
+                    )
+
+            # Refuse oversized binary exceeding max_bytes cap.
+            big_tar, big_sha = _make_tar(td_path, "big.tar.gz", [("big-tool", b"\x7fELF" + b"A" * 2048, 0o755, "file")])
+            with self.assertRaises(ValueError):
+                extra_mod.install_from_archive(
+                    big_tar,
+                    bin_name="big-tool",
+                    expected_sha256=big_sha,
+                    dest_dir=out_dir,
+                    existing_bin_dir=existing_dir,
+                    max_bytes=1024,
+                )
+
+            # Refuse symlink or path-traversal members inside archive.
+            sym_tar, sym_sha = _make_tar(td_path, "sym.tar.gz", [("bad-link", b"", 0o777, "symlink")])
+            with self.assertRaises(ValueError):
+                extra_mod.install_from_archive(
+                    sym_tar, bin_name="bad-link", expected_sha256=sym_sha, dest_dir=out_dir, existing_bin_dir=existing_dir
+                )
+            trav_tar, trav_sha = _make_tar(td_path, "trav.tar.gz", [("../escape", b"\x7fELF1234", 0o755, "file")])
+            with self.assertRaises(ValueError):
+                extra_mod.install_from_archive(
+                    trav_tar, bin_name="escape", expected_sha256=trav_sha, dest_dir=out_dir, existing_bin_dir=existing_dir
+                )
+
+        # Run `docker buildx build --check` when Docker + Buildx daemon is available (C1).
+        docker_bin = shutil.which("docker")
+        if docker_bin:
+            bx_ver = subprocess.run(
+                [docker_bin, "buildx", "version"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if bx_ver.returncode == 0:
+                bx_chk = subprocess.run(
+                    [docker_bin, "buildx", "build", "--check", "-f", str(harness_cf), str(WORKBENCH_DIR)],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+                # Ignore daemon-not-running errors on offline hosts; fail on real Dockerfile syntax errors.
+                if bx_chk.returncode != 0 and "Cannot connect to the Docker daemon" not in bx_chk.stderr and "Is the docker daemon running" not in bx_chk.stderr and "failed to connect to the docker API" not in bx_chk.stderr:
+                    self.fail(f"docker buildx build --check failed for Containerfile.harness:\n{bx_chk.stdout}\n{bx_chk.stderr}")
+
+        # Verify build-image.sh --harness --verify-bundle-only and push script --flavor harness --dry-run.
+        verify_res = subprocess.run(
+            ["sh", str(WORKBENCH_DIR / "build-image.sh"), "--harness", "--verify-bundle-only"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(verify_res.returncode, 0, verify_res.stderr)
+        push_res = subprocess.run(
+            [
+                "bash",
+                str(REPO_ROOT / "deploy" / "sample-terminal" / "push-terminal-artifacts.sh"),
+                "--registry",
+                "registry.example.invalid",
+                "--flavor",
+                "harness",
+                "--image-tag",
+                "3.14.10-alpine3.24-deadbeef0001",
+                "--dry-run",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(push_res.returncode, 0, push_res.stderr)
+        self.assertIn("dry-run: flavor=harness", push_res.stdout)
+        self.assertIn("TERMINAL_WORKBENCH_FLAVOR=harness", push_res.stdout)
 
     def test_w7_universality_and_check_rules_clean(self) -> None:
         findings = [

@@ -13,6 +13,13 @@ ignore = [
     # with `default-features = false` and `rustls-tls` + `aws-lc-rs` exclusively, and `kube 5.2.0`
     # (2026-11-24) is inside the 7-day dependency release-age gate until 2026-12-01.
     { id = "RUSTSEC-2026-0600", reason = "openssl-tls only; workspace uses rustls-tls/aws-lc-rs exclusively and kube 5.2.0 is inside the 7-day age gate" },
+    # shortcut: remove after 2026-12-06 once `curve25519-dalek 5.1.0` (published 2026-11-29) clears
+    # the 7-day release-age gate. Advisory RUSTSEC-2026-0620 states for 5.0.0:
+    # "The crate must be compiled with `--cfg curve25519_dalek_backend=\"avx512\"` or built with
+    # `target_feature=+avx512ifma,+avx512vl` (or `-C target-cpu=native` on an AVX-512 target)...
+    # No other backends are affected: `serial`, `fiat`, and `simd` (AVX2) are all fine."
+    # This workspace builds portable default targets without AVX-512 cfg/target-feature/target-cpu flags.
+    { id = "RUSTSEC-2026-0620", reason = "avx512 backend only (5.0.0 requires avx512 cfg/target_feature/target-cpu=native); workspace builds portable targets and curve25519-dalek 5.1.0 is inside the 7-day age gate until 2026-12-06" },
 ]
 
 # Strictly permissive SPDX licences only. Copyleft (GPL/LGPL/AGPL/MPL), source-available
