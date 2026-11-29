@@ -203,6 +203,12 @@ pub struct KernelGeneratedFile {
     pub authority_subjects: Vec<KernelAuthoritySubject>,
     pub authority_membership_subjects: Vec<KernelAuthorityMembershipSubject>,
     pub capability_token_roles: Vec<KernelCapabilityTokenRole>,
+    /// Declared capability names from `declarations.capabilities[]` (`N11c` / `N40b`).
+    pub declared_capabilities: BTreeSet<String>,
+    /// Declared domain object types from `over: "object"` entries in `declarations.views[]` (`N21b`).
+    pub object_view_types: BTreeSet<String>,
+    /// Declared domain object types that have at least one non-`stockOnly` `over: "object"` view (`N21b`).
+    pub non_stock_object_view_types: BTreeSet<String>,
     pub flow: Option<KernelFlowSpec>,
     pub questions_factory: Option<String>,
     pub calls: Vec<KernelCallSpec>,
@@ -509,6 +515,17 @@ pub fn is_valid_authority_row_subject(raw: &str) -> bool {
     false
 }
 
+/// Extracts `<capability>` from a lowered `N11c` person-targeted Hold subject
+/// (`person:<capability>`) when `<capability>` is a valid RFC 1035 DNS label (no `@<unit>` suffix,
+/// `SPEC.md` §8.4).
+#[must_use]
+pub fn parse_person_capability_subject(raw: &str) -> Option<&str> {
+    let cap = raw.strip_prefix("person:")?;
+    validate_rfc1035_label(cap, MAX_DNS_LABEL_LEN)
+        .ok()
+        .map(|()| cap)
+}
+
 /// Validates a non-group lowered authority subject (`bearbeitung:<capability>`,
 /// `beteiligte:<name>[@<unit>]`, `capability:<capability>`, or `person:<capability>`) emitted by
 /// `bind`/`lower` in `declarations.authority.rows[].subject` and `limits[].subject` (`SPEC.md` §8.4).
@@ -517,10 +534,10 @@ pub fn is_valid_authority_entity_subject(raw: &str) -> bool {
     if is_valid_authority_row_subject(raw) {
         return true;
     }
-    if let Some(cap) = raw
-        .strip_prefix("capability:")
-        .or_else(|| raw.strip_prefix("person:"))
-    {
+    if parse_person_capability_subject(raw).is_some() {
+        return true;
+    }
+    if let Some(cap) = raw.strip_prefix("capability:") {
         return validate_rfc1035_label(cap, MAX_DNS_LABEL_LEN).is_ok();
     }
     false
@@ -1798,8 +1815,9 @@ pub fn validate_kernel_generated_value(
     // 5. Optional `declarations.calls[]`: deeply zero `null`s, exact 4-field shape (`subject`,
     //    `call`, `capability`, `object_type`) — plus required non-empty capability `tasks`
     //    strictly for `budgets` — `group:` subjects (or `bearbeitung:`/`beteiligte:` row-read
-    //    subjects strictly for `project`/`records`/`holds`/`signals`, or `bearbeitung:<cap>` for
-    //    `inbound`), zero `spiffe://`, strict enterprise call allow-list.
+    //    subjects strictly for `project`/`records`/`holds`/`signals`/`view`, `person:<cap>` for
+    //    `project`/`records`/`holds`/`signals` against declared capabilities, or `bearbeitung:<cap>`
+    //    for `inbound`), zero `spiffe://`, strict enterprise call allow-list.
     let mut calls = Vec::new();
     let mut has_inbound_call = false;
     if let Some(calls_val) = decl_obj.get("calls")
@@ -1816,6 +1834,7 @@ pub fn validate_kernel_generated_value(
                     };
                     let is_budgets = c_obj.get("call").and_then(Value::as_str) == Some("budgets");
                     let is_inbound = c_obj.get("call").and_then(Value::as_str) == Some("inbound");
+                    let is_view = c_obj.get("call").and_then(Value::as_str) == Some("view");
                     let allowed_call_fields: &[&str] = if is_budgets {
                         &["subject", "call", "capability", "object_type", "tasks"]
                     } else {
@@ -1841,6 +1860,7 @@ pub fn validate_kernel_generated_value(
 
                     let mut call_allowed = false;
                     let mut row_call_allowed = false;
+                    let mut person_call_allowed = false;
                     if let (Some(call_str), Some(cap_str), Some(ot_str)) = (
                         call.as_deref(),
                         capability.as_deref(),
@@ -1852,6 +1872,11 @@ pub fn validate_kernel_generated_value(
                             if call_allowed {
                                 has_inbound_call = true;
                             }
+                        } else if call_str == "view" {
+                            call_allowed = cap_str.is_empty()
+                                && is_valid_kernel_name(ot_str)
+                                && !contains_spiffe_scheme_ci(ot_str);
+                            row_call_allowed = call_allowed;
                         } else {
                             let cap_scoped = !cap_str.is_empty() && ot_str.is_empty();
                             let factory_scoped = cap_str.is_empty() && !ot_str.is_empty();
@@ -1862,6 +1887,7 @@ pub fn validate_kernel_generated_value(
                                 && ALLOWED_ROW_CAPABILITY_CALLS.contains(&call_str))
                                 || (factory_scoped
                                     && ALLOWED_ROW_FACTORY_CALLS.contains(&call_str));
+                            person_call_allowed = row_call_allowed;
                         }
                         if !call_allowed {
                             ctx.err_val(
@@ -1881,7 +1907,7 @@ pub fn validate_kernel_generated_value(
                                 &join_pointer(&ip, "subject"),
                                 "kernel-call-spiffe-subject-forbidden",
                                 "W6",
-                                "`declarations.calls[].subject` must not be a `spiffe://` subject; only `group:` role subjects (or `bearbeitung:`/`beteiligte:` row-read subjects for `project`/`records`/`holds`/`signals`, or `bearbeitung:<capability>` for `inbound`) are admitted (`SPEC.md` §8.4)",
+                                "`declarations.calls[].subject` must not be a `spiffe://` subject; only `group:` role subjects (or `bearbeitung:`/`beteiligte:` for `project`/`records`/`holds`/`signals`/`view`, `person:<capability>` for `project`/`records`/`holds`/`signals`, or `bearbeitung:<capability>` for `inbound`) are admitted (`SPEC.md` §8.4)",
                             );
                         } else if is_inbound {
                             let ok = subj.strip_prefix("bearbeitung:").is_some_and(|cap| {
@@ -1895,6 +1921,15 @@ pub fn validate_kernel_generated_value(
                                     "`declarations.calls[]` with `call: inbound` admits only `bearbeitung:<capability>` subjects (`SPEC.md` §8.4, `nexus_v2` `N20a`)",
                                 );
                             }
+                        } else if is_view {
+                            if !is_valid_authority_row_subject(subj) {
+                                ctx.err_val(
+                                    &join_pointer(&ip, "subject"),
+                                    "kernel-call-invalid-subject",
+                                    "W6",
+                                    "`declarations.calls[]` with `call: view` admits only `bearbeitung:` and `beteiligte:` subjects (never `group:`, `person:`, or `spiffe://`; `SPEC.md` §8.4)",
+                                );
+                            }
                         } else if subj.starts_with("group:") && subj.len() > "group:".len() {
                             // Cross-file `validate.rs` checks exact `group:<groupScheme>`, factory, Stream, and role.
                         } else if is_valid_authority_row_subject(subj) {
@@ -1903,15 +1938,47 @@ pub fn validate_kernel_generated_value(
                                     &join_pointer(&ip, "subject"),
                                     "kernel-call-invalid-subject",
                                     "W6",
-                                    "`bearbeitung:` and `beteiligte:` subjects in `declarations.calls` are admitted only for `project`, `records`, `holds`, and `signals` (`SPEC.md` §8.4)",
+                                    "`bearbeitung:` and `beteiligte:` subjects in `declarations.calls` are admitted only for `project`, `records`, `holds`, `signals`, and `view` (`SPEC.md` §8.4)",
                                 );
+                            }
+                        } else if let Some(person_cap) = parse_person_capability_subject(subj) {
+                            if call_allowed && !person_call_allowed {
+                                ctx.err_val(
+                                    &join_pointer(&ip, "subject"),
+                                    "kernel-call-invalid-subject",
+                                    "W6",
+                                    "`person:<capability>` subjects in `declarations.calls` are admitted only for `project`, `records`, `holds`, and `signals` (`SPEC.md` §8.4, `nexus_v2` `N11c`)",
+                                );
+                            } else if person_call_allowed {
+                                if !declared_cap_counts.contains_key(person_cap) {
+                                    ctx.err_val(
+                                        &join_pointer(&ip, "subject"),
+                                        "kernel-call-unknown-capability",
+                                        "W6",
+                                        format!(
+                                            "`declarations.calls[].subject` `{subj}` references capability `{person_cap}` not declared in `declarations.capabilities[]` (`SPEC.md` §8.4, `nexus_v2` `N11c`)"
+                                        ),
+                                    );
+                                } else if let Some(cap_str) = capability.as_deref()
+                                    && !cap_str.is_empty()
+                                    && cap_str != person_cap
+                                {
+                                    ctx.err_val(
+                                        &join_pointer(&ip, "subject"),
+                                        "kernel-call-invalid-subject",
+                                        "W6",
+                                        format!(
+                                            "`declarations.calls[].subject` `{subj}` for capability-scoped call must match `capability` `{cap_str}` (`SPEC.md` §8.4, `nexus_v2` `N11c`)"
+                                        ),
+                                    );
+                                }
                             }
                         } else {
                             ctx.err_val(
                                 &join_pointer(&ip, "subject"),
                                 "kernel-call-invalid-subject",
                                 "W6",
-                                "`declarations.calls[].subject` must use `group:<groupScheme>` (or `bearbeitung:`/`beteiligte:` for `project`/`records`/`holds`/`signals`) (`SPEC.md` §8.4)",
+                                "`declarations.calls[].subject` must use `group:<groupScheme>` (or `bearbeitung:`/`beteiligte:` for `project`/`records`/`holds`/`signals`/`view`, or `person:<capability>` for `project`/`records`/`holds`/`signals`) (`SPEC.md` §8.4)",
                             );
                         }
                     }
@@ -1997,11 +2064,40 @@ pub fn validate_kernel_generated_value(
         }
     }
 
-    // 7. Optional `declarations.views[]`: deeply zero `null`s (`nexus_v2` `N21a`).
+    // 7. Optional `declarations.views[]`: deeply zero `null`s (`nexus_v2` `N21a` & `N21b`).
+    let mut object_view_types = BTreeSet::new();
+    let mut non_stock_object_view_types = BTreeSet::new();
     if let Some(views_val) = decl_obj.get("views")
         && !views_val.is_null()
     {
-        validate_views_section(&mut ctx, views_val);
+        (object_view_types, non_stock_object_view_types) =
+            validate_views_section(&mut ctx, views_val);
+    }
+    for call in &calls {
+        if call.call == "view" && call.capability.is_empty() && !call.object_type.is_empty() {
+            let entry_ptr = join_index("/declarations/calls", call.index);
+            if !object_view_types.contains(&call.object_type) {
+                ctx.err_val(
+                    &join_pointer(&entry_ptr, "object_type"),
+                    "kernel-call-unknown-view-object-type",
+                    "W6",
+                    format!(
+                        "`declarations.calls[]` `view` call references `object_type` `{}` not declared by any `over: \"object\"` view in `declarations.views[]` (`SPEC.md` §8.4, `nexus_v2` `N21b`)",
+                        call.object_type
+                    ),
+                );
+            } else if !non_stock_object_view_types.contains(&call.object_type) {
+                ctx.err_val(
+                    &join_pointer(&entry_ptr, "object_type"),
+                    "kernel-call-stock-only-view-object-type",
+                    "W6",
+                    format!(
+                        "`declarations.calls[]` `view` call references `object_type` `{}` whose declared `over: \"object\"` views are all `stockOnly: true` (`SPEC.md` §8.4, `nexus_v2` `N21b`)",
+                        call.object_type
+                    ),
+                );
+            }
+        }
     }
 
     // 8. Optional `declarations.four_eyes[]`: deeply zero `null`s, capability names (`nexus_v2` `N12a`).
@@ -2069,6 +2165,9 @@ pub fn validate_kernel_generated_value(
                 authority_subjects,
                 authority_membership_subjects,
                 capability_token_roles,
+                declared_capabilities: declared_cap_counts.into_keys().collect(),
+                object_view_types,
+                non_stock_object_view_types,
                 flow,
                 questions_factory,
                 calls,
@@ -2314,6 +2413,23 @@ fn collect_token_role_list(
 
 const ALLOWED_VIEW_FIELDS: &[&str] = &["chain", "capability", "version", "stream", "began", "end"];
 const ALLOWED_VIEW_FILTERS: &[&str] = &["capability", "end"];
+const RUN_VIEW_KEYS: &[&str] = &["view", "over", "fields", "filters"];
+const OBJECT_VIEW_KEYS: &[&str] = &[
+    "view",
+    "over",
+    "objectType",
+    "binding",
+    "fields",
+    "filters",
+    "temporal",
+    "aggregates",
+    "stockOnly",
+];
+const OBJECT_VIEW_FIELDS_MAX: usize = 64;
+const OBJECT_VIEW_FILTERS_MAX: usize = 32;
+const OBJECT_VIEW_AGGREGATES_MAX: usize = 4;
+const ALLOWED_OBJECT_VIEW_TEMPORAL: &[&str] = &["none", "bitemporal"];
+const ALLOWED_OBJECT_VIEW_AGGREGATES: &[&str] = &["count"];
 const ALLOWED_TABLE_COLUMN_TYPES: &[&str] = &["text", "bigint", "timestamptz"];
 const ALLOWED_TABLE_CONTEXT_TYPES: &[&str] = &[
     "bool",
@@ -2419,9 +2535,14 @@ fn validate_new_runs_section(
     }
 }
 
-fn validate_views_section(ctx: &mut EnterpriseValidatorCtx<'_>, views_val: &Value) {
+fn validate_views_section(
+    ctx: &mut EnterpriseValidatorCtx<'_>,
+    views_val: &Value,
+) -> (BTreeSet<String>, BTreeSet<String>) {
     let ptr = "/declarations/views";
     ctx.check_no_deep_null(views_val, ptr);
+    let mut object_view_types = BTreeSet::new();
+    let mut non_stock_object_view_types = BTreeSet::new();
     let Some(items) = views_val.as_array() else {
         ctx.err_val(
             ptr,
@@ -2429,7 +2550,7 @@ fn validate_views_section(ctx: &mut EnterpriseValidatorCtx<'_>, views_val: &Valu
             "schema",
             "`/declarations/views` must be a YAML sequence",
         );
-        return;
+        return (object_view_types, non_stock_object_view_types);
     };
     let mut seen_views = BTreeSet::new();
     for (idx, item) in items.iter().enumerate() {
@@ -2437,13 +2558,6 @@ fn validate_views_section(ctx: &mut EnterpriseValidatorCtx<'_>, views_val: &Valu
         let Some(v_obj) = ctx.require_object(item, &ip) else {
             continue;
         };
-        ctx.check_closed_keys(
-            v_obj,
-            &ip,
-            &["view", "over", "fields", "filters"],
-            "schema-unknown-field",
-            "schema",
-        );
         if let Some(name) = ctx.require_trimmed_non_empty_string(v_obj, &ip, "view") {
             let vp = join_pointer(&ip, "view");
             if !is_valid_kernel_name(&name) {
@@ -2452,7 +2566,7 @@ fn validate_views_section(ctx: &mut EnterpriseValidatorCtx<'_>, views_val: &Valu
                     "schema-invalid-format",
                     "schema",
                     format!(
-                        "`{}` value `{name}` must match kernel `k:Name` (`^[A-Za-z0-9._:/@+-]{{1,200}}$`, `nexus_v2` `N21a`)",
+                        "`{}` value `{name}` must match kernel `k:Name` (`^[A-Za-z0-9._:/@+-]{{1,200}}$`, `nexus_v2` `N21a`/`N21b`)",
                         display_ptr(&vp)
                     ),
                 );
@@ -2465,94 +2579,345 @@ fn validate_views_section(ctx: &mut EnterpriseValidatorCtx<'_>, views_val: &Valu
                 );
             }
         }
-        if let Some(over) = ctx.require_trimmed_non_empty_string(v_obj, &ip, "over")
-            && over != "run"
-        {
-            ctx.err_val(
-                &join_pointer(&ip, "over"),
-                "schema-invalid-const",
-                "schema",
-                format!(
-                    "`{}` must equal `run` (`nexus_v2` `N21a`)",
-                    join_pointer(&ip, "over")
-                ),
-            );
-        }
-        if let Some(fields_val) = ctx.require_field(v_obj, &ip, "fields") {
-            let fp = join_pointer(&ip, "fields");
-            match fields_val.as_array() {
-                Some(f_items) if !f_items.is_empty() => {
-                    let mut seen_fields = BTreeSet::new();
-                    for (f_idx, f_item) in f_items.iter().enumerate() {
-                        let fip = join_index(&fp, f_idx);
-                        if let Some(field) = ctx.as_trimmed_non_empty_string(f_item, &fip) {
-                            if !ALLOWED_VIEW_FIELDS.contains(&field.as_str()) {
-                                ctx.err_val(
-                                    &fip,
-                                    "schema-invalid-format",
-                                    "schema",
-                                    format!("unsupported view field `{field}` at `{fip}` (`nexus_v2` `N21a`)"),
-                                );
-                            } else if !seen_fields.insert(field.clone()) {
-                                ctx.err_val(
-                                    &fip,
-                                    "schema-invalid-format",
-                                    "schema",
-                                    format!("duplicate view field `{field}` at `{fip}`"),
-                                );
+        let over = ctx.require_trimmed_non_empty_string(v_obj, &ip, "over");
+        match over.as_deref() {
+            Some("run") => {
+                ctx.check_closed_keys(v_obj, &ip, RUN_VIEW_KEYS, "schema-unknown-field", "schema");
+                if let Some(fields_val) = ctx.require_field(v_obj, &ip, "fields") {
+                    let fp = join_pointer(&ip, "fields");
+                    match fields_val.as_array() {
+                        Some(f_items) if !f_items.is_empty() => {
+                            let mut seen_fields = BTreeSet::new();
+                            for (f_idx, f_item) in f_items.iter().enumerate() {
+                                let fip = join_index(&fp, f_idx);
+                                if let Some(field) = ctx.as_trimmed_non_empty_string(f_item, &fip) {
+                                    if !ALLOWED_VIEW_FIELDS.contains(&field.as_str()) {
+                                        ctx.err_val(
+                                            &fip,
+                                            "schema-invalid-format",
+                                            "schema",
+                                            format!(
+                                                "unsupported view field `{field}` at `{fip}` (`nexus_v2` `N21a`)"
+                                            ),
+                                        );
+                                    } else if !seen_fields.insert(field.clone()) {
+                                        ctx.err_val(
+                                            &fip,
+                                            "schema-invalid-format",
+                                            "schema",
+                                            format!("duplicate view field `{field}` at `{fip}`"),
+                                        );
+                                    }
+                                }
                             }
                         }
+                        Some(_) => ctx.err_val(
+                            &fp,
+                            "schema-empty-collection",
+                            "schema",
+                            format!("`{}` must contain at least one field", display_ptr(&fp)),
+                        ),
+                        None => ctx.err_val(
+                            &fp,
+                            "schema-invalid-type",
+                            "schema",
+                            format!("`{}` must be a YAML sequence", display_ptr(&fp)),
+                        ),
                     }
                 }
-                Some(_) => ctx.err_val(
-                    &fp,
-                    "schema-empty-collection",
-                    "schema",
-                    format!("`{}` must contain at least one field", display_ptr(&fp)),
-                ),
-                None => ctx.err_val(
-                    &fp,
-                    "schema-invalid-type",
-                    "schema",
-                    format!("`{}` must be a YAML sequence", display_ptr(&fp)),
-                ),
+                if let Some(filters_val) = v_obj.get("filters") {
+                    let fp = join_pointer(&ip, "filters");
+                    match filters_val.as_array() {
+                        Some(f_items) => {
+                            let mut seen_filters = BTreeSet::new();
+                            for (f_idx, f_item) in f_items.iter().enumerate() {
+                                let fip = join_index(&fp, f_idx);
+                                if let Some(filter) = ctx.as_trimmed_non_empty_string(f_item, &fip)
+                                {
+                                    if !ALLOWED_VIEW_FILTERS.contains(&filter.as_str()) {
+                                        ctx.err_val(
+                                            &fip,
+                                            "schema-invalid-format",
+                                            "schema",
+                                            format!(
+                                                "unsupported view filter `{filter}` at `{fip}` (`nexus_v2` `N21a`)"
+                                            ),
+                                        );
+                                    } else if !seen_filters.insert(filter.clone()) {
+                                        ctx.err_val(
+                                            &fip,
+                                            "schema-invalid-format",
+                                            "schema",
+                                            format!("duplicate view filter `{filter}` at `{fip}`"),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        None => ctx.err_val(
+                            &fp,
+                            "schema-invalid-type",
+                            "schema",
+                            format!("`{}` must be a YAML sequence", display_ptr(&fp)),
+                        ),
+                    }
+                }
             }
-        }
-        if let Some(filters_val) = v_obj.get("filters") {
-            let fp = join_pointer(&ip, "filters");
-            match filters_val.as_array() {
-                Some(f_items) => {
-                    let mut seen_filters = BTreeSet::new();
-                    for (f_idx, f_item) in f_items.iter().enumerate() {
-                        let fip = join_index(&fp, f_idx);
-                        if let Some(filter) = ctx.as_trimmed_non_empty_string(f_item, &fip) {
-                            if !ALLOWED_VIEW_FILTERS.contains(&filter.as_str()) {
-                                ctx.err_val(
-                                    &fip,
-                                    "schema-invalid-format",
-                                    "schema",
-                                    format!("unsupported view filter `{filter}` at `{fip}` (`nexus_v2` `N21a`)"),
-                                );
-                            } else if !seen_filters.insert(filter.clone()) {
-                                ctx.err_val(
-                                    &fip,
-                                    "schema-invalid-format",
-                                    "schema",
-                                    format!("duplicate view filter `{filter}` at `{fip}`"),
-                                );
-                            }
+            Some("object") => {
+                ctx.check_closed_keys(
+                    v_obj,
+                    &ip,
+                    OBJECT_VIEW_KEYS,
+                    "schema-unknown-field",
+                    "schema",
+                );
+                if let Some(obj_type) =
+                    ctx.require_trimmed_non_empty_string(v_obj, &ip, "objectType")
+                {
+                    let otp = join_pointer(&ip, "objectType");
+                    if !is_valid_kernel_name(&obj_type) || contains_spiffe_scheme_ci(&obj_type) {
+                        ctx.err_val(
+                            &otp,
+                            "schema-invalid-format",
+                            "schema",
+                            format!(
+                                "`{}` value `{obj_type}` must match kernel `k:Name` without `spiffe://` (`nexus_v2` `N21b`)",
+                                display_ptr(&otp)
+                            ),
+                        );
+                    } else {
+                        let is_stock_only =
+                            v_obj.get("stockOnly").and_then(Value::as_bool) == Some(true);
+                        if !is_stock_only {
+                            non_stock_object_view_types.insert(obj_type.clone());
                         }
+                        object_view_types.insert(obj_type);
                     }
                 }
-                None => ctx.err_val(
-                    &fp,
-                    "schema-invalid-type",
+                if let Some(binding_val) = v_obj.get("binding") {
+                    let bp = join_pointer(&ip, "binding");
+                    if let Some(binding) = ctx.as_trimmed_non_empty_string(binding_val, &bp)
+                        && (!is_valid_kernel_name(&binding) || contains_spiffe_scheme_ci(&binding))
+                    {
+                        ctx.err_val(
+                            &bp,
+                            "schema-invalid-format",
+                            "schema",
+                            format!(
+                                "`{}` value `{binding}` must match kernel `k:Name` without `spiffe://` (`nexus_v2` `N21b`)",
+                                display_ptr(&bp)
+                            ),
+                        );
+                    }
+                }
+                if let Some(fields_val) = ctx.require_field(v_obj, &ip, "fields") {
+                    let fp = join_pointer(&ip, "fields");
+                    match fields_val.as_array() {
+                        Some(f_items) if f_items.is_empty() => ctx.err_val(
+                            &fp,
+                            "schema-empty-collection",
+                            "schema",
+                            format!("`{}` must contain at least one field", display_ptr(&fp)),
+                        ),
+                        Some(f_items) => {
+                            if f_items.len() > OBJECT_VIEW_FIELDS_MAX {
+                                ctx.err_val(
+                                    &fp,
+                                    "schema-invalid-format",
+                                    "schema",
+                                    format!(
+                                        "`{}` exceeds maximum of {OBJECT_VIEW_FIELDS_MAX} fields (`nexus_v2` `N21b`)",
+                                        display_ptr(&fp)
+                                    ),
+                                );
+                            }
+                            let mut seen_fields = BTreeSet::new();
+                            for (f_idx, f_item) in f_items.iter().enumerate() {
+                                let fip = join_index(&fp, f_idx);
+                                if let Some(field) = ctx.as_trimmed_non_empty_string(f_item, &fip) {
+                                    if !is_valid_kernel_name(&field) {
+                                        ctx.err_val(
+                                            &fip,
+                                            "schema-invalid-format",
+                                            "schema",
+                                            format!(
+                                                "invalid object view field `{field}` at `{fip}` (must match kernel `k:Name`, `nexus_v2` `N21b`)"
+                                            ),
+                                        );
+                                    } else if !seen_fields.insert(field.clone()) {
+                                        ctx.err_val(
+                                            &fip,
+                                            "schema-invalid-format",
+                                            "schema",
+                                            format!("duplicate view field `{field}` at `{fip}`"),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        None => ctx.err_val(
+                            &fp,
+                            "schema-invalid-type",
+                            "schema",
+                            format!("`{}` must be a YAML sequence", display_ptr(&fp)),
+                        ),
+                    }
+                }
+                if let Some(filters_val) = v_obj.get("filters") {
+                    let fp = join_pointer(&ip, "filters");
+                    match filters_val.as_array() {
+                        Some(f_items) => {
+                            if f_items.len() > OBJECT_VIEW_FILTERS_MAX {
+                                ctx.err_val(
+                                    &fp,
+                                    "schema-invalid-format",
+                                    "schema",
+                                    format!(
+                                        "`{}` exceeds maximum of {OBJECT_VIEW_FILTERS_MAX} filters (`nexus_v2` `N21b`)",
+                                        display_ptr(&fp)
+                                    ),
+                                );
+                            }
+                            let mut seen_filters = BTreeSet::new();
+                            for (f_idx, f_item) in f_items.iter().enumerate() {
+                                let fip = join_index(&fp, f_idx);
+                                if let Some(filter) = ctx.as_trimmed_non_empty_string(f_item, &fip)
+                                {
+                                    if !is_valid_kernel_name(&filter) {
+                                        ctx.err_val(
+                                            &fip,
+                                            "schema-invalid-format",
+                                            "schema",
+                                            format!(
+                                                "invalid object view filter `{filter}` at `{fip}` (must match kernel `k:Name`, `nexus_v2` `N21b`)"
+                                            ),
+                                        );
+                                    } else if !seen_filters.insert(filter.clone()) {
+                                        ctx.err_val(
+                                            &fip,
+                                            "schema-invalid-format",
+                                            "schema",
+                                            format!("duplicate view filter `{filter}` at `{fip}`"),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        None => ctx.err_val(
+                            &fp,
+                            "schema-invalid-type",
+                            "schema",
+                            format!("`{}` must be a YAML sequence", display_ptr(&fp)),
+                        ),
+                    }
+                }
+                if let Some(temporal_val) = v_obj.get("temporal") {
+                    let tp = join_pointer(&ip, "temporal");
+                    if let Some(temporal) = ctx.as_trimmed_non_empty_string(temporal_val, &tp)
+                        && !ALLOWED_OBJECT_VIEW_TEMPORAL.contains(&temporal.as_str())
+                    {
+                        ctx.err_val(
+                            &tp,
+                            "schema-invalid-const",
+                            "schema",
+                            format!("`{tp}` must be `none` or `bitemporal` (`nexus_v2` `N21b`)"),
+                        );
+                    }
+                }
+                if let Some(agg_val) = v_obj.get("aggregates") {
+                    let ap = join_pointer(&ip, "aggregates");
+                    match agg_val.as_array() {
+                        Some(a_items) => {
+                            if a_items.len() > OBJECT_VIEW_AGGREGATES_MAX {
+                                ctx.err_val(
+                                    &ap,
+                                    "schema-invalid-format",
+                                    "schema",
+                                    format!(
+                                        "`{}` exceeds maximum of {OBJECT_VIEW_AGGREGATES_MAX} aggregates (`nexus_v2` `N21b`)",
+                                        display_ptr(&ap)
+                                    ),
+                                );
+                            }
+                            let mut seen_aggs = BTreeSet::new();
+                            for (a_idx, a_item) in a_items.iter().enumerate() {
+                                let aip = join_index(&ap, a_idx);
+                                if let Some(agg) = ctx.as_trimmed_non_empty_string(a_item, &aip) {
+                                    if !ALLOWED_OBJECT_VIEW_AGGREGATES.contains(&agg.as_str()) {
+                                        ctx.err_val(
+                                            &aip,
+                                            "schema-invalid-format",
+                                            "schema",
+                                            format!(
+                                                "unsupported object view aggregate `{agg}` at `{aip}` (`nexus_v2` `N21b`)"
+                                            ),
+                                        );
+                                    } else if !seen_aggs.insert(agg.clone()) {
+                                        ctx.err_val(
+                                            &aip,
+                                            "schema-invalid-format",
+                                            "schema",
+                                            format!(
+                                                "duplicate object view aggregate `{agg}` at `{aip}`"
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        None => ctx.err_val(
+                            &ap,
+                            "schema-invalid-type",
+                            "schema",
+                            format!("`{}` must be a YAML sequence", display_ptr(&ap)),
+                        ),
+                    }
+                }
+                if let Some(stock_val) = v_obj.get("stockOnly")
+                    && !stock_val.is_boolean()
+                {
+                    let sp = join_pointer(&ip, "stockOnly");
+                    ctx.err_val(
+                        &sp,
+                        "schema-invalid-type",
+                        "schema",
+                        format!(
+                            "`{}` must be a boolean (`nexus_v2` `N21b`)",
+                            display_ptr(&sp)
+                        ),
+                    );
+                }
+            }
+            Some(_) => {
+                ctx.err_val(
+                    &join_pointer(&ip, "over"),
+                    "schema-invalid-const",
                     "schema",
-                    format!("`{}` must be a YAML sequence", display_ptr(&fp)),
-                ),
+                    format!(
+                        "`{}` must equal `run` or `object` (`nexus_v2` `N21a`/`N21b`)",
+                        join_pointer(&ip, "over")
+                    ),
+                );
+                ctx.check_closed_keys(
+                    v_obj,
+                    &ip,
+                    OBJECT_VIEW_KEYS,
+                    "schema-unknown-field",
+                    "schema",
+                );
+            }
+            None => {
+                ctx.check_closed_keys(
+                    v_obj,
+                    &ip,
+                    OBJECT_VIEW_KEYS,
+                    "schema-unknown-field",
+                    "schema",
+                );
             }
         }
     }
+    (object_view_types, non_stock_object_view_types)
 }
 
 fn validate_four_eyes_section(ctx: &mut EnterpriseValidatorCtx<'_>, fe_val: &Value) {
@@ -3744,6 +4109,16 @@ mod tests {
         assert!(!is_valid_authority_row_subject("bearbeitung:foo@"));
         assert!(!is_valid_authority_row_subject("beteiligte:foo@bar@baz"));
         assert!(!is_valid_authority_row_subject("/acme/billing/stewards"));
+
+        assert_eq!(parse_person_capability_subject("person:zeit"), Some("zeit"));
+        assert_eq!(
+            parse_person_capability_subject("person:vertragsfrist"),
+            Some("vertragsfrist")
+        );
+        assert_eq!(parse_person_capability_subject("person:"), None);
+        assert_eq!(parse_person_capability_subject("person:zeit@dept-1"), None);
+        assert_eq!(parse_person_capability_subject("person:BadCap"), None);
+        assert_eq!(parse_person_capability_subject("bearbeitung:zeit"), None);
 
         assert!(is_valid_unit_id("fachbereich-betrieb"));
         assert!(is_valid_unit_id("Dept_01.North"));

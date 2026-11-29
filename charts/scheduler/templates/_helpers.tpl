@@ -422,10 +422,18 @@ include_federated_domains = false
   {{- range $c := ($projCaps | sortAlpha | uniq) -}}
     {{- $calls = append $calls (dict "subject" $spiffeId "call" "project" "capability" $c "object_type" "") -}}
   {{- end -}}
+  {{- $viewOts := list -}}
+  {{- if hasKey $sc "viewObjectTypes" -}}
+    {{- $viewOts = index $sc "viewObjectTypes" -}}
+  {{- end -}}
+  {{- range $ot := ($viewOts | sortAlpha | uniq) -}}
+    {{- $calls = append $calls (dict "subject" $spiffeId "call" "view" "capability" "" "object_type" $ot) -}}
+  {{- end -}}
 {{- end -}}
 {{- $calls | toJson -}}
 {{- end -}}
 
+{{- /* shortcut: omits installationAuthority.stockView[] for stockOnly views, replace when paired stockViewGrants lands */ -}}
 {{- define "scheduler.installationAuthorityJson" -}}
 {{- $sc := .Values.scheduler -}}
 {{- $starts := list -}}
@@ -443,15 +451,6 @@ include_federated_domains = false
 {{- $sc := .Values.scheduler -}}
 {{- $kernelParts := splitList "/" $inst.core.kernel.service -}}
 {{- $kernelUrl := printf "https://%s.%s.svc.cluster.local:%d" (index $kernelParts 1) (index $kernelParts 0) (int64 $inst.core.kernel.port) -}}
-{{- $adaptersByName := dict -}}
-{{- range $ad := $sc.adapters -}}
-  {{- $_ := set $adaptersByName (toString $ad.name) $ad -}}
-{{- end -}}
-{{- $adapterEndpoints := list -}}
-{{- range $an := keys $adaptersByName | sortAlpha -}}
-  {{- $ad := index $adaptersByName $an -}}
-  {{- $adapterEndpoints = append $adapterEndpoints (dict "name" $ad.name "url" (printf "https://adapter.adapter-%s.svc.cluster.local:%d" $ad.name (int64 $ad.port)) "spiffeId" (printf "spiffe://%s/adapter/%s" $inst.core.trustDomain $ad.name)) -}}
-{{- end -}}
 {{- $interval := 60 -}}
 {{- if hasKey $sc "intervalSeconds" -}}
   {{- $interval = int64 (index $sc "intervalSeconds") -}}
@@ -466,7 +465,11 @@ include_federated_domains = false
 {{- if hasKey $sc "projectCapabilities" -}}
   {{- $sortedProjCaps = (index $sc "projectCapabilities") | sortAlpha | uniq -}}
 {{- end -}}
-{{- $cfg := dict "name" $sc.name "spiffeId" (include "scheduler.spiffeId" .) "kernelUrl" $kernelUrl "kernelSpiffeId" $inst.core.kernelSpiffeId "intervalSeconds" $interval "bindings" $sortedBindings "readBindings" $sortedReadBindings "startCapabilities" $sortedStartCaps "projectCapabilities" $sortedProjCaps "adapters" $adapterEndpoints -}}
+{{- $sortedViewObjectTypes := list -}}
+{{- if hasKey $sc "viewObjectTypes" -}}
+  {{- $sortedViewObjectTypes = (index $sc "viewObjectTypes") | sortAlpha | uniq -}}
+{{- end -}}
+{{- $cfg := dict "name" $sc.name "spiffeId" (include "scheduler.spiffeId" .) "kernelUrl" $kernelUrl "kernelSpiffeId" $inst.core.kernelSpiffeId "intervalSeconds" $interval "bindings" $sortedBindings "readBindings" $sortedReadBindings "startCapabilities" $sortedStartCaps "projectCapabilities" $sortedProjCaps "viewSource" "kernel" "viewObjectTypes" $sortedViewObjectTypes -}}
 {{- if eq (include "scheduler.hasSchedulesBundle" .) "true" -}}
   {{- $_ := set $cfg "schedulesFile" "/etc/scheduler/schedules.json" -}}
 {{- end -}}
@@ -520,7 +523,7 @@ include_federated_domains = false
 {{- include "scheduler.validateLabelMap" (dict "field" "installation.core.kernel.podSelector" "value" $inst.core.kernel.podSelector) -}}
 {{- $_ := include "scheduler.validateIntRange" (dict "field" "installation.core.kernel.port" "value" $inst.core.kernel.port "min" 1 "max" 65535) -}}
 
-{{- $allowedSchedKeys := list "name" "lifecycle" "image" "spiffeHelperImage" "podSecurityVersion" "replicas" "runAsUser" "intervalSeconds" "nodeSelector" "tolerations" "bindings" "readBindings" "startCapabilities" "projectCapabilities" "adapters" "schedulesBundleConfigMap" "schedulesBundleJson" "database" "resources" -}}
+{{- $allowedSchedKeys := list "name" "lifecycle" "image" "spiffeHelperImage" "podSecurityVersion" "replicas" "runAsUser" "intervalSeconds" "nodeSelector" "tolerations" "bindings" "readBindings" "startCapabilities" "projectCapabilities" "viewObjectTypes" "adapters" "schedulesBundleConfigMap" "schedulesBundleJson" "database" "resources" -}}
 {{- range $sk, $_ := $sc -}}
   {{- if not (has $sk $allowedSchedKeys) -}}
     {{- fail (printf "unexpected scheduler key %q (SPEC.md section 8.6)" $sk) -}}
@@ -618,24 +621,43 @@ include_federated_domains = false
   {{- end -}}
 {{- end -}}
 
-{{- $adapters := required "scheduler.adapters is required" $sc.adapters -}}
-{{- if or (not (kindIs "slice" $adapters)) (eq (len $adapters) 0) (gt (len $adapters) 32) -}}
-  {{- fail "scheduler.adapters must be a list of 1..=32 adapter targets" -}}
+{{- if hasKey $sc "viewObjectTypes" -}}
+  {{- $vots := index $sc "viewObjectTypes" -}}
+  {{- if or (not (kindIs "slice" $vots)) (gt (len $vots) 16) -}}
+    {{- fail "scheduler.viewObjectTypes must be a list of 0..=16 domain object types" -}}
+  {{- end -}}
+  {{- $seenVots := dict -}}
+  {{- range $idx, $ot := $vots -}}
+    {{- if or (not (kindIs "string" $ot)) (lt (len $ot) 3) (gt (len $ot) 96) (not (regexMatch "^[A-Za-z][A-Za-z0-9_-]*:[A-Za-z][A-Za-z0-9_-]*$" $ot)) -}}
+      {{- fail (printf "scheduler.viewObjectTypes[%d] must match ^[A-Za-z][A-Za-z0-9_-]*:[A-Za-z][A-Za-z0-9_-]*$ (3..=96 chars), got %v" $idx $ot) -}}
+    {{- end -}}
+    {{- if hasKey $seenVots $ot -}}
+      {{- fail (printf "scheduler.viewObjectTypes contains duplicate entry %q" $ot) -}}
+    {{- end -}}
+    {{- $_ := set $seenVots $ot true -}}
+  {{- end -}}
 {{- end -}}
-{{- $seenAdapters := dict -}}
-{{- range $idx, $ad := $adapters -}}
-  {{- if not (kindIs "map" $ad) -}}
-    {{- fail (printf "scheduler.adapters[%d] must be an object" $idx) -}}
+
+{{- if hasKey $sc "adapters" -}}
+  {{- $adapters := index $sc "adapters" -}}
+  {{- if or (not (kindIs "slice" $adapters)) (gt (len $adapters) 32) -}}
+    {{- fail "scheduler.adapters must be a list of 0..=32 adapter targets" -}}
   {{- end -}}
-  {{- $an := required (printf "scheduler.adapters[%d].name is required" $idx) $ad.name -}}
-  {{- if or (not (kindIs "string" $an)) (not (regexMatch "^[a-z]([a-z0-9-]{0,43}[a-z0-9])?$" $an)) -}}
-    {{- fail (printf "scheduler.adapters[%d].name must be a 1..=45 char RFC 1035 label, got %q" $idx $an) -}}
+  {{- $seenAdapters := dict -}}
+  {{- range $idx, $ad := $adapters -}}
+    {{- if not (kindIs "map" $ad) -}}
+      {{- fail (printf "scheduler.adapters[%d] must be an object" $idx) -}}
+    {{- end -}}
+    {{- $an := required (printf "scheduler.adapters[%d].name is required" $idx) $ad.name -}}
+    {{- if or (not (kindIs "string" $an)) (not (regexMatch "^[a-z]([a-z0-9-]{0,43}[a-z0-9])?$" $an)) -}}
+      {{- fail (printf "scheduler.adapters[%d].name must be a 1..=45 char RFC 1035 label, got %q" $idx $an) -}}
+    {{- end -}}
+    {{- if hasKey $seenAdapters $an -}}
+      {{- fail (printf "scheduler.adapters contains duplicate adapter %q" $an) -}}
+    {{- end -}}
+    {{- $_ := set $seenAdapters $an true -}}
+    {{- $_ := include "scheduler.validateIntRange" (dict "field" (printf "scheduler.adapters[%d].port" $idx) "value" $ad.port "min" 1024 "max" 65535) -}}
   {{- end -}}
-  {{- if hasKey $seenAdapters $an -}}
-    {{- fail (printf "scheduler.adapters contains duplicate adapter %q" $an) -}}
-  {{- end -}}
-  {{- $_ := set $seenAdapters $an true -}}
-  {{- $_ := include "scheduler.validateIntRange" (dict "field" (printf "scheduler.adapters[%d].port" $idx) "value" $ad.port "min" 1024 "max" 65535) -}}
 {{- end -}}
 
 {{- if and (hasKey $sc "schedulesBundleConfigMap") (hasKey $sc "schedulesBundleJson") -}}

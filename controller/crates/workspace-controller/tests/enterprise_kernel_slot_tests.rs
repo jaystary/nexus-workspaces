@@ -3157,3 +3157,325 @@ fn kernel_022_wave1_declarations_units_duties_inbound_and_rule_signatures() {
         "schema-duplicate-entry",
     );
 }
+
+#[test]
+fn stage2_object_views_view_calls_and_person_subjects_parity() {
+    // Realistic Stage-2 enterprise.generated.yaml combining:
+    // - N21a `over: "run"` + N21b `over: "object"` register (`objects-*`) & stock (`stock-*`, `stockOnly: true`) views
+    // - `call: "view"` for `beteiligte:*` and `bearbeitung:*` subjects (no false foreign-factory;
+    //   `group:*`/`person:*`/`spiffe://` and `stockOnly`-only views refused below)
+    // - N11c `person:<cap>` 4-call pattern (`project`, `records`, `holds`, `signals`) for declared capability
+    let fx_ok = W2Fixture::from_vocab("nordwerk");
+    fx_ok.write_head(
+        "enterprise/nordwerk-ent.yaml",
+        concat!(
+            "schema: enterprise/v1\n",
+            "enterprise:\n",
+            "  capabilities:\n",
+            "    invoicing:\n",
+            "      stream: versand\n",
+            "    timekeeping:\n",
+            "      stream: versand\n",
+            "  roles:\n",
+            "    lead:\n",
+            "      stream: versand\n",
+        ),
+    );
+    fx_ok.write_head(
+        KERNEL_GENERATED_REPO_PATH,
+        concat!(
+            "declarations:\n",
+            "  authority:\n",
+            "    capabilities: []\n",
+            "    units:\n",
+            "      - id: \"dept-north\"\n",
+            "    rows:\n",
+            "      - {kind: \"answer\", subject: \"person:invoicing\", capability: \"invoicing\", state: \"confirm\"}\n",
+            "      - {kind: \"data\", subject: \"beteiligte:reviewer@dept-north\", capability: \"\", state: \"\", action: \"view\", object_type: \"ex:Contract\"}\n",
+            "  capabilities:\n",
+            "    - name: invoicing\n",
+            "      version: \"1.0.0\"\n",
+            "      carrier: \"wasm-core/1\"\n",
+            "      module: \"/var/run/nexus/modules/invoicing-1.0.0.wasm\"\n",
+            "    - name: timekeeping\n",
+            "      version: \"1.0.0\"\n",
+            "      carrier: \"wasm-core/1\"\n",
+            "      module: \"/var/run/nexus/modules/timekeeping-1.0.0.wasm\"\n",
+            "  views:\n",
+            "    - view: \"runs\"\n",
+            "      over: \"run\"\n",
+            "      fields: [\"chain\", \"capability\", \"version\", \"stream\", \"began\", \"end\"]\n",
+            "      filters: [\"capability\", \"end\"]\n",
+            "    - view: \"objects-contract\"\n",
+            "      over: \"object\"\n",
+            "      objectType: \"ex:Contract\"\n",
+            "      binding: \"records\"\n",
+            "      fields: [\"id\", \"title\", \"status\", \"von\", \"bis\"]\n",
+            "      filters: [\"status\"]\n",
+            "      temporal: \"bitemporal\"\n",
+            "      aggregates: [\"count\"]\n",
+            "    - view: \"stock-contract\"\n",
+            "      over: \"object\"\n",
+            "      objectType: \"ex:Contract\"\n",
+            "      binding: \"records\"\n",
+            "      fields: [\"id\", \"deadline\", \"von\", \"bis\"]\n",
+            "      filters: [\"status\"]\n",
+            "      temporal: \"bitemporal\"\n",
+            "      aggregates: [\"count\"]\n",
+            "      stockOnly: true\n",
+            "    - view: \"objects-timesheet\"\n",
+            "      over: \"object\"\n",
+            "      objectType: \"ex:Timesheet\"\n",
+            "      fields: [\"id\", \"hours\"]\n",
+            "      temporal: \"none\"\n",
+            "      stockOnly: false\n",
+            "  calls:\n",
+            "    - {subject: \"beteiligte:reviewer@dept-north\", call: \"view\", capability: \"\", object_type: \"ex:Contract\"}\n",
+            "    - {subject: \"bearbeitung:invoicing\", call: \"view\", capability: \"\", object_type: \"ex:Contract\"}\n",
+            "    - {subject: \"bearbeitung:timekeeping\", call: \"view\", capability: \"\", object_type: \"ex:Timesheet\"}\n",
+            "    - {subject: \"person:invoicing\", call: \"project\", capability: \"invoicing\", object_type: \"\"}\n",
+            "    - {subject: \"person:invoicing\", call: \"records\", capability: \"invoicing\", object_type: \"\"}\n",
+            "    - {subject: \"person:invoicing\", call: \"holds\", capability: \"\", object_type: \"nordwerk\"}\n",
+            "    - {subject: \"person:invoicing\", call: \"signals\", capability: \"\", object_type: \"nordwerk\"}\n",
+        ),
+    );
+    let ok_res = fx_ok.run_with_webhook_parity();
+    assert_eq!(
+        ok_res.status,
+        CheckStatus::Ok,
+        "valid Stage-2 object views + call:view + person:<cap> must pass: {:?}",
+        ok_res.findings
+    );
+
+    // Build oversized field/filter YAML snippets for boundary checks (>64 fields, >32 filters).
+    let fields_65 = (0..65)
+        .map(|i| format!("\"f{i}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let filters_33 = (0..33)
+        .map(|i| format!("\"k{i}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let negative_cases: Vec<(&str, String, &str)> = vec![
+        // Item 1: `over: "object"` fail-closed negative matrix + `over: "run"` strictness preserved.
+        (
+            "object-view-missing-object-type",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  views:\n    - {view: \"objects-x\", over: \"object\", fields: [\"id\"]}\n".to_owned(),
+            "schema-missing-field",
+        ),
+        (
+            "object-view-unknown-key",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  views:\n    - {view: \"objects-x\", over: \"object\", objectType: \"ex:X\", fields: [\"id\"], rogue: true}\n".to_owned(),
+            "schema-unknown-field",
+        ),
+        (
+            "object-view-spiffe-object-type",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  views:\n    - {view: \"objects-x\", over: \"object\", objectType: \"spiffe://nordwerk.example.org/x\", fields: [\"id\"]}\n".to_owned(),
+            "schema-invalid-format",
+        ),
+        (
+            "object-view-invalid-object-type-space",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  views:\n    - {view: \"objects-x\", over: \"object\", objectType: \"ex:Bad Type\", fields: [\"id\"]}\n".to_owned(),
+            "schema-invalid-format",
+        ),
+        (
+            "object-view-spiffe-binding",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  views:\n    - {view: \"objects-x\", over: \"object\", objectType: \"ex:X\", binding: \"spiffe://nordwerk.example.org/b\", fields: [\"id\"]}\n".to_owned(),
+            "schema-invalid-format",
+        ),
+        (
+            "object-view-empty-fields",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  views:\n    - {view: \"objects-x\", over: \"object\", objectType: \"ex:X\", fields: []}\n".to_owned(),
+            "schema-empty-collection",
+        ),
+        (
+            "object-view-duplicate-field",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  views:\n    - {view: \"objects-x\", over: \"object\", objectType: \"ex:X\", fields: [\"id\", \"id\"]}\n".to_owned(),
+            "schema-invalid-format",
+        ),
+        (
+            "object-view-65-fields",
+            format!(
+                "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  views:\n    - {{view: \"objects-x\", over: \"object\", objectType: \"ex:X\", fields: [{fields_65}]}}\n"
+            ),
+            "schema-invalid-format",
+        ),
+        (
+            "object-view-invalid-field-space",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  views:\n    - {view: \"objects-x\", over: \"object\", objectType: \"ex:X\", fields: [\"bad field\"]}\n".to_owned(),
+            "schema-invalid-format",
+        ),
+        (
+            "object-view-33-filters",
+            format!(
+                "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  views:\n    - {{view: \"objects-x\", over: \"object\", objectType: \"ex:X\", fields: [\"id\"], filters: [{filters_33}]}}\n"
+            ),
+            "schema-invalid-format",
+        ),
+        (
+            "object-view-duplicate-filter",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  views:\n    - {view: \"objects-x\", over: \"object\", objectType: \"ex:X\", fields: [\"id\"], filters: [\"status\", \"status\"]}\n".to_owned(),
+            "schema-invalid-format",
+        ),
+        (
+            "object-view-bad-temporal",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  views:\n    - {view: \"objects-x\", over: \"object\", objectType: \"ex:X\", fields: [\"id\"], temporal: \"unitemporal\"}\n".to_owned(),
+            "schema-invalid-const",
+        ),
+        (
+            "object-view-bad-aggregate",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  views:\n    - {view: \"objects-x\", over: \"object\", objectType: \"ex:X\", fields: [\"id\"], aggregates: [\"sum\"]}\n".to_owned(),
+            "schema-invalid-format",
+        ),
+        (
+            "object-view-duplicate-aggregate",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  views:\n    - {view: \"objects-x\", over: \"object\", objectType: \"ex:X\", fields: [\"id\"], aggregates: [\"count\", \"count\"]}\n".to_owned(),
+            "schema-invalid-format",
+        ),
+        (
+            "object-view-non-bool-stock-only",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  views:\n    - {view: \"objects-x\", over: \"object\", objectType: \"ex:X\", fields: [\"id\"], stockOnly: \"true\"}\n".to_owned(),
+            "schema-invalid-type",
+        ),
+        (
+            "object-view-null-stock-only",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  views:\n    - {view: \"objects-x\", over: \"object\", objectType: \"ex:X\", fields: [\"id\"], stockOnly: null}\n".to_owned(),
+            "kernel-generated-null-forbidden",
+        ),
+        (
+            "run-view-rejects-stock-only",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  views:\n    - {view: \"runs\", over: \"run\", fields: [\"chain\"], stockOnly: true}\n".to_owned(),
+            "schema-unknown-field",
+        ),
+        (
+            "run-view-rejects-object-type",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  views:\n    - {view: \"runs\", over: \"run\", objectType: \"ex:X\", fields: [\"chain\"]}\n".to_owned(),
+            "schema-unknown-field",
+        ),
+        (
+            "run-view-rejects-domain-field",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  views:\n    - {view: \"runs\", over: \"run\", fields: [\"id\"]}\n".to_owned(),
+            "schema-invalid-format",
+        ),
+        // Item 2: `call: "view"` fail-closed negative matrix.
+        (
+            "view-call-undeclared-object-type",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  views:\n    - {view: \"objects-contract\", over: \"object\", objectType: \"ex:Contract\", fields: [\"id\"]}\n  calls:\n    - {subject: \"beteiligte:reviewer\", call: \"view\", capability: \"\", object_type: \"ex:Undeclared\"}\n".to_owned(),
+            "kernel-call-unknown-view-object-type",
+        ),
+        (
+            "view-call-without-views-section",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  calls:\n    - {subject: \"beteiligte:reviewer\", call: \"view\", capability: \"\", object_type: \"ex:Contract\"}\n".to_owned(),
+            "kernel-call-unknown-view-object-type",
+        ),
+        (
+            "view-call-non-empty-capability",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  views:\n    - {view: \"objects-contract\", over: \"object\", objectType: \"ex:Contract\", fields: [\"id\"]}\n  calls:\n    - {subject: \"beteiligte:reviewer\", call: \"view\", capability: \"invoicing\", object_type: \"ex:Contract\"}\n".to_owned(),
+            "kernel-call-forbidden",
+        ),
+        (
+            "view-call-empty-object-type",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  calls:\n    - {subject: \"beteiligte:reviewer\", call: \"view\", capability: \"\", object_type: \"\"}\n".to_owned(),
+            "kernel-call-forbidden",
+        ),
+        (
+            "view-call-spiffe-object-type",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  calls:\n    - {subject: \"beteiligte:reviewer\", call: \"view\", capability: \"\", object_type: \"spiffe://nordwerk.example.org/x\"}\n".to_owned(),
+            "kernel-call-forbidden",
+        ),
+        (
+            "view-call-tasks-field-forbidden",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  views:\n    - {view: \"objects-contract\", over: \"object\", objectType: \"ex:Contract\", fields: [\"id\"]}\n  calls:\n    - {subject: \"beteiligte:reviewer\", call: \"view\", capability: \"\", object_type: \"ex:Contract\", tasks: [\"c-invoicing\"]}\n".to_owned(),
+            "kernel-call-forbidden-field",
+        ),
+        (
+            "view-call-spiffe-subject-forbidden",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  views:\n    - {view: \"objects-contract\", over: \"object\", objectType: \"ex:Contract\", fields: [\"id\"]}\n  calls:\n    - {subject: \"spiffe://nordwerk.example.org/scheduler/t\", call: \"view\", capability: \"\", object_type: \"ex:Contract\"}\n".to_owned(),
+            "kernel-call-spiffe-subject-forbidden",
+        ),
+        (
+            "view-call-person-subject-forbidden",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  capabilities:\n    - {name: invoicing, version: \"1.0.0\", carrier: \"wasm-core/1\", module: \"/var/run/nexus/modules/invoicing-1.0.0.wasm\"}\n  views:\n    - {view: \"objects-contract\", over: \"object\", objectType: \"ex:Contract\", fields: [\"id\"]}\n  calls:\n    - {subject: \"person:invoicing\", call: \"view\", capability: \"\", object_type: \"ex:Contract\"}\n".to_owned(),
+            "kernel-call-invalid-subject",
+        ),
+        (
+            "view-call-group-subject-forbidden",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  views:\n    - {view: \"objects-contract\", over: \"object\", objectType: \"ex:Contract\", fields: [\"id\"]}\n  calls:\n    - {subject: \"group:/nordwerk/versand/lead\", call: \"view\", capability: \"\", object_type: \"ex:Contract\"}\n".to_owned(),
+            "kernel-call-invalid-subject",
+        ),
+        (
+            "view-call-stock-only-object-type-forbidden",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  views:\n    - {view: \"stock-only-item\", over: \"object\", objectType: \"ex:StockOnly\", fields: [\"id\"], stockOnly: true}\n  calls:\n    - {subject: \"beteiligte:reviewer\", call: \"view\", capability: \"\", object_type: \"ex:StockOnly\"}\n".to_owned(),
+            "kernel-call-stock-only-view-object-type",
+        ),
+        // Item 3: `person:<cap>` fail-closed negative matrix.
+        (
+            "person-subject-undeclared-in-kernel-capabilities",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  capabilities:\n    - {name: invoicing, version: \"1.0.0\", carrier: \"wasm-core/1\", module: \"/var/run/nexus/modules/invoicing-1.0.0.wasm\"}\n  calls:\n    - {subject: \"person:ghost\", call: \"holds\", capability: \"\", object_type: \"nordwerk\"}\n".to_owned(),
+            "kernel-call-unknown-capability",
+        ),
+        (
+            "person-subject-undeclared-in-enterprise-yaml",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  capabilities:\n    - {name: shadow-cap, version: \"1.0.0\", carrier: \"wasm-core/1\", module: \"/var/run/nexus/modules/shadow-cap-1.0.0.wasm\"}\n  calls:\n    - {subject: \"person:shadow-cap\", call: \"holds\", capability: \"\", object_type: \"nordwerk\"}\n".to_owned(),
+            "kernel-call-unknown-capability",
+        ),
+        (
+            "person-subject-capability-mismatch-on-project",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  capabilities:\n    - {name: invoicing, version: \"1.0.0\", carrier: \"wasm-core/1\", module: \"/var/run/nexus/modules/invoicing-1.0.0.wasm\"}\n  calls:\n    - {subject: \"person:invoicing\", call: \"project\", capability: \"other-cap\", object_type: \"\"}\n".to_owned(),
+            "kernel-call-invalid-subject",
+        ),
+        (
+            "person-subject-unit-suffix-forbidden",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  capabilities:\n    - {name: invoicing, version: \"1.0.0\", carrier: \"wasm-core/1\", module: \"/var/run/nexus/modules/invoicing-1.0.0.wasm\"}\n  calls:\n    - {subject: \"person:invoicing@dept-north\", call: \"holds\", capability: \"\", object_type: \"nordwerk\"}\n".to_owned(),
+            "kernel-call-invalid-subject",
+        ),
+        (
+            "person-subject-forbidden-on-fold",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  capabilities:\n    - {name: invoicing, version: \"1.0.0\", carrier: \"wasm-core/1\", module: \"/var/run/nexus/modules/invoicing-1.0.0.wasm\"}\n  calls:\n    - {subject: \"person:invoicing\", call: \"fold\", capability: \"invoicing\", object_type: \"\"}\n".to_owned(),
+            "kernel-call-invalid-subject",
+        ),
+        (
+            "person-subject-forbidden-on-budgets",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  capabilities:\n    - {name: invoicing, version: \"1.0.0\", carrier: \"wasm-core/1\", module: \"/var/run/nexus/modules/invoicing-1.0.0.wasm\"}\n  calls:\n    - {subject: \"person:invoicing\", call: \"budgets\", capability: \"\", object_type: \"nordwerk\", tasks: [\"c-invoicing\"]}\n".to_owned(),
+            "kernel-call-invalid-subject",
+        ),
+        (
+            "person-subject-forbidden-on-inbound",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  capabilities:\n    - {name: invoicing, version: \"1.0.0\", carrier: \"wasm-core/1\", module: \"/var/run/nexus/modules/invoicing-1.0.0.wasm\"}\n  inbound:\n    chain: \"eingang/{id}\"\n    task: \"betrieb\"\n  calls:\n    - {subject: \"person:invoicing\", call: \"inbound\", capability: \"\", object_type: \"b1\"}\n".to_owned(),
+            "kernel-call-invalid-subject",
+        ),
+        (
+            "person-subject-foreign-factory-on-holds",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n  capabilities:\n    - {name: invoicing, version: \"1.0.0\", carrier: \"wasm-core/1\", module: \"/var/run/nexus/modules/invoicing-1.0.0.wasm\"}\n  calls:\n    - {subject: \"person:invoicing\", call: \"holds\", capability: \"\", object_type: \"other-factory\"}\n".to_owned(),
+            "kernel-call-foreign-factory",
+        ),
+    ];
+
+    let clean_ent_yaml = concat!(
+        "schema: enterprise/v1\n",
+        "enterprise:\n",
+        "  capabilities:\n",
+        "    invoicing:\n",
+        "      stream: versand\n",
+        "  roles:\n",
+        "    lead:\n",
+        "      stream: versand\n",
+    );
+    for (label, doc, expected_code) in negative_cases {
+        let fx = W2Fixture::from_vocab("nordwerk");
+        fx.write_head("enterprise/nordwerk-ent.yaml", clean_ent_yaml);
+        fx.write_head(KERNEL_GENERATED_REPO_PATH, &doc);
+        let res = fx.run_with_webhook_parity();
+        assert_eq!(
+            res.status,
+            CheckStatus::Failed,
+            "negative case `{label}` expected `{expected_code}`, but check passed!"
+        );
+        assert!(
+            res.findings.iter().any(|f| f.code == expected_code),
+            "negative case `{label}` expected `{expected_code}`, got {:?}",
+            res.findings
+        );
+    }
+}

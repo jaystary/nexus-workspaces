@@ -2133,6 +2133,7 @@ fn scheduler_overlay_enforces_512kib_configmap_safety_ceiling() {
                 .map(|j| format!("c{j:02}-{}", "c".repeat(59)))
                 .collect(),
             project_capabilities: vec![],
+            view_object_types: None,
             adapters: vec![workspace_model::scheduler::SchedulerAdapterTarget {
                 name: "schema-pg-adapter".to_owned(),
                 port: 8443,
@@ -3309,6 +3310,192 @@ fn scheduler_runtime_wiring_read_bindings_project_calls_schedules_cm_and_pg_data
         assert!(
             f.iter().any(|x| x.code == expected_code),
             "case {label}: expected {expected_code}, got {f:?}"
+        );
+    }
+}
+
+#[test]
+fn scheduler_view_object_types_single_writer_overlay_and_kernel_parity() {
+    let (inst_base, tomb, _stream_base) = load_nordwerk_base();
+    let mut inst_with_vot = inst_base.clone();
+    attach_scheduler_prereqs(&mut inst_with_vot);
+    inst_with_vot["installation"]["core"]["schedulers"] = json!([
+        {
+            "name": "stock-ticker",
+            "lifecycle": "active",
+            "bindings": ["state-events"],
+            "startCapabilities": ["check-deadlines"],
+            "viewObjectTypes": ["ex:Contract", "ex:Asset"],
+            "adapters": [{"name": "schema-pg-adapter", "port": 8443}]
+        }
+    ]);
+    let sched_no_vot = sample_scheduler_yaml(&inst_base, "stock-ticker");
+    let adapter_val = sample_adapter_yaml(&inst_base, "schema-pg-adapter", 8443);
+
+    let build_set = |inst_v: &serde_json::Value,
+                     sched_v: &serde_json::Value,
+                     kgen_v: Option<serde_json::Value>| {
+        let (mut set, pf) = validate_set(inst_v, &tomb, &[], None, kgen_v);
+        assert!(pf.is_empty(), "base parse failed: {pf:?}");
+
+        let ay = serde_json::to_string_pretty(&adapter_val).unwrap();
+        let (av, aspans) = parse_strict_yaml_with_spans(&ay).unwrap();
+        let (adoc, af) = validate_adapter_yaml_value(
+            "schema-pg-adapter",
+            &av,
+            &aspans,
+            "adapters/schema-pg-adapter/adapter.yaml",
+            TreeSide::Head,
+        );
+        assert!(af.is_empty(), "adapter parse failed: {af:?}");
+        set.has_adapters_entries = true;
+        set.adapters.insert(
+            "schema-pg-adapter".to_owned(),
+            LoadedAdapterSlot {
+                has_adapter_yaml: true,
+                adapter_yaml: adoc.map(|doc| LoadedDoc {
+                    path: "adapters/schema-pg-adapter/adapter.yaml".to_owned(),
+                    doc,
+                    spans: aspans,
+                }),
+                has_binding_json: false,
+                binding_json: None,
+                has_keys_json: false,
+                keys_json: None,
+            },
+        );
+
+        let sy = serde_json::to_string_pretty(sched_v).unwrap();
+        let (sv, sspans) = parse_strict_yaml_with_spans(&sy).unwrap();
+        let (sdoc, sf) = validate_scheduler_yaml_value(
+            "stock-ticker",
+            &sv,
+            &sspans,
+            "schedulers/stock-ticker/scheduler.yaml",
+            TreeSide::Head,
+        );
+        assert!(sf.is_empty(), "scheduler parse failed: {sf:?}");
+        set.has_schedulers_entries = true;
+        set.schedulers.insert(
+            "stock-ticker".to_owned(),
+            LoadedSchedulerSlot {
+                has_scheduler_yaml: true,
+                scheduler_yaml: sdoc.map(|doc| LoadedDoc {
+                    path: "schedulers/stock-ticker/scheduler.yaml".to_owned(),
+                    doc,
+                    spans: sspans,
+                }),
+            },
+        );
+        set
+    };
+
+    // 1. Positive: viewObjectTypes declared on installation.core.schedulers[] -> Layer-2 overlay emits sorted call:"view".
+    let set_inst_vot = build_set(&inst_with_vot, &sched_no_vot, None);
+    let f1 = validate_declaration_pr(&set_inst_vot, &set_inst_vot, &ValidationOptions::default());
+    assert!(
+        !f1.iter().any(|f| f.code.contains("scheduler")),
+        "expected no scheduler findings for installation-sourced viewObjectTypes, got {f1:?}"
+    );
+    let inst_doc = &set_inst_vot.installation.as_ref().unwrap().doc;
+    let core_doc = inst_doc.installation.core.as_ref().unwrap();
+    let overlay = render_scheduler_layer2_overlay(core_doc);
+    let view_calls: Vec<_> = overlay
+        .installation_calls
+        .iter()
+        .filter(|c| c.call == "view")
+        .collect();
+    assert_eq!(view_calls.len(), 2);
+    assert_eq!(view_calls[0].object_type, "ex:Asset");
+    assert_eq!(view_calls[1].object_type, "ex:Contract");
+
+    // 2. Negative: viewObjectTypes is strictly forbidden in schedulers/<name>/scheduler.yaml (W6 single writer).
+    let mut sched_with_vot = sched_no_vot.clone();
+    sched_with_vot["scheduler"]["viewObjectTypes"] = json!(["ex:Contract", "ex:Asset"]);
+    let sy_bad = serde_json::to_string_pretty(&sched_with_vot).unwrap();
+    let (sv_bad, sspans_bad) = parse_strict_yaml_with_spans(&sy_bad).unwrap();
+    let (sdoc_bad, sf_bad) = validate_scheduler_yaml_value(
+        "stock-ticker",
+        &sv_bad,
+        &sspans_bad,
+        "schedulers/stock-ticker/scheduler.yaml",
+        TreeSide::Head,
+    );
+    assert!(
+        sdoc_bad.is_none() && sf_bad.iter().any(|f| f.code == "schema-unknown-property"),
+        "scheduler.yaml viewObjectTypes must fail closed with schema-unknown-property, got {sf_bad:?}"
+    );
+
+    // 3. Cross-file kernel object-view parity: matching over:"object" views (including stockOnly: true) pass,
+    //    undeclared objectType fails closed!
+    let kgen_val = json!({
+        "declarations": {
+            "authority": {
+                "capabilities": [],
+                "rows": []
+            },
+            "views": [
+                {
+                    "view": "stock-contract",
+                    "over": "object",
+                    "objectType": "ex:Contract",
+                    "fields": ["id"],
+                    "stockOnly": true
+                },
+                {
+                    "view": "stock-asset",
+                    "over": "object",
+                    "objectType": "ex:Asset",
+                    "fields": ["id"],
+                    "stockOnly": true
+                }
+            ]
+        }
+    });
+
+    let set_kgen_ok = build_set(&inst_with_vot, &sched_no_vot, Some(kgen_val.clone()));
+    let f_kgen_ok =
+        validate_declaration_pr(&set_kgen_ok, &set_kgen_ok, &ValidationOptions::default());
+    assert!(
+        !f_kgen_ok.iter().any(|f| f.code.contains("scheduler")),
+        "expected valid kernel object-view parity to pass, got {f_kgen_ok:?}"
+    );
+
+    let mut inst_ghost_vot = inst_with_vot.clone();
+    inst_ghost_vot["installation"]["core"]["schedulers"][0]["viewObjectTypes"] =
+        json!(["ex:Ghost"]);
+    let set_inst_ghost = build_set(&inst_ghost_vot, &sched_no_vot, Some(kgen_val));
+    let f_ig = validate_declaration_pr(
+        &set_inst_ghost,
+        &set_inst_ghost,
+        &ValidationOptions::default(),
+    );
+    assert!(
+        f_ig.iter()
+            .any(|f| f.code == "scheduler-unknown-view-object-type"),
+        "expected scheduler-unknown-view-object-type from installation.yaml, got {f_ig:?}"
+    );
+
+    // 4. Single-file installation.yaml negative validation for viewObjectTypes.
+    let too_many_vots: Vec<String> = (0..17).map(|i| format!("ex:T{i:02}")).collect();
+    for (label, bad_vots) in [
+        ("missing-colon", json!(["Contract"])),
+        ("invalid-char", json!(["ex:Bad Type"])),
+        ("duplicate", json!(["ex:Asset", "ex:Asset"])),
+        ("too-many-17", json!(too_many_vots)),
+        ("too-long-97", json!([format!("ex:{}", "A".repeat(94))])),
+        ("non-string", json!([42])),
+        ("null", json!(null)),
+    ] {
+        let mut bad_inst = inst_with_vot.clone();
+        bad_inst["installation"]["core"]["schedulers"][0]["viewObjectTypes"] = bad_vots;
+        let iy = serde_json::to_string_pretty(&bad_inst).unwrap();
+        let (iv, ispans) = parse_strict_yaml_with_spans(&iy).unwrap();
+        let (doc, f) =
+            validate_installation_value(&iv, &ispans, "installation.yaml", TreeSide::Head);
+        assert!(
+            doc.is_none() && !f.is_empty(),
+            "invalid installation.yaml viewObjectTypes case `{label}` must fail closed"
         );
     }
 }

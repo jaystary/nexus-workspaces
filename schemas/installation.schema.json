@@ -1016,6 +1016,15 @@
           },
           "description": "Optional unique list of up to 16 kernel capabilities authorized for least-privilege Layer-2 installationCalls call=project and projected into /etc/scheduler/config.json (SPEC.md section 8.6)."
         },
+        "viewObjectTypes": {
+          "type": "array",
+          "maxItems": 16,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/schedulerObjectType"
+          },
+          "description": "Optional unique list of up to 16 kernel N21b domain object types authorized for Layer-2 installationCalls call=view and projected into /etc/scheduler/config.json viewObjectTypes (SPEC.md section 8.6)."
+        },
         "adapters": {
           "type": "array",
           "minItems": 1,
@@ -1068,6 +1077,13 @@
           "description": "Optional list of 1..=8 unique Kubernetes tolerations applied to dedicated scheduler pods."
         }
       }
+    },
+    "schedulerObjectType": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 96,
+      "pattern": "^[A-Za-z][A-Za-z0-9_-]*:[A-Za-z][A-Za-z0-9_-]*$",
+      "description": "Kernel N21b domain object type (e.g. ex:Contract) authorized for scheduler stock view reads."
     },
     "podSecurityVersion": {
       "type": "string",

@@ -1743,6 +1743,354 @@ class TestTerminalWorkbenchRuntime(unittest.TestCase):
         finally:
             ws2.close()
 
+    def test_standalone_containerfile_layout_without_desktop_boots_and_fails_closed(self) -> None:
+        """Verifies the standalone `Containerfile` image layout (without `desktop/`) imports, boots,
+        runs full PTY sessions & PID-1 zombie helpers, fails closed on every desktop-only feature,
+        and never swallows broken `desktop/` submodule/dependency imports."""
+        # Parse exact COPY sources from Containerfile so this test can never drift from the image recipe.
+        cf_lines = (WORKBENCH_DIR / "Containerfile").read_text(encoding="utf-8").splitlines()
+        copied_sources: list[str] = []
+        for raw in cf_lines:
+            stripped = raw.strip()
+            if not stripped.startswith("COPY "):
+                continue
+            tokens = [tok for tok in stripped.split()[1:] if not tok.startswith("--")]
+            self.assertGreaterEqual(len(tokens), 2, f"unexpected COPY line: {stripped!r}")
+            copied_sources.extend(tokens[:-1])
+        self.assertTrue(copied_sources, "Containerfile must have COPY directives")
+
+        with tempfile.TemporaryDirectory(prefix="standalone-tw-") as tmp:
+            dst = Path(tmp) / "standalone"
+            dst.mkdir()
+            for rel in copied_sources:
+                src_path = WORKBENCH_DIR / rel.rstrip("/")
+                dst_path = dst / rel.rstrip("/")
+                if src_path.is_dir():
+                    shutil.copytree(src_path, dst_path)
+                else:
+                    shutil.copy2(src_path, dst_path)
+            self.assertFalse((dst / "desktop").exists())
+
+            script = r"""
+from __future__ import annotations
+
+import asyncio
+import json
+import secrets
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+
+import auth
+import backends
+import broker
+import k8s_backend
+import session_agent
+import ws_protocol
+
+assert k8s_backend._DESKTOP_AVAILABLE is False
+assert session_agent._DESKTOP_AVAILABLE is False
+assert broker._DESKTOP_AVAILABLE is False
+
+# 1. Standalone SessionPodConfig & warm-pod manifest build cleanly.
+digest_img = "registry.example.invalid/terminal-workbench:0.1.0@sha256:" + ("a" * 64)
+pod_cfg = k8s_backend.SessionPodConfig.from_config_dict(
+    {
+        "namespace": "workbench",
+        "sessionPod": {
+            "image": digest_img,
+            "agentPort": 7682,
+            "terminationGracePeriodSeconds": 15,
+            "activeDeadlineSeconds": 28800,
+        },
+    }
+)
+manifest = k8s_backend.build_warm_pod_manifest(
+    pod_name="term-warm-abc123",
+    namespace="workbench",
+    secret_name="term-warm-abc123-secret",
+    pod_config=pod_cfg,
+    label_prefix="nexus.workspace",
+)
+assert manifest["kind"] == "Pod"
+
+# 2. Standalone SessionPodConfig fails closed on desktop-only features.
+for bad_cfg in (
+    {"sessionPod": {"image": digest_img, "gatewayUrl": "https://gw.example.invalid:8443", "spiffeHelperImage": digest_img}},
+    {"sessionPod": {"image": digest_img, "workVolumeMode": "persistent-per-user", "workVolumeSize": "10Gi"}},
+    {"sessionPod": {"image": digest_img, "allowedGitHost": "git.example.invalid"}},
+):
+    try:
+        k8s_backend.SessionPodConfig.from_config_dict(bad_cfg)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError(f"standalone SessionPodConfig admitted desktop feature: {bad_cfg}")
+
+# 3. Standalone SessionAgentServer fails closed on desktop-only config and /exec, /9p channels.
+sec = secrets.token_hex(32)
+for bad_kw in (
+    {"codex_mode": "tab"},
+    {"gateway_url": "https://gw.example.invalid:8443"},
+    {"allowed_git_host": "git.example.invalid"},
+):
+    try:
+        session_agent.SessionAgentServer(host="127.0.0.1", port=0, secret=sec, backend_mode="local-pty", **bad_kw)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError(f"standalone SessionAgentServer admitted desktop kwarg: {bad_kw}")
+
+# 4. Standalone TerminalBroker fails closed on desktop-only config.
+pty_check = backends.LocalPtyBackend(warm_pool_size=0)
+auth_check = auth.Authenticator(dev_login=True)
+for bad_kw in (
+    {"desktop_enabled": True},
+    {"desktop_work_volume_mode": "persistent-per-user", "max_sessions_per_user": 1},
+    {"allowed_git_host": "git.example.invalid"},
+    {"tab_gateway_forwarder_url": "http://127.0.0.1:18080"},
+    {"desktop_storage_mode": "browser-cache", "desktop_data_class": "normal"},
+    {"desktop_codex_mode": "tab"},
+):
+    try:
+        broker.TerminalBroker(host="127.0.0.1", port=0, backend=pty_check, authenticator=auth_check, **bad_kw)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError(f"standalone TerminalBroker admitted desktop kwarg: {bad_kw}")
+
+# 5. Live standalone SessionAgentServer + TerminalBroker PTY lifecycle & fail-closed routes.
+async def _run() -> None:
+    session_agent.register_tracked_child(999999)
+    session_agent.reap_untracked_zombies()
+    session_agent.unregister_tracked_child(999999)
+
+    agent = session_agent.SessionAgentServer(host="127.0.0.1", port=0, secret=sec, backend_mode="local-pty")
+    await agent.start()
+    try:
+        for ch_path in ("/exec", "/9p"):
+            r, w = await asyncio.open_connection("127.0.0.1", agent.bound_port)
+            w.write(
+                (
+                    f"GET {ch_path} HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{agent.bound_port}\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                    "Sec-WebSocket-Version: 13\r\n\r\n"
+                ).encode("ascii")
+            )
+            await w.drain()
+            raw = await asyncio.wait_for(r.read(4096), timeout=3.0)
+            w.close()
+            await w.wait_closed()
+            assert raw.startswith(b"HTTP/1.1 404 "), f"{ch_path} expected 404, got {raw[:80]!r}"
+    finally:
+        await agent.shutdown()
+
+    b_backend = backends.LocalPtyBackend(warm_pool_size=1)
+    b_auth = auth.Authenticator(dev_login=False, allowed_roles=("dev",), group_scheme="/{factory}/{stream}/{role}", factory_name="fab", stream_name="st")
+    srv = broker.TerminalBroker(
+        host="127.0.0.1",
+        port=0,
+        backend=b_backend,
+        authenticator=b_auth,
+        base_path="/terminal",
+        stream_name="st",
+    )
+    await srv.start()
+    try:
+        async def _req(method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
+            r, w = await asyncio.open_connection("127.0.0.1", srv.bound_port)
+            payload = json.dumps(body).encode("utf-8") if body is not None else b""
+            hdrs = [
+                f"{method} {path} HTTP/1.1",
+                f"Host: 127.0.0.1:{srv.bound_port}",
+                f"Origin: http://127.0.0.1:{srv.bound_port}",
+                "X-Forwarded-User: alice-sub",
+                "X-Forwarded-Groups: /fab/st/dev",
+                "Content-Type: application/json",
+                f"Content-Length: {len(payload)}",
+                "Connection: close",
+            ]
+            w.write(("\r\n".join(hdrs) + "\r\n\r\n").encode("ascii") + payload)
+            await w.drain()
+            raw = await asyncio.wait_for(r.read(), timeout=5.0)
+            w.close()
+            await w.wait_closed()
+            head, _, body_bytes = raw.partition(b"\r\n\r\n")
+            status = int(head.splitlines()[0].split()[1])
+            return status, json.loads(body_bytes.decode("utf-8"))
+
+        st_h, h_body = await _req("GET", "/healthz")
+        assert st_h == 200 and h_body["status"] == "ok"
+        st_me, me_body = await _req("GET", "/terminal/api/me")
+        assert st_me == 200 and "desktop_enabled" not in me_body["capabilities"]
+
+        st_bad_git, _ = await _req("POST", "/terminal/api/sessions", {"git_author_name": "spoof"})
+        assert st_bad_git == 400, f"expected 400 on forbidden git override, got {st_bad_git}"
+
+        st_create, created = await _req("POST", "/terminal/api/sessions", {"title": "standalone"})
+        assert st_create == 201, f"expected 201, got {st_create}: {created}"
+        sid = created["session_id"]
+
+        st_act, _ = await _req("POST", f"/terminal/api/sessions/{sid}/delegated-actor", {})
+        assert st_act == 404, f"expected 404 on delegated-actor in standalone mode, got {st_act}"
+
+        st_rst, _ = await _req("POST", f"/terminal/api/sessions/{sid}/reset", {})
+        assert st_rst == 200
+        st_del, _ = await _req("DELETE", f"/terminal/api/sessions/{sid}")
+        assert st_del == 200
+    finally:
+        await srv.shutdown()
+
+asyncio.run(_run())
+print("STANDALONE_OK")
+"""
+            res = subprocess.run(
+                [sys.executable, "-I", "-c", script, str(dst)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(
+                res.returncode,
+                0,
+                f"standalone terminal-workbench failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}",
+            )
+            self.assertIn("STANDALONE_OK", res.stdout)
+
+            # Also verify standalone broker.py CLI starts cleanly and emits broker_ready JSON.
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-I",
+                    str(dst / "broker.py"),
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    "0",
+                    "--backend",
+                    "local-pty",
+                    "--warm-pool-size",
+                    "0",
+                    "--dev-login",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                assert proc.stdout is not None
+                line = proc.stdout.readline()
+                if not line:
+                    err_txt = proc.stderr.read() if proc.stderr else ""
+                    self.fail(f"broker.py exited early: stderr={err_txt}")
+                ready = json.loads(line)
+                self.assertEqual(ready["event"], "broker_ready")
+                self.assertNotIn("desktop_enabled", ready)
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                if proc.stderr is not None:
+                    proc.stderr.close()
+
+            # 6. Planted packaging regressions when `desktop/` IS present MUST raise ModuleNotFoundError
+            #    (never silently swallow missing desktop submodules or transitive dependency errors!).
+            broken_dep_dir = Path(tmp) / "broken-dep"
+            shutil.copytree(dst, broken_dep_dir)
+            (broken_dep_dir / "desktop").mkdir()
+            (broken_dep_dir / "desktop" / "__init__.py").write_text("", encoding="utf-8")
+            (broken_dep_dir / "desktop" / "gateway_bridge.py").write_text(
+                "import nonexistent_cryptography_dep\n", encoding="utf-8"
+            )
+            (broken_dep_dir / "desktop" / "exec_9p.py").write_text(
+                "import nonexistent_cryptography_dep\n", encoding="utf-8"
+            )
+            (broken_dep_dir / "desktop" / "delegated_actor.py").write_text(
+                "import nonexistent_cryptography_dep\n", encoding="utf-8"
+            )
+            for mod_name in ("k8s_backend", "session_agent", "broker"):
+                chk_dep = subprocess.run(
+                    [
+                        sys.executable,
+                        "-I",
+                        "-c",
+                        f"import sys; sys.path.insert(0, sys.argv[1]); import {mod_name}",
+                        str(broken_dep_dir),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                self.assertNotEqual(
+                    chk_dep.returncode,
+                    0,
+                    f"{mod_name} silently swallowed missing transitive dependency inside desktop/",
+                )
+                self.assertIn("nonexistent_cryptography_dep", chk_dep.stderr)
+
+            missing_submod_dir = Path(tmp) / "missing-submod"
+            shutil.copytree(dst, missing_submod_dir)
+            shutil.copytree(WORKBENCH_DIR / "desktop", missing_submod_dir / "desktop")
+            (missing_submod_dir / "desktop" / "pvc_manager.py").unlink()
+            for mod_name in ("k8s_backend", "broker"):
+                chk_sub = subprocess.run(
+                    [
+                        sys.executable,
+                        "-I",
+                        "-c",
+                        f"import sys; sys.path.insert(0, sys.argv[1]); import {mod_name}",
+                        str(missing_submod_dir),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                self.assertNotEqual(
+                    chk_sub.returncode,
+                    0,
+                    f"{mod_name} silently swallowed missing desktop.pvc_manager submodule",
+                )
+                self.assertIn("pvc_manager", chk_sub.stderr)
+
+            # Planted missing broker-only desktop submodule (`desktop/wisp_mux.py`) exercises
+            # broker.py's own desktop guard directly (session_agent and k8s_backend do not import it).
+            missing_wisp_dir = Path(tmp) / "missing-wisp"
+            shutil.copytree(dst, missing_wisp_dir)
+            shutil.copytree(WORKBENCH_DIR / "desktop", missing_wisp_dir / "desktop")
+            (missing_wisp_dir / "desktop" / "wisp_mux.py").unlink()
+            chk_wisp = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-c",
+                    "import sys; sys.path.insert(0, sys.argv[1]); import broker",
+                    str(missing_wisp_dir),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            self.assertNotEqual(
+                chk_wisp.returncode,
+                0,
+                "broker silently swallowed missing desktop.wisp_mux submodule",
+            )
+            self.assertIn("wisp_mux", chk_wisp.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

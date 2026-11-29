@@ -11,8 +11,10 @@
 {{- $kernelFqdn := printf "%s.%s.svc.cluster.local" $kernelSvc $kernelNs -}}
 {{- $kernelShort := printf "%s.%s.svc" $kernelSvc $kernelNs -}}
 {{- $adaptersByName := dict -}}
-{{- range $ad := $sc.adapters -}}
-  {{- $_ := set $adaptersByName (toString $ad.name) $ad -}}
+{{- if hasKey $sc "adapters" -}}
+  {{- range $ad := (index $sc "adapters") -}}
+    {{- $_ := set $adaptersByName (toString $ad.name) $ad -}}
+  {{- end -}}
 {{- end -}}
 {{- $sortedAdapterNames := keys $adaptersByName | sortAlpha -}}
 {{- $rawDnsNames := list

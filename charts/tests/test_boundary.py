@@ -4952,6 +4952,9 @@ class Phase3SchedulerGatewayAndPushBrokerTests(unittest.TestCase):
         base_cfg = json.loads(base_cm["config.json"])
         self.assertEqual(base_cfg["readBindings"], [])
         self.assertEqual(base_cfg["projectCapabilities"], [])
+        self.assertEqual(base_cfg["viewSource"], "kernel")
+        self.assertEqual(base_cfg["viewObjectTypes"], [])
+        self.assertNotIn("adapters", base_cfg)
         self.assertNotIn("schedulesFile", base_cfg)
         self.assertEqual(
             json.loads(base_cm["installation-calls.json"]),
@@ -4959,7 +4962,8 @@ class Phase3SchedulerGatewayAndPushBrokerTests(unittest.TestCase):
         )
 
         # 2. Full HA runtime wiring: schedulesBundleConfigMap + external private VPC PG + TLS CA +
-        #    unsorted readBindings/projectCapabilities/bindings/adapters -> deterministic sorted JSON + call: "project".
+        #    unsorted readBindings/projectCapabilities/bindings/viewObjectTypes/adapters -> deterministic sorted JSON
+        #    with call: "project" and call: "view", strict RuntimeConfig keys (zero "adapters" key in config.json).
         full_vals = copy.deepcopy(base_vals)
         full_vals["scheduler"].update(
             {
@@ -4968,6 +4972,7 @@ class Phase3SchedulerGatewayAndPushBrokerTests(unittest.TestCase):
                 "readBindings": ["z-read", "a-read"],
                 "startCapabilities": ["cap-z", "cap-a"],
                 "projectCapabilities": ["proj-z", "proj-a"],
+                "viewObjectTypes": ["ex:Contract", "ex:Asset"],
                 "adapters": [
                     {"name": "z-adapter", "port": 8444},
                     {"name": "a-adapter", "port": 8443},
@@ -4997,6 +5002,7 @@ class Phase3SchedulerGatewayAndPushBrokerTests(unittest.TestCase):
         rev_vals["scheduler"]["readBindings"] = list(reversed(full_vals["scheduler"]["readBindings"]))
         rev_vals["scheduler"]["startCapabilities"] = list(reversed(full_vals["scheduler"]["startCapabilities"]))
         rev_vals["scheduler"]["projectCapabilities"] = list(reversed(full_vals["scheduler"]["projectCapabilities"]))
+        rev_vals["scheduler"]["viewObjectTypes"] = list(reversed(full_vals["scheduler"]["viewObjectTypes"]))
         rev_vals["scheduler"]["adapters"] = list(reversed(full_vals["scheduler"]["adapters"]))
         rev_vals["scheduler"]["database"]["target"]["cidrs"] = list(
             reversed(full_vals["scheduler"]["database"]["target"]["cidrs"])
@@ -5009,12 +5015,55 @@ class Phase3SchedulerGatewayAndPushBrokerTests(unittest.TestCase):
 
         full_cm = full_keys[("ConfigMap", "scheduler-config")]["data"]
         full_cfg = json.loads(full_cm["config.json"])
+        runtime_config_allowed_keys = {
+            "name",
+            "spiffeId",
+            "kernelUrl",
+            "kernelSpiffeId",
+            "intervalSeconds",
+            "bindings",
+            "readBindings",
+            "startCapabilities",
+            "projectCapabilities",
+            "viewSource",
+            "viewObjectTypes",
+            "schedulesFile",
+            "schedules",
+        }
+        self.assertLessEqual(set(full_cfg.keys()), runtime_config_allowed_keys)
+        self.assertNotIn("adapters", full_cfg)
         self.assertEqual(full_cfg["bindings"], ["a-inbound", "z-inbound"])
         self.assertEqual(full_cfg["readBindings"], ["a-read", "z-read"])
         self.assertEqual(full_cfg["startCapabilities"], ["cap-a", "cap-z"])
         self.assertEqual(full_cfg["projectCapabilities"], ["proj-a", "proj-z"])
-        self.assertEqual([a["name"] for a in full_cfg["adapters"]], ["a-adapter", "z-adapter"])
+        self.assertEqual(full_cfg["viewSource"], "kernel")
+        self.assertEqual(full_cfg["viewObjectTypes"], ["ex:Asset", "ex:Contract"])
         self.assertEqual(full_cfg["schedulesFile"], "/etc/scheduler/schedules.json")
+
+        # Pure kernel-view scheduler without legacy adapters[] renders cleanly and omits adapter egress rules.
+        no_adapters_vals = copy.deepcopy(full_vals)
+        del no_adapters_vals["scheduler"]["adapters"]
+        no_adapters_docs = self._helm_render(scheduler_chart, "ci-ticker-no-adapters", [no_adapters_vals])
+        no_adapters_keys = {(d["kind"], d["metadata"]["name"]): d for d in no_adapters_docs}
+        no_adapters_cfg = json.loads(no_adapters_keys[("ConfigMap", "scheduler-config")]["data"]["config.json"])
+        self.assertNotIn("adapters", no_adapters_cfg)
+        self.assertEqual(no_adapters_cfg["viewSource"], "kernel")
+        self.assertEqual(no_adapters_cfg["viewObjectTypes"], ["ex:Asset", "ex:Contract"])
+
+        # Negative checks for malformed / duplicate / oversized viewObjectTypes in charts/scheduler.
+        for bad_vot_label, bad_vot in (
+            ("missing-colon", ["Contract"]),
+            ("invalid-char", ["ex:Bad Type"]),
+            ("duplicate", ["ex:Asset", "ex:Asset"]),
+            ("too-many", [f"ex:T{i:02d}" for i in range(17)]),
+            ("too-long", ["ex:" + ("A" * 94)]),
+            ("non-string", [123]),
+        ):
+            with self.subTest(bad_view_object_types=bad_vot_label):
+                bad_vals = copy.deepcopy(full_vals)
+                bad_vals["scheduler"]["viewObjectTypes"] = bad_vot
+                with self.assertRaises(AssertionError, msg=f"charts/scheduler admitted {bad_vot_label}"):
+                    self._helm_render(scheduler_chart, "ci-ticker-bad-vot", [bad_vals], ["--skip-schema-validation"])
 
         spiffe_id = f"spiffe://{td}/scheduler/ci-ticker"
         self.assertEqual(
@@ -5024,6 +5073,8 @@ class Phase3SchedulerGatewayAndPushBrokerTests(unittest.TestCase):
                 {"subject": spiffe_id, "call": "inbound", "capability": "", "object_type": "z-inbound"},
                 {"subject": spiffe_id, "call": "project", "capability": "proj-a", "object_type": ""},
                 {"subject": spiffe_id, "call": "project", "capability": "proj-z", "object_type": ""},
+                {"subject": spiffe_id, "call": "view", "capability": "", "object_type": "ex:Asset"},
+                {"subject": spiffe_id, "call": "view", "capability": "", "object_type": "ex:Contract"},
             ],
         )
 
@@ -5234,6 +5285,7 @@ class Phase3SchedulerGatewayAndPushBrokerTests(unittest.TestCase):
                 "readBindings": ["z-read", "a-read"],
                 "startCapabilities": ["cap-z", "cap-a"],
                 "projectCapabilities": ["proj-z", "proj-a"],
+                "viewObjectTypes": ["ex:Contract", "ex:Asset"],
                 "adapters": [
                     {"name": "z-adapter", "port": 8444},
                     {"name": "a-adapter", "port": 8443},
@@ -5246,6 +5298,7 @@ class Phase3SchedulerGatewayAndPushBrokerTests(unittest.TestCase):
                 "readBindings": ["dormant-rb"],
                 "startCapabilities": ["cap-a"],
                 "projectCapabilities": ["proj-a"],
+                "viewObjectTypes": ["ex:Dormant"],
                 "adapters": [{"name": "a-adapter", "port": 8443}],
             },
         ]
@@ -5358,21 +5411,35 @@ class Phase3SchedulerGatewayAndPushBrokerTests(unittest.TestCase):
             [],
         )
 
-        # templatePatch fail-closed negative checks: unknown scheduler.yaml key and null readBindings/database.
-        for bad_tp_label, mut_ctx in (
-            ("unknown-scheduler-key", lambda c: c["scheduler"].__setitem__("rogue", 1)),
-            ("null-database", lambda c: c["scheduler"].__setitem__("database", None)),
-            ("null-schedules-cm", lambda c: c["scheduler"].__setitem__("schedulesBundleConfigMap", None)),
-            ("null-read-bindings", lambda c: c["installation"]["core"]["schedulers"][0].__setitem__("readBindings", None)),
-            ("null-project-caps", lambda c: c["installation"]["core"]["schedulers"][0].__setitem__("projectCapabilities", None)),
+        # templatePatch fail-closed negative checks: unknown scheduler.yaml key (including viewObjectTypes,
+        # which belongs exclusively in installation.core.schedulers[] under W6) and null fields.
+        for bad_tp_label, mut_ctx, expected_err in (
+            ("unknown-scheduler-key", lambda c: c["scheduler"].__setitem__("rogue", 1), "unexpected key scheduler.rogue"),
+            (
+                "scheduler-yaml-view-object-types-forbidden",
+                lambda c: (
+                    c["installation"]["core"]["schedulers"][0].pop("viewObjectTypes", None),
+                    c["scheduler"].__setitem__("viewObjectTypes", ["ex:Asset"]),
+                ),
+                "unexpected key scheduler.viewObjectTypes",
+            ),
+            ("null-database", lambda c: c["scheduler"].__setitem__("database", None), "scheduler.database must be a non-null mapping when present"),
+            ("null-schedules-cm", lambda c: c["scheduler"].__setitem__("schedulesBundleConfigMap", None), "scheduler.schedulesBundleConfigMap must be a non-null mapping when present"),
+            ("null-read-bindings", lambda c: c["installation"]["core"]["schedulers"][0].__setitem__("readBindings", None), "installation.core.schedulers\\[\\]\\.readBindings must be a list when present"),
+            ("null-project-caps", lambda c: c["installation"]["core"]["schedulers"][0].__setitem__("projectCapabilities", None), "installation.core.schedulers\\[\\]\\.projectCapabilities must be a list when present"),
+            ("null-inst-view-object-types", lambda c: c["installation"]["core"]["schedulers"][0].__setitem__("viewObjectTypes", None), "installation.core.schedulers\\[\\]\\.viewObjectTypes must be a list when present"),
         ):
             with self.subTest(bad_sched_template_patch=bad_tp_label):
                 bad_ctx = copy.deepcopy(patch_ctx)
                 mut_ctx(bad_ctx)
-                with self.assertRaises(RuntimeError, msg=f"workspace-schedulers templatePatch admitted {bad_tp_label}"):
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    expected_err,
+                    msg=f"workspace-schedulers templatePatch admitted {bad_tp_label}",
+                ):
                     _argocd_mod.evaluate_go_template_via_helm(sched_patch, bad_ctx)
 
-        # Worst-case 32 schedulers x (16 bindings + 16 projectCapabilities + 16 startCapabilities) <= 512 KiB.
+        # Worst-case 32 schedulers x (16 bindings + 16 projectCapabilities + 16 startCapabilities + 16 viewObjectTypes) <= 512 KiB.
         max_proj_inst = copy.deepcopy(inst_sched)
         max_proj_inst["installation"]["core"]["schedulers"] = [
             {
@@ -5382,6 +5449,7 @@ class Phase3SchedulerGatewayAndPushBrokerTests(unittest.TestCase):
                 "readBindings": [f"r{j:02d}-" + ("r" * 59) for j in range(16)],
                 "startCapabilities": [f"c{j:02d}-" + ("c" * 59) for j in range(16)],
                 "projectCapabilities": [f"p{j:02d}-" + ("p" * 59) for j in range(16)],
+                "viewObjectTypes": [f"ex:T{j:02d}" + ("v" * 89) for j in range(16)],
                 "adapters": [{"name": "a-adapter", "port": 8443}],
             }
             for i in range(32)

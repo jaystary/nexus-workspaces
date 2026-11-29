@@ -38,6 +38,7 @@ import shutil
 import signal
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Awaitable, Callable, Mapping
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -53,34 +54,6 @@ from backends import (  # noqa: E402
     RuntimeBackend,
     SlotHandle,
 )
-from desktop.exec_9p import (  # noqa: E402
-    BoundedExecInputQueue,
-    EXEC_STDIN_STALL_TIMEOUT_SECONDS,
-    ExecFrameDecoder,
-    MAX_EXEC_INBOUND_BYTES,
-    NineP2000LServer,
-    NinePFrameDecoder,
-    encode_exec_frame,
-    reap_untracked_zombies,
-    register_tracked_child,
-    run_exec_channel,
-    unregister_tracked_child,
-)
-from desktop.gateway_bridge import (  # noqa: E402
-    DEFAULT_LOOPBACK_PORT,
-    SpiffeGatewayForwarder,
-    generate_agent_configs,
-    resolve_spiffe_bundle_path,
-    write_agent_configs,
-)
-from desktop.git_credential import (  # noqa: E402
-    GitCredentialResult,
-    GitPushGrantError,
-    GitPushGrantManager,
-    LoopbackGitCredentialServer,
-    build_git_credential_config,
-    normalize_declared_git_host,
-)
 from ws_protocol import (  # noqa: E402
     AsyncWebSocketServerConn,
     OP_BINARY,
@@ -90,6 +63,167 @@ from ws_protocol import (  # noqa: E402
     compute_accept_key,
     validate_ws_upgrade_headers,
 )
+
+
+def _is_missing_desktop_package(exc: ImportError, package: str | None = None) -> bool:
+    if not isinstance(exc, ModuleNotFoundError):
+        return False
+    allowed = {"desktop"}
+    if package:
+        allowed.add(f"{package}.desktop")
+    return exc.name in allowed
+
+
+_DESKTOP_AVAILABLE = False
+DEFAULT_LOOPBACK_PORT = 18080
+BoundedExecInputQueue: Any = None
+EXEC_STDIN_STALL_TIMEOUT_SECONDS: float = 0.0
+ExecFrameDecoder: Any = None
+MAX_EXEC_INBOUND_BYTES: int = 0
+NineP2000LServer: Any = None
+NinePFrameDecoder: Any = None
+encode_exec_frame: Any = None
+run_exec_channel: Any = None
+SpiffeGatewayForwarder: Any = None
+generate_agent_configs: Any = None
+resolve_spiffe_bundle_path: Any = None
+write_agent_configs: Any = None
+GitCredentialResult: Any = Any
+GitPushGrantManager: Any = None
+LoopbackGitCredentialServer: Any = None
+build_git_credential_config: Any = None
+normalize_declared_git_host: Any = None
+
+
+class _StandaloneGitPushGrantError(Exception):
+    def __init__(self, status: int = 400, code: str = "unavailable", message: str = "") -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+
+
+GitPushGrantError: type[Exception] = _StandaloneGitPushGrantError
+
+_STANDALONE_TRACKED_PIDS_LOCK = threading.Lock()
+_STANDALONE_TRACKED_PIDS: set[int] = set()
+
+
+def _standalone_register_tracked_child(pid: int) -> None:
+    if pid > 0:
+        with _STANDALONE_TRACKED_PIDS_LOCK:
+            _STANDALONE_TRACKED_PIDS.add(pid)
+
+
+def _standalone_unregister_tracked_child(pid: int) -> None:
+    if pid > 0:
+        with _STANDALONE_TRACKED_PIDS_LOCK:
+            _STANDALONE_TRACKED_PIDS.discard(pid)
+
+
+def _standalone_reap_untracked_zombies() -> list[int]:
+    if not _STANDALONE_TRACKED_PIDS_LOCK.acquire(blocking=False):
+        return []
+    try:
+        tracked_snapshot = frozenset(_STANDALONE_TRACKED_PIDS)
+    finally:
+        _STANDALONE_TRACKED_PIDS_LOCK.release()
+    reaped: list[int] = []
+    my_pid = os.getpid()
+    if Path("/proc").is_dir():
+        try:
+            proc_entries = os.listdir("/proc")
+        except OSError:
+            proc_entries = []
+        for entry in proc_entries:
+            if not entry.isdigit():
+                continue
+            cand_pid = int(entry)
+            if cand_pid in tracked_snapshot or cand_pid == my_pid:
+                continue
+            try:
+                stat_text = Path(f"/proc/{cand_pid}/stat").read_text(encoding="ascii", errors="ignore")
+                rparen = stat_text.rfind(")")
+                if rparen < 0:
+                    continue
+                fields = stat_text[rparen + 2 :].split()
+                if len(fields) >= 2 and fields[0] == "Z" and int(fields[1]) == my_pid:
+                    got_pid, _ = os.waitpid(cand_pid, os.WNOHANG)
+                    if got_pid > 0:
+                        reaped.append(got_pid)
+            except (OSError, ValueError):
+                continue
+        return reaped
+    waitid_fn = getattr(os, "waitid", None)
+    p_all = getattr(os, "P_ALL", None)
+    wexited = getattr(os, "WEXITED", None)
+    wnowait = getattr(os, "WNOWAIT", None)
+    if waitid_fn is not None and p_all is not None and wexited is not None and wnowait is not None:
+        for _ in range(32):
+            try:
+                info = waitid_fn(p_all, 0, wexited | os.WNOHANG | wnowait)
+            except (ChildProcessError, OSError):
+                break
+            if info is None or getattr(info, "si_pid", 0) <= 0:
+                break
+            cand_pid = int(info.si_pid)
+            if cand_pid in tracked_snapshot:
+                break
+            try:
+                got_pid, _ = os.waitpid(cand_pid, os.WNOHANG)
+                if got_pid > 0:
+                    reaped.append(got_pid)
+                else:
+                    break
+            except (ChildProcessError, OSError):
+                break
+    return reaped
+
+
+register_tracked_child = _standalone_register_tracked_child
+unregister_tracked_child = _standalone_unregister_tracked_child
+reap_untracked_zombies = _standalone_reap_untracked_zombies
+
+_desktop_pkg_present = False
+try:
+    import desktop as _desktop_pkg  # noqa: E402, F401
+
+    _desktop_pkg_present = True
+except ImportError as _desktop_err:
+    if not _is_missing_desktop_package(_desktop_err, __package__):
+        raise
+
+if _desktop_pkg_present:
+    from desktop.exec_9p import (  # noqa: E402
+        BoundedExecInputQueue,
+        EXEC_STDIN_STALL_TIMEOUT_SECONDS,
+        ExecFrameDecoder,
+        MAX_EXEC_INBOUND_BYTES,
+        NineP2000LServer,
+        NinePFrameDecoder,
+        encode_exec_frame,
+        reap_untracked_zombies,
+        register_tracked_child,
+        run_exec_channel,
+        unregister_tracked_child,
+    )
+    from desktop.gateway_bridge import (  # noqa: E402
+        DEFAULT_LOOPBACK_PORT,
+        SpiffeGatewayForwarder,
+        generate_agent_configs,
+        resolve_spiffe_bundle_path,
+        write_agent_configs,
+    )
+    from desktop.git_credential import (  # noqa: E402
+        GitCredentialResult,
+        GitPushGrantError,
+        GitPushGrantManager,
+        LoopbackGitCredentialServer,
+        build_git_credential_config,
+        normalize_declared_git_host,
+    )
+
+    _DESKTOP_AVAILABLE = True
 
 AGENT_DEFAULT_PORT = 7682
 MAX_CLOCK_SKEW_SECONDS = 30.0
@@ -204,6 +338,12 @@ class SessionAgentServer:
             raise ValueError(f"unsupported codex_mode {codex_mode!r}")
         if route_tier not in ("hosted", "self-hosted"):
             raise ValueError(f"unsupported route_tier {route_tier!r}")
+        if not _DESKTOP_AVAILABLE and codex_mode != "pod":
+            raise RuntimeError("desktop runtime modules are required when codex_mode is not 'pod'")
+        if gateway_url.strip() and not _DESKTOP_AVAILABLE:
+            raise RuntimeError("desktop gateway_bridge module is required when gateway_url is configured")
+        if allowed_git_host.strip() and (not _DESKTOP_AVAILABLE or normalize_declared_git_host is None):
+            raise RuntimeError("desktop git_credential module is required when allowed_git_host is configured")
         self.host = host
         self.port = port
         self._secret = secret
@@ -431,6 +571,8 @@ class SessionAgentServer:
         """Writes zero-key pod-mode TOML configs ONLY when the loopback forwarder is live, and
         writes host-pinned `.gitconfig` ONLY when the loopback Git credential server is live.
         """
+        if not _DESKTOP_AVAILABLE:
+            return
         if self.gateway_url and self.codex_mode == "pod":
             gw_ready, port = await asyncio.to_thread(self._probe_gateway_loopback_ready_sync)
             if gw_ready:
@@ -656,6 +798,14 @@ class SessionAgentServer:
 
             if method == "GET" and target in ("/pty", "/exec", "/9p"):
                 channel = target[1:]
+                if channel in ("exec", "9p") and not _DESKTOP_AVAILABLE:
+                    await self._send_http(
+                        writer,
+                        404,
+                        "Not Found",
+                        b'{"error":"desktop exec/9p channels are unavailable in standalone terminal-workbench"}',
+                    )
+                    return
                 if self._active_clients >= MAX_AGENT_CLIENTS:
                     await self._send_http(
                         writer, 429, "Too Many Requests", b'{"error":"max concurrent clients reached"}'
@@ -964,6 +1114,8 @@ class SessionAgentServer:
     async def start(self) -> None:
         await self.backend.start()
         if self.gateway_url and self.spiffe_dir is not None and self._delegated_actor_fn is not None:
+            if not _DESKTOP_AVAILABLE or SpiffeGatewayForwarder is None:
+                raise RuntimeError("desktop gateway_bridge module is required when gateway_url is configured")
             self.gateway_forwarder = SpiffeGatewayForwarder(
                 gateway_url=self.gateway_url,
                 svid_cert_path=self.spiffe_dir / "svid.pem",
