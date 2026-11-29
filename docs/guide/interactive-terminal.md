@@ -5,12 +5,12 @@ Each eligible Stream can expose a multi-person interactive TUI workspace at `htt
 ## Unified upfront login flow (`connect.<entry.domain>`)
 
 1. Open `https://connect.<entry.domain>/`. Unauthenticated visitors are redirected (`302`) immediately to Keycloak's upfront sign-in screen (`workspace-connect`, PKCE `S256`).
-2. After signing in once, the zero-JavaScript **Accessible Workspaces** grid renders **only** the non-detached Streams granted by your verified `X-Forwarded-Groups` (zero cluster-wide Namespace listing, zero secrets, zero unauthorized Stream leakage):
+2. After signing in once, the zero-JavaScript **Connect Portal** (`CSP: default-src 'none'`, native `popover="auto"` identity menu that light-dismisses on outside click or `Escape`, and a zero-JS collapsible left Nexus Sidebar rail with a **Workspace Picker**) renders **only** the non-detached Streams granted by your verified `X-Forwarded-Groups` (zero cluster-wide Namespace listing, zero secrets, zero unauthorized Stream leakage):
    - **Open Desktop (`/desktop/`)** — primary launch CTA when `stream.terminal.desktop.enabled: true` and you hold a role in `stream.terminal.roles`.
-   - **Open Terminal (`/terminal/`)** — lightweight dark-mode Split Cockpit / Pure TUI workspace onto the exact same per-person Kata pod.
+   - **Open Terminal (`/terminal/`)** — lightweight dark-mode Split Cockpit / Pure TUI workspace onto the exact same per-person Kata pod and shared `/work` folder.
    - **Open `<service>` (`<path>`)** — declared Stream web applications when you hold a role in `stream.applicationRoles`.
    - **Developer access (`<details>`)** — collapsible kubeconfig download and `kubectl` command shown only when you hold `stream.access` (`admin` or `gitops`).
-3. Clicking **Open Desktop** or **Open Terminal** enters `https://<stream>.<entry.appDomain>/desktop/` or `/terminal/` through the Stream's isolated `apps-login` proxy via **Silent SSO** (reusing your existing Keycloak SSO session with zero second login prompt). Sleeping or budget-suspended Streams degrade fail-closed to non-clickable `paused (sleeping)` / `suspended (budget)` badges.
+3. Clicking **Open Desktop** or **Open Terminal** enters `https://<stream>.<entry.appDomain>/desktop/` or `/terminal/` through the Stream's isolated `apps-login` proxy via **Silent SSO** (reusing your existing Keycloak SSO session with zero second login prompt). Both `/desktop/` and `/terminal/` share the same collapsible left Nexus Sidebar rail (default collapsed on `/desktop/` for maximum Unkernel viewport; optionally linked back to the Connect Portal via Helm `connectUrl` / `--connect-url`). Sleeping or budget-suspended Streams degrade fail-closed to non-clickable `paused (sleeping)` / `suspended (budget)` badges.
 
 ## How traffic and isolation work
 
@@ -58,6 +58,7 @@ Prerequisites in `installation.yaml` and host cluster:
 - `installation.entry.appDomain` is set (wildcard TLS listener `*.<entry.appDomain>` on `entry.gateway`).
 - `installation.runtimes.sandboxed` names the host's Kata `RuntimeClass` (for example `kata` or `kata-clh-runtime-rs`).
 - `stream.isolatedConfirmationOrigin` is absent/`false` (`W5`) and `stream.pushBroker` is absent (`W26`).
+- **Warm-pool `workload-quota` CPU sizing (`limits.cpu >= 4`):** For Streams running `terminal-broker`, active session pod(s), concurrent warm-pool replacement pods, and Kata microVM per-pod overhead (`~250m` CPU/pod), size `stream.quota` (`workload-quota`) to **`limits.cpu >= 4`** (`cpu: "4"` or higher). Lower CPU ceilings (such as `2`) starve warm-pool replenishment and cause `< 200 ms` Throwaway Reset to fail closed with `503` while the retiring pod is still terminating.
 - **Additional Hybrid Desktop prerequisites (`stream.terminal.desktop.enabled: true`):**
   - When `desktop.gateway.enabled: true`, the host cluster runs the `csi.spiffe.io` CSI driver DaemonSet and SPIRE issues `spiffe://<installation.core.trustDomain>/stream/<stream>` to synced Stream workload pods (`U23`, `A8`).
   - When `desktop.workVolume.mode: persistent-per-user`, the host cluster provides an encrypted `ReadWriteOnce` / `ReadWriteOncePod` `StorageClass` reachable by the Stream vCluster's PVC syncer (`charts/vcluster-values` keeps `fromHost.storageClasses` disabled by default, so name the host `StorageClass` explicitly via `desktop.workVolume.storageClassName` and use `reclaimPolicy: Delete` if user-initiated `Wipe /work` should release the backing volume).
@@ -97,11 +98,19 @@ deploy/sample-terminal/push-terminal-artifacts.sh \
   --flavor desktop \
   --bundle-dir /tmp/nexus-unkernel-bundle \
   --registry <registry-host>
+
+# Or build and push the air-gapped Coding-Harness flavor (`Containerfile.harness`,
+# pre-installing `git`, `ripgrep`, `zsh`, `tmux`, `nodejs`/`npm`, and SHA-256/SRI-verified
+# `@mariozechner/pi-coding-agent` `pi` CLI + optional build-time `EXTRA_AGENT_*` binary):
+deploy/sample-terminal/push-terminal-artifacts.sh \
+  --flavor harness \
+  --bundle-dir /tmp/nexus-unkernel-bundle \
+  --registry <registry-host>
 ```
 
 `build-unkernel-bundle.sh` checks out pinned `pithings/unkernel`, applies `tools/terminal-workbench/desktop/unkernel-nexus.patch`, verifies pinned kernel, Alpine EROFS, and derived UP/SMP `.wasm` SHA-256 digests, audits built assets against an explicit URL allowlist with zero inline `<script>` tags, generates `manifest.json` (`"entry": "unkernel/index.html"`) and `sha256sums.json`, and verifies every asset via `sh tools/terminal-workbench/build-image.sh --desktop --bundle-dir /tmp/nexus-unkernel-bundle --verify-bundle-only` (refusing symlinks, repo descendants/ancestors, system/home/temp roots, any git worktree, and non-empty non-bundle directories so multi-MiB `.wasm`/`.erofs` binaries are never committed and existing user paths cannot be clobbered). To test the built bundle locally before pushing, run `python3 tools/terminal-workbench/broker.py --dev-login --desktop-enabled --desktop-static-dir /tmp/nexus-unkernel-bundle`.
 
-The helper tags each build with a commit-unique tag (`3.14.10-alpine3.24-<git-short-12-sha>`, refusing mutable `latest`), reads `containerimage.digest` atomically from BuildKit's `--metadata-file`, verifies same-origin desktop static bundle SHA-256 digests offline when `--flavor desktop` is selected (also runnable directly via `sh tools/terminal-workbench/build-image.sh --desktop --bundle-dir /tmp/nexus-unkernel-bundle --verify-bundle-only` or `DESKTOP_ASSET_BUNDLE_DIR=/tmp/nexus-unkernel-bundle make desktop-workbench-image`), refuses to overwrite an existing OCI chart version unless `--force-chart` is passed, and prints the exact immutable multi-arch image digest (`sha256:...`) and OCI chart reference. `charts/terminal-workbench` fails closed if `image.digest` is empty, all-zero, or the vanilla upstream Python base digest.
+The helper tags each build with a commit-unique tag (`3.14.10-alpine3.24-<git-short-12-sha>`, refusing mutable `latest`), reads `containerimage.digest` atomically from BuildKit's `--metadata-file`, verifies same-origin desktop static bundle SHA-256 digests offline when `--flavor desktop` or `--flavor harness` is selected (also runnable directly via `sh tools/terminal-workbench/build-image.sh --harness --bundle-dir /tmp/nexus-unkernel-bundle --verify-bundle-only`, `DESKTOP_ASSET_BUNDLE_DIR=/tmp/nexus-unkernel-bundle make desktop-workbench-image`, or `DESKTOP_ASSET_BUNDLE_DIR=/tmp/nexus-unkernel-bundle make harness-workbench-image`), refuses to overwrite an existing OCI chart version unless `--force-chart` is passed, and prints the exact immutable multi-arch image digest (`sha256:...`) and OCI chart reference. `charts/terminal-workbench` fails closed if `image.digest` is empty, all-zero, or the vanilla upstream Python base digest. For operators baking an additional static musl coding-agent binary into `Containerfile.harness`, pass fail-closed SHA-256-verified build env vars (`EXTRA_AGENT_BIN`, `EXTRA_AGENT_TARBALL_URL_{AMD64,ARM64}`, `EXTRA_AGENT_TARBALL_SHA256_{AMD64,ARM64}`) at image build time — zero runtime internet fetches and zero baked API keys.
 
 ## 3. Deploy `charts/terminal-workbench` inside the Stream
 
@@ -129,7 +138,7 @@ helm upgrade --install terminal-workbench \
   --set image.digest=sha256:<digest-printed-in-step-2>
 ```
 
-Keep every `terminal.*` and `desktop.*` field (`namespace`, `service`, `port`, `path`, `roles`, `warmPoolSize`, `maxSessionsPerUser`, `maxTotalSessions`, `idleTimeoutMinutes`, `allowNativeAttach`, `cockpitSplitPane`, `desktop.enabled`, `desktop.path`, `desktop.codexMode`, `desktop.storageMode`, `desktop.routingJudge`, `desktop.workVolume`) aligned with `streams/<name>.yaml`. For `usesKernel: true` Streams, keep a non-`betrieb` `taskLabel` (default `terminal`) so both broker and session pods satisfy host admission rule `A5`.
+Keep every `terminal.*` and `desktop.*` field (`namespace`, `service`, `port`, `path`, `roles`, `warmPoolSize`, `maxSessionsPerUser`, `maxTotalSessions`, `idleTimeoutMinutes`, `allowNativeAttach`, `cockpitSplitPane`, `desktop.enabled`, `desktop.path`, `desktop.codexMode`, `desktop.storageMode`, `desktop.routingJudge`, `desktop.workVolume`) aligned with `streams/<name>.yaml`. Optionally pass `--set connectUrl=https://connect.<entry.domain>/` to enable the **Switch Workspace** / **All Workspaces** links in the collapsible left Nexus Sidebar on `/desktop/` and `/terminal/` (omitted cleanly when unset). For `usesKernel: true` Streams, keep a non-`betrieb` `taskLabel` (default `terminal`) so both broker and session pods satisfy host admission rule `A5`.
 
 ## 4. Day-to-day usage
 
@@ -137,7 +146,7 @@ Keep every `terminal.*` and `desktop.*` field (`namespace`, `service`, `port`, `
 
 1. Open the Connect Portal (`https://connect.<entry.domain>`) and click **Open Terminal** on your Stream card, or navigate directly to `https://<stream>.<entry.appDomain>/terminal/`.
 2. Sign in with your Keycloak account. `apps-login` checks that you hold a group matching `installation.identity.groupScheme` and `stream.terminal.roles` (other Streams' users receive `403`).
-3. Create up to `maxSessionsPerUser` simultaneous TUI sessions. Switch between **Split Cockpit** (side-by-side multi-pane layout over your own sessions when `cockpitSplitPane: true`) and **Pure TUI** (full-viewport single terminal).
+3. Create up to `maxSessionsPerUser` simultaneous TUI sessions. When `/work` is writable inside your session pod, every `/terminal/` shell starts directly in `/work` (matching `/desktop/` `Pod shell` with zero `cd` needed; `~/workspace` symlinks to `/work`). Switch cleanly between **Split Cockpit** (side-by-side multi-pane layout over your own sessions when `cockpitSplitPane: true`) and **Pure TUI** (full-viewport single terminal preserving full scrollback without horizontal clipping), copy the full `session_id` directly from the header pill in either mode, inspect your verified subject/groups inside the top-right identity popover, and expand or collapse the left Nexus Sidebar rail to jump between `/desktop/`, `/terminal/`, **Local Terminal**, and the Connect Portal.
 
 ### Running coding and agent CLIs without keys in the pod
 
@@ -159,8 +168,8 @@ Click **Reset** (or `POST /terminal/api/sessions/<session_id>/reset`) to discard
 
 When `allowNativeAttach: true`, you can co-attach your local terminal emulator (Ghostty, iTerm, Alacritty, Terminal.app) to any of your own live sessions alongside or instead of the browser:
 
-1. In the browser UI, click **Attach CLI** (calls `POST /terminal/api/sessions/<session_id>/attach-token`) to mint a single-use `60 s` *(Vorschlag)* HMAC attach token.
-2. Run the printed command in your local terminal (prefer `--token-env` so the token stays off process argv):
+1. In the browser UI, open **Local Terminal** in the left sidebar or header (automatically calls `POST /terminal/api/sessions/<session_id>/attach-token` to mint a fresh single-use `60 s` *(Vorschlag)* HMAC attach token with a live countdown and 1-click **Copy Command** button).
+2. Run the copied command in your local terminal (prefer `--token-env` so the token stays off process argv):
 
 ```sh
 NEXUS_ATTACH_TOKEN='<single-use-token>' \
@@ -170,11 +179,15 @@ NEXUS_ATTACH_TOKEN='<single-use-token>' \
   --token-env NEXUS_ATTACH_TOKEN
 ```
 
-Pass `--ca-file /path/to/ca.pem` when the installation uses a private CA. `nexus-attach` sends zero browser cookies, authenticates exclusively via `X-Nexus-Attach-Token` on `/terminal/ws/attach/<session_id>`, forwards terminal window resizes (`SIGWINCH`), and detaches cleanly on `Ctrl+]` without terminating the remote session.
+Pass `--ca-file /path/to/ca.pem` when the installation uses a private CA. When reaching a private cluster through an HTTP forward proxy or local SSH / `kubectl port-forward` tunnel, pass either:
+- `--proxy http://127.0.0.1:8888` (tunnels TLS through an HTTP `CONNECT` proxy while preserving full TLS verification), or
+- `--connect-to 127.0.0.1:8443` (connects TCP to the local tunnel while preserving TLS SNI `server_hostname` and the HTTP `Host:` header from `--url`, never disabling TLS verification; mutually exclusive with `--proxy`).
+
+`nexus-attach` sends zero browser cookies, authenticates exclusively via `X-Nexus-Attach-Token` on `/terminal/ws/attach/<session_id>`, forwards terminal window resizes (`SIGWINCH`), and detaches cleanly on `Ctrl+]` without terminating the remote session.
 
 ## 5. Hybrid Desktop runtime (`/desktop/`)
 
-When `stream.terminal.desktop.enabled: true`, `terminal-broker` serves a 100% same-origin Unkernel desktop shell at `https://<stream>.<entry.appDomain>/desktop/` with strict cross-origin isolation (`Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Embedder-Policy: require-corp`, `Cross-Origin-Resource-Policy: same-origin`), strict Desktop CSP (`script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'`; top-level `/desktop/` stays `frame-ancestors 'none'` + `X-Frame-Options: DENY`, while `/desktop/static/*` uses `frame-ancestors 'self'`, `style-src 'self'; style-src-attr 'unsafe-inline'`, `X-Frame-Options: SAMEORIGIN`, and RFC 9110 byte-`Range` streaming for `.wasm`/`.erofs` assets), zero external CDN fetches, and a broker-locked Wisp v1 multiplexer accepting **only** `pod:7682` (`nexus-exec` remote execution, zero `sshd`/`sudo`/SSH keys) and `pod:5640` (non-root `9p2000.L` `/work` export) routed strictly to the caller's own isolated Kata pod (all raw IPs, IMDS, cluster DNS, external hosts, and UDP targets fail closed with `WISP_CLOSE_BLOCKED 0x47`). When `/desktop/static/manifest.json` declares a built Unkernel entry (`"entry": "unkernel/index.html"`), `desktop.js` mounts the Linux-in-WebAssembly desktop inside `#vm-canvas`, bridges both the kernel's `net-wisp` stack (`9p2000.L` `pod:5640`) and the Unkernel host command `nexus-exec` (`pod:7682`) over dual `MessagePort`s through `WispHandoverClient` (`13m` `HANDOVER`), and pins hardened **Pod shell** (`mount-work.sh` + air-gapped `routing-sh`) and **Pod agent** apps in the desktop dock.
+When `stream.terminal.desktop.enabled: true`, `terminal-broker` serves a 100% same-origin Unkernel desktop shell at `https://<stream>.<entry.appDomain>/desktop/` with a clean full-viewport layout (default-collapsed collapsible left Nexus Sidebar rail + single slim topbar displaying `Nexus Hybrid Desktop`, the Stream pill, a green `Connected` status button opening a collapsible **Connection & Diagnostics** popover with `session`, `wisp`, `epoch`, handover/reconnect/log/inspector actions, and an `Open Terminal` CTA), strict cross-origin isolation (`Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Embedder-Policy: require-corp`, `Cross-Origin-Resource-Policy: same-origin`), strict Desktop CSP (`script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'`; top-level `/desktop/` stays `frame-ancestors 'none'` + `X-Frame-Options: DENY`, while `/desktop/static/*` uses `frame-ancestors 'self'`, `style-src 'self'; style-src-attr 'unsafe-inline'`, `X-Frame-Options: SAMEORIGIN`, and RFC 9110 byte-`Range` streaming for `.wasm`/`.erofs` assets), zero external CDN fetches, and a broker-locked Wisp v1 multiplexer accepting **only** `pod:7682` (`nexus-exec` remote execution, zero `sshd`/`sudo`/SSH keys) and `pod:5640` (non-root `9p2000.L` `/work` export) routed strictly to the caller's own isolated Kata pod (all raw IPs, IMDS, cluster DNS, external hosts, and UDP targets fail closed with `WISP_CLOSE_BLOCKED 0x47`). When `/desktop/static/manifest.json` declares a built Unkernel entry (`"entry": "unkernel/index.html"`), `desktop.js` mounts the Linux-in-WebAssembly desktop inside `#vm-canvas`, bridges both the kernel's `net-wisp` stack (`9p2000.L` `pod:5640`) and the Unkernel host command `nexus-exec` (`pod:7682`) over dual `MessagePort`s through `WispHandoverClient` (`13m` `HANDOVER`), and pins hardened **Pod shell** (`mount-work.sh` + injection-safe `$HOME/.nexus-route-bin` PATH-shim auto-router for heavy dev & pod `/usr/local/bin` coding-harness tools so bare commands like `pi`, `git`, `rg`, `python3`, `node`, `make`, `cargo` run automatically on the Kata pod in `/work` without bloating Alpine `.erofs`, while `tab <cmd>`, `pod <cmd>`, and `r <cmd>` keep explicit overrides) and **Pod agent** apps in the desktop dock.
 
 ### `/work` `9p2000.L` storage (`ephemeral` vs `persistent-per-user`, zero bytes on laptop SSD)
 

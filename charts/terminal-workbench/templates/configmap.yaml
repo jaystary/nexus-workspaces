@@ -98,6 +98,10 @@
   "taskLabel" (.Values.taskLabel | default "")
   "sessionPod" $sessionPod
 -}}
+{{- $connectUrl := trim (toString (.Values.connectUrl | default "")) -}}
+{{- if ne $connectUrl "" -}}
+{{- $_ := set $cfg "connectUrl" $connectUrl -}}
+{{- end -}}
 {{- if $desktopEnabled -}}
 {{- $wv := $desktop.workVolume | default dict -}}
 {{- $gw := $desktop.gateway | default dict -}}

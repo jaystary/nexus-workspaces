@@ -647,6 +647,101 @@ class TestTerminalWorkbenchChart(unittest.TestCase):
         for forbidden in ("apk add", "apt-get", "npm ", "pnpm ", "curl ", "wget ", "sshd"):
             self.assertNotIn(forbidden, text)
 
+    def test_connect_url_helm_validation_and_bit_identical_default(self) -> None:
+        base_vals = yaml.safe_load((CHART_DIR / "ci" / "default-values.yaml").read_text(encoding="utf-8"))
+        rc_default, docs_default, err_default = _helm_template(base_vals)
+        self.assertEqual(rc_default, 0, f"default template failed: {err_default}")
+        cfg_default = json.loads(
+            _by_kind_name(docs_default)[("ConfigMap", "terminal-broker-config")]["data"]["config.json"]
+        )
+        self.assertNotIn("connectUrl", cfg_default, "default config.json must omit connectUrl when unset")
+
+        # Explicit valid HTTPS connectUrl renders cleanly into config.json.
+        with_connect = copy.deepcopy(base_vals)
+        with_connect["connectUrl"] = "https://connect.example.invalid/"
+        rc_ok, docs_ok, err_ok = _helm_template(with_connect)
+        self.assertEqual(rc_ok, 0, f"valid connectUrl failed: {err_ok}")
+        cfg_ok = json.loads(
+            _by_kind_name(docs_ok)[("ConfigMap", "terminal-broker-config")]["data"]["config.json"]
+        )
+        self.assertEqual(cfg_ok["connectUrl"], "https://connect.example.invalid/")
+
+        # Invalid connectUrl schemes, credentials, query/fragment, or bad ports fail closed.
+        for label, bad_url in (
+            ("http-scheme", "http://connect.example.invalid/"),
+            ("js-scheme", "javascript:alert(1)"),
+            ("userinfo", "https://user:pass@connect.example.invalid/"),
+            ("query", "https://connect.example.invalid/?foo=bar"),
+            ("fragment", "https://connect.example.invalid/#top"),
+            ("bad-port", "https://connect.example.invalid:70000/"),
+            ("whitespace", "https://connect.example.invalid/ bad"),
+        ):
+            cand = copy.deepcopy(base_vals)
+            cand["connectUrl"] = bad_url
+            rc_bad, _docs_bad, _err_bad = _helm_template(cand)
+            self.assertNotEqual(rc_bad, 0, f"charts/terminal-workbench unexpectedly admitted connectUrl {label}")
+
+    def test_containerfile_harness_matches_deps_txt_pin_nonroot_and_integrity(self) -> None:
+        harness_cf = WORKBENCH_DIR / "Containerfile.harness"
+        self.assertTrue(harness_cf.is_file(), "Containerfile.harness must exist")
+        text = harness_cf.read_text(encoding="utf-8")
+        deps_text = DEPS_PATH.read_text(encoding="utf-8")
+        from_matches = re.findall(r"^FROM\s+(\S+)", text, flags=re.MULTILINE)
+        self.assertEqual(len(from_matches), 1)
+        base_img = from_matches[0]
+        self.assertRegex(base_img, r"@sha256:[0-9a-f]{64}$")
+        repo, pin = base_img.split(":", 1)
+        self.assertIn(f"image | {repo} | {pin}", deps_text)
+        self.assertIn("USER 65532:65532", text)
+        self.assertIn("sha256sums.json", text)
+        self.assertRegex(text, r"ARG PI_AGENT_TARBALL_SHA256=[0-9a-f]{64}")
+        self.assertRegex(text, r"ARG PI_AGENT_TARBALL_SRI=sha512-[A-Za-z0-9+/=]+")
+        for required_token in (
+            "NPM_CONFIG_CACHE=/tmp/.npm-cache",
+            "XDG_CACHE_HOME=/tmp/.cache",
+            "NEXUS_WORK_DIR=/work",
+            "--omit=optional --ignore-scripts",
+            "/usr/local/bin/pi",
+            "EXTRA_AGENT_TARBALL_URL",
+            "EXTRA_AGENT_TARBALL_SHA256",
+            "EXTRA_AGENT_BIN",
+            "desktop/delegated_actor.py",
+            "desktop/gateway_bridge.py",
+            "desktop/git-credential-nexus",
+            "/usr/local/bin/nexus-exec",
+        ):
+            self.assertIn(required_token, text)
+        self.assertNotIn("sshd", text)
+        self.assertNotIn("OPENAI_API_KEY", text)
+
+        # Verify build-image.sh --harness --verify-bundle-only and push script --flavor harness --dry-run.
+        verify_res = subprocess.run(
+            ["sh", str(WORKBENCH_DIR / "build-image.sh"), "--harness", "--verify-bundle-only"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(verify_res.returncode, 0, verify_res.stderr)
+        push_res = subprocess.run(
+            [
+                "bash",
+                str(REPO_ROOT / "deploy" / "sample-terminal" / "push-terminal-artifacts.sh"),
+                "--registry",
+                "registry.example.invalid",
+                "--flavor",
+                "harness",
+                "--dry-run",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(push_res.returncode, 0, push_res.stderr)
+        self.assertIn("dry-run: flavor=harness", push_res.stdout)
+        self.assertIn("TERMINAL_WORKBENCH_FLAVOR=harness", push_res.stdout)
+
     def test_w7_universality_and_check_rules_clean(self) -> None:
         findings = [
             f

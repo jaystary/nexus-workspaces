@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Feature: WS-UX-3c, WS-UX-4e
 # Multi-arch OCI build & push helper for `tools/terminal-workbench` (`linux/amd64,linux/arm64`;
-# both `terminal` and `desktop` flavors) and `charts/terminal-workbench` targeting any installation
+# `terminal`, `desktop`, and `harness` flavors) and `charts/terminal-workbench` targeting any installation
 # OCI registry mirror (`installation.registry.url`).
 # Hardcodes zero cloud accounts, regions, or installation names (W7).
 set -euo pipefail
@@ -36,9 +36,9 @@ Harbor, GHCR, or in-cluster registry).
 
 Options:
   --registry <url>        Target OCI registry host (or set REGISTRY_URL; strips https://, http://, oci://)
-  --flavor <name>         Image flavor: `terminal` (default, Containerfile) or `desktop` (Containerfile.desktop)
-  --bundle-dir <path>     Optional verified same-origin desktop static asset bundle (`--flavor desktop` only)
-  --image-repo <path>     Image repository path (default: spiegel/nexus-workspaces/terminal-workbench or desktop-workbench)
+  --flavor <name>         Image flavor: `terminal` (default, Containerfile), `desktop` (Containerfile.desktop), or `harness` (Containerfile.harness)
+  --bundle-dir <path>     Optional verified same-origin desktop static asset bundle (`--flavor desktop` or `harness`)
+  --image-repo <path>     Image repository path (default: spiegel/nexus-workspaces/{terminal,desktop,harness}-workbench)
   --image-tag <tag>       Unique immutable image tag (default: 3.14.10-alpine3.24-<git-short-12-sha>; `latest` forbidden)
   --chart-repo <path>     OCI chart repository prefix (default: spiegel/nexus-workspaces/charts)
   --platforms <list>      Comma-separated BuildKit platforms (default: linux/amd64,linux/arm64)
@@ -79,7 +79,7 @@ while [ $# -gt 0 ]; do
             shift 2
             ;;
         --flavor)
-            [ $# -ge 2 ] || die "--flavor requires a value (terminal or desktop)"
+            [ $# -ge 2 ] || die "--flavor requires a value (terminal, desktop, or harness)"
             FLAVOR="$2"
             shift 2
             ;;
@@ -136,20 +136,20 @@ while [ $# -gt 0 ]; do
 done
 
 case "$FLAVOR" in
-    terminal|desktop) ;;
+    terminal|desktop|harness) ;;
     *)
-        die "--flavor must be 'terminal' or 'desktop', got: ${FLAVOR}"
+        die "--flavor must be 'terminal', 'desktop', or 'harness', got: ${FLAVOR}"
         ;;
 esac
 
-if [ "$FLAVOR" != "desktop" ] && [ "$BUNDLE_DIR_EXPLICIT" -eq 0 ]; then
+if [ "$FLAVOR" = "terminal" ] && [ "$BUNDLE_DIR_EXPLICIT" -eq 0 ]; then
     # Ignore ambient DESKTOP_ASSET_BUNDLE_DIR when building the terminal-only flavor.
     BUNDLE_DIR=""
 fi
 
 if [ -n "$BUNDLE_DIR" ]; then
-    if [ "$FLAVOR" != "desktop" ]; then
-        die "--bundle-dir is only permitted with --flavor desktop"
+    if [ "$FLAVOR" = "terminal" ]; then
+        die "--bundle-dir is only permitted with --flavor desktop or --flavor harness"
     fi
     case "$BUNDLE_DIR" in
         *..* | *[[:space:]]* | *\"* | *\'* | *\$* | *\`* | *\;* | *\|* | *\&* | *\<* | *\>* | *\\*)
@@ -164,6 +164,8 @@ fi
 if [ -z "$IMAGE_REPO" ]; then
     if [ "$FLAVOR" = "desktop" ]; then
         IMAGE_REPO="spiegel/nexus-workspaces/desktop-workbench"
+    elif [ "$FLAVOR" = "harness" ]; then
+        IMAGE_REPO="spiegel/nexus-workspaces/harness-workbench"
     else
         IMAGE_REPO="spiegel/nexus-workspaces/terminal-workbench"
     fi
@@ -235,13 +237,13 @@ if [ "$DRY_RUN" -eq 1 ]; then
         printf 'dry-run: chart_exists_guard=helm show chart %s/terminal-workbench --version %s\n' "$CHART_OCI_PREFIX" "$CHART_VERSION"
     fi
     if [ "$SKIP_IMAGE" -eq 0 ]; then
-        if [ "$FLAVOR" = "desktop" ]; then
+        if [ "$FLAVOR" = "desktop" ] || [ "$FLAVOR" = "harness" ]; then
             BUNDLE_PREFIX=""
             if [ -n "$BUNDLE_DIR" ]; then
                 BUNDLE_PREFIX="DESKTOP_ASSET_BUNDLE_DIR=${BUNDLE_DIR} "
             fi
-            printf 'dry-run: image_cmd=TERMINAL_WORKBENCH_FLAVOR=desktop %sTERMINAL_WORKBENCH_PLATFORMS=%s TERMINAL_WORKBENCH_IMAGE_TAG=%s TERMINAL_WORKBENCH_METADATA_FILE=<tmp-dir>/image-metadata.json sh tools/terminal-workbench/build-image.sh\n' \
-                "$BUNDLE_PREFIX" "$PLATFORMS" "$IMAGE_REF"
+            printf 'dry-run: image_cmd=TERMINAL_WORKBENCH_FLAVOR=%s %sTERMINAL_WORKBENCH_PLATFORMS=%s TERMINAL_WORKBENCH_IMAGE_TAG=%s TERMINAL_WORKBENCH_METADATA_FILE=<tmp-dir>/image-metadata.json sh tools/terminal-workbench/build-image.sh\n' \
+                "$FLAVOR" "$BUNDLE_PREFIX" "$PLATFORMS" "$IMAGE_REF"
         else
             printf 'dry-run: image_cmd=TERMINAL_WORKBENCH_PLATFORMS=%s TERMINAL_WORKBENCH_IMAGE_TAG=%s TERMINAL_WORKBENCH_METADATA_FILE=<tmp-dir>/image-metadata.json sh tools/terminal-workbench/build-image.sh\n' \
                 "$PLATFORMS" "$IMAGE_REF"
@@ -249,7 +251,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
     fi
     if [ "$SKIP_CHART" -eq 0 ]; then
         printf 'dry-run: chart_lint=helm lint charts/terminal-workbench -f charts/terminal-workbench/ci/default-values.yaml\n'
-        if [ "$FLAVOR" = "desktop" ]; then
+        if [ "$FLAVOR" = "desktop" ] || [ "$FLAVOR" = "harness" ]; then
             printf 'dry-run: chart_lint_desktop_basic=helm lint charts/terminal-workbench -f charts/terminal-workbench/ci/desktop-values.yaml\n'
             printf 'dry-run: chart_lint_desktop_full=helm lint charts/terminal-workbench -f charts/terminal-workbench/ci/desktop-gateway-pvc-values.yaml\n'
         fi
@@ -297,7 +299,7 @@ fi
 if [ "$SKIP_CHART" -eq 0 ]; then
     printf '==> Linting and packaging charts/terminal-workbench (%s)\n' "$CHART_VERSION"
     helm lint "$CHART_DIR" -f "${CHART_DIR}/ci/default-values.yaml"
-    if [ "$FLAVOR" = "desktop" ]; then
+    if [ "$FLAVOR" = "desktop" ] || [ "$FLAVOR" = "harness" ]; then
         helm lint "$CHART_DIR" -f "${CHART_DIR}/ci/desktop-values.yaml"
         helm lint "$CHART_DIR" -f "${CHART_DIR}/ci/desktop-gateway-pvc-values.yaml"
     fi
@@ -319,7 +321,7 @@ fi
 
 VALUES_HINT="deploy/sample-terminal/terminal-workbench-values.yaml"
 EXTRA_DESKTOP_SETS=""
-if [ "$FLAVOR" = "desktop" ]; then
+if [ "$FLAVOR" = "desktop" ] || [ "$FLAVOR" = "harness" ]; then
     VALUES_HINT="deploy/sample-terminal/desktop-workbench-values.yaml"
     EXTRA_DESKTOP_SETS=" \\
     --set desktop.workVolume.storageClassName=<encrypted-rwo-delete-storage-class> \\

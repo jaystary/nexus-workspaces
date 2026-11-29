@@ -1128,7 +1128,19 @@ async fn unified_portal_renders_role_gated_app_links_and_handles_paused_states()
             .contains("href=\"https://orchard.apps.kestrel.example.org/api/\"")
     );
     assert!(resp_both.body.contains("rel=\"noopener noreferrer\""));
-    assert!(resp_both.body.contains("<details class=\"profile-menu\">"));
+    assert!(resp_both.body.contains("popovertarget=\"identity-menu\""));
+    assert!(
+        resp_both
+            .body
+            .contains("<div id=\"identity-menu\" class=\"profile-popover\" popover=\"auto\"")
+    );
+    assert!(!resp_both.body.contains("<details class=\"profile-menu\">"));
+    assert!(
+        resp_both
+            .body
+            .contains("<input type=\"checkbox\" id=\"sidebar-toggle\"")
+    );
+    assert!(resp_both.body.contains("href=\"#stream-orchard\""));
     assert!(
         resp_both
             .body
@@ -1194,7 +1206,12 @@ async fn unified_portal_renders_role_gated_app_links_and_handles_paused_states()
     assert!(
         resp_app_only
             .body
-            .contains("<details class=\"profile-menu\">")
+            .contains("popovertarget=\"identity-menu\"")
+    );
+    assert!(
+        resp_app_only
+            .body
+            .contains("id=\"identity-menu\" class=\"profile-popover\" popover=\"auto\"")
     );
     assert!(resp_app_only.body.contains("href=\"/oauth2/sign_out?rd="));
     assert!(!resp_app_only.body.contains("Download kubeconfig"));

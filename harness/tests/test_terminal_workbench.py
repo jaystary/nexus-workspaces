@@ -2091,6 +2091,569 @@ print("STANDALONE_OK")
             )
             self.assertIn("wisp_mux", chk_wisp.stderr)
 
+    def test_terminal_js_resize_preserves_lines_and_hidden_fit_is_noop(self) -> None:
+        node_bin = shutil.which("node")
+        self.assertIsNotNone(node_bin, "node is required to unit-test terminal.js")
+        assert node_bin is not None
+        terminal_js = WORKBENCH_DIR / "ui" / "terminal.js"
+        harness_js = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+const makeEl = (tag) => ({
+  tagName: String(tag || "DIV").toUpperCase(),
+  className: "",
+  style: {},
+  textContent: "",
+  isConnected: true,
+  children: [],
+  classList: { add() {}, remove() {}, toggle() {} },
+  appendChild(c) { this.children.push(c); return c; },
+  removeChild(c) { const idx = this.children.indexOf(c); if (idx >= 0) this.children.splice(idx, 1); return c; },
+  replaceChildren(...args) { this.children = args; },
+  setAttribute() {},
+  addEventListener() {},
+  getBoundingClientRect() { return { width: 80, height: 18 }; },
+  remove() {},
+});
+const fakeDoc = {
+  createElement: (tag) => makeEl(tag),
+  createDocumentFragment: () => makeEl("FRAGMENT"),
+  createTextNode: (t) => ({ nodeType: 3, textContent: String(t) }),
+};
+const sandbox = {
+  window: {},
+  document: fakeDoc,
+  navigator: {},
+  requestAnimationFrame: () => 0,
+  cancelAnimationFrame: () => {},
+  getComputedStyle: () => ({ display: "block", visibility: "visible", paddingLeft: "4", paddingRight: "4", paddingTop: "4", paddingBottom: "4" }),
+  TextDecoder,
+  TextEncoder,
+  console,
+};
+sandbox.window = sandbox;
+vm.runInNewContext(src, sandbox);
+
+const container = {
+  isConnected: true,
+  clientWidth: 848,
+  clientHeight: 548,
+  style: {},
+  className: "",
+  textContent: "",
+  children: [],
+  getClientRects() { return [{ width: this.clientWidth, height: this.clientHeight }]; },
+  appendChild(el) { this.children.push(el); return el; },
+  removeChild(el) { const idx = this.children.indexOf(el); if (idx >= 0) this.children.splice(idx, 1); return el; },
+  addEventListener() {},
+  setAttribute() {},
+  focus() {},
+  scrollTop: 0,
+  scrollHeight: 0,
+};
+
+const term = new sandbox.window.NexusTerminalEmulator(container, { cols: 105, rows: 30, onResize: () => {} });
+const line1 = "/tmp/sandbox/slot-69-full-path-must-never-clip-at-col-20";
+const line2 = "/bin/sh: sample-tool-command: not found (full line preserved)";
+term.writeText("PROMPT> " + line1 + "\r\n");
+term.writeText(line2 + "\r\n");
+for (let i = 0; i < 35; i += 1) {
+  term.writeText("SCROLLBACK_ROW_" + String(i).padStart(2, "0") + "_ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789\r\n");
+}
+
+const rowText = (row) => row.map((c) => c.ch).join("").trimEnd();
+
+// 1. Hidden pane (display:none -> 0x0 / empty rects) MUST make fit() a complete no-op!
+const beforeCols = term.cols;
+const beforeRows = term.rows;
+assert.ok(beforeCols >= 80, "expected wide initial cols, got " + beforeCols);
+container.clientWidth = 0;
+container.clientHeight = 0;
+container.getClientRects = () => [];
+term.fit();
+assert.strictEqual(term.cols, beforeCols, "hidden fit must not shrink cols to 20");
+assert.strictEqual(term.rows, beforeRows, "hidden fit must not shrink rows");
+
+// 2. Explicit narrow -> wide resize (105x30 -> 20x10 -> 149x30) MUST preserve every character without clipping!
+term.resize(20, 10);
+assert.strictEqual(term.cols, 20);
+assert.strictEqual(term.rows, 10);
+term.resize(149, 30);
+assert.strictEqual(term.cols, 149);
+assert.strictEqual(term.rows, 30);
+
+const allLines = [...term.state.scrollback, ...term.state.grid].map(rowText);
+assert.ok(allLines.some((l) => l.includes(line1)), "line1 was horizontally clipped across resize: " + JSON.stringify(allLines.slice(0, 8)));
+assert.ok(allLines.some((l) => l.includes(line2)), "line2 was horizontally clipped across resize");
+assert.ok(allLines.some((l) => l.includes("SCROLLBACK_ROW_34_ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789")), "recent row was clipped or dropped");
+
+// 3. CSI 2J clears full stored width even past current cols (keeping same row count so scrollback stays above).
+term.resize(30, 10);
+term.writeText("\x1b[2J\x1b[H");
+term.resize(149, 10);
+const screenAfterClear = term.state.grid.map(rowText).filter(Boolean);
+assert.strictEqual(screenAfterClear.length, 0, "CSI 2J must clear full stored row beyond narrow cols");
+console.log("OK");
+"""
+        res = subprocess.run([node_bin, "-e", harness_js, str(terminal_js)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
+        self.assertEqual(res.stdout.strip(), "OK")
+
+    def test_nexus_attach_proxy_and_connect_to_tunnel_unit_and_live_e2e(self) -> None:
+        import ssl
+        import threading
+        from ws_protocol import compute_accept_key, parse_connect_to, parse_http_proxy_url, validate_ws_upgrade_headers
+
+        # 1. Unit parser checks (positive + fail-closed negative).
+        self.assertEqual(parse_connect_to("127.0.0.1:8443"), ("127.0.0.1", 8443))
+        self.assertEqual(parse_connect_to("[::1]:9443"), ("::1", 9443))
+        self.assertEqual(parse_http_proxy_url("http://127.0.0.1:8888"), ("127.0.0.1", 8888, None))
+        px_h, px_p, px_auth = parse_http_proxy_url("http://alice:s3cr3t@127.0.0.1:8888")
+        self.assertEqual((px_h, px_p), ("127.0.0.1", 8888))
+        self.assertEqual(px_auth, "Basic " + base64.b64encode(b"alice:s3cr3t").decode("ascii"))
+        for bad_ct in ("", "localhost", "127.0.0.1:0", "127.0.0.1:70000", "bad host:443", "host\r\n:443"):
+            with self.assertRaises((ValueError, WebSocketError)):
+                parse_connect_to(bad_ct)
+        for bad_px in (
+            "",
+            "https://127.0.0.1:8888",
+            "socks5://127.0.0.1:1080",
+            "http://127.0.0.1:8888/path",
+            "http://127.0.0.1:8888?q=1",
+            "http://127.0.0.1:8888#f",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:8888\r\nX-Inject: 1",
+        ):
+            with self.assertRaises((ValueError, WebSocketError)):
+                parse_http_proxy_url(bad_px)
+        with self.assertRaises((ValueError, WebSocketError)):
+            SyncWebSocketClient.connect(
+                "127.0.0.1", 7681, "/ws/attach/test", proxy="http://127.0.0.1:8888", connect_to="127.0.0.1:8443"
+            )
+
+        # 2. Live loopback HTTP CONNECT proxy forwarding `nexus-attach --proxy` into live `broker.py`!
+        proc, info = _spawn_broker_subprocess(
+            ["--backend", "local-pty", "--allow-unverified-local-headers", "--warm-pool-size", "1"]
+        )
+        self.procs.append(proc)
+        broker_port = int(info["port"])
+        base = f"http://127.0.0.1:{broker_port}"
+        alice = {"X-Forwarded-User": "sub-proxy", "X-Forwarded-Preferred-Username": "alice", "Origin": _origin_for(broker_port)}
+        st, _, raw = _http_req(f"{base}/api/sessions", method="POST", headers=alice, body={"name": "Proxy Session"})
+        self.assertEqual(st, 201)
+        sid = json.loads(raw)["session_id"]
+
+        st_tok, _, tok_raw = _http_req(
+            f"{base}/api/sessions/{sid}/attach-token", method="POST", headers=alice, body={}
+        )
+        self.assertEqual(st_tok, 200)
+        tok_doc = json.loads(tok_raw)
+        token = tok_doc["token"]
+        self.assertIn("--proxy", tok_doc.get("cli_proxy_command", ""))
+        self.assertIn("--connect-to", tok_doc.get("cli_connect_to_command", ""))
+
+        proxy_log: list[tuple[str, str]] = []
+        proxy_deny = {"status": None}
+        proxy_stop = threading.Event()
+        proxy_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        proxy_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        proxy_sock.bind(("127.0.0.1", 0))
+        proxy_sock.listen(8)
+        proxy_sock.settimeout(0.2)
+        proxy_port = int(proxy_sock.getsockname()[1])
+
+        def _relay(src: socket.socket, dst: socket.socket) -> None:
+            try:
+                while True:
+                    chunk = src.recv(16384)
+                    if not chunk:
+                        break
+                    dst.sendall(chunk)
+            except OSError:
+                pass
+            finally:
+                try:
+                    dst.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+
+        def _handle_proxy_client(conn: socket.socket) -> None:
+            up: socket.socket | None = None
+            try:
+                conn.settimeout(5.0)
+                buf = bytearray()
+                while b"\r\n\r\n" not in buf and len(buf) < 16384:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        return
+                    buf.extend(chunk)
+                head_end = buf.index(b"\r\n\r\n")
+                head_lines = bytes(buf[:head_end]).decode("iso-8859-1").split("\r\n")
+                req_line = head_lines[0]
+                hdrs = {}
+                for line in head_lines[1:]:
+                    if ":" in line:
+                        k, v = line.split(":", 1)
+                        hdrs[k.strip().lower()] = v.strip()
+                proxy_log.append((req_line, hdrs.get("proxy-authorization", "")))
+                if proxy_deny["status"] is not None:
+                    conn.sendall(f"HTTP/1.1 {proxy_deny['status']} Denied\r\nContent-Length: 0\r\n\r\n".encode("ascii"))
+                    return
+                parts = req_line.split(" ")
+                target_host, target_port_str = parts[1].rsplit(":", 1)
+                up = socket.create_connection((target_host, int(target_port_str)), timeout=5.0)
+                conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                rem = bytes(buf[head_end + 4 :])
+                if rem:
+                    up.sendall(rem)
+                conn.settimeout(None)
+                up.settimeout(None)
+                t1 = threading.Thread(target=_relay, args=(conn, up), daemon=True)
+                t2 = threading.Thread(target=_relay, args=(up, conn), daemon=True)
+                t1.start()
+                t2.start()
+                t1.join(timeout=8.0)
+                t2.join(timeout=8.0)
+            except OSError:
+                pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                if up is not None:
+                    try:
+                        up.close()
+                    except OSError:
+                        pass
+
+        def _proxy_loop() -> None:
+            while not proxy_stop.is_set():
+                try:
+                    c, _ = proxy_sock.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                threading.Thread(target=_handle_proxy_client, args=(c,), daemon=True).start()
+
+        proxy_thread = threading.Thread(target=_proxy_loop, daemon=True)
+        proxy_thread.start()
+        cli_proc: subprocess.Popen[bytes] | None = None
+        try:
+            cli_env = dict(os.environ, NEXUS_ATTACH_TOKEN=token)
+            cli_proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(WORKBENCH_DIR / "nexus-attach"),
+                    "--url",
+                    base,
+                    "--session",
+                    sid,
+                    "--token-env",
+                    "NEXUS_ATTACH_TOKEN",
+                    "--proxy",
+                    f"http://proxyuser:proxypass@127.0.0.1:{proxy_port}",
+                    "--cols",
+                    "88",
+                    "--rows",
+                    "24",
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=cli_env,
+            )
+            self.procs.append(cli_proc)
+            assert cli_proc.stdin is not None and cli_proc.stdout is not None
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not proxy_log:
+                time.sleep(0.05)
+            self.assertTrue(proxy_log, "expected HTTP CONNECT through local proxy")
+            self.assertIn(f"CONNECT 127.0.0.1:{broker_port}", proxy_log[0][0])
+            self.assertTrue(proxy_log[0][1].startswith("Basic "))
+
+            cli_proc.stdin.write(b'echo PROXY_TUNNEL"_"OK\r')
+            cli_proc.stdin.flush()
+            os.set_blocking(cli_proc.stdout.fileno(), False)
+            out_buf = bytearray()
+            out_deadline = time.monotonic() + 5.0
+            while time.monotonic() < out_deadline and b"PROXY_TUNNEL_OK" not in out_buf:
+                try:
+                    chunk = os.read(cli_proc.stdout.fileno(), 8192)
+                    if chunk:
+                        out_buf.extend(chunk)
+                except BlockingIOError:
+                    time.sleep(0.03)
+            self.assertIn(b"PROXY_TUNNEL_OK", bytes(out_buf))
+
+            # Non-200 proxy response MUST fail closed!
+            proxy_deny["status"] = 407
+            with self.assertRaises(WebSocketError) as ctx_407:
+                SyncWebSocketClient.connect(
+                    "127.0.0.1", broker_port, f"/ws/attach/{sid}", proxy=f"http://127.0.0.1:{proxy_port}"
+                )
+            self.assertIn("407", str(ctx_407.exception))
+        finally:
+            if cli_proc is not None:
+                _stop_proc(cli_proc)
+            proxy_stop.set()
+            proxy_sock.close()
+            proxy_thread.join(timeout=2.0)
+
+        # 3. Live loopback TLS server proving `--connect-to` preserves TLS SNI `server_hostname` & `Host:` header!
+        openssl_bin = shutil.which("openssl")
+        self.assertIsNotNone(openssl_bin, "openssl is required for --connect-to TLS SNI test")
+        assert openssl_bin is not None
+        with tempfile.TemporaryDirectory(prefix="nexus-connect-to-tls-") as td:
+            cert_path = Path(td) / "server.pem"
+            key_path = Path(td) / "server.key"
+            subprocess.run(
+                [
+                    openssl_bin,
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "rsa:2048",
+                    "-keyout",
+                    str(key_path),
+                    "-out",
+                    str(cert_path),
+                    "-days",
+                    "1",
+                    "-nodes",
+                    "-subj",
+                    "/CN=stream.apps.example.invalid",
+                    "-addext",
+                    "subjectAltName=DNS:stream.apps.example.invalid",
+                ],
+                capture_output=True,
+                check=True,
+                timeout=15,
+            )
+            srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            srv_ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+            observed: dict[str, Any] = {}
+
+            def _sni_cb(_sock: ssl.SSLSocket, server_name: str | None, _ctx: ssl.SSLContext) -> None:
+                observed["sni"] = server_name
+
+            srv_ctx.sni_callback = _sni_cb
+            tls_listen = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            tls_listen.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            tls_listen.bind(("127.0.0.1", 0))
+            tls_listen.listen(4)
+            tls_port = int(tls_listen.getsockname()[1])
+            tls_stop = threading.Event()
+            tls_listen.settimeout(0.2)
+
+            def _tls_srv_loop() -> None:
+                while not tls_stop.is_set():
+                    try:
+                        raw_c, _ = tls_listen.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    try:
+                        tls_c = srv_ctx.wrap_socket(raw_c, server_side=True)
+                    except ssl.SSLError:
+                        raw_c.close()
+                        continue
+                    try:
+                        buf = bytearray()
+                        while b"\r\n\r\n" not in buf:
+                            d = tls_c.recv(4096)
+                            if not d:
+                                break
+                            buf.extend(d)
+                        lines = bytes(buf).decode("iso-8859-1").split("\r\n")
+                        hdrs = {}
+                        for ln in lines[1:]:
+                            if ":" in ln:
+                                k, v = ln.split(":", 1)
+                                hdrs[k.strip()] = v.strip()
+                        observed["host"] = hdrs.get("Host") or hdrs.get("host")
+                        key = validate_ws_upgrade_headers(hdrs)
+                        tls_c.sendall(
+                            (
+                                "HTTP/1.1 101 Switching Protocols\r\n"
+                                "Upgrade: websocket\r\n"
+                                "Connection: Upgrade\r\n"
+                                f"Sec-WebSocket-Accept: {compute_accept_key(key)}\r\n\r\n"
+                            ).encode("ascii")
+                        )
+                        tls_c.sendall(encode_frame(OP_TEXT, json.dumps({"type": "ready", "sni": observed.get("sni")}).encode("utf-8")))
+                        time.sleep(0.1)
+                    finally:
+                        try:
+                            tls_c.close()
+                        except OSError:
+                            pass
+
+            tls_thread = threading.Thread(target=_tls_srv_loop, daemon=True)
+            tls_thread.start()
+            try:
+                ws_tls = SyncWebSocketClient.connect(
+                    "stream.apps.example.invalid",
+                    443,
+                    "/terminal/ws/attach/tui-test01",
+                    use_tls=True,
+                    ca_file=str(cert_path),
+                    connect_to=f"127.0.0.1:{tls_port}",
+                )
+                try:
+                    ws_msg = ws_tls.recv(timeout=3.0)
+                    self.assertEqual(ws_msg.opcode, OP_TEXT)
+                    msg = json.loads(ws_msg.payload.decode("utf-8"))
+                    self.assertEqual(msg["type"], "ready")
+                    self.assertEqual(observed.get("sni"), "stream.apps.example.invalid")
+                    self.assertEqual(observed.get("host"), "stream.apps.example.invalid")
+                finally:
+                    ws_tls.close()
+
+                # Wrong target hostname MUST fail certificate verification even with --connect-to!
+                with self.assertRaises((ssl.SSLError, WebSocketError)):
+                    SyncWebSocketClient.connect(
+                        "wrong-host.apps.example.invalid",
+                        443,
+                        "/terminal/ws/attach/tui-test01",
+                        use_tls=True,
+                        ca_file=str(cert_path),
+                        connect_to=f"127.0.0.1:{tls_port}",
+                    )
+            finally:
+                tls_stop.set()
+                tls_listen.close()
+                tls_thread.join(timeout=2.0)
+
+    def test_shared_work_dir_default_cwd_and_connect_url_api_me(self) -> None:
+        # 1. Verify SessionAgentServer starts PTY shells directly in writable `work_dir` (`/work`),
+        #    creates ~/workspace -> work_dir symlink, shares files written into work_dir without `cd`,
+        #    and exports OPENAI_BASE_URL when gateway_url is configured in `pod` mode.
+        async def _verify_agent_work_dir() -> None:
+            with tempfile.TemporaryDirectory(prefix="nexus-shared-work-") as td:
+                work_dir = Path(td) / "work"
+                work_dir.mkdir(mode=0o755)
+                (work_dir / "shared-proof.txt").write_text("FROM_DESKTOP_POD_SHELL_9P\n", encoding="utf-8")
+                secret_file = Path(td) / "agent-secret"
+                secret_val = secrets.token_hex(32)
+                secret_file.write_text(secret_val, encoding="utf-8")
+                os.chmod(secret_file, 0o600)
+
+                agent = SessionAgentServer(
+                    host="127.0.0.1",
+                    port=0,
+                    secret_file=secret_file,
+                    backend_mode="local-pty",
+                    work_dir=work_dir,
+                    gateway_url="http://127.0.0.1:18080",
+                    route_tier="hosted",
+                    codex_mode="pod",
+                )
+                await agent.start()
+                port = agent.bound_port
+                try:
+                    sid_work = "tui-workcwd01"
+                    owner_hash = "aabbccddeeff"
+                    ts = str(int(time.time()))
+                    nonce = secrets.token_hex(12)
+                    sig = compute_agent_signature(secret_val, ts, nonce, sid_work, owner_hash, channel="pty")
+                    hdrs = {
+                        "X-Nexus-Agent-Timestamp": ts,
+                        "X-Nexus-Agent-Nonce": nonce,
+                        "X-Nexus-Agent-Signature": sig,
+                        "X-Nexus-Session-Id": sid_work,
+                        "X-Nexus-Owner-Hash": owner_hash,
+                    }
+                    ws = await AsyncWebSocketClient.connect("127.0.0.1", port, "/pty", headers=hdrs)
+                    try:
+                        await ws.send_binary(
+                            b'printf "CWD=%s\\n" "$(pwd -P)"; '
+                            b'printf "FILE=%s\\n" "$(cat shared-proof.txt)"; '
+                            b'printf "LINK=%s\\n" "$(readlink "$HOME/workspace" || true)"; '
+                            b'printf "GW=%s\\n" "${OPENAI_BASE_URL:-}"; '
+                            b'echo WORK_CWD"_"DONE\r'
+                        )
+                        out = bytearray()
+                        deadline = time.monotonic() + 6.0
+                        while time.monotonic() < deadline and b"WORK_CWD_DONE" not in out:
+                            frame = await asyncio.wait_for(ws.recv(), timeout=2.0)
+                            if frame.opcode == OP_BINARY:
+                                out.extend(frame.payload)
+                        text = out.decode("utf-8", errors="replace")
+                        self.assertIn(f"CWD={work_dir.resolve()}", text)
+                        self.assertIn("FILE=FROM_DESKTOP_POD_SHELL_9P", text)
+                        self.assertIn(f"LINK={work_dir.resolve()}", text)
+                        self.assertIn("GW=http://127.0.0.1:18080/v1/hosted", text)
+                    finally:
+                        await ws.close()
+                finally:
+                    await agent.shutdown()
+
+        asyncio.run(_verify_agent_work_dir())
+
+        # 2. Verify broker.py `--connect-url` validation, `/api/me` exposure, and `/terminal/` UI invariants.
+        bad_broker = subprocess.run(
+            [
+                sys.executable,
+                str(WORKBENCH_DIR / "broker.py"),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "0",
+                "--backend",
+                "local-pty",
+                "--allow-unverified-local-headers",
+                "--connect-url",
+                "javascript:alert(1)",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertNotEqual(bad_broker.returncode, 0, "broker must refuse non-http(s) --connect-url")
+
+        proc, info = _spawn_broker_subprocess(
+            [
+                "--backend",
+                "local-pty",
+                "--allow-unverified-local-headers",
+                "--warm-pool-size",
+                "1",
+                "--factory-name",
+                "kestrel",
+                "--stream-name",
+                "demo-stream",
+                "--connect-url",
+                "https://connect.example.invalid/",
+            ]
+        )
+        self.procs.append(proc)
+        port = int(info["port"])
+        base = f"http://127.0.0.1:{port}"
+        alice = {"X-Forwarded-User": "sub-ux5", "X-Forwarded-Preferred-Username": "alice", "Origin": _origin_for(port)}
+        st_me, _, me_raw = _http_req(f"{base}/api/me", headers=alice)
+        self.assertEqual(st_me, 200)
+        me_doc = json.loads(me_raw)
+        self.assertEqual(me_doc.get("connect_url"), "https://connect.example.invalid/")
+        self.assertEqual(me_doc.get("factory_name"), "kestrel")
+
+        st_html, _, html_raw = _http_req(f"{base}/", headers=alice)
+        self.assertEqual(st_html, 200)
+        html_text = html_raw.decode("utf-8")
+        self.assertIn('id="nexus-sidebar"', html_text)
+        self.assertIn('id="btn-copy-session-id"', html_text)
+        self.assertIn('id="active-session-id"', html_text)
+        self.assertIn('id="terminal-identity-pop"', html_text)
+        self.assertIn('popover="auto"', html_text)
+        self.assertIn('<section class="cli-pane" id="cli-pane"', html_text)
+        self.assertNotIn('class="cli-pane hidden"', html_text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -124,17 +124,51 @@
       this.container.appendChild(probe);
       const rect = probe.getBoundingClientRect();
       this.container.removeChild(probe);
-      this.cellW = rect.width > 0 ? rect.width / 10 : 7.8;
-      this.cellH = rect.height > 0 ? rect.height : 17.2;
+      if (rect && rect.width > 0) {
+        this.cellW = rect.width / 10;
+      } else if (!this.cellW) {
+        this.cellW = 7.8;
+      }
+      if (rect && rect.height > 0) {
+        this.cellH = rect.height;
+      } else if (!this.cellH) {
+        this.cellH = 17.2;
+      }
+    }
+
+    _rowContentLength(row) {
+      for (let i = row.length - 1; i >= 0; i -= 1) {
+        const cell = row[i];
+        if (!cell) continue;
+        if (
+          cell.ch !== " " ||
+          cell.attr.bg !== null ||
+          cell.attr.inverse ||
+          cell.attr.underline ||
+          cell.attr.strike
+        ) {
+          return i + 1;
+        }
+      }
+      return 0;
     }
 
     fit() {
+      if (!this.container || this.container.isConnected === false) return;
+      if (this.container.clientWidth <= 0 || this.container.clientHeight <= 0) return;
+      if (typeof this.container.getBoundingClientRect === "function") {
+        const crect = this.container.getBoundingClientRect();
+        if (crect && (crect.width <= 0 || crect.height <= 0)) return;
+      }
       this._measureCell();
       const style = window.getComputedStyle(this.container);
       const padX = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
       const padY = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0);
-      const innerW = Math.max(160, this.container.clientWidth - padX - 8);
-      const innerH = Math.max(90, this.container.clientHeight - padY);
+      const rawW = this.container.clientWidth - padX - 8;
+      const rawH = this.container.clientHeight - padY;
+      if (rawW <= 0 || rawH <= 0) return;
+      const innerW = Math.max(160, rawW);
+      const innerH = Math.max(90, rawH);
       const nextCols = Math.max(20, Math.min(300, Math.floor(innerW / this.cellW)));
       const nextRows = Math.max(6, Math.min(120, Math.floor(innerH / this.cellH)));
       if (nextCols !== this.cols || nextRows !== this.rows) {
@@ -147,22 +181,50 @@
       this.cols = cols;
       this.rows = rows;
       [this.mainState, this.altState].forEach((st) => {
+        const isMain = st === this.mainState;
+        if (st.grid.length > rows) {
+          if (isMain) {
+            while (st.grid.length > rows && st.grid.length - 1 > st.cy) {
+              const tail = st.grid[st.grid.length - 1];
+              if (this._rowContentLength(tail) === 0) {
+                st.grid.pop();
+              } else {
+                break;
+              }
+            }
+            while (st.grid.length > rows) {
+              const shifted = st.grid.shift();
+              st.scrollback.push(shifted);
+              if (st.scrollback.length > this.maxScrollback) {
+                st.scrollback.shift();
+              }
+              if (st.cy > 0) st.cy -= 1;
+            }
+          } else {
+            st.grid.length = rows;
+          }
+        }
+        if (isMain && st.grid.length < rows && st.scrollback.length > 0) {
+          while (st.grid.length < rows && st.scrollback.length > 0) {
+            st.grid.unshift(st.scrollback.pop());
+            st.cy += 1;
+          }
+        }
         while (st.grid.length < rows) {
           st.grid.push(makeRow(cols));
         }
-        if (st.grid.length > rows) {
-          st.grid.length = rows;
-        }
         for (let r = 0; r < rows; r += 1) {
           const row = st.grid[r];
-          if (row.length < cols) {
-            while (row.length < cols) row.push({ ch: " ", attr: defaultAttr() });
-          } else if (row.length > cols) {
-            row.length = cols;
+          // Preserve all non-blank characters across narrow/wide transitions instead of clipping!
+          const minWidth = isMain ? Math.max(cols, this._rowContentLength(row)) : cols;
+          if (row.length < minWidth) {
+            while (row.length < minWidth) row.push({ ch: " ", attr: defaultAttr() });
+          } else if (row.length > minWidth) {
+            row.length = minWidth;
           }
         }
-        st.cx = Math.min(st.cx, cols - 1);
-        st.cy = Math.min(st.cy, rows - 1);
+        st.cx = Math.max(0, Math.min(st.cx, cols - 1));
+        st.cy = Math.max(0, Math.min(st.cy, rows - 1));
         st.scrollTop = 0;
         st.scrollBottom = rows - 1;
         st.wrapNext = false;
@@ -480,11 +542,15 @@
         case "J": {
           const mode = param(0, 0);
           if (mode === 0) {
-            for (let c = st.cx; c < this.cols; c += 1) st.grid[st.cy][c] = { ch: " ", attr: defaultAttr() };
+            const row = st.grid[st.cy];
+            for (let c = st.cx; c < row.length; c += 1) row[c] = { ch: " ", attr: defaultAttr() };
+            if (row.length > this.cols) row.length = this.cols;
             for (let r = st.cy + 1; r < this.rows; r += 1) st.grid[r] = makeRow(this.cols);
           } else if (mode === 1) {
             for (let r = 0; r < st.cy; r += 1) st.grid[r] = makeRow(this.cols);
-            for (let c = 0; c <= st.cx; c += 1) st.grid[st.cy][c] = { ch: " ", attr: defaultAttr() };
+            for (let c = 0; c <= st.cx && c < st.grid[st.cy].length; c += 1) {
+              st.grid[st.cy][c] = { ch: " ", attr: defaultAttr() };
+            }
           } else if (mode === 2 || mode === 3) {
             for (let r = 0; r < this.rows; r += 1) st.grid[r] = makeRow(this.cols);
             if (mode === 3) st.scrollback = [];
@@ -496,9 +562,10 @@
           const mode = param(0, 0);
           const row = st.grid[st.cy];
           if (mode === 0) {
-            for (let c = st.cx; c < this.cols; c += 1) row[c] = { ch: " ", attr: defaultAttr() };
+            for (let c = st.cx; c < row.length; c += 1) row[c] = { ch: " ", attr: defaultAttr() };
+            if (row.length > this.cols) row.length = this.cols;
           } else if (mode === 1) {
-            for (let c = 0; c <= st.cx; c += 1) row[c] = { ch: " ", attr: defaultAttr() };
+            for (let c = 0; c <= st.cx && c < row.length; c += 1) row[c] = { ch: " ", attr: defaultAttr() };
           } else if (mode === 2) {
             st.grid[st.cy] = makeRow(this.cols);
           }

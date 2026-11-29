@@ -41,6 +41,11 @@
     btnReconnect: document.getElementById("btn-reconnect-wisp"),
     btnToggleLog: document.getElementById("btn-toggle-log"),
     btnToggleInspector: document.getElementById("btn-toggle-inspector"),
+    sidebar: document.getElementById("nexus-sidebar"),
+    btnSidebarToggle: document.getElementById("btn-sidebar-toggle"),
+    sidebarFactoryRow: document.getElementById("sidebar-factory-row"),
+    sidebarConnectSwitch: document.getElementById("sidebar-connect-switch"),
+    sidebarPortalWrap: document.getElementById("sidebar-portal-wrap"),
   };
 
   function logLine(text) {
@@ -167,7 +172,7 @@
       if (els.epochPill) els.epochPill.textContent = `epoch: ${this.epoch}`;
       if (els.connCode) els.connCode.textContent = `wisp: ${this.connId}`;
       if (els.handoverCount) els.handoverCount.textContent = String(this.handoverCount);
-      setStatus("ok", `Connected (handover #${this.handoverCount})`);
+      setStatus("ok", "Connected");
       logLine(
         `seamless fenced HANDOVER complete -> conn=${this.connId} epoch=${this.epoch} migrated=${JSON.stringify(msg.migrated_streams || [])}`
       );
@@ -277,7 +282,7 @@
           }
           this.connectingWs = null;
           this.ws = sock;
-          setStatus("ok", "Connected (locked Wisp)");
+          setStatus("ok", "Connected");
           if (els.btnHandoverNow) els.btnHandoverNow.disabled = false;
           if (els.btnReconnect) els.btnReconnect.disabled = false;
         }
@@ -813,7 +818,52 @@
     return `${desktopPath}/static/${safeEntry}?${params.toString()}`;
   }
 
+  function isSafeConnectUrl(raw) {
+    const clean = (raw || "").trim();
+    if (!clean) return false;
+    if (clean.startsWith("/") && !clean.startsWith("//") && !clean.includes("\\")) return true;
+    try {
+      const parsed = new URL(clean);
+      if (parsed.username || parsed.password || !parsed.hostname) return false;
+      if (parsed.protocol === "https:") return true;
+      if (parsed.protocol === "http:" && (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "[::1]")) {
+        return true;
+      }
+    } catch (_err) {
+      return false;
+    }
+    return false;
+  }
+
+  function wireSidebarControls() {
+    const factoryName = (body.dataset.factoryName || "").trim();
+    if (factoryName && els.sidebarFactoryRow) {
+      els.sidebarFactoryRow.classList.remove("hidden");
+    }
+    const connectUrl = (body.dataset.connectUrl || "").trim();
+    if (isSafeConnectUrl(connectUrl)) {
+      if (els.sidebarConnectSwitch) els.sidebarConnectSwitch.classList.remove("hidden");
+      if (els.sidebarPortalWrap) els.sidebarPortalWrap.classList.remove("hidden");
+    }
+    if (els.btnSidebarToggle && els.sidebar) {
+      els.btnSidebarToggle.addEventListener("click", () => {
+        const isRail = els.sidebar.hasAttribute("data-rail");
+        if (isRail) {
+          els.sidebar.removeAttribute("data-rail");
+        } else {
+          els.sidebar.setAttribute("data-rail", "true");
+        }
+        const expanded = isRail;
+        els.btnSidebarToggle.setAttribute("aria-expanded", String(expanded));
+        const label = expanded ? "Collapse sidebar" : "Expand sidebar";
+        els.btnSidebarToggle.setAttribute("aria-label", label);
+        els.btnSidebarToggle.title = label;
+      });
+    }
+  }
+
   function wireStageControls() {
+    wireSidebarControls();
     if (els.btnToggleInspector && els.desktopMain) {
       els.btnToggleInspector.addEventListener("click", () => {
         const collapsed = els.desktopMain.classList.toggle("inspector-collapsed");

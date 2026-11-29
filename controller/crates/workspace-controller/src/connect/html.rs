@@ -4,6 +4,11 @@
 //! Feature: WS-UX-1, WS-COST-6, WS-UX-3a, WS-UX-4a
 //!
 //! Renders ONLY the workspaces authorized by the caller's verified groups, with:
+//! - Unified dark-v3 collapsible left Nexus Sidebar rail (`<input type="checkbox">` + CSS,
+//!   zero JavaScript) with Installation/Factory scope and a live Workspace Picker listing every
+//!   authorized Stream and its launch surfaces,
+//! - Native zero-JS HTML `popover="auto"` identity menu (`popovertarget="identity-menu"`) with
+//!   light-dismiss on outside click and `Escape` and `box-sizing: border-box` containment,
 //! - Workspace-first hero launch strip (`Open Desktop`, `Open Terminal`, `Open <service>`) with
 //!   clean non-clickable `paused (sleeping)` / `suspended (budget)` badges when inactive,
 //! - Crisp metadata chips (lifecycle, access/surface, `sandboxed`, `desktop: hybrid`,
@@ -97,6 +102,12 @@ pub fn render_connect_page_html(view: &ConnectPageView) -> String {
     let issuer = escape_html(&view.identity_issuer);
     let caller = escape_html(&view.caller_display_name);
     let caller_user = escape_html(&view.caller_user);
+    let caller_initial = view
+        .caller_display_name
+        .chars()
+        .find(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .unwrap_or('U');
     let safe_account_url = view
         .account_console_url
         .as_deref()
@@ -108,7 +119,7 @@ pub fn render_connect_page_html(view: &ConnectPageView) -> String {
         .iter()
         .any(|c| c.desktop.is_some() || c.terminal.is_some() || !c.applications.is_empty());
 
-    let mut html = String::with_capacity(6144 + count * 1792);
+    let mut html = String::with_capacity(10240 + count * 2048);
     html.push_str(
         "<!DOCTYPE html>\n<html lang=\"en\" data-theme=\"dark\">\n<head>\n<meta charset=\"utf-8\">\n",
     );
@@ -119,7 +130,59 @@ pub fn render_connect_page_html(view: &ConnectPageView) -> String {
     html.push_str(CONNECT_PAGE_CSS);
     html.push_str("\n</style>\n</head>\n<body>\n");
 
-    html.push_str("<header class=\"topbar\">\n<div class=\"wrap topbar-inner\">\n<div class=\"topbar-title\">\n");
+    html.push_str("<div class=\"fx-shell\">\n");
+    html.push_str("<input type=\"checkbox\" id=\"sidebar-toggle\" class=\"fx-side-check\" aria-label=\"Toggle navigation sidebar\">\n");
+    html.push_str("<nav class=\"fx-side\" aria-label=\"Primary navigation\">\n");
+    html.push_str("<div class=\"fx-side-head\">\n");
+    html.push_str("<a class=\"fx-brand\" href=\"/\" title=\"Nexus Connect\">\n");
+    html.push_str(NEXUS_LOGO_SVG);
+    html.push_str("\n</a>\n");
+    html.push_str("<label for=\"sidebar-toggle\" class=\"fx-side-toggle\" title=\"Collapse or expand sidebar\" aria-label=\"Collapse or expand sidebar\">\n");
+    html.push_str("<svg viewBox=\"0 0 24 24\" width=\"18\" height=\"18\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"m15 18-6-6 6-6\"/></svg>\n");
+    html.push_str("</label>\n</div>\n");
+
+    html.push_str("<div class=\"fx-switch\" aria-label=\"Portal scope\">\n");
+    html.push_str("<span class=\"fx-switch-head\"><b>");
+    html.push_str(&inst);
+    html.push_str("</b></span>\n");
+    html.push_str("<span class=\"fx-ver\"><span>Factory</span><span class=\"fx-code\">");
+    html.push_str(&factory);
+    html.push_str("</span></span>\n");
+    html.push_str("<span class=\"fx-ver\"><span>Surface</span><span class=\"fx-code\">Connect</span></span>\n");
+    html.push_str("</div>\n");
+
+    html.push_str("<div class=\"fx-nav-links\">\n");
+    html.push_str("<div class=\"fx-nav-group\">\n<div class=\"fx-navh\">Overview</div>\n");
+    html.push_str("<a class=\"fx-nav\" href=\"#accessible-workspaces\" aria-current=\"page\" title=\"Accessible Workspaces\">\n");
+    html.push_str("<svg viewBox=\"0 0 24 24\" width=\"18\" height=\"18\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><rect x=\"3\" y=\"3\" width=\"7\" height=\"7\" rx=\"1\"/><rect x=\"14\" y=\"3\" width=\"7\" height=\"7\" rx=\"1\"/><rect x=\"3\" y=\"14\" width=\"7\" height=\"7\" rx=\"1\"/><rect x=\"14\" y=\"14\" width=\"7\" height=\"7\" rx=\"1\"/></svg>\n");
+    html.push_str("<span>Accessible Workspaces</span>\n</a>\n</div>\n");
+
+    html.push_str("<div class=\"fx-nav-group\" aria-label=\"Workspace Picker\">\n<div class=\"fx-navh\">Workspaces (");
+    html.push_str(&count.to_string());
+    html.push_str(")</div>\n");
+    if view.streams.is_empty() {
+        html.push_str("<div class=\"fx-nav-empty\">No workspaces assigned</div>\n");
+    } else {
+        for card in &view.streams {
+            render_sidebar_stream_entry(&mut html, card);
+        }
+    }
+    html.push_str("</div>\n</div>\n");
+
+    if let Some(ref account_url) = safe_account_url {
+        html.push_str("<div class=\"fx-side-portal\">\n");
+        html.push_str("<a class=\"fx-nav fx-portal-link\" href=\"");
+        html.push_str(&escape_html(account_url));
+        html.push_str(
+            "\" target=\"_blank\" rel=\"noopener noreferrer\" title=\"Account &amp; Profile\">\n",
+        );
+        html.push_str("<svg viewBox=\"0 0 24 24\" width=\"18\" height=\"18\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><circle cx=\"12\" cy=\"8\" r=\"4\"/><path d=\"M5 20a7 7 0 0 1 14 0\"/></svg>\n");
+        html.push_str("<span>Account &amp; Profile</span>\n</a>\n</div>\n");
+    }
+    html.push_str("</nav>\n");
+
+    html.push_str("<div class=\"fx-main\">\n");
+    html.push_str("<header class=\"fx-top topbar\">\n<div class=\"topbar-inner\">\n<div class=\"topbar-title\">\n");
     html.push_str("<h1>");
     html.push_str(&inst);
     html.push_str(" <span class=\"muted-sep\">&middot;</span> Connect</h1>\n");
@@ -131,14 +194,17 @@ pub fn render_connect_page_html(view: &ConnectPageView) -> String {
         html.push_str("</code> &middot; Unified workspace portal &middot; 1-click SSO launch for your authorized workspaces. Zero static tokens or private keys.</p>\n");
     }
     html.push_str("</div>\n<div class=\"topbar-actions\">\n");
-    html.push_str("<details class=\"profile-menu\">\n");
-    html.push_str("<summary class=\"user-pill\" aria-label=\"Profile and verified groups\">\n");
+    html.push_str("<div class=\"profile-menu\">\n");
+    html.push_str("<button type=\"button\" class=\"user-pill\" popovertarget=\"identity-menu\" aria-haspopup=\"dialog\" aria-controls=\"identity-menu\" aria-label=\"Profile and verified groups\">\n");
+    html.push_str("<span class=\"fx-avatar\" aria-hidden=\"true\">");
+    html.push(caller_initial);
+    html.push_str("</span>\n<span class=\"user-pill-text\">\n");
     html.push_str("<span class=\"user-label\">Signed in</span>\n");
     html.push_str("<span class=\"user-name\">");
     html.push_str(&caller);
     html.push_str(" <span class=\"caret\" aria-hidden=\"true\">&#9662;</span></span>\n");
-    html.push_str("</summary>\n");
-    html.push_str("<div class=\"profile-popover\" role=\"region\" aria-label=\"Account and verified groups\">\n");
+    html.push_str("</span>\n</button>\n");
+    html.push_str("<div id=\"identity-menu\" class=\"profile-popover\" popover=\"auto\" role=\"region\" aria-label=\"Account and verified groups\">\n");
     html.push_str(
         "<div class=\"profile-section\">\n<div class=\"profile-kicker\">Verified identity</div>\n",
     );
@@ -173,7 +239,7 @@ pub fn render_connect_page_html(view: &ConnectPageView) -> String {
         html.push_str(&escape_html(account_url));
         html.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\">Account &amp; Profile &nearr;</a>\n</div>\n");
     }
-    html.push_str("</div>\n</details>\n");
+    html.push_str("</div>\n</div>\n");
     let safe_sign_out = if view.sign_out_url.starts_with("/oauth2/sign_out")
         && !view
             .sign_out_url
@@ -189,7 +255,7 @@ pub fn render_connect_page_html(view: &ConnectPageView) -> String {
     html.push_str("\">Sign out</a>\n");
     html.push_str("</div>\n</div>\n</header>\n");
 
-    html.push_str("<main class=\"wrap\">\n");
+    html.push_str("<main class=\"fx-page wrap\" id=\"accessible-workspaces\">\n");
     html.push_str("<section class=\"mb-karte quickstart\" aria-label=\"How to connect\">\n");
     html.push_str("<div class=\"qs-title\">How to connect</div>\n");
     match (any_interactive, any_kubectl) {
@@ -258,9 +324,86 @@ pub fn render_connect_page_html(view: &ConnectPageView) -> String {
     html.push_str("</main>\n");
     html.push_str("<footer class=\"wrap footer\">\n");
     html.push_str("Read-only connect endpoint &middot; Shows only workspaces granted by your verified groups &middot; Lists no members and serves no tokens or private keys.\n");
-    html.push_str("</footer>\n</body>\n</html>\n");
+    html.push_str("</footer>\n</div>\n</div>\n</body>\n</html>\n");
     html
 }
+
+fn render_sidebar_stream_entry(html: &mut String, card: &StreamConnectCard) {
+    let name = escape_html(&card.name);
+    let initial = card
+        .name
+        .chars()
+        .find(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .unwrap_or('W');
+    let budget_suspended = card
+        .budget
+        .as_ref()
+        .is_some_and(|b| b.state == BudgetState::Suspended);
+    let sleeping = card.lifecycle == Lifecycle::Sleeping;
+    let tone = if budget_suspended {
+        "critical"
+    } else if sleeping {
+        "muted"
+    } else if card.lifecycle == Lifecycle::Draining {
+        "attention"
+    } else {
+        "accent"
+    };
+
+    html.push_str("<div class=\"fx-ws-entry\">\n");
+    html.push_str("<a class=\"fx-nav fx-nav-ws\" href=\"#stream-");
+    html.push_str(&name);
+    html.push_str("\" title=\"");
+    html.push_str(&name);
+    html.push_str("\">\n<span class=\"fx-ws-badge\" data-tone=\"");
+    html.push_str(tone);
+    html.push_str("\" aria-hidden=\"true\">");
+    html.push(initial);
+    html.push_str("</span>\n<span class=\"fx-clip\">");
+    html.push_str(&name);
+    html.push_str("</span>\n<span class=\"fx-ws-dot\" data-tone=\"");
+    html.push_str(tone);
+    html.push_str("\" aria-hidden=\"true\"></span>\n</a>\n");
+
+    let active_interactive = !sleeping
+        && !budget_suspended
+        && (card.desktop.is_some() || card.terminal.is_some() || !card.applications.is_empty());
+    if active_interactive {
+        html.push_str("<div class=\"fx-side-sub\">\n");
+        if let Some(ref desk) = card.desktop
+            && let Some(safe_url) = validate_safe_https_link(&desk.url)
+        {
+            html.push_str("<a class=\"fx-subnav\" href=\"");
+            html.push_str(&escape_html(&safe_url));
+            html.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\"><span>Desktop</span><span class=\"fx-ext\" aria-hidden=\"true\">&nearr;</span></a>\n");
+        }
+        if let Some(ref term) = card.terminal
+            && let Some(safe_url) = validate_safe_https_link(&term.url)
+        {
+            html.push_str("<a class=\"fx-subnav\" href=\"");
+            html.push_str(&escape_html(&safe_url));
+            html.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\"><span>Terminal</span><span class=\"fx-ext\" aria-hidden=\"true\">&nearr;</span></a>\n");
+        }
+        for app in &card.applications {
+            if let Some(safe_url) = validate_safe_https_link(&app.url) {
+                html.push_str("<a class=\"fx-subnav\" href=\"");
+                html.push_str(&escape_html(&safe_url));
+                html.push_str(
+                    "\" target=\"_blank\" rel=\"noopener noreferrer\"><span class=\"fx-clip\">",
+                );
+                html.push_str(&escape_html(&app.service));
+                html.push_str(
+                    "</span><span class=\"fx-ext\" aria-hidden=\"true\">&nearr;</span></a>\n",
+                );
+            }
+        }
+        html.push_str("</div>\n");
+    }
+    html.push_str("</div>\n");
+}
+
+const NEXUS_LOGO_SVG: &str = r#"<svg viewBox="0 0 422 100" preserveAspectRatio="xMinYMid slice" role="img" aria-label="Nexus"><g><rect x="0" y="0" width="20" height="14" rx="2" fill="var(--fx-brand-ink)"/><rect x="24" y="0" width="24" height="14" rx="2" fill="var(--fx-brand-red)"/><rect x="80" y="0" width="20" height="14" rx="2" fill="var(--fx-brand-ink)"/></g><g><rect x="0" y="21.5" width="20" height="14" rx="2" fill="var(--fx-brand-ink)"/><rect x="31" y="21.5" width="24" height="14" rx="2" fill="var(--fx-brand-red)"/><rect x="80" y="21.5" width="20" height="14" rx="2" fill="var(--fx-brand-ink)"/></g><g><rect x="0" y="43" width="20" height="14" rx="2" fill="var(--fx-brand-ink)"/><rect x="38" y="43" width="24" height="14" rx="2" fill="var(--fx-brand-red)"/><rect x="80" y="43" width="20" height="14" rx="2" fill="var(--fx-brand-ink)"/></g><g><rect x="0" y="64.5" width="20" height="14" rx="2" fill="var(--fx-brand-ink)"/><rect x="45" y="64.5" width="24" height="14" rx="2" fill="var(--fx-brand-red)"/><rect x="80" y="64.5" width="20" height="14" rx="2" fill="var(--fx-brand-ink)"/></g><g><rect x="0" y="86" width="20" height="14" rx="2" fill="var(--fx-brand-ink)"/><rect x="52" y="86" width="24" height="14" rx="2" fill="var(--fx-brand-red)"/><rect x="80" y="86" width="20" height="14" rx="2" fill="var(--fx-brand-ink)"/></g><g transform="translate(138.25 23.38) scale(0.619)"><clipPath id="nx-logo-clip"><rect x="-20" y="-7" width="104" height="100"/></clipPath><path fill="none" stroke="var(--fx-brand-ink)" stroke-width="14" stroke-linejoin="round" d="M0,93V-7M0,32A32,32 0 0 1 64,32V93"/><path fill="none" stroke="var(--fx-brand-ink)" stroke-width="14" stroke-linejoin="round" transform="translate(94 0)" d="M0,43H93M86,43A43,43 0 1 0 76,70.6"/><g transform="translate(207 0)" clip-path="url(#nx-logo-clip)"><path fill="none" stroke="var(--fx-brand-ink)" stroke-width="14" stroke-linejoin="round" d="M-6.4,-17L70.4,103M70.4,-17L-6.4,103"/></g><path fill="none" stroke="var(--fx-brand-ink)" stroke-width="14" stroke-linejoin="round" transform="translate(300 0)" d="M0,-7V54A32,32 0 0 0 64,54M64,-7V93"/><path fill="none" stroke="var(--fx-brand-ink)" stroke-width="14" stroke-linejoin="round" transform="translate(396 0)" d="M51.5,12.4A27,21.5 0 1 0 27,43A27,21.5 0 1 1 2.5,73.6"/></g></svg>"#;
 
 fn render_stream_card(html: &mut String, card: &StreamConnectCard) {
     let name = escape_html(&card.name);
@@ -287,7 +430,9 @@ fn render_stream_card(html: &mut String, card: &StreamConnectCard) {
         .is_some_and(|b| b.state == BudgetState::Suspended);
     let sleeping = card.lifecycle == Lifecycle::Sleeping;
 
-    html.push_str("<article class=\"mb-karte stream-card\" data-stream=\"");
+    html.push_str("<article class=\"mb-karte stream-card\" id=\"stream-");
+    html.push_str(&name);
+    html.push_str("\" data-stream=\"");
     html.push_str(&name);
     html.push_str("\">\n<div class=\"card-head\">\n<div class=\"stream-title-row\">\n");
     html.push_str("<h3 class=\"stream-name\">");
@@ -639,7 +784,7 @@ fn is_safe_relative_kubeconfig_path(path: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-const CONNECT_PAGE_CSS: &str = r#"/* Dark v3 workspace portal design tokens, chips, and buttons (zero motion, zero external assets). */
+const CONNECT_PAGE_CSS: &str = r#"/* Dark v3 workspace portal design tokens, collapsible left rail, popover, chips, and buttons (zero motion, zero external assets). */
 :root {
   --db-adaptive-bg-basic-level-1-default: #121212;
   --db-adaptive-bg-basic-level-2-default: #181818;
@@ -660,6 +805,8 @@ const CONNECT_PAGE_CSS: &str = r#"/* Dark v3 workspace portal design tokens, chi
   --fx-attention-soft: rgba(255, 138, 61, .13);
   --fx-critical: #F25563;
   --fx-critical-soft: rgba(242, 85, 99, .13);
+  --fx-brand-ink: #FFFFFF;
+  --fx-brand-red: #EC0016;
   --fx-font: "Inter", ui-sans-serif, system-ui, sans-serif;
   --fx-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --fx-radius: 10px;
@@ -667,7 +814,8 @@ const CONNECT_PAGE_CSS: &str = r#"/* Dark v3 workspace portal design tokens, chi
   color-scheme: dark;
   box-sizing: border-box;
 }
-*, *::before, *::after { box-sizing: inherit; }
+*, *::before, *::after { box-sizing: border-box; }
+html, body { min-height: 100%; }
 body {
   margin: 0;
   background: var(--db-adaptive-bg-basic-level-1-default);
@@ -681,18 +829,277 @@ body {
   font-feature-settings: "cv11";
 }
 a { color: var(--fx-link); text-underline-offset: 3px; }
+button, input { font: inherit; color: inherit; }
 code, pre, .fx-code { font-family: var(--fx-mono); font-size: 13.5px; }
 :focus-visible { outline: 2px solid var(--fx-accent); outline-offset: 2px; border-radius: 6px; }
 .fx-num { font-variant-numeric: tabular-nums; }
+.fx-clip { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+
+/* ---------- Unified Nexus Management Plane v3 Collapsible Left Sidebar (zero-JS CSS) ---------- */
+.fx-shell {
+  display: grid;
+  grid-template-columns: 260px minmax(0, 1fr);
+  min-height: 100vh;
+  background: var(--db-adaptive-bg-basic-level-1-default);
+}
+.fx-side-check {
+  position: absolute;
+  opacity: 0;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  pointer-events: none;
+}
+.fx-side {
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  overflow-y: auto;
+  border-right: 1px solid var(--db-adaptive-on-bg-basic-emphasis-50-default);
+  background: var(--db-adaptive-bg-basic-level-1-default);
+  padding: 16px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.fx-side-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.fx-brand {
+  display: flex;
+  align-items: center;
+  padding: 4px 8px;
+  text-decoration: none;
+}
+.fx-brand svg {
+  height: 26px;
+  aspect-ratio: 422 / 100;
+  display: block;
+}
+.fx-side-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  flex: none;
+  border: 0;
+  border-radius: var(--fx-radius-sm);
+  background: none;
+  color: var(--db-adaptive-on-bg-basic-emphasis-80-default);
+  cursor: pointer;
+}
+.fx-side-toggle:hover { background: var(--db-adaptive-bg-basic-transparent-hovered); }
+.fx-side-check:focus-visible ~ .fx-side .fx-side-toggle {
+  outline: 2px solid var(--fx-accent);
+  outline-offset: 2px;
+}
+.fx-shell:has(> #sidebar-toggle:checked) {
+  grid-template-columns: 70px minmax(0, 1fr);
+}
+#sidebar-toggle:checked ~ .fx-side .fx-side-head { flex-direction: column; }
+#sidebar-toggle:checked ~ .fx-side .fx-brand { padding: 4px 0; }
+#sidebar-toggle:checked ~ .fx-side .fx-brand svg { aspect-ratio: 1; }
+#sidebar-toggle:checked ~ .fx-side .fx-side-toggle svg { transform: rotate(180deg); }
+#sidebar-toggle:checked ~ .fx-side :is(.fx-nav > span:not(.fx-ws-badge), .fx-navh, .fx-nav-empty, .fx-switch, .fx-side-sub) {
+  display: none;
+}
+#sidebar-toggle:checked ~ .fx-side .fx-nav {
+  width: 46px;
+  height: 46px;
+  padding: 0;
+  justify-content: center;
+}
+#sidebar-toggle:checked ~ .fx-side .fx-nav-links > .fx-nav-group + .fx-nav-group {
+  border-top: 1px solid var(--db-adaptive-on-bg-basic-emphasis-50-default);
+  padding-top: 10px;
+}
+.fx-switch {
+  border: 1px solid var(--db-adaptive-on-bg-basic-emphasis-50-default);
+  border-radius: var(--fx-radius-sm);
+  background: var(--db-adaptive-bg-basic-level-2-default);
+  padding: 8px 0;
+}
+.fx-switch-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 28px;
+  margin: 0 6px;
+  padding: 0 6px;
+  border-radius: 6px;
+}
+.fx-switch b {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 20px;
+  display: block;
+}
+.fx-ver {
+  display: grid;
+  grid-template-columns: 60px minmax(0, 1fr);
+  column-gap: 8px;
+  padding: 0 12px;
+  font-size: 13px;
+  line-height: 22px;
+  white-space: nowrap;
+  color: var(--db-adaptive-on-bg-basic-emphasis-90-default);
+}
+.fx-ver > span:first-child { color: var(--db-adaptive-on-bg-basic-emphasis-70-default); }
+.fx-ver > span:last-child { overflow: hidden; text-overflow: ellipsis; }
+.fx-nav-links {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  flex: 1 1 auto;
+}
+.fx-nav-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.fx-navh {
+  padding: 6px 12px 2px;
+  font-size: 12.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: .04em;
+  color: var(--db-adaptive-on-bg-basic-emphasis-70-default);
+}
+.fx-nav-empty {
+  padding: 6px 12px;
+  font-size: 13px;
+  color: var(--db-adaptive-on-bg-basic-emphasis-70-default);
+}
+.fx-nav {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 40px;
+  padding: 0 12px;
+  border-radius: var(--fx-radius-sm);
+  text-decoration: none;
+  color: var(--db-adaptive-on-bg-basic-emphasis-90-default);
+  font-size: 14.5px;
+}
+.fx-nav svg {
+  color: var(--db-adaptive-on-bg-basic-emphasis-80-default);
+  flex: none;
+}
+.fx-nav:hover { background: var(--db-adaptive-bg-basic-transparent-hovered); }
+.fx-nav[aria-current="page"] {
+  background: var(--db-adaptive-bg-basic-level-3-default);
+  color: var(--db-adaptive-on-bg-basic-emphasis-100-default);
+  font-weight: 500;
+}
+.fx-nav[aria-current="page"] svg { color: var(--db-adaptive-on-bg-basic-emphasis-100-default); }
+.fx-ws-entry {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.fx-ws-badge {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  font-weight: 600;
+  background: var(--db-adaptive-bg-basic-level-3-default);
+  border: 1px solid var(--db-adaptive-on-bg-basic-emphasis-50-default);
+  color: var(--db-adaptive-on-bg-basic-emphasis-90-default);
+}
+.fx-ws-badge[data-tone="accent"] {
+  border-color: var(--fx-accent);
+  color: var(--fx-accent);
+  background: var(--fx-accent-soft);
+}
+.fx-ws-badge[data-tone="attention"] {
+  border-color: var(--fx-attention);
+  color: var(--fx-attention);
+  background: var(--fx-attention-soft);
+}
+.fx-ws-badge[data-tone="critical"] {
+  border-color: var(--fx-critical);
+  color: var(--fx-critical);
+  background: var(--fx-critical-soft);
+}
+.fx-ws-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  margin-left: auto;
+  flex: none;
+  background: var(--db-adaptive-on-bg-basic-emphasis-60-default);
+}
+.fx-ws-dot[data-tone="accent"] { background: var(--fx-accent); }
+.fx-ws-dot[data-tone="attention"] { background: var(--fx-attention); }
+.fx-ws-dot[data-tone="critical"] { background: var(--fx-critical); }
+.fx-side-sub {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-left: 34px;
+  margin-bottom: 4px;
+}
+.fx-subnav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 6px;
+  font-size: 13.5px;
+  color: var(--db-adaptive-on-bg-basic-emphasis-80-default);
+  text-decoration: none;
+}
+.fx-subnav:hover {
+  background: var(--db-adaptive-bg-basic-transparent-hovered);
+  color: var(--fx-link);
+}
+.fx-ext {
+  font-size: 12px;
+  color: var(--db-adaptive-on-bg-basic-emphasis-70-default);
+  flex: none;
+}
+.fx-side-portal {
+  margin-top: auto;
+  padding-top: 12px;
+  border-top: 1px solid var(--db-adaptive-on-bg-basic-emphasis-50-default);
+}
+.fx-portal-link { font-size: 14px; color: var(--fx-link); }
+.fx-portal-link svg { color: var(--fx-link); }
+
+.fx-main {
+  position: relative;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
 .wrap {
-  max-width: 1020px;
+  max-width: 1120px;
+  width: 100%;
   margin: 0 auto;
   padding: 0 28px;
 }
 .topbar {
-  background: var(--db-adaptive-bg-basic-level-2-default);
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  background: var(--db-adaptive-bg-basic-level-1-default);
   border-bottom: 1px solid var(--db-adaptive-on-bg-basic-emphasis-50-default);
-  padding: 20px 0 18px;
+  padding: 14px 28px;
 }
 .topbar-inner {
   display: flex;
@@ -700,19 +1107,21 @@ code, pre, .fx-code { font-family: var(--fx-mono); font-size: 13.5px; }
   align-items: center;
   gap: 20px;
   flex-wrap: wrap;
+  max-width: 1120px;
+  margin: 0 auto;
 }
-.topbar-title { flex: 1 1 520px; min-width: 0; }
+.topbar-title { flex: 1 1 420px; min-width: 0; }
 .topbar h1 {
   margin: 0;
-  font-size: 24px;
+  font-size: 22px;
   font-weight: 600;
   letter-spacing: -0.02em;
   line-height: 1.2;
 }
 .muted-sep { color: var(--db-adaptive-on-bg-basic-emphasis-60-default); font-weight: 400; }
 .subtitle {
-  margin: 8px 0 0;
-  font-size: 14.5px;
+  margin: 6px 0 0;
+  font-size: 14px;
   color: var(--db-adaptive-on-bg-basic-emphasis-80-default);
 }
 .subtitle code {
@@ -728,34 +1137,50 @@ code, pre, .fx-code { font-family: var(--fx-mono); font-size: 13.5px; }
   gap: 10px;
   flex-wrap: wrap;
 }
+.fx-avatar {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--db-adaptive-bg-basic-level-3-default);
+  border: 1px solid var(--db-adaptive-on-bg-basic-emphasis-50-default);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 600;
+  font-size: 13.5px;
+  color: var(--db-adaptive-on-bg-basic-emphasis-100-default);
+}
 .profile-menu {
   position: relative;
 }
-.profile-menu > summary {
-  list-style: none;
-  cursor: pointer;
-}
-.profile-menu > summary::-webkit-details-marker { display: none; }
 .user-pill {
-  display: block;
-  background: var(--db-adaptive-bg-basic-level-1-default);
+  anchor-name: --identity-trigger;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  background: var(--db-adaptive-bg-basic-level-2-default);
   border: 1px solid var(--db-adaptive-on-bg-basic-emphasis-50-default);
   border-radius: var(--fx-radius-sm);
-  padding: 6px 14px;
-  text-align: right;
-  min-width: 168px;
+  padding: 5px 12px 5px 8px;
+  text-align: left;
+  cursor: pointer;
 }
-.user-pill:hover,
-.profile-menu[open] > .user-pill {
+.user-pill:hover {
   border-color: var(--fx-accent);
+}
+.user-pill-text {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.25;
 }
 .user-label {
   display: block;
-  font-size: 12px;
+  font-size: 11.5px;
   color: var(--db-adaptive-on-bg-basic-emphasis-70-default);
 }
 .user-name {
-  font-size: 15px;
+  font-size: 14.5px;
   font-weight: 500;
   color: var(--db-adaptive-on-bg-basic-emphasis-100-default);
 }
@@ -765,25 +1190,43 @@ code, pre, .fx-code { font-family: var(--fx-mono); font-size: 13.5px; }
   margin-left: 2px;
 }
 .profile-popover {
-  position: absolute;
-  right: 0;
-  top: calc(100% + 8px);
-  z-index: 20;
+  box-sizing: border-box;
+  position: fixed;
+  inset: 72px 24px auto auto;
+  margin: 0;
   width: 340px;
   max-width: calc(100vw - 32px);
+  max-height: calc(100vh - 96px);
+  overflow-y: auto;
+  overflow-x: hidden;
   background: var(--db-adaptive-bg-basic-level-2-default);
   border: 1px solid var(--db-adaptive-on-bg-basic-emphasis-60-default);
   border-radius: var(--fx-radius);
   padding: 14px 16px;
+  color: var(--db-adaptive-on-bg-basic-emphasis-100-default);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, .55);
+}
+@supports (position-anchor: --identity-trigger) and (top: anchor(bottom)) {
+  .profile-popover {
+    position-anchor: --identity-trigger;
+    inset: auto;
+    top: calc(anchor(bottom) + 8px);
+    right: anchor(right);
+  }
+}
+.profile-popover:not(:popover-open) {
+  display: none;
+}
+.profile-popover:popover-open {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, .55);
 }
 .profile-section {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
 }
 .profile-kicker {
   font-size: 11.5px;
@@ -828,9 +1271,13 @@ code, pre, .fx-code { font-family: var(--fx-mono); font-size: 13.5px; }
 .profile-footer {
   padding-top: 10px;
   border-top: 1px solid var(--db-adaptive-on-bg-basic-emphasis-40-default);
+  min-width: 0;
 }
 .profile-account-link {
+  box-sizing: border-box;
+  display: flex;
   width: 100%;
+  max-width: 100%;
   justify-content: center;
 }
 .signout-btn {
@@ -839,6 +1286,18 @@ code, pre, .fx-code { font-family: var(--fx-mono); font-size: 13.5px; }
   font-size: 14.5px;
 }
 main.wrap { padding-top: 22px; padding-bottom: 32px; }
+@media (max-width: 900px) {
+  .fx-shell,
+  .fx-shell:has(> #sidebar-toggle:checked) {
+    grid-template-columns: 1fr;
+  }
+  .fx-side {
+    position: static;
+    height: auto;
+    border-right: 0;
+    border-bottom: 1px solid var(--db-adaptive-on-bg-basic-emphasis-50-default);
+  }
+}
 .mb-karte {
   display: flex;
   flex-direction: column;
@@ -1221,8 +1680,16 @@ mod tests {
         assert!(html.contains("href=\"/kubeconfig/orchard\""));
         assert!(html.contains("streams/orchard.yaml"));
         assert!(html.contains("<dt>OIDC client</dt>"));
-        // Professional App Shell top-bar Profile & Groups + Account Console + Sign out (zero JS).
-        assert!(html.contains("<details class=\"profile-menu\">"));
+        // Native zero-JS HTML popover="auto" identity menu + zero-JS collapsible left sidebar + Account Console + Sign out.
+        assert!(html.contains("popovertarget=\"identity-menu\""));
+        assert!(
+            html.contains("<div id=\"identity-menu\" class=\"profile-popover\" popover=\"auto\"")
+        );
+        assert!(!html.contains("<details class=\"profile-menu\">"));
+        assert!(html.contains("<input type=\"checkbox\" id=\"sidebar-toggle\""));
+        assert!(html.contains("<label for=\"sidebar-toggle\" class=\"fx-side-toggle\""));
+        assert!(html.contains("href=\"#stream-orchard\""));
+        assert!(html.contains("box-sizing: border-box;"));
         assert!(html.contains("uid-&lt;xss&gt;"));
         assert!(html.contains("/kestrel/orchard/gitops"));
         assert!(html.contains("href=\"https://id.kestrel.example.org/realms/kestrel/account\""));

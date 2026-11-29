@@ -8,6 +8,8 @@ labelPrefix: nexus.workspace
 factoryName: ""
 groupScheme: "/{factory}/{stream}/{role}"
 streamName: workbench
+# Optional Connect Portal HTTPS URL (`https://connect.<entry.domain>/`) for 1-click Workspace Switcher in sidebar.
+connectUrl: ""
 # Optional non-betrieb Task label required by A5 when deployed inside a `usesKernel: true` Stream.
 taskLabel: ""
 # Local dev-login mode is permanently forbidden in cluster Helm deployments (chart fails closed if true).

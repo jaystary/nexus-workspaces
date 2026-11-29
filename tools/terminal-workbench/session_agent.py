@@ -375,8 +375,21 @@ class SessionAgentServer:
         os.chmod(self.scratch_dir, 0o700)
         self.work_dir: Path | None = None
         if work_dir is not None:
-            self.work_dir = work_dir.resolve()
-            self.work_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                if not (os.path.lexists(work_dir) and work_dir.is_symlink()):
+                    resolved_work = work_dir.resolve()
+                    resolved_work.mkdir(parents=True, exist_ok=True)
+                    if resolved_work.is_dir() and not resolved_work.is_symlink() and os.access(resolved_work, os.W_OK | os.X_OK):
+                        self.work_dir = resolved_work
+            except OSError:
+                self.work_dir = None
+        else:
+            default_work = Path("/work")
+            try:
+                if default_work.is_dir() and not default_work.is_symlink() and os.access(default_work, os.W_OK | os.X_OK):
+                    self.work_dir = default_work.resolve()
+            except OSError:
+                self.work_dir = None
 
         use_tmux = backend_mode == "local-tmux" or (backend_mode == "auto" and shutil.which("tmux") is not None)
         if use_tmux:
@@ -384,12 +397,14 @@ class SessionAgentServer:
                 warm_pool_size=0,
                 state_dir=self.scratch_dir,
                 workspace_template=workspace_template,
+                work_dir=self.work_dir,
             )
         else:
             self.backend = LocalPtyBackend(
                 warm_pool_size=0,
                 state_dir=self.scratch_dir,
                 workspace_template=workspace_template,
+                work_dir=self.work_dir,
             )
 
         self._lock = asyncio.Lock()
@@ -524,6 +539,9 @@ class SessionAgentServer:
             env["NEXUS_GIT_CREDENTIAL_TOKEN"] = self._git_loopback_secret
             env["NEXUS_SESSION_ID"] = session_id
             env["NEXUS_OWNER_SUB_HASH"] = owner_hash
+        if self.gateway_url and self.codex_mode == "pod" and self.gateway_loopback_port > 0:
+            gw_port = self.gateway_forwarder.bound_port if self.gateway_forwarder is not None else self.gateway_loopback_port
+            env["OPENAI_BASE_URL"] = f"http://127.0.0.1:{gw_port}/v1/{self.route_tier}"
         self._session_extra_env = env
 
     def _probe_gateway_loopback_ready_sync(self) -> tuple[bool, int]:

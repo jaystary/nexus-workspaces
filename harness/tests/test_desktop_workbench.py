@@ -3410,6 +3410,142 @@ console.log("OK");
         self.assertTrue((sentinel_target / "keep.txt").is_file(), "symlink target must remain intact")
         self.assertTrue((non_bundle_dir / "precious.txt").is_file(), "non-bundle directory must remain intact")
 
+    def test_pod_shell_auto_route_shims_and_clean_desktop_shell_ux(self) -> None:
+        import re
+
+        # 1. Extract shell.ts scripts directly from `unkernel-nexus.patch`, syntax-check with `sh -n`,
+        #    and execute `setup-route-shims.sh` + `.nexus-route-exec` + `routing-sh` in a real POSIX sh sandbox.
+        node_bin = shutil.which("node")
+        self.assertIsNotNone(node_bin, "node is required to evaluate shell.ts template literals")
+        assert node_bin is not None
+        patch_text = (DESKTOP_DIR / "unkernel-nexus.patch").read_text(encoding="utf-8")
+        m_shell = re.search(
+            r"diff --git a/web/src/apps/nexus/shell\.ts b/web/src/apps/nexus/shell\.ts\n"
+            r".*?\n@@ [^\n]+ @@\n(.*?)(?=\ndiff --git |\Z)",
+            patch_text,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(m_shell, "shell.ts hunk missing from unkernel-nexus.patch")
+        assert m_shell is not None
+        shell_ts = "\n".join(line[1:] for line in m_shell.group(1).splitlines() if line.startswith("+"))
+        extract_js = r"""
+const fs = require("fs");
+let ts = fs.readFileSync(process.argv[1], "utf8");
+ts = ts.replace(/^import .*$/gm, "")
+       .replace(/export const /g, "const ")
+       .replace(/export default \{[\s\S]*$/m, "")
+       .concat("\nmodule.exports = { MOUNT_WORK_SH, SETUP_ROUTE_SHIMS_SH, ROUTING_SH, ENTER_SH };\n");
+const mod = { exports: {} };
+new Function("module", "exports", ts)(mod, mod.exports);
+process.stdout.write(JSON.stringify(mod.exports));
+"""
+        ts_file = self.tmp_dir / "shell.ts"
+        ts_file.write_text(shell_ts, encoding="utf-8")
+        ext_res = subprocess.run([node_bin, "-e", extract_js, str(ts_file)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(ext_res.returncode, 0, ext_res.stderr)
+        scripts = json.loads(ext_res.stdout)
+
+        sandbox_home = self.tmp_dir / "guest-home"
+        sandbox_home.mkdir()
+        app_dir = self.tmp_dir / "app-dir"
+        app_dir.mkdir()
+        for fname, key in (
+            ("mount-work.sh", "MOUNT_WORK_SH"),
+            ("setup-route-shims.sh", "SETUP_ROUTE_SHIMS_SH"),
+            ("routing-sh", "ROUTING_SH"),
+            ("enter.sh", "ENTER_SH"),
+        ):
+            p = app_dir / fname
+            p.write_text(scripts[key], encoding="utf-8")
+            os.chmod(p, 0o755)
+            chk = subprocess.run(["sh", "-n", str(p)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(chk.returncode, 0, f"sh -n failed for {fname}: {chk.stderr}")
+
+        # Mock `nexus-exec` that also returns dynamic pod `/usr/local/bin` discoveries including unsafe names!
+        mock_bin = self.tmp_dir / "mock-bin"
+        mock_bin.mkdir()
+        mock_exec = mock_bin / "nexus-exec"
+        mock_exec.write_text(
+            "#!/bin/sh\n"
+            "for a in \"$@\"; do\n"
+            "  case \"$a\" in\n"
+            "    *'/usr/local/bin/*'*) printf 'custom-agent-cli\\n../escape\\n-badflag\\nsh\\nnexus-exec\\ngit-credential-nexus\\nls\\n'; exit 0 ;;\n"
+            "  esac\n"
+            "done\n"
+            "printf 'POD_ROUTED:'\n"
+            "for a in \"$@\"; do printf '[%s]' \"$a\"; done\n"
+            "printf '\\n'\n",
+            encoding="utf-8",
+        )
+        os.chmod(mock_exec, 0o755)
+        # Provide POSIX `timeout` helper if absent (macOS lacks GNU timeout in /usr/bin).
+        if shutil.which("timeout") is None:
+            fake_timeout = mock_bin / "timeout"
+            fake_timeout.write_text("#!/bin/sh\nshift\nexec \"$@\"\n", encoding="utf-8")
+            os.chmod(fake_timeout, 0o755)
+
+        run_env = {
+            "HOME": str(sandbox_home),
+            "PATH": f"{mock_bin}:/usr/bin:/bin",
+            "NEXUS_EXEC_BIN": str(mock_exec),
+        }
+        setup_res = subprocess.run(
+            ["sh", str(app_dir / "setup-route-shims.sh")],
+            env=run_env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(setup_res.returncode, 0, setup_res.stderr)
+
+        shim_dir = sandbox_home / ".nexus-route-bin"
+        dispatcher = shim_dir / ".nexus-route-exec"
+        self.assertTrue(dispatcher.is_file())
+        self.assertNotIn("eval ", dispatcher.read_text(encoding="utf-8"))
+        for expected_shim in ("pi", "python3", "git", "rg", "make", "cargo", "g++", "custom-agent-cli"):
+            self.assertTrue((shim_dir / expected_shim).is_symlink(), f"missing auto-route shim for {expected_shim}")
+        for forbidden_shim in ("../escape", "-badflag", "sh", "nexus-exec", "git-credential-nexus", "ls"):
+            self.assertFalse((shim_dir / forbidden_shim).exists() or (shim_dir / forbidden_shim).is_symlink())
+
+        # Execute bare shims AND explicit `tab`/`pod` overrides under routing-sh!
+        probe_sh = (
+            f'NEXUS_BASE_PATH="$PATH"\n'
+            f'PATH="{shim_dir}:$PATH"\n'
+            f'export NEXUS_BASE_PATH PATH\n'
+            f'. "{app_dir / "routing-sh"}" >/dev/null\n'
+            f'printf "BARE_PY=%s\\n" "$(python3 --version)"\n'
+            f'printf "BARE_PI=%s\\n" "$(pi --help)"\n'
+            f'printf "BARE_CUSTOM=%s\\n" "$(custom-agent-cli --msg "a; b c")"\n'
+            f'printf "TAB_PATH=%s\\n" "$(tab sh -c \'printf %s "$PATH"\')"\n'
+            f'printf "POD_EXPLICIT=%s\\n" "$(pod uname -a)"\n'
+        )
+        probe_res = subprocess.run(["sh", "-c", probe_sh], env=run_env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(probe_res.returncode, 0, probe_res.stderr)
+        kv = dict(line.split("=", 1) for line in probe_res.stdout.splitlines() if "=" in line)
+        self.assertEqual(kv["BARE_PY"], "POD_ROUTED:[--cwd][/work][--][python3][--version]")
+        self.assertEqual(kv["BARE_PI"], "POD_ROUTED:[--cwd][/work][--][pi][--help]")
+        self.assertEqual(kv["BARE_CUSTOM"], "POD_ROUTED:[--cwd][/work][--][custom-agent-cli][--msg][a; b c]")
+        self.assertNotIn(str(shim_dir), kv["TAB_PATH"], "tab override must bypass .nexus-route-bin shims")
+        self.assertEqual(kv["POD_EXPLICIT"], "POD_ROUTED:[--cwd][/work][--][uname][-a]")
+
+        # 2. Verify `/desktop/` shell HTML & JS invariants (slim topbar, default-collapsed rail, popover drawer, zero localStorage).
+        desktop_html = (DESKTOP_DIR / "ui" / "index.html").read_text(encoding="utf-8")
+        desktop_js = (DESKTOP_DIR / "ui" / "desktop.js").read_text(encoding="utf-8")
+        self.assertIn('class="fx-side" id="nexus-sidebar" data-rail="true"', desktop_html)
+        self.assertIn('popovertarget="connection-drawer"', desktop_html)
+        self.assertIn('id="connection-drawer" class="diag-popover" popover="auto"', desktop_html)
+        self.assertIn("Open Terminal (__TERMINAL_LABEL__)", desktop_html)
+        for required_id in (
+            'id="btn-handover-now"',
+            'id="btn-reconnect-wisp"',
+            'id="btn-toggle-log"',
+            'id="btn-toggle-inspector"',
+            'id="vm-canvas"',
+            'id="btn-sidebar-toggle"',
+        ):
+            self.assertIn(required_id, desktop_html)
+        self.assertNotIn("localStorage", desktop_js, "desktop.js must never write localStorage (RAM-only guarantee)")
+
 
 if __name__ == "__main__":
     unittest.main()

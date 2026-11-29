@@ -8,10 +8,12 @@ import base64
 from dataclasses import dataclass
 import hashlib
 import os
+import re
 import socket
 import ssl
 import struct
 from typing import Mapping
+from urllib.parse import unquote, urlsplit
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -522,6 +524,140 @@ class AsyncWebSocketClient:
             raise WebSocketError(f"unsupported upstream opcode 0x{opcode:x}")
 
 
+_SAFE_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
+_SAFE_IPV6_RE = re.compile(r"^[0-9A-Fa-f:]+$")
+_HTTP_CONNECT_OK_RE = re.compile(r"^HTTP/1\.[01] 200(?: |$)")
+
+
+def _validate_host_token(raw_host: str, *, label: str) -> str:
+    """Validates a hostname or IP literal strictly against CR/LF, whitespace, and injection characters."""
+    if not isinstance(raw_host, str):
+        raise ValueError(f"invalid {label}: must be a string")
+    host = raw_host.strip()
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    if not host or len(host) > 253 or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in host):
+        raise ValueError(f"invalid {label} {raw_host!r}: control or whitespace characters forbidden")
+    if ":" in host:
+        if not _SAFE_IPV6_RE.fullmatch(host):
+            raise ValueError(f"invalid IPv6 {label} {raw_host!r}")
+        return host
+    if not _SAFE_HOSTNAME_RE.fullmatch(host):
+        raise ValueError(f"invalid {label} {raw_host!r}")
+    return host
+
+
+def _validate_port(port: int, *, label: str) -> int:
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        raise ValueError(f"invalid {label} port {port!r} (expected 1..65535)")
+    return port
+
+
+def _format_authority(host: str, port: int) -> str:
+    host_fmt = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    return f"{host_fmt}:{port}"
+
+
+def parse_connect_to(raw: str) -> tuple[str, int]:
+    """Parses `<host>:<port>` or `[<ipv6>]:<port>` for TCP override while rejecting malformed/unsafe input."""
+    if not isinstance(raw, str):
+        raise ValueError("connect_to must be a string")
+    val = raw.strip()
+    if not val or "://" in val or "/" in val or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in val):
+        raise ValueError(f"invalid --connect-to target {raw!r} (expected <host>:<port>)")
+    if val.startswith("["):
+        end = val.find("]")
+        if end < 2 or end + 2 >= len(val) or val[end + 1] != ":":
+            raise ValueError(f"invalid IPv6 --connect-to target {raw!r} (expected [<ipv6>]:<port>)")
+        host_part = val[1:end]
+        port_part = val[end + 2 :]
+    else:
+        if val.count(":") != 1:
+            raise ValueError(f"invalid --connect-to target {raw!r} (expected <host>:<port>)")
+        host_part, port_part = val.split(":", 1)
+    if not port_part.isascii() or not port_part.isdigit():
+        raise ValueError(f"invalid --connect-to port {port_part!r}")
+    host = _validate_host_token(host_part, label="--connect-to host")
+    port = _validate_port(int(port_part), label="--connect-to")
+    return host, port
+
+
+def parse_http_proxy_url(raw: str) -> tuple[str, int, str | None]:
+    """Parses and strictly validates an `http://<host>:<port>` HTTP CONNECT proxy URL."""
+    if not isinstance(raw, str):
+        raise ValueError("proxy URL must be a string")
+    val = raw.strip()
+    if not val or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in val):
+        raise ValueError(f"invalid --proxy URL {raw!r}: whitespace or control characters forbidden")
+    parsed = urlsplit(val)
+    if parsed.scheme.lower() != "http":
+        raise ValueError(f"unsupported --proxy scheme {parsed.scheme!r} (expected http://host:port)")
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        raise ValueError(f"invalid --proxy URL {raw!r}: path, query, and fragment are forbidden")
+    if not parsed.hostname or parsed.port is None:
+        raise ValueError(f"invalid --proxy URL {raw!r}: explicit host and port required (http://host:port)")
+    proxy_host = _validate_host_token(parsed.hostname, label="--proxy host")
+    proxy_port = _validate_port(int(parsed.port), label="--proxy")
+    proxy_auth: str | None = None
+    if parsed.username is not None or parsed.password is not None:
+        user = unquote(parsed.username or "")
+        pw = unquote(parsed.password or "")
+        if any(ord(c) < 0x20 or ord(c) == 0x7F for c in user + pw):
+            raise ValueError("invalid control character in --proxy credentials")
+        token = base64.b64encode(f"{user}:{pw}".encode("utf-8")).decode("ascii")
+        proxy_auth = f"Basic {token}"
+    return proxy_host, proxy_port, proxy_auth
+
+
+def _open_http_connect_tunnel(
+    proxy_host: str,
+    proxy_port: int,
+    target_host: str,
+    target_port: int,
+    *,
+    proxy_auth: str | None,
+    timeout: float,
+) -> socket.socket:
+    """Establishes an HTTP/1.1 CONNECT tunnel through an HTTP proxy to `target_host:target_port`."""
+    authority = _format_authority(target_host, target_port)
+    sock = socket.create_connection((proxy_host, proxy_port), timeout=timeout)
+    try:
+        sock.settimeout(timeout)
+        req_lines = [
+            f"CONNECT {authority} HTTP/1.1",
+            f"Host: {authority}",
+            "Proxy-Connection: keep-alive",
+        ]
+        if proxy_auth is not None:
+            if "\r" in proxy_auth or "\n" in proxy_auth:
+                raise WebSocketError("invalid CR/LF in Proxy-Authorization header")
+            req_lines.append(f"Proxy-Authorization: {proxy_auth}")
+        sock.sendall(("\r\n".join(req_lines) + "\r\n\r\n").encode("ascii"))
+
+        buf = bytearray()
+        while b"\r\n\r\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise WebSocketError("proxy closed connection during HTTP CONNECT handshake")
+            buf.extend(chunk)
+            if len(buf) > 32768:
+                raise WebSocketError("proxy CONNECT response headers too large")
+        sep = buf.index(b"\r\n\r\n")
+        head_lines = bytes(buf[:sep]).decode("iso-8859-1").split("\r\n")
+        status_line = head_lines[0] if head_lines else ""
+        if not _HTTP_CONNECT_OK_RE.match(status_line):
+            raise WebSocketError(f"HTTP CONNECT proxy refused tunnel: {status_line or '<empty>'}")
+        if sep + 4 < len(buf):
+            raise WebSocketError("unexpected trailing bytes after HTTP CONNECT response headers")
+        return sock
+    except Exception:
+        try:
+            sock.close()
+        except OSError:
+            pass
+        raise
+
+
 class SyncWebSocketClient:
     """Blocking RFC 6455 WebSocket client over stdlib socket/ssl for native CLI & tests."""
 
@@ -541,71 +677,99 @@ class SyncWebSocketClient:
         headers: Mapping[str, str] | None = None,
         timeout: float = 10.0,
         ca_file: str | None = None,
+        proxy: str | None = None,
+        connect_to: str | None = None,
     ) -> "SyncWebSocketClient":
-        raw_sock = socket.create_connection((host, port), timeout=timeout)
+        clean_host = _validate_host_token(host, label="target host")
+        clean_port = _validate_port(int(port), label="target")
+        if not path or not path.startswith("/") or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in path):
+            raise ValueError(f"invalid WebSocket request path {path!r}")
+        if proxy and connect_to:
+            raise ValueError("cannot specify both --proxy and --connect-to")
+
+        if proxy:
+            proxy_host, proxy_port, proxy_auth = parse_http_proxy_url(proxy)
+            raw_sock = _open_http_connect_tunnel(
+                proxy_host,
+                proxy_port,
+                clean_host,
+                clean_port,
+                proxy_auth=proxy_auth,
+                timeout=timeout,
+            )
+        elif connect_to:
+            conn_host, conn_port = parse_connect_to(connect_to)
+            raw_sock = socket.create_connection((conn_host, conn_port), timeout=timeout)
+        else:
+            raw_sock = socket.create_connection((clean_host, clean_port), timeout=timeout)
+
         sock: socket.socket = raw_sock
-        if use_tls:
-            ctx = ssl.create_default_context(cafile=ca_file)
-            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-            sock = ctx.wrap_socket(raw_sock, server_hostname=host)
-        sock.settimeout(timeout)
+        try:
+            if use_tls:
+                ctx = ssl.create_default_context(cafile=ca_file)
+                ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+                sock = ctx.wrap_socket(raw_sock, server_hostname=clean_host)
+            sock.settimeout(timeout)
 
-        ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
-        expected_accept = compute_accept_key(ws_key)
-        default_port = 443 if use_tls else 80
-        host_header = host if port == default_port else f"{host}:{port}"
+            ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+            expected_accept = compute_accept_key(ws_key)
+            default_port = 443 if use_tls else 80
+            host_fmt = f"[{clean_host}]" if ":" in clean_host else clean_host
+            host_header = host_fmt if clean_port == default_port else f"{host_fmt}:{clean_port}"
 
-        req_headers: dict[str, str] = {
-            "Host": host_header,
-            "Upgrade": "websocket",
-            "Connection": "Upgrade",
-            "Sec-WebSocket-Key": ws_key,
-            "Sec-WebSocket-Version": "13",
-        }
-        if headers:
-            for k, v in headers.items():
-                if "\r" in k or "\n" in k or "\r" in v or "\n" in v:
-                    raise WebSocketError("invalid CR/LF in request header")
-                req_headers[k] = v
+            req_headers: dict[str, str] = {
+                "Host": host_header,
+                "Upgrade": "websocket",
+                "Connection": "Upgrade",
+                "Sec-WebSocket-Key": ws_key,
+                "Sec-WebSocket-Version": "13",
+            }
+            if headers:
+                for k, v in headers.items():
+                    if "\r" in k or "\n" in k or "\r" in v or "\n" in v:
+                        raise WebSocketError("invalid CR/LF in request header")
+                    req_headers[k] = v
 
-        lines = [f"GET {path} HTTP/1.1"]
-        for k, v in req_headers.items():
-            lines.append(f"{k}: {v}")
-        raw_req = ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8")
-        sock.sendall(raw_req)
+            lines = [f"GET {path} HTTP/1.1"]
+            for k, v in req_headers.items():
+                lines.append(f"{k}: {v}")
+            raw_req = ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8")
+            sock.sendall(raw_req)
 
-        buf = bytearray()
-        while b"\r\n\r\n" not in buf:
-            chunk = sock.recv(4096)
-            if not chunk:
+            buf = bytearray()
+            while b"\r\n\r\n" not in buf:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    raise WebSocketError("connection closed during WebSocket handshake")
+                buf.extend(chunk)
+                if len(buf) > 32768:
+                    raise WebSocketError("HTTP handshake response headers too large")
+
+            sep = buf.index(b"\r\n\r\n")
+            head_bytes = bytes(buf[:sep])
+            leftover = bytes(buf[sep + 4 :])
+            head_lines = head_bytes.decode("iso-8859-1").split("\r\n")
+            if not head_lines or " 101 " not in head_lines[0]:
+                status_line = head_lines[0] if head_lines else "<empty>"
+                raise WebSocketError(f"WebSocket upgrade refused: {status_line}")
+
+            resp_headers: dict[str, str] = {}
+            for line in head_lines[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    resp_headers[k.strip().lower()] = v.strip()
+
+            if resp_headers.get("sec-websocket-accept", "") != expected_accept:
+                raise WebSocketError("invalid Sec-WebSocket-Accept from server")
+
+            sock.settimeout(None)
+            return cls(sock, initial_buffer=leftover)
+        except Exception:
+            try:
                 sock.close()
-                raise WebSocketError("connection closed during WebSocket handshake")
-            buf.extend(chunk)
-            if len(buf) > 32768:
-                sock.close()
-                raise WebSocketError("HTTP handshake response headers too large")
-
-        sep = buf.index(b"\r\n\r\n")
-        head_bytes = bytes(buf[:sep])
-        leftover = bytes(buf[sep + 4 :])
-        head_lines = head_bytes.decode("iso-8859-1").split("\r\n")
-        if not head_lines or " 101 " not in head_lines[0]:
-            sock.close()
-            status_line = head_lines[0] if head_lines else "<empty>"
-            raise WebSocketError(f"WebSocket upgrade refused: {status_line}")
-
-        resp_headers: dict[str, str] = {}
-        for line in head_lines[1:]:
-            if ":" in line:
-                k, v = line.split(":", 1)
-                resp_headers[k.strip().lower()] = v.strip()
-
-        if resp_headers.get("sec-websocket-accept", "") != expected_accept:
-            sock.close()
-            raise WebSocketError("invalid Sec-WebSocket-Accept from server")
-
-        sock.settimeout(None)
-        return cls(sock, initial_buffer=leftover)
+            except OSError:
+                pass
+            raise
 
     def fileno(self) -> int:
         return self.sock.fileno()
