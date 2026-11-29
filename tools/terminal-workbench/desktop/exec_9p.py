@@ -1095,6 +1095,8 @@ class _NinePFid:
     fd: int | None = None
     is_dir: bool = False
     open_flags: int = 0
+    uid: int = 65532
+    gid: int = 65532
 
 
 class NineP2000LServer:
@@ -1308,9 +1310,33 @@ class NineP2000LServer:
         fid, _afid = struct.unpack_from("<II", body, 0)
         if fid == P9_NOFID or len(self._fids) >= self._max_fids:
             return self._error(tag, LINUX_EINVAL)
+        # Parse optional 9P2000.L `uname="<uid>:<gid>"` or `n_uname` so a non-root browser VM user
+        # (e.g. Alpine uid=1000 mounting with `access=any,uname=1000:1000`) gets matching non-root
+        # VFS metadata per fid without ever running as root or projecting UID/GID 0.
+        # Default / NOUID / root attach keeps 65532:65532.
+        proj_uid = self.uid
+        proj_gid = self.gid
+        try:
+            uname, off = _unpack_p9_str(body, 8)
+            _aname, off = _unpack_p9_str(body, off)
+            n_uname = 0xFFFFFFFF
+            if off + 4 <= len(body):
+                (n_uname,) = struct.unpack_from("<I", body, off)
+            if ":" in uname:
+                u_part, g_part = uname.split(":", 1)
+                if u_part.isascii() and u_part.isdigit() and g_part.isascii() and g_part.isdigit():
+                    u_val, g_val = int(u_part), int(g_part)
+                    if 1 <= u_val < 0xFFFFFFFE and 1 <= g_val < 0xFFFFFFFE:
+                        proj_uid = u_val
+                        proj_gid = g_val
+            elif 1 <= n_uname < 0xFFFFFFFE:
+                proj_uid = n_uname
+                proj_gid = n_uname
+        except ValueError:
+            pass
         self._clunk_fid(fid)
         st = os.lstat(self.work_root)
-        self._fids[fid] = _NinePFid(path=self.work_root, is_dir=True)
+        self._fids[fid] = _NinePFid(path=self.work_root, is_dir=True, uid=proj_uid, gid=proj_gid)
         return _pack_p9_msg(P9_RATTACH, tag, _pack_qid(st))
 
     def _handle_walk(self, tag: int, body: bytes) -> bytes:
@@ -1342,12 +1368,15 @@ class NineP2000LServer:
                 break
 
         if len(qids) == len(names):
-            if newfid != fid:
-                self._clunk_fid(newfid)
             final_path, st_final = self._verify_real_path(cur, allow_symlink_self=True)
+            uid, gid = base.uid, base.gid
+            # R2-L1: Always clunk newfid (including in-place newfid == fid) so any open FD is never leaked.
+            self._clunk_fid(newfid)
             self._fids[newfid] = _NinePFid(
                 path=final_path,
                 is_dir=stat.S_ISDIR(st_final.st_mode),
+                uid=uid,
+                gid=gid,
             )
         return _pack_p9_msg(P9_RWALK, tag, struct.pack("<H", len(qids)) + b"".join(qids))
 
@@ -1370,8 +1399,8 @@ class NineP2000LServer:
             + struct.pack(
                 "<IIIQQQQQQQQQQQQQQ",
                 st.st_mode & 0xFFFFFFFF,
-                self.uid,
-                self.gid,
+                state.uid,
+                state.gid,
                 st.st_nlink,
                 0,
                 st.st_size,
