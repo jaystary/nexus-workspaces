@@ -3992,8 +3992,9 @@ fn check_enterprise_and_kernel_for_side(
                 );
             } else if is_valid_authority_row_subject(&call.subject) {
                 // `enterprise.rs` already restricts `bearbeitung:` / `beteiligte:` call subjects to
-                // `project`, `records`, `holds`, `signals`, and `view` (and `bearbeitung:<cap>`
-                // for `inbound`); Factory/object-view `object_type` parity is checked below.
+                // `project`, `records`, `holds`, `signals`, `staging`, `staging-read`, and `view`
+                // (and `bearbeitung:<cap>` for `inbound`); Factory/object-view `object_type` parity
+                // is checked below.
             } else if let Some(person_cap) =
                 crate::enterprise::parse_person_capability_subject(&call.subject)
             {

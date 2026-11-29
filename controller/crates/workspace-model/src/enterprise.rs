@@ -91,8 +91,16 @@ pub const ALLOWED_CAPABILITY_CALLS: &[&str] = &[
 ];
 
 /// Allowed Factory-scoped enterprise calls in `declarations.calls` (`capability == ""`,
-/// `object_type == installation.factory`, `SPEC.md` §8.4).
-pub const ALLOWED_FACTORY_CALLS: &[&str] = &["holds", "signals", "stream-open", "mode", "budgets"];
+/// `object_type == installation.factory`, `SPEC.md` §8.4, `nexus_v2#274` `N11d`).
+pub const ALLOWED_FACTORY_CALLS: &[&str] = &[
+    "holds",
+    "signals",
+    "stream-open",
+    "mode",
+    "budgets",
+    "staging",
+    "staging-read",
+];
 
 /// Capability-scoped calls admitted for lowered authority row-read subjects
 /// (`bearbeitung:<capability>`, `beteiligte:<name>[@<unit>]`) in `declarations.calls`
@@ -100,9 +108,9 @@ pub const ALLOWED_FACTORY_CALLS: &[&str] = &["holds", "signals", "stream-open", 
 pub const ALLOWED_ROW_CAPABILITY_CALLS: &[&str] = &["project", "records"];
 
 /// Factory-scoped calls admitted for lowered authority row-read subjects
-/// (`bearbeitung:<capability>`, `beteiligte:<name>[@<unit>]`) in `declarations.calls`
-/// (`SPEC.md` §8.4, `nexus_v2#217`).
-pub const ALLOWED_ROW_FACTORY_CALLS: &[&str] = &["holds", "signals"];
+/// (`bearbeitung:<capability>`, `beteiligte:<name>[@<unit>]`) and `person:<capability>`
+/// subjects in `declarations.calls` (`SPEC.md` §8.4, `nexus_v2#217`, `nexus_v2#274` `N11d`).
+pub const ALLOWED_ROW_FACTORY_CALLS: &[&str] = &["holds", "signals", "staging", "staging-read"];
 
 /// Validated `enterprise/<enterprise>.yaml` installation binding (`SPEC.md` §8.4).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1442,8 +1450,10 @@ fn validate_enterprise_stream_map(
 /// - `declarations.calls[]`: exact 4-field shape (`subject`, `call`, `capability`, `object_type`)
 ///   — plus required non-empty capability `tasks: ["c-<capability>", ...]` strictly on `budgets` —
 ///   `group:<groupScheme>` role subjects (or `bearbeitung:`/`beteiligte:` strictly for `project`,
-///   `records`, `holds`, `signals`), zero `spiffe://` or bare paths, and strict enterprise call
-///   allow-list.
+///   `records`, `holds`, `signals`, `staging`, `staging-read`, and `view`, `person:<capability>`
+///   strictly for `project`, `records`, `holds`, `signals`, `staging`, `staging-read`, and
+///   `bearbeitung:<capability>` for `inbound`), zero `spiffe://` or bare paths, and strict
+///   enterprise call allow-list.
 /// - `declarations.adapters.*`: `at` (`host:port`) and `id` (`spiffe://...` outside `stream/`).
 /// - `declarations.views[]`, `declarations.four_eyes[]`, `declarations.tables`: strict kernel-load
 ///   shape parity (`nexus_v2` `view.rs`, `row.rs`, `config.rs`).
@@ -1815,9 +1825,10 @@ pub fn validate_kernel_generated_value(
     // 5. Optional `declarations.calls[]`: deeply zero `null`s, exact 4-field shape (`subject`,
     //    `call`, `capability`, `object_type`) — plus required non-empty capability `tasks`
     //    strictly for `budgets` — `group:` subjects (or `bearbeitung:`/`beteiligte:` row-read
-    //    subjects strictly for `project`/`records`/`holds`/`signals`/`view`, `person:<cap>` for
-    //    `project`/`records`/`holds`/`signals` against declared capabilities, or `bearbeitung:<cap>`
-    //    for `inbound`), zero `spiffe://`, strict enterprise call allow-list.
+    //    subjects strictly for `project`/`records`/`holds`/`signals`/`staging`/`staging-read`/`view`,
+    //    `person:<cap>` for `project`/`records`/`holds`/`signals`/`staging`/`staging-read` against
+    //    declared capabilities, or `bearbeitung:<cap>` for `inbound`), zero `spiffe://`, strict
+    //    enterprise call allow-list.
     let mut calls = Vec::new();
     let mut has_inbound_call = false;
     if let Some(calls_val) = decl_obj.get("calls")
@@ -1907,7 +1918,7 @@ pub fn validate_kernel_generated_value(
                                 &join_pointer(&ip, "subject"),
                                 "kernel-call-spiffe-subject-forbidden",
                                 "W6",
-                                "`declarations.calls[].subject` must not be a `spiffe://` subject; only `group:` role subjects (or `bearbeitung:`/`beteiligte:` for `project`/`records`/`holds`/`signals`/`view`, `person:<capability>` for `project`/`records`/`holds`/`signals`, or `bearbeitung:<capability>` for `inbound`) are admitted (`SPEC.md` §8.4)",
+                                "`declarations.calls[].subject` must not be a `spiffe://` subject; only `group:` role subjects (or `bearbeitung:`/`beteiligte:` for `project`/`records`/`holds`/`signals`/`staging`/`staging-read`/`view`, `person:<capability>` for `project`/`records`/`holds`/`signals`/`staging`/`staging-read`, or `bearbeitung:<capability>` for `inbound`) are admitted (`SPEC.md` §8.4)",
                             );
                         } else if is_inbound {
                             let ok = subj.strip_prefix("bearbeitung:").is_some_and(|cap| {
@@ -1938,7 +1949,7 @@ pub fn validate_kernel_generated_value(
                                     &join_pointer(&ip, "subject"),
                                     "kernel-call-invalid-subject",
                                     "W6",
-                                    "`bearbeitung:` and `beteiligte:` subjects in `declarations.calls` are admitted only for `project`, `records`, `holds`, `signals`, and `view` (`SPEC.md` §8.4)",
+                                    "`bearbeitung:` and `beteiligte:` subjects in `declarations.calls` are admitted only for `project`, `records`, `holds`, `signals`, `staging`, `staging-read`, and `view` (`SPEC.md` §8.4)",
                                 );
                             }
                         } else if let Some(person_cap) = parse_person_capability_subject(subj) {
@@ -1947,7 +1958,7 @@ pub fn validate_kernel_generated_value(
                                     &join_pointer(&ip, "subject"),
                                     "kernel-call-invalid-subject",
                                     "W6",
-                                    "`person:<capability>` subjects in `declarations.calls` are admitted only for `project`, `records`, `holds`, and `signals` (`SPEC.md` §8.4, `nexus_v2` `N11c`)",
+                                    "`person:<capability>` subjects in `declarations.calls` are admitted only for `project`, `records`, `holds`, `signals`, `staging`, and `staging-read` (`SPEC.md` §8.4, `nexus_v2` `N11c`/`N11d`)",
                                 );
                             } else if person_call_allowed {
                                 if !declared_cap_counts.contains_key(person_cap) {
@@ -1978,7 +1989,7 @@ pub fn validate_kernel_generated_value(
                                 &join_pointer(&ip, "subject"),
                                 "kernel-call-invalid-subject",
                                 "W6",
-                                "`declarations.calls[].subject` must use `group:<groupScheme>` (or `bearbeitung:`/`beteiligte:` for `project`/`records`/`holds`/`signals`/`view`, or `person:<capability>` for `project`/`records`/`holds`/`signals`) (`SPEC.md` §8.4)",
+                                "`declarations.calls[].subject` must use `group:<groupScheme>` (or `bearbeitung:`/`beteiligte:` for `project`/`records`/`holds`/`signals`/`staging`/`staging-read`/`view`, or `person:<capability>` for `project`/`records`/`holds`/`signals`/`staging`/`staging-read`) (`SPEC.md` §8.4)",
                             );
                         }
                     }
