@@ -26,8 +26,52 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
 
+def _is_missing_desktop_package(exc: ImportError, package: str | None = None) -> bool:
+    if not isinstance(exc, ModuleNotFoundError):
+        return False
+    allowed = {"desktop"}
+    if package:
+        allowed.add(f"{package}.desktop")
+    return exc.name in allowed
+
+
 try:
     from backends import ClientAttachment, DEFAULT_COLS, DEFAULT_ROWS, RuntimeBackend, SlotHandle
+    from session_agent import AGENT_DEFAULT_PORT, compute_agent_signature
+    from ws_protocol import AsyncWebSocketClient, OP_BINARY, WebSocketClosed, WebSocketError
+except ImportError:
+    from .backends import ClientAttachment, DEFAULT_COLS, DEFAULT_ROWS, RuntimeBackend, SlotHandle
+    from .session_agent import AGENT_DEFAULT_PORT, compute_agent_signature
+    from .ws_protocol import AsyncWebSocketClient, OP_BINARY, WebSocketClosed, WebSocketError
+
+_DESKTOP_AVAILABLE = False
+DEFAULT_CONTROL_PORT = 18081
+DEFAULT_LOOPBACK_PORT = 18080
+compute_gateway_control_signature: Any = None
+normalize_declared_git_host: Any = None
+UserWorkPvcManager: Any = None
+WorkVolumeActionResult: Any = Any
+build_work_volume_pod_patch: Any = None
+parse_work_volume_size_bytes: Any = None
+
+_desktop_import_mode: str | None = None
+try:
+    import desktop as _desktop_pkg  # noqa: F401
+
+    _desktop_import_mode = "abs"
+except ImportError as _desktop_err:
+    if __package__:
+        try:
+            from . import desktop as _desktop_pkg  # noqa: F401
+
+            _desktop_import_mode = "rel"
+        except ImportError as _rel_desktop_err:
+            if not _is_missing_desktop_package(_rel_desktop_err, __package__):
+                raise
+    elif not _is_missing_desktop_package(_desktop_err):
+        raise
+
+if _desktop_import_mode == "abs":
     from desktop.gateway_bridge import (
         DEFAULT_CONTROL_PORT,
         DEFAULT_LOOPBACK_PORT,
@@ -40,10 +84,9 @@ try:
         build_work_volume_pod_patch,
         parse_work_volume_size_bytes,
     )
-    from session_agent import AGENT_DEFAULT_PORT, compute_agent_signature
-    from ws_protocol import AsyncWebSocketClient, OP_BINARY, WebSocketClosed, WebSocketError
-except ImportError:
-    from .backends import ClientAttachment, DEFAULT_COLS, DEFAULT_ROWS, RuntimeBackend, SlotHandle
+
+    _DESKTOP_AVAILABLE = True
+elif _desktop_import_mode == "rel":
     from .desktop.gateway_bridge import (
         DEFAULT_CONTROL_PORT,
         DEFAULT_LOOPBACK_PORT,
@@ -56,8 +99,8 @@ except ImportError:
         build_work_volume_pod_patch,
         parse_work_volume_size_bytes,
     )
-    from .session_agent import AGENT_DEFAULT_PORT, compute_agent_signature
-    from .ws_protocol import AsyncWebSocketClient, OP_BINARY, WebSocketClosed, WebSocketError
+
+    _DESKTOP_AVAILABLE = True
 
 DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 WORK_DIR_RE = re.compile(r"^/work(?:/[a-z0-9][a-z0-9._-]*)*$")
@@ -156,6 +199,10 @@ class SessionPodConfig:
             sp.get("expectedGatewaySpiffeId") or gw_cfg.get("expectedSpiffeId") or ""
         ).strip()
         if gateway_url:
+            if not _DESKTOP_AVAILABLE or compute_gateway_control_signature is None:
+                raise RuntimeError(
+                    "desktop gateway_bridge module is required when gatewayUrl is configured"
+                )
             if not gateway_url.startswith("https://"):
                 raise ValueError(f"gatewayUrl must use https:// for SPIFFE TLS 1.3 mTLS, got {gateway_url!r}")
             if not (1 <= gw_port <= 65535) or gw_port == agent_port:
@@ -178,12 +225,20 @@ class SessionPodConfig:
         work_vol_size = str(sp.get("workVolumeSize") or wv_cfg.get("size") or "").strip()
         work_vol_sc = str(sp.get("workVolumeStorageClass") or wv_cfg.get("storageClassName") or "").strip()
         if work_vol_mode == "persistent-per-user":
+            if not _DESKTOP_AVAILABLE or parse_work_volume_size_bytes is None:
+                raise RuntimeError(
+                    "desktop pvc_manager module is required when workVolume.mode == persistent-per-user"
+                )
             if not work_vol_size:
                 raise ValueError("workVolume.size (1Gi..100Gi) is required when workVolume.mode == persistent-per-user")
             parse_work_volume_size_bytes(work_vol_size)
 
         git_cfg = desktop.get("git") if isinstance(desktop.get("git"), dict) else {}
         raw_git_host = str(sp.get("allowedGitHost") or git_cfg.get("allowedHost") or "").strip()
+        if raw_git_host and (not _DESKTOP_AVAILABLE or normalize_declared_git_host is None):
+            raise RuntimeError(
+                "desktop git_credential module is required when allowedGitHost is configured"
+            )
         allowed_git_host = normalize_declared_git_host(raw_git_host) if raw_git_host else ""
 
         raw_route_tier = str(sp.get("routeTier") or desktop.get("routeTier") or "").strip()
@@ -603,6 +658,8 @@ def build_warm_pod_manifest(
         wdir_resolved = wdir
         spec["containers"][0]["args"].extend(["--work-dir", wdir])
         if work_pvc_name:
+            if not _DESKTOP_AVAILABLE or build_work_volume_pod_patch is None:
+                raise RuntimeError("desktop pvc_manager module is required to mount persistent work volumes")
             vol_spec, mount_spec = build_work_volume_pod_patch(work_pvc_name, mount_path=wdir)
             spec["containers"][0]["volumeMounts"].append(mount_spec)
             spec["volumes"].append(vol_spec)
@@ -613,6 +670,8 @@ def build_warm_pod_manifest(
             )
 
     if pod_config.gateway_url:
+        if not _DESKTOP_AVAILABLE:
+            raise RuntimeError("desktop gateway_bridge module is required when gatewayUrl is configured")
         if not _is_valid_digest_pinned_image(pod_config.spiffe_helper_image):
             raise ValueError(
                 f"sessionPod.spiffeHelperImage must carry a non-zero @sha256 digest pin: {pod_config.spiffe_helper_image!r}"
@@ -915,6 +974,16 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
         self.namespace = namespace
         self.pod_config = pod_config
         self.label_prefix = label_prefix
+        if self.pod_config.gateway_url and not _DESKTOP_AVAILABLE:
+            raise RuntimeError("desktop gateway_bridge module is required when gatewayUrl is configured")
+        if self.pod_config.allowed_git_host and not _DESKTOP_AVAILABLE:
+            raise RuntimeError("desktop git_credential module is required when allowedGitHost is configured")
+        if self.pod_config.work_volume_mode == "persistent-per-user" and (
+            not _DESKTOP_AVAILABLE or UserWorkPvcManager is None
+        ):
+            raise RuntimeError(
+                "desktop pvc_manager module is required when workVolume.mode == persistent-per-user"
+            )
         self.pvc_manager: UserWorkPvcManager | None = (
             UserWorkPvcManager(
                 namespace=self.namespace,
@@ -1680,6 +1749,8 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
         body = json.dumps({"assertion": assertion, "exp": int(exp_ts)}, separators=(",", ":")).encode("utf-8")
         ts_str = str(int(time.time()))
         nonce = secrets.token_hex(16)
+        if compute_gateway_control_signature is None:
+            raise RuntimeError("desktop gateway_bridge module is required for delegated actor control push")
         sig = compute_gateway_control_signature(
             gw_secret, ts_str, nonce, slot.session_id, slot.owner_sub_hash, route, body
         )
@@ -1732,6 +1803,8 @@ class KubernetesWarmPoolBackend(RuntimeBackend):
         ).encode("utf-8")
         ts_str = str(int(time.time()))
         nonce = secrets.token_hex(16)
+        if compute_gateway_control_signature is None:
+            raise RuntimeError("desktop gateway_bridge module is required for tab gateway proxy")
         sig = compute_gateway_control_signature(
             gw_secret, ts_str, nonce, slot.session_id, slot.owner_sub_hash, route, payload_bytes
         )

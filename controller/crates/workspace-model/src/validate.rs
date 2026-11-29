@@ -3423,6 +3423,26 @@ fn check_core_schedulers(
                 }
             }
         }
+        if let Some(ref kgen_doc) = head.kernel_generated
+            && let Some(ref view_ots) = sched.view_object_types
+        {
+            for (v_idx, ot) in view_ots.iter().enumerate() {
+                if !kgen_doc.doc.object_view_types.contains(ot.as_str()) {
+                    let vp = join_index(&join_pointer(&sp, "viewObjectTypes"), v_idx);
+                    push_head(
+                        findings,
+                        head_inst,
+                        &vp,
+                        "scheduler-unknown-view-object-type",
+                        "W38",
+                        format!(
+                            "scheduler `{}` viewObjectType `{ot}` is not declared by any `over: \"object\"` view in `declarations.views[]` (`SPEC.md` §8.6)",
+                            sched.name
+                        ),
+                    );
+                }
+            }
+        }
         // 1-to-1 parity with `schedulers/<name>/scheduler.yaml` (`SPEC.md` §8.6).
         match head.schedulers.get(&sched.name) {
             Some(slot) if slot.has_scheduler_yaml => {
@@ -3972,8 +3992,30 @@ fn check_enterprise_and_kernel_for_side(
                 );
             } else if is_valid_authority_row_subject(&call.subject) {
                 // `enterprise.rs` already restricts `bearbeitung:` / `beteiligte:` call subjects to
-                // `project`, `records`, `holds`, and `signals`; Factory-scoped `object_type` is
-                // checked below.
+                // `project`, `records`, `holds`, `signals`, and `view` (and `bearbeitung:<cap>`
+                // for `inbound`); Factory/object-view `object_type` parity is checked below.
+            } else if let Some(person_cap) =
+                crate::enterprise::parse_person_capability_subject(&call.subject)
+            {
+                let in_kgen = kgen_doc.doc.declared_capabilities.contains(person_cap);
+                let in_ent = set
+                    .enterprise
+                    .as_ref()
+                    .is_none_or(|e| e.doc.capabilities.contains_key(person_cap));
+                if !in_kgen || !in_ent {
+                    push_side(
+                        findings,
+                        side,
+                        kgen_doc,
+                        &subj_ptr,
+                        "kernel-call-unknown-capability",
+                        "W6",
+                        format!(
+                            "`declarations.calls[].subject` `{}` references undeclared capability `{person_cap}` (`SPEC.md` §8.4, `nexus_v2` `N11c`)",
+                            call.subject
+                        ),
+                    );
+                }
             } else {
                 match split_optional_unit_suffix(&call.subject).and_then(|(base, _)| {
                     match_group_subject_against_scheme(base, &inst.identity.group_scheme)
@@ -4035,7 +4077,41 @@ fn check_enterprise_and_kernel_for_side(
                 }
             }
 
-            if call.call != "inbound"
+            if call.call == "view" {
+                // Deliberate defense-in-depth mirror of `enterprise.rs` `call: view` object-view
+                // validation so `view` calls never fall through to `kernel-call-foreign-factory`.
+                if !kgen_doc.doc.object_view_types.contains(&call.object_type) {
+                    push_side(
+                        findings,
+                        side,
+                        kgen_doc,
+                        &join_pointer(&entry_ptr, "object_type"),
+                        "kernel-call-unknown-view-object-type",
+                        "W6",
+                        format!(
+                            "`declarations.calls[]` `view` call references `object_type` `{}` not declared by any `over: \"object\"` view in `declarations.views[]` (`SPEC.md` §8.4, `nexus_v2` `N21b`)",
+                            call.object_type
+                        ),
+                    );
+                } else if !kgen_doc
+                    .doc
+                    .non_stock_object_view_types
+                    .contains(&call.object_type)
+                {
+                    push_side(
+                        findings,
+                        side,
+                        kgen_doc,
+                        &join_pointer(&entry_ptr, "object_type"),
+                        "kernel-call-stock-only-view-object-type",
+                        "W6",
+                        format!(
+                            "`declarations.calls[]` `view` call references `object_type` `{}` whose declared `over: \"object\"` views are all `stockOnly: true` (`SPEC.md` §8.4, `nexus_v2` `N21b`)",
+                            call.object_type
+                        ),
+                    );
+                }
+            } else if call.call != "inbound"
                 && call.capability.is_empty()
                 && !call.object_type.is_empty()
                 && call.object_type != inst.factory

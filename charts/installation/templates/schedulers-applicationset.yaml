@@ -132,6 +132,16 @@ spec:
       {{- $projectCaps = $rawPc -}}
       {{- $hasProjectCaps = true -}}
     {{- end -}}
+    {{- $hasViewObjectTypes := false -}}
+    {{- $viewObjectTypes := list -}}
+    {{- if hasKey $declEntry "viewObjectTypes" -}}
+      {{- $rawVot := index $declEntry "viewObjectTypes" -}}
+      {{- if or (eq $rawVot nil) (ne (printf "%T" $rawVot) "[]interface {}") -}}
+        {{- fail "installation.core.schedulers[].viewObjectTypes must be a list when present" -}}
+      {{- end -}}
+      {{- $viewObjectTypes = $rawVot -}}
+      {{- $hasViewObjectTypes = true -}}
+    {{- end -}}
     {{- $hasBundleCm := false -}}
     {{- $bundleCm := dict -}}
     {{- if hasKey .scheduler "schedulesBundleConfigMap" -}}
@@ -286,6 +296,9 @@ spec:
                 startCapabilities: {{- (index $declEntry "startCapabilities") | toYaml | nindent 14 }}
                 {{- if $hasProjectCaps }}
                 projectCapabilities: {{- $projectCaps | toYaml | nindent 14 }}
+                {{- end }}
+                {{- if $hasViewObjectTypes }}
+                viewObjectTypes: {{- $viewObjectTypes | toYaml | nindent 14 }}
                 {{- end }}
                 adapters: {{- (index $declEntry "adapters") | toYaml | nindent 14 }}
                 {{- if $hasBundleCm }}

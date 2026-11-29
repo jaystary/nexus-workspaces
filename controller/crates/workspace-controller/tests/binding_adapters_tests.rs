@@ -2217,3 +2217,95 @@ fn nw1_schema_pg_rds_and_gateway_admit_and_refuse_matrix_with_webhook_parity() {
         );
     }
 }
+
+#[test]
+fn binding_json_act_batch_max_parity_and_bounds() {
+    let nw_base = std::fs::read_to_string(repo_root().join("fixtures/nordwerk/installation.yaml"))
+        .expect("read nordwerk installation.yaml");
+    let nw_empty_inst = inject_core_adapters(
+        &nw_base,
+        &nordwerk_core_adapters_block("      declared: []\n", ""),
+    );
+    let spg_decl = "      declared:\n        - name: records-pg\n          port: 8444\n          kind: schema-pg\n";
+    let spg_inst = inject_core_adapters(&nw_base, &nordwerk_core_adapters_block(spg_decl, ""));
+    let spg_yaml = valid_nordwerk_schema_pg_yaml("records-pg", 8444, "active");
+    let keys_ok = valid_keys_json(VALID_ED25519_PUB);
+
+    let binding_with_batch_max = |batch_max_fragment: &str| {
+        format!(
+            r#"{{"name":"records-pg-binding","system":"records-pg-sys","level":1,"backends":[{{"level":1,"adapter":"records-pg"}}],"types":[{{"type":"ex:Contract","class":0,"read":true,"acts":[{{"action":"batch-update","idempotency":"natural-key",{batch_max_fragment}"input":{{"type":"object","properties":{{"items":{{"type":"array"}}}}}}}}]}}],"failure":{{"timeout":5000,"retry":{{"max":0}}}},"contract":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}}"#
+        )
+    };
+
+    // Positive boundaries: omitted, minimum (1), and maximum (200) matching nexus_v2 N18d.
+    for (label, frag) in [
+        ("omitted", ""),
+        ("min-1", r#""batchMax":1,"#),
+        ("max-200", r#""batchMax":200,"#),
+    ] {
+        let fx = W1Fixture::from_vocab("nordwerk");
+        fx.write_base("installation.yaml", &nw_empty_inst);
+        fx.write_head("installation.yaml", &spg_inst);
+        fx.write_head("adapters/records-pg/adapter.yaml", &spg_yaml);
+        fx.write_head(
+            "adapters/records-pg/binding.json",
+            &binding_with_batch_max(frag),
+        );
+        fx.write_head("adapters/records-pg/keys.json", &keys_ok);
+        let res = fx.run_with_webhook_parity();
+        assert_eq!(
+            res.status,
+            CheckStatus::Ok,
+            "valid batchMax case `{label}` must pass: {:?}",
+            res.findings
+        );
+    }
+
+    // Fail-closed negative boundaries: 0, 201, -1, 1.5, string, bool, null.
+    for (label, frag, expected_code) in [
+        ("zero", r#""batchMax":0,"#, "adapter-binding-invalid-act"),
+        (
+            "over-max-201",
+            r#""batchMax":201,"#,
+            "adapter-binding-invalid-act",
+        ),
+        (
+            "negative",
+            r#""batchMax":-1,"#,
+            "adapter-binding-invalid-act",
+        ),
+        (
+            "float",
+            r#""batchMax":1.5,"#,
+            "adapter-binding-invalid-json",
+        ),
+        (
+            "string",
+            r#""batchMax":"200","#,
+            "adapter-binding-invalid-act",
+        ),
+        ("bool", r#""batchMax":true,"#, "adapter-binding-invalid-act"),
+        ("null", r#""batchMax":null,"#, "adapter-binding-invalid-act"),
+    ] {
+        let fx = W1Fixture::from_vocab("nordwerk");
+        fx.write_base("installation.yaml", &nw_empty_inst);
+        fx.write_head("installation.yaml", &spg_inst);
+        fx.write_head("adapters/records-pg/adapter.yaml", &spg_yaml);
+        fx.write_head(
+            "adapters/records-pg/binding.json",
+            &binding_with_batch_max(frag),
+        );
+        fx.write_head("adapters/records-pg/keys.json", &keys_ok);
+        let res = fx.run_with_webhook_parity();
+        assert_eq!(
+            res.status,
+            CheckStatus::Failed,
+            "invalid batchMax case `{label}` expected {expected_code}, but check passed!"
+        );
+        assert!(
+            res.findings.iter().any(|f| f.code == expected_code),
+            "invalid batchMax case `{label}` expected {expected_code}, got {:?}",
+            res.findings
+        );
+    }
+}

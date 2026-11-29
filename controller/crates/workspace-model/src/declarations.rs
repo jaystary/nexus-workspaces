@@ -28,7 +28,8 @@ use crate::quantities::{
     is_valid_url, is_workload_subject, parse_pem_ca_bundle, parse_ring_key,
 };
 use crate::scheduler::{
-    CoreSchedulerRuntimeSpec, CoreSchedulerSpec, SchedulerAdapterTarget, SchedulerLifecycle,
+    CoreSchedulerRuntimeSpec, CoreSchedulerSpec, MAX_SCHEDULER_VIEW_OBJECT_TYPES,
+    SchedulerAdapterTarget, SchedulerLifecycle, is_scheduler_object_type,
 };
 use crate::strict_yaml::{SpanMap, join_index, join_pointer};
 use crate::{
@@ -4493,6 +4494,7 @@ fn validate_core_schedulers(
                 "readBindings",
                 "startCapabilities",
                 "projectCapabilities",
+                "viewObjectTypes",
                 "adapters",
             ],
         );
@@ -4626,6 +4628,35 @@ fn validate_core_schedulers(
                 })
             }
         };
+        let view_object_types = match item_obj.get("viewObjectTypes") {
+            None => Some(None),
+            Some(v) => {
+                let vp = join_pointer(&ip, "viewObjectTypes");
+                ctx.validate_unique_string_array(
+                    v,
+                    &vp,
+                    0,
+                    is_scheduler_object_type,
+                    "schema",
+                    "must match `^[A-Za-z][A-Za-z0-9_-]*:[A-Za-z][A-Za-z0-9_-]*$` (3..=96 chars)",
+                )
+                .and_then(|list| {
+                    if list.len() > MAX_SCHEDULER_VIEW_OBJECT_TYPES {
+                        ctx.err_val(
+                            &vp,
+                            "schema-out-of-range",
+                            "schema",
+                            format!(
+                                "`{vp}` must contain at most {MAX_SCHEDULER_VIEW_OBJECT_TYPES} items"
+                            ),
+                        );
+                        None
+                    } else {
+                        Some(Some(list))
+                    }
+                })
+            }
+        };
         let adapters = ctx.require_field(item_obj, &ip, "adapters").and_then(|v| {
             let ap = join_pointer(&ip, "adapters");
             let Some(a_arr) = v.as_array() else {
@@ -4698,9 +4729,10 @@ fn validate_core_schedulers(
             read_bindings,
             start_capabilities,
             project_capabilities,
+            view_object_types,
             adapters,
         ) {
-            (Some(n), Some(lc), Some(b), Some(rb), Some(sc), Some(pc), Some(ad)) => {
+            (Some(n), Some(lc), Some(b), Some(rb), Some(sc), Some(pc), Some(vot), Some(ad)) => {
                 if !seen_names.insert(n.clone()) {
                     ctx.err_val(
                         &join_pointer(&ip, "name"),
@@ -4717,6 +4749,7 @@ fn validate_core_schedulers(
                         read_bindings: rb,
                         start_capabilities: sc,
                         project_capabilities: pc,
+                        view_object_types: vot,
                         adapters: ad,
                     });
                 }

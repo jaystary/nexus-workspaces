@@ -1,12 +1,13 @@
 {{- /*
 Feature: WS-ENT-3
-Deterministic installation-wide Layer-2 kernel values overlay (`installationCalls` (`inbound` +
-least-privilege `project`) + `installationAuthority.start[]`) aggregated from all `active` entries in
-`installation.core.schedulers[]` (`SPEC.md` section 8.6). Transitioning a scheduler to `disabled`
-immediately removes its entries on Argo CD sync (revoking kernel inbound, project, and start
-authority), while Layer-1 `declarations.calls` and `declarations.authority` remain closed against
-`spiffe://`.
+Deterministic installation-wide Layer-2 kernel values overlay (`installationCalls` (`inbound`,
+least-privilege `project`, and `view` for `viewObjectTypes`) + `installationAuthority.start[]`)
+aggregated from all `active` entries in `installation.core.schedulers[]` (`SPEC.md` section 8.6).
+Transitioning a scheduler to `disabled` immediately removes its entries on Argo CD sync (revoking
+kernel inbound, project, view, and start authority), while Layer-1 `declarations.calls` and
+`declarations.authority` remain closed against `spiffe://`.
 Omitted completely with zero drift when `installation.core.schedulers[]` is absent or empty.
+shortcut: omits installationAuthority.stockView[] for stockOnly views, replace when paired stockViewGrants lands
 */ -}}
 {{- if eq (include "installation.hasSchedulers" .) "true" }}
 {{- $inst := .Values.installation -}}
@@ -36,6 +37,13 @@ Omitted completely with zero drift when `installation.core.schedulers[]` is abse
   {{- end -}}
   {{- range $c := ($projCaps | sortAlpha | uniq) -}}
     {{- $calls = append $calls (dict "subject" $subject "call" "project" "capability" (toString $c) "object_type" "") -}}
+  {{- end -}}
+  {{- $viewOts := list -}}
+  {{- if hasKey $sc "viewObjectTypes" -}}
+    {{- $viewOts = index $sc "viewObjectTypes" -}}
+  {{- end -}}
+  {{- range $ot := ($viewOts | sortAlpha | uniq) -}}
+    {{- $calls = append $calls (dict "subject" $subject "call" "view" "capability" "" "object_type" (toString $ot)) -}}
   {{- end -}}
   {{- range $c := ($sc.startCapabilities | sortAlpha | uniq) -}}
     {{- $starts = append $starts (dict "subject" $subject "capability" (toString $c)) -}}

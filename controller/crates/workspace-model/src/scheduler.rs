@@ -64,6 +64,39 @@ pub const MAX_SCHEDULER_DB_CIDRS: usize = 8;
 /// Maximum permitted labels in `scheduler.database.target.podSelector` (`SPEC.md` §8.6).
 pub const MAX_SCHEDULER_DB_SELECTOR_LABELS: usize = 16;
 
+/// Maximum permitted entries in `viewObjectTypes[]` on a scheduler declaration (`SPEC.md` §8.6).
+pub const MAX_SCHEDULER_VIEW_OBJECT_TYPES: usize = 16;
+
+/// Maximum byte length of a scheduler `N21b` domain object type (`SPEC.md` §8.6).
+pub const MAX_SCHEDULER_OBJECT_TYPE_LEN: usize = 96;
+
+/// Validates a scheduler `N21b` domain object type (`^[A-Za-z][A-Za-z0-9_-]*:[A-Za-z][A-Za-z0-9_-]*$`,
+/// 3..=96 bytes, matching `schemas/installation.schema.json`,
+/// `charts/scheduler/values.schema.json`, and `nexus-enterprise` `schedule.schema.json`).
+#[must_use]
+pub fn is_scheduler_object_type(raw: &str) -> bool {
+    if raw.len() < 3 || raw.len() > MAX_SCHEDULER_OBJECT_TYPE_LEN {
+        return false;
+    }
+    let Some((prefix, local)) = raw.split_once(':') else {
+        return false;
+    };
+    if local.contains(':') {
+        return false;
+    }
+    let valid_part = |part: &str| {
+        let bytes = part.as_bytes();
+        let Some(&first) = bytes.first() else {
+            return false;
+        };
+        first.is_ascii_alphabetic()
+            && bytes
+                .iter()
+                .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    };
+    valid_part(prefix) && valid_part(local)
+}
+
 /// Parses a whole-integer `Ki`/`Mi`/`Gi` byte quantity (`^[1-9][0-9]*(?:Ki|Mi|Gi)$`, `3..=32` chars,
 /// `<= MAX_SCHEDULER_BYTES`) matching `schemas/scheduler.schema.json` and `charts/scheduler` identically
 /// so sub-byte rounding inversions and signed `int64` quota overflow are impossible (`SPEC.md` §8.6).
@@ -1223,6 +1256,8 @@ pub struct CoreSchedulerSpec {
     pub start_capabilities: Vec<String>,
     #[serde(default)]
     pub project_capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_object_types: Option<Vec<String>>,
     pub adapters: Vec<SchedulerAdapterTarget>,
 }
 
@@ -1299,11 +1334,13 @@ pub fn scheduler_spiffe_id(trust_domain: &str, name: &str) -> String {
     format!("spiffe://{trust_domain}/scheduler/{name}")
 }
 
-/// Deterministically renders Layer-2 `installationCalls` (`inbound` + least-privilege `project`)
-/// and `installationAuthority.start[]` rows for every `active` entry in `core.schedulers`
-/// (`SPEC.md` §8.6).
+/// Deterministically renders Layer-2 `installationCalls` (`inbound`, least-privilege `project`,
+/// and `view` for `viewObjectTypes`) and `installationAuthority.start[]` rows for every `active`
+/// entry in `core.schedulers` (`SPEC.md` §8.6).
 ///
 /// `disabled` schedulers emit zero calls and zero start authority rows.
+///
+/// shortcut: omits installationAuthority.stockView[] for stockOnly views, replace when paired stockViewGrants lands.
 #[must_use]
 pub fn render_scheduler_layer2_overlay(core: &CoreSpec) -> Layer2SchedulerKernelOverlay {
     let mut active_schedulers: Vec<&CoreSchedulerSpec> = core
@@ -1332,6 +1369,16 @@ pub fn render_scheduler_layer2_overlay(core: &CoreSpec) -> Layer2SchedulerKernel
                 capability: cap.clone(),
                 object_type: String::new(),
             });
+        }
+        if let Some(ref view_ots) = sched.view_object_types {
+            for ot in view_ots {
+                calls.insert(Layer2InstallationCall {
+                    subject: subject.clone(),
+                    call: "view".to_owned(),
+                    capability: String::new(),
+                    object_type: ot.clone(),
+                });
+            }
         }
         for cap in &sched.start_capabilities {
             starts.insert(Layer2StartAuthorityRow {

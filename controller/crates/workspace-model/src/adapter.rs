@@ -2606,7 +2606,7 @@ pub fn validate_binding_value(
                                     );
                                     continue;
                                 };
-                                const ACT_KEYS: [&str; 7] = [
+                                const ACT_KEYS: [&str; 8] = [
                                     "action",
                                     "idempotency",
                                     "reconcile",
@@ -2614,7 +2614,10 @@ pub fn validate_binding_value(
                                     "amount",
                                     "ceiling",
                                     "input",
+                                    "batchMax",
                                 ];
+                                const BATCH_MAX_MIN: u64 = 1;
+                                const BATCH_MAX_MAX: u64 = 200;
                                 for k in a_obj.keys() {
                                     if !ACT_KEYS.contains(&k.as_str()) {
                                         push(
@@ -2677,6 +2680,19 @@ pub fn validate_binding_value(
                                         "W6",
                                         format!(
                                             "binding.json `types[{idx}].acts[{aidx}].input` must be a JSON Schema object when present"
+                                        ),
+                                    );
+                                }
+                                if let Some(bm) = a_obj.get("batchMax")
+                                    && !bm.as_u64().is_some_and(|n| {
+                                        (BATCH_MAX_MIN..=BATCH_MAX_MAX).contains(&n)
+                                    })
+                                {
+                                    push(
+                                        "adapter-binding-invalid-act",
+                                        "W6",
+                                        format!(
+                                            "binding.json `types[{idx}].acts[{aidx}].batchMax` must be an integer in {BATCH_MAX_MIN}..={BATCH_MAX_MAX} (`nexus_v2` `N18d`)"
                                         ),
                                     );
                                 }

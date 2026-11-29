@@ -1915,6 +1915,22 @@ false
             {{- $_ := set $seenPc $pc true -}}
           {{- end -}}
         {{- end -}}
+        {{- if hasKey $sc "viewObjectTypes" -}}
+          {{- $vots := index $sc "viewObjectTypes" -}}
+          {{- if or (not (kindIs "slice" $vots)) (gt (len $vots) 16) -}}
+            {{- fail (printf "installation.core.schedulers[%d].viewObjectTypes must be a list of 0..=16 domain object types" $idx) -}}
+          {{- end -}}
+          {{- $seenVot := dict -}}
+          {{- range $vIdx, $ot := $vots -}}
+            {{- if or (not (kindIs "string" $ot)) (lt (len $ot) 3) (gt (len $ot) 96) (not (regexMatch "^[A-Za-z][A-Za-z0-9_-]*:[A-Za-z][A-Za-z0-9_-]*$" $ot)) -}}
+              {{- fail (printf "installation.core.schedulers[%d].viewObjectTypes[%d] must match ^[A-Za-z][A-Za-z0-9_-]*:[A-Za-z][A-Za-z0-9_-]*$ (3..=96 chars), got %v" $idx $vIdx $ot) -}}
+            {{- end -}}
+            {{- if hasKey $seenVot $ot -}}
+              {{- fail (printf "installation.core.schedulers[%d].viewObjectTypes contains duplicate entry %q" $idx $ot) -}}
+            {{- end -}}
+            {{- $_ := set $seenVot $ot true -}}
+          {{- end -}}
+        {{- end -}}
         {{- $ads := required (printf "installation.core.schedulers[%d].adapters is required" $idx) $sc.adapters -}}
         {{- if or (not (kindIs "slice" $ads)) (eq (len $ads) 0) -}}
           {{- fail (printf "installation.core.schedulers[%d].adapters must be a non-empty list" $idx) -}}

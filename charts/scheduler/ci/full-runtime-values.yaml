@@ -71,6 +71,9 @@ scheduler:
   projectCapabilities:
     - ci-deadline-check
     - ci-prereq-job
+  viewObjectTypes:
+    - ex:CiContract
+    - ex:CiAsset
   adapters:
     - name: ci-pg-adapter
       port: 8443

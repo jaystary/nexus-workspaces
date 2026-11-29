@@ -45,49 +45,6 @@ from backends import (  # noqa: E402
 )
 from k8s_backend import KubernetesWarmPoolBackend, SessionPodConfig  # noqa: E402
 from session_agent import AGENT_DEFAULT_PORT  # noqa: E402
-from desktop.delegated_actor import (  # noqa: E402
-    DELEGATED_ACTOR_HEADER,
-    DelegatedActorError,
-    DelegatedActorSigner,
-    extract_unverified_exp,
-    load_delegated_actor_signer_from_file,
-)
-from desktop.gateway_bridge import (  # noqa: E402
-    TAB_TOKEN_MAX_TTL_SECONDS,
-    TabGatewayTokenError,
-    TabGatewayTokenManager,
-    allowed_paths_for_route_tier,
-    generate_agent_configs,
-    is_strict_loopback_ip,
-)
-from desktop.git_credential import (  # noqa: E402
-    FORBIDDEN_GIT_OVERRIDE_KEYS,
-    GitIdentityError,
-    GitPushGrantError,
-    GitPushGrantManager,
-    LoopbackGitCredentialServer,
-    build_git_credential_config,
-    build_git_identity_env,
-)
-from desktop.pvc_manager import PvcError, PvcNotFoundError  # noqa: E402
-from desktop.storage_guard import (  # noqa: E402
-    DesktopStoragePolicy,
-    StoragePolicyError,
-    enforce_desktop_storage_policy,
-)
-from desktop.wisp_mux import (  # noqa: E402
-    LockedTabGatewayWispStream,
-    OnStreamCloseAsync,
-    OnStreamDataAsync,
-    TAB_ALLOWED_DESTINATIONS,
-    WispMuxManager,
-    WispMuxSession,
-    WispUpstreamStream,
-    build_agent_ws_stream_factory,
-    build_local_stream_factory,
-    compute_handover_seconds,
-    serve_wisp_connection,
-)
 from ws_protocol import (  # noqa: E402
     AsyncWebSocketServerConn,
     OP_BINARY,
@@ -99,6 +56,150 @@ from ws_protocol import (  # noqa: E402
     compute_accept_key,
     validate_ws_upgrade_headers,
 )
+
+
+def _is_missing_desktop_package(exc: ImportError, package: str | None = None) -> bool:
+    if not isinstance(exc, ModuleNotFoundError):
+        return False
+    allowed = {"desktop"}
+    if package:
+        allowed.add(f"{package}.desktop")
+    return exc.name in allowed
+
+
+_DESKTOP_AVAILABLE = False
+DELEGATED_ACTOR_HEADER = "X-Nexus-Delegated-Actor"
+TAB_TOKEN_MAX_TTL_SECONDS = 300
+FORBIDDEN_GIT_OVERRIDE_KEYS: frozenset[str] = frozenset(
+    {
+        "git_author_name",
+        "git_author_email",
+        "git_committer_name",
+        "git_committer_email",
+        "git-author-name",
+        "git-author-email",
+        "git-committer-name",
+        "git-committer-email",
+        "x-git-author-name",
+        "x-git-author-email",
+        "x-git-committer-name",
+        "x-git-committer-email",
+        "x_git_author_name",
+        "x_git_author_email",
+        "x_git_committer_name",
+        "x_git_committer_email",
+        "author_name",
+        "author_email",
+        "author-name",
+        "author-email",
+        "committer_name",
+        "committer_email",
+        "committer-name",
+        "committer-email",
+        "override_author",
+        "override_email",
+        "override-author",
+        "override-email",
+    }
+)
+
+
+class _StandaloneDesktopError(Exception):
+    def __init__(self, status: int = 400, code: str = "unavailable", message: str = "") -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+
+
+DelegatedActorError: type[Exception] = _StandaloneDesktopError
+TabGatewayTokenError: type[Exception] = _StandaloneDesktopError
+GitIdentityError: type[Exception] = _StandaloneDesktopError
+GitPushGrantError: type[Exception] = _StandaloneDesktopError
+PvcError: type[Exception] = _StandaloneDesktopError
+PvcNotFoundError: type[Exception] = _StandaloneDesktopError
+StoragePolicyError: type[Exception] = _StandaloneDesktopError
+
+DelegatedActorSigner: Any = None
+extract_unverified_exp: Any = None
+load_delegated_actor_signer_from_file: Any = None
+TabGatewayTokenManager: Any = None
+allowed_paths_for_route_tier: Any = None
+generate_agent_configs: Any = None
+is_strict_loopback_ip: Any = None
+GitPushGrantManager: Any = None
+LoopbackGitCredentialServer: Any = None
+build_git_credential_config: Any = None
+build_git_identity_env: Any = None
+DesktopStoragePolicy: Any = None
+enforce_desktop_storage_policy: Any = None
+LockedTabGatewayWispStream: Any = None
+OnStreamCloseAsync: Any = Any
+OnStreamDataAsync: Any = Any
+TAB_ALLOWED_DESTINATIONS: Any = None
+WispMuxManager: Any = None
+WispMuxSession: Any = None
+WispUpstreamStream: Any = None
+build_agent_ws_stream_factory: Any = None
+build_local_stream_factory: Any = None
+compute_handover_seconds: Any = None
+serve_wisp_connection: Any = None
+
+_desktop_pkg_present = False
+try:
+    import desktop as _desktop_pkg  # noqa: E402, F401
+
+    _desktop_pkg_present = True
+except ImportError as _desktop_err:
+    if not _is_missing_desktop_package(_desktop_err, __package__):
+        raise
+
+if _desktop_pkg_present:
+    from desktop.delegated_actor import (  # noqa: E402
+        DELEGATED_ACTOR_HEADER,
+        DelegatedActorError,
+        DelegatedActorSigner,
+        extract_unverified_exp,
+        load_delegated_actor_signer_from_file,
+    )
+    from desktop.gateway_bridge import (  # noqa: E402
+        TAB_TOKEN_MAX_TTL_SECONDS,
+        TabGatewayTokenError,
+        TabGatewayTokenManager,
+        allowed_paths_for_route_tier,
+        generate_agent_configs,
+        is_strict_loopback_ip,
+    )
+    from desktop.git_credential import (  # noqa: E402
+        FORBIDDEN_GIT_OVERRIDE_KEYS,
+        GitIdentityError,
+        GitPushGrantError,
+        GitPushGrantManager,
+        LoopbackGitCredentialServer,
+        build_git_credential_config,
+        build_git_identity_env,
+    )
+    from desktop.pvc_manager import PvcError, PvcNotFoundError  # noqa: E402
+    from desktop.storage_guard import (  # noqa: E402
+        DesktopStoragePolicy,
+        StoragePolicyError,
+        enforce_desktop_storage_policy,
+    )
+    from desktop.wisp_mux import (  # noqa: E402
+        LockedTabGatewayWispStream,
+        OnStreamCloseAsync,
+        OnStreamDataAsync,
+        TAB_ALLOWED_DESTINATIONS,
+        WispMuxManager,
+        WispMuxSession,
+        WispUpstreamStream,
+        build_agent_ws_stream_factory,
+        build_local_stream_factory,
+        compute_handover_seconds,
+        serve_wisp_connection,
+    )
+
+    _DESKTOP_AVAILABLE = True
 
 UI_DIR = Path(__file__).resolve().parent / "ui"
 DESKTOP_UI_DIR = Path(__file__).resolve().parent / "desktop" / "ui"
@@ -501,68 +602,100 @@ class TerminalBroker:
         self.allowed_git_host = allowed_git_host.strip()
         self._enable_pod_control_push = bool(enable_pod_control_push)
         self._tab_gateway_forwarder_url: str | None = None
-        if tab_gateway_forwarder_url is not None and tab_gateway_forwarder_url.strip():
-            parsed_fwd = urlsplit(tab_gateway_forwarder_url.strip())
-            if parsed_fwd.scheme != "http" or not parsed_fwd.hostname or not parsed_fwd.port:
-                raise ValueError(f"invalid tab_gateway_forwarder_url {tab_gateway_forwarder_url!r}")
-            if not is_strict_loopback_ip(parsed_fwd.hostname):
-                raise ValueError("tab_gateway_forwarder_url must target a strict loopback IP")
-            self._tab_gateway_forwarder_url = tab_gateway_forwarder_url.strip().rstrip("/")
-
-        # R1-M4: Fail-closed confidential RAM-only browser storage guard (never fail-open to "normal").
-        raw_dc = desktop_data_class.strip() if isinstance(desktop_data_class, str) else ""
-        if not raw_dc:
-            if desktop_storage_mode == "browser-cache":
-                raise StoragePolicyError(
-                    400,
-                    "explicit_data_class_required",
-                    "explicit desktop_data_class is required when storageMode is 'browser-cache'",
+        if not _DESKTOP_AVAILABLE:
+            if self.desktop_enabled:
+                raise RuntimeError("desktop runtime modules are required when desktop_enabled is true")
+            if self.desktop_work_volume_mode == "persistent-per-user":
+                raise RuntimeError(
+                    "desktop pvc_manager module is required when desktop_work_volume_mode is 'persistent-per-user'"
                 )
-            if not desktop_data_classes:
-                raise StoragePolicyError(400, "invalid_data_classes", "desktop_data_classes must be non-empty")
-            raw_dc = str(desktop_data_classes[-1]).strip()
-        norm_clearance = (
-            desktop_hosted_model_clearance.strip()
-            if isinstance(desktop_hosted_model_clearance, str) and desktop_hosted_model_clearance.strip()
-            else None
-        )
-        self._desktop_storage_policy: DesktopStoragePolicy = enforce_desktop_storage_policy(
-            stream_data_class=raw_dc,
-            hosted_model_clearance=norm_clearance,
-            data_classes=desktop_data_classes,
-            storage_mode=desktop_storage_mode,
-        )
-        self._route_tier: str = (
-            "self-hosted" if self._desktop_storage_policy.is_elevated_data_class else "hosted"
-        )
-        self._allowed_gateway_paths: frozenset[str] = allowed_paths_for_route_tier(self._route_tier)
+            if self.allowed_git_host:
+                raise RuntimeError("desktop git_credential module is required when allowed_git_host is configured")
+            if tab_gateway_forwarder_url is not None and tab_gateway_forwarder_url.strip():
+                raise RuntimeError(
+                    "desktop gateway_bridge module is required when tab_gateway_forwarder_url is configured"
+                )
+            if delegated_actor_signer is not None:
+                raise RuntimeError(
+                    "desktop delegated_actor module is required when delegated_actor_signer is provided"
+                )
+            if desktop_storage_mode != "ephemeral":
+                raise RuntimeError(
+                    "desktop storage_guard module is required when desktop_storage_mode is non-ephemeral"
+                )
+            if desktop_codex_mode != "pod":
+                raise RuntimeError("desktop runtime modules are required when desktop_codex_mode is not 'pod'")
+            self._desktop_storage_policy: DesktopStoragePolicy | None = None
+            self._route_tier: str = "self-hosted"
+            self._allowed_gateway_paths: frozenset[str] = frozenset()
+            self._sessions: dict[str, ManagedSession] = {}
+            self._wisp_manager: WispMuxManager | None = None
+            self._actor_signer: DelegatedActorSigner | None = None
+            self._tab_token_mgr: TabGatewayTokenManager | None = None
+            self._git_push_grants: GitPushGrantManager | None = None
+        else:
+            if tab_gateway_forwarder_url is not None and tab_gateway_forwarder_url.strip():
+                parsed_fwd = urlsplit(tab_gateway_forwarder_url.strip())
+                if parsed_fwd.scheme != "http" or not parsed_fwd.hostname or not parsed_fwd.port:
+                    raise ValueError(f"invalid tab_gateway_forwarder_url {tab_gateway_forwarder_url!r}")
+                if not is_strict_loopback_ip(parsed_fwd.hostname):
+                    raise ValueError("tab_gateway_forwarder_url must target a strict loopback IP")
+                self._tab_gateway_forwarder_url = tab_gateway_forwarder_url.strip().rstrip("/")
 
-        self._sessions: dict[str, ManagedSession] = {}
-        self._wisp_manager = WispMuxManager(
-            allowed_destinations=TAB_ALLOWED_DESTINATIONS if desktop_codex_mode == "tab" else None
-        )
-        self._actor_signer = (
-            delegated_actor_signer
-            if delegated_actor_signer is not None
-            else DelegatedActorSigner(
-                algorithm="HS256",
-                hmac_key=delegated_actor_key if delegated_actor_key is not None else secrets.token_bytes(32),
+            # R1-M4: Fail-closed confidential RAM-only browser storage guard (never fail-open to "normal").
+            raw_dc = desktop_data_class.strip() if isinstance(desktop_data_class, str) else ""
+            if not raw_dc:
+                if desktop_storage_mode == "browser-cache":
+                    raise StoragePolicyError(
+                        400,
+                        "explicit_data_class_required",
+                        "explicit desktop_data_class is required when storageMode is 'browser-cache'",
+                    )
+                if not desktop_data_classes:
+                    raise StoragePolicyError(400, "invalid_data_classes", "desktop_data_classes must be non-empty")
+                raw_dc = str(desktop_data_classes[-1]).strip()
+            norm_clearance = (
+                desktop_hosted_model_clearance.strip()
+                if isinstance(desktop_hosted_model_clearance, str) and desktop_hosted_model_clearance.strip()
+                else None
             )
-        )
-        self._tab_token_mgr: TabGatewayTokenManager | None = None
-        if re.fullmatch(r"^[a-z](?:[a-z0-9-]{0,33}[a-z0-9])?$", self.stream_name):
-            self._tab_token_mgr = TabGatewayTokenManager(
-                signing_key=tab_gateway_token_key if tab_gateway_token_key is not None else secrets.token_bytes(32),
-                stream=self.stream_name,
+            self._desktop_storage_policy = enforce_desktop_storage_policy(
+                stream_data_class=raw_dc,
+                hosted_model_clearance=norm_clearance,
+                data_classes=desktop_data_classes,
+                storage_mode=desktop_storage_mode,
             )
-        self._git_push_grants: GitPushGrantManager | None = (
-            GitPushGrantManager(
-                allowed_git_host=self.allowed_git_host,
-                active_session_checker=self._is_active_session_owner,
+            self._route_tier = (
+                "self-hosted" if self._desktop_storage_policy.is_elevated_data_class else "hosted"
             )
-            if self.allowed_git_host
-            else None
-        )
+            self._allowed_gateway_paths = allowed_paths_for_route_tier(self._route_tier)
+
+            self._sessions = {}
+            self._wisp_manager = WispMuxManager(
+                allowed_destinations=TAB_ALLOWED_DESTINATIONS if desktop_codex_mode == "tab" else None
+            )
+            self._actor_signer = (
+                delegated_actor_signer
+                if delegated_actor_signer is not None
+                else DelegatedActorSigner(
+                    algorithm="HS256",
+                    hmac_key=delegated_actor_key if delegated_actor_key is not None else secrets.token_bytes(32),
+                )
+            )
+            self._tab_token_mgr = None
+            if re.fullmatch(r"^[a-z](?:[a-z0-9-]{0,33}[a-z0-9])?$", self.stream_name):
+                self._tab_token_mgr = TabGatewayTokenManager(
+                    signing_key=tab_gateway_token_key if tab_gateway_token_key is not None else secrets.token_bytes(32),
+                    stream=self.stream_name,
+                )
+            self._git_push_grants = (
+                GitPushGrantManager(
+                    allowed_git_host=self.allowed_git_host,
+                    active_session_checker=self._is_active_session_owner,
+                )
+                if self.allowed_git_host
+                else None
+            )
         self._pending_claims_by_owner: dict[str, int] = {}
         self._pending_claims_total: int = 0
         self._wiping_owners: set[str] = set()
@@ -597,10 +730,11 @@ class TerminalBroker:
             all_sessions = list(self._sessions.values())
             self._sessions.clear()
         # H4: Parallelize session teardown with bounded timeout inside terminationGracePeriodSeconds.
-        try:
-            await asyncio.wait_for(self._wisp_manager.shutdown(), timeout=5.0)
-        except Exception:  # noqa: BLE001
-            pass
+        if self._wisp_manager is not None:
+            try:
+                await asyncio.wait_for(self._wisp_manager.shutdown(), timeout=5.0)
+            except Exception:  # noqa: BLE001
+                pass
         if all_sessions:
             try:
                 await asyncio.wait_for(
@@ -620,7 +754,9 @@ class TerminalBroker:
                 stale: list[ManagedSession] = []
                 async with self._lock:
                     for sid, sess in list(self._sessions.items()):
-                        has_wisp = self._wisp_manager.has_active_for_session(sid) or sess.pending_wisp_connects > 0
+                        has_wisp = (
+                            self._wisp_manager is not None and self._wisp_manager.has_active_for_session(sid)
+                        ) or sess.pending_wisp_connects > 0
                         if not sess.clients and not has_wisp and (now - sess.last_activity_at) > timeout_sec:
                             stale.append(self._sessions.pop(sid))
                 for sess in stale:
@@ -664,6 +800,7 @@ class TerminalBroker:
         if (
             not isinstance(self.backend, KubernetesWarmPoolBackend)
             or not self._enable_pod_control_push
+            or self._actor_signer is None
             or not self.spiffe_trust_domain
             or not self.backend.has_gateway_control_endpoint(sess.slot)
         ):
@@ -681,7 +818,11 @@ class TerminalBroker:
         if isinstance(self.backend, KubernetesWarmPoolBackend):
             if not self._enable_pod_control_push:
                 return
-            if self.spiffe_trust_domain and self.backend.has_gateway_control_endpoint(sess.slot):
+            if (
+                self._actor_signer is not None
+                and self.spiffe_trust_domain
+                and self.backend.has_gateway_control_endpoint(sess.slot)
+            ):
                 initial_ok = False
                 try:
                     assertion = self._actor_signer.mint(
@@ -737,7 +878,7 @@ class TerminalBroker:
                     return
                 if not isinstance(self.backend, KubernetesWarmPoolBackend):
                     return
-                if not self.backend.has_gateway_control_endpoint(sess.slot):
+                if self._actor_signer is None or not self.backend.has_gateway_control_endpoint(sess.slot):
                     return
                 try:
                     assertion = self._actor_signer.mint(
@@ -775,10 +916,11 @@ class TerminalBroker:
             self._tab_token_mgr.revoke_session(sess.session_id)
         if self._git_push_grants is not None:
             self._git_push_grants.revoke_session(sess.session_id)
-        try:
-            await asyncio.wait_for(self._wisp_manager.close_for_session(sess.session_id), timeout=3.0)
-        except Exception:  # noqa: BLE001
-            pass
+        if self._wisp_manager is not None:
+            try:
+                await asyncio.wait_for(self._wisp_manager.close_for_session(sess.session_id), timeout=3.0)
+            except Exception:  # noqa: BLE001
+                pass
 
         async def _close_one(client: ConnectedClient) -> None:
             client.resetting = True
@@ -852,6 +994,8 @@ class TerminalBroker:
         static_frame: bool = False,
     ) -> list[str]:
         pol = self._desktop_storage_policy
+        if pol is None:
+            raise RuntimeError("desktop storage policy unavailable in standalone terminal-workbench")
         csp = DESKTOP_STATIC_CSP if static_frame else DESKTOP_CSP
         frame_opt = "SAMEORIGIN" if static_frame else "DENY"
         hdrs = [
@@ -1802,10 +1946,11 @@ class TerminalBroker:
                         sess.actor_refresh_task = None
                     prev_slot = sess.slot
                     prev_slot_id = prev_slot.slot_id
-                    try:
-                        await asyncio.wait_for(self._wisp_manager.close_for_session(sess.session_id), timeout=3.0)
-                    except Exception:  # noqa: BLE001
-                        pass
+                    if self._wisp_manager is not None:
+                        try:
+                            await asyncio.wait_for(self._wisp_manager.close_for_session(sess.session_id), timeout=3.0)
+                        except Exception:  # noqa: BLE001
+                            pass
                     old_clients = list(sess.clients.values())
                     for c in old_clients:
                         c.resetting = True
@@ -1977,6 +2122,9 @@ class TerminalBroker:
                 return
 
             if action == "delegated-actor" and method == "POST":
+                if self._actor_signer is None:
+                    await _reply(404, {"error": "delegated actor signing is unavailable in standalone terminal-workbench"})
+                    return
                 if not self.spiffe_trust_domain:
                     await _reply(400, {"error": "spiffe_trust_domain is not configured"})
                     return
@@ -2164,10 +2312,8 @@ class TerminalBroker:
             if self._sessions.get(session_id) is not sess:
                 await self._send_json(writer, 404, {"error": "session not found"})
                 return False
-            if (
-                len(sess.clients) + self._wisp_manager.count_for_session(session_id) + sess.pending_wisp_connects
-                >= MAX_CLIENTS_PER_SESSION
-            ):
+            wisp_count = self._wisp_manager.count_for_session(session_id) if self._wisp_manager is not None else 0
+            if len(sess.clients) + wisp_count + sess.pending_wisp_connects >= MAX_CLIENTS_PER_SESSION:
                 await self._send_json(writer, 429, {"error": "max concurrent clients per session reached"})
                 return False
 
@@ -2900,6 +3046,10 @@ async def _run_broker(args: argparse.Namespace) -> int:
     try:
         actor_signer: DelegatedActorSigner | None = None
         if actor_key_file:
+            if not _DESKTOP_AVAILABLE or load_delegated_actor_signer_from_file is None:
+                raise RuntimeError(
+                    "desktop delegated_actor module is required when delegatedActorKeyFile is configured"
+                )
             actor_signer = load_delegated_actor_signer_from_file(Path(actor_key_file), algorithm=actor_alg)
         elif os.environ.get("NEXUS_CLUSTER_MODE") == "1" and desktop_enabled and bool(gw_cfg.get("enabled")):
             raise ValueError(

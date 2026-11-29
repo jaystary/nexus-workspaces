@@ -2971,6 +2971,7 @@ class SchemaSuiteTest(unittest.TestCase):
             ("uid-0", lambda d: d["scheduler"].__setitem__("runAsUser", 0)),
             ("interval-1", lambda d: d["scheduler"].__setitem__("intervalSeconds", 1)),
             ("unknown-key", lambda d: d["scheduler"].__setitem__("extra", 1)),
+            ("view-object-types-forbidden-in-scheduler-yaml", lambda d: d["scheduler"].__setitem__("viewObjectTypes", ["ex:Contract"])),
             ("cpu-1000000001m", lambda d: d["scheduler"]["resources"]["limits"].__setitem__("cpu", "1000000001m")),
             ("cpu-1000000.001", lambda d: d["scheduler"]["resources"]["limits"].__setitem__("cpu", "1000000.001")),
             ("mem-1025Gi", lambda d: d["scheduler"]["resources"]["limits"].__setitem__("memory", "1025Gi")),
@@ -2999,6 +3000,8 @@ class SchemaSuiteTest(unittest.TestCase):
                 "spiffeHelperImage": f"{reg_host_path}/spiffe-helper:0.10.2@sha256:" + "b" * 64,
                 "podSecurityVersion": "v1.35",
                 "replicas": 2,
+                "viewObjectTypes": ["ex:Contract", "ex:Asset"],
+                "adapters": [],
                 "resources": {
                     "requests": {"cpu": "25m", "memory": "64Mi", "ephemeralStorage": "32Mi"},
                     "limits": {"cpu": "1000000000m", "memory": "1024Gi", "ephemeralStorage": "1048576Mi"},
@@ -3008,6 +3011,9 @@ class SchemaSuiteTest(unittest.TestCase):
         self.assertEqual(list(sched_chart_validator.iter_errors(chart_ok)), [])
         for label, mutate in (
             ("chart-replicas-3", lambda d: d["scheduler"].__setitem__("replicas", 3)),
+            ("chart-view-object-types-bad", lambda d: d["scheduler"].__setitem__("viewObjectTypes", ["Contract"])),
+            ("chart-view-object-types-dup", lambda d: d["scheduler"].__setitem__("viewObjectTypes", ["ex:A", "ex:A"])),
+            ("chart-view-object-types-17", lambda d: d["scheduler"].__setitem__("viewObjectTypes", [f"ex:T{i:02d}" for i in range(17)])),
             ("chart-cpu-1000000001m", lambda d: d["scheduler"]["resources"]["limits"].__setitem__("cpu", "1000000001m")),
             ("chart-mem-2000Gi", lambda d: d["scheduler"]["resources"]["limits"].__setitem__("memory", "2000Gi")),
             ("chart-mem-huge-Gi", lambda d: d["scheduler"]["resources"]["limits"].__setitem__("memory", "99999999999999999999Gi")),
@@ -3018,15 +3024,17 @@ class SchemaSuiteTest(unittest.TestCase):
                 mutate(bad)
                 self.assertTrue(list(sched_chart_validator.iter_errors(bad)), f"charts/scheduler schema accepted {label}")
 
-        # Scheduler runtime wiring extensions (readBindings, projectCapabilities, schedulesBundleConfigMap,
-        # schedulesBundleJson, and durable PostgreSQL database wiring) across all three schemas.
+        # Scheduler runtime wiring extensions (readBindings, projectCapabilities, viewObjectTypes,
+        # schedulesBundleConfigMap, schedulesBundleJson, and durable PostgreSQL database wiring) across all three schemas.
         inst_rw = copy.deepcopy(inst_ok)
         inst_rw["installation"]["core"]["schedulers"][0]["readBindings"] = ["state-read-a", "state-read-b"]
         inst_rw["installation"]["core"]["schedulers"][0]["projectCapabilities"] = ["cap-alpha", "cap-beta"]
+        inst_rw["installation"]["core"]["schedulers"][0]["viewObjectTypes"] = ["ex:Contract", "ex:Asset_1"]
         self.assertEqual(list(inst_validator.iter_errors(inst_rw)), [])
         inst_rw_empty = copy.deepcopy(inst_ok)
         inst_rw_empty["installation"]["core"]["schedulers"][0]["readBindings"] = []
         inst_rw_empty["installation"]["core"]["schedulers"][0]["projectCapabilities"] = []
+        inst_rw_empty["installation"]["core"]["schedulers"][0]["viewObjectTypes"] = []
         self.assertEqual(list(inst_validator.iter_errors(inst_rw_empty)), [])
         for label, mutate in (
             ("read-bindings-null", lambda d: d["installation"]["core"]["schedulers"][0].__setitem__("readBindings", None)),
@@ -3037,6 +3045,12 @@ class SchemaSuiteTest(unittest.TestCase):
             ("project-caps-dup", lambda d: d["installation"]["core"]["schedulers"][0].__setitem__("projectCapabilities", ["c1", "c1"])),
             ("project-caps-invalid", lambda d: d["installation"]["core"]["schedulers"][0].__setitem__("projectCapabilities", ["bad_cap"])),
             ("project-caps-17", lambda d: d["installation"]["core"]["schedulers"][0].__setitem__("projectCapabilities", [f"p-{i}" for i in range(17)])),
+            ("view-object-types-null", lambda d: d["installation"]["core"]["schedulers"][0].__setitem__("viewObjectTypes", None)),
+            ("view-object-types-dup", lambda d: d["installation"]["core"]["schedulers"][0].__setitem__("viewObjectTypes", ["ex:Contract", "ex:Contract"])),
+            ("view-object-types-no-colon", lambda d: d["installation"]["core"]["schedulers"][0].__setitem__("viewObjectTypes", ["Contract"])),
+            ("view-object-types-space", lambda d: d["installation"]["core"]["schedulers"][0].__setitem__("viewObjectTypes", ["ex:Bad Type"])),
+            ("view-object-types-17", lambda d: d["installation"]["core"]["schedulers"][0].__setitem__("viewObjectTypes", [f"ex:T{i:02d}" for i in range(17)])),
+            ("view-object-types-97chars", lambda d: d["installation"]["core"]["schedulers"][0].__setitem__("viewObjectTypes", ["ex:" + ("A" * 94)])),
         ):
             with self.subTest(bad_inst_sched_wiring=label):
                 bad = copy.deepcopy(inst_rw)
