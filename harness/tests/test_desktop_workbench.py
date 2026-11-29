@@ -45,7 +45,7 @@ DESKTOP_DIR = WORKBENCH_DIR / "desktop"
 sys.path.insert(0, str(WORKBENCH_DIR))
 
 from auth import Authenticator, compute_owner_sub_hash  # noqa: E402
-from broker import DESKTOP_CSP, MAX_CLIENTS_PER_SESSION, TerminalBroker  # noqa: E402
+from broker import DESKTOP_CSP, DESKTOP_STATIC_CSP, MAX_CLIENTS_PER_SESSION, TerminalBroker  # noqa: E402
 from desktop.exec_9p import (  # noqa: E402
     EXEC_EXIT,
     EXEC_START,
@@ -64,7 +64,16 @@ from desktop.exec_9p import (  # noqa: E402
     P9_DOTL_RDWR,
     P9_DOTL_TRUNC,
     P9_MAX_MSIZE,
+    P9_NOFID,
+    P9_RATTACH,
+    P9_RGETATTR,
+    P9_RWALK,
+    P9_TATTACH,
+    P9_TGETATTR,
+    P9_TWALK,
     P9_VERSION,
+    _pack_p9_msg,
+    _pack_p9_str,
     encode_exec_frame,
     run_exec_channel,
 )
@@ -2742,6 +2751,664 @@ printf 'DEC_SLEEP_AFTER=%s\\n' "$(nexus_route_decide sleep)"
                 await agent.shutdown()
 
         asyncio.run(_agent_ws_bulk())
+
+
+class LiveUnkernelBundleRuntimeTests(unittest.TestCase):
+    """Verifies live same-origin Unkernel bundle serving, split CSP, RFC 9110 Range,
+    non-root 9p2000.L UID/GID projection, desktop.js manifest/Wisp bridge parity,
+    and build-unkernel-bundle.sh + unkernel-nexus.patch security guards.
+    """
+
+    def setUp(self) -> None:
+        self.tmp_dir = Path(tempfile.mkdtemp(prefix="nexus-unkernel-live-test-"))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+    def test_static_csp_split_range_head_etag_and_security_headers(self) -> None:
+        bundle_dir = self.tmp_dir / "bundle"
+        (bundle_dir / "unkernel" / "distros").mkdir(parents=True)
+        (bundle_dir / "unkernel" / "assets").mkdir(parents=True)
+
+        erofs_bytes = bytes((i * 37) & 0xFF for i in range(180_000))
+        (bundle_dir / "unkernel" / "distros" / "alpine-test.erofs").write_bytes(erofs_bytes)
+        (bundle_dir / "unkernel" / "assets" / "unkernel.wasm").write_bytes(b"\x00asm\x01\x00\x00\x00")
+        (bundle_dir / "unkernel" / "index.html").write_text(
+            "<!doctype html><html><head><title>Unkernel</title></head><body>ok</body></html>\n",
+            encoding="utf-8",
+        )
+        (bundle_dir / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "runtime": "unkernel",
+                    "version": "test",
+                    "origin_policy": "same-origin-only",
+                    "entry": "unkernel/index.html",
+                    "default_distro": "alpine",
+                    "assets": ["unkernel/index.html", "unkernel/distros/alpine-test.erofs"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Plant a symlink escape inside bundle_dir that MUST fail closed with 404.
+        outside_secret = self.tmp_dir / "outside-secret.txt"
+        outside_secret.write_text("top-secret\n", encoding="utf-8")
+        (bundle_dir / "escape.txt").symlink_to(outside_secret)
+
+        state_dir = self.tmp_dir / "state"
+        proc, ready = _spawn_broker_subprocess(
+            [
+                "--backend",
+                "local-pty",
+                "--allow-unverified-local-headers",
+                "--state-dir",
+                str(state_dir),
+                "--desktop-enabled",
+                "--desktop-static-dir",
+                str(bundle_dir),
+            ]
+        )
+        try:
+            port = int(ready["port"])
+            base = f"http://127.0.0.1:{port}"
+            alice = _alice_headers(port)
+
+            # 1. Top-level /desktop/ keeps X-Frame-Options: DENY and strict DESKTOP_CSP (zero unsafe-inline).
+            st_root, hdr_root, _ = _http_req(f"{base}/desktop/", headers=alice)
+            self.assertEqual(st_root, 200)
+            self.assertEqual(hdr_root.get("x-frame-options"), "DENY")
+            self.assertEqual(hdr_root.get("content-security-policy"), DESKTOP_CSP)
+            self.assertIn("frame-ancestors 'none'", hdr_root.get("content-security-policy", ""))
+            self.assertNotIn("unsafe-inline", hdr_root.get("content-security-policy", ""))
+            self.assertEqual(hdr_root.get("cross-origin-opener-policy"), "same-origin")
+            self.assertEqual(hdr_root.get("cross-origin-embedder-policy"), "require-corp")
+            self.assertEqual(hdr_root.get("cross-origin-resource-policy"), "same-origin")
+
+            # 2. /desktop/static/unkernel/index.html uses X-Frame-Options: SAMEORIGIN + DESKTOP_STATIC_CSP
+            #    while keeping script-src strictly locked (no unsafe-inline / unsafe-eval) and connect-src 'self'.
+            st_doc, hdr_doc, body_doc = _http_req(f"{base}/desktop/static/unkernel/index.html", headers=alice)
+            self.assertEqual(st_doc, 200)
+            self.assertIn(b"Unkernel", body_doc)
+            self.assertEqual(hdr_doc.get("x-frame-options"), "SAMEORIGIN")
+            csp_static = hdr_doc.get("content-security-policy", "")
+            self.assertEqual(csp_static, DESKTOP_STATIC_CSP)
+            self.assertIn("frame-ancestors 'self'", csp_static)
+            self.assertIn("manifest-src 'self'", csp_static)
+            self.assertIn("script-src 'self' 'wasm-unsafe-eval'", csp_static)
+            self.assertIn("connect-src 'self'", csp_static)
+            self.assertNotIn("'unsafe-eval'", csp_static)
+            self.assertEqual(hdr_doc.get("cross-origin-opener-policy"), "same-origin")
+            self.assertEqual(hdr_doc.get("cross-origin-embedder-policy"), "require-corp")
+            self.assertEqual(hdr_doc.get("cross-origin-resource-policy"), "same-origin")
+
+            # 3. HEAD on .erofs returns 200 with Content-Length, ETag, Accept-Ranges, empty body (and ignores Range).
+            erofs_url = f"{base}/desktop/static/unkernel/distros/alpine-test.erofs"
+            st_head, hdr_head, body_head = _http_req(
+                erofs_url,
+                method="HEAD",
+                headers={**alice, "Range": "bytes=0-100"},
+            )
+            self.assertEqual(st_head, 200)
+            self.assertEqual(body_head, b"")
+            self.assertEqual(hdr_head.get("content-length"), str(len(erofs_bytes)))
+            self.assertEqual(hdr_head.get("accept-ranges"), "bytes")
+            self.assertEqual(hdr_head.get("content-type"), "application/octet-stream")
+            etag = hdr_head.get("etag", "")
+            self.assertTrue(etag.startswith('"') and etag.endswith('"'), etag)
+
+            # 4. HEAD and GET on missing static asset BOTH return 404 with aligned SAMEORIGIN + DESKTOP_STATIC_CSP (R1-L3).
+            st_miss_head, hdr_miss_head, body_miss_head = _http_req(
+                f"{base}/desktop/static/does-not-exist.erofs",
+                method="HEAD",
+                headers=alice,
+            )
+            self.assertEqual(st_miss_head, 404)
+            self.assertEqual(body_miss_head, b"")
+            self.assertEqual(hdr_miss_head.get("x-frame-options"), "SAMEORIGIN")
+            self.assertEqual(hdr_miss_head.get("content-security-policy"), DESKTOP_STATIC_CSP)
+
+            st_miss_get, hdr_miss_get, _ = _http_req(
+                f"{base}/desktop/static/does-not-exist.erofs",
+                method="GET",
+                headers=alice,
+            )
+            self.assertEqual(st_miss_get, 404)
+            self.assertEqual(hdr_miss_get.get("x-frame-options"), "SAMEORIGIN")
+            self.assertEqual(hdr_miss_get.get("content-security-policy"), DESKTOP_STATIC_CSP)
+
+            # 5. Single byte-Range (start-end, suffix, open-ended) returns 206 Partial Content with exact slices.
+            st_r1, hdr_r1, body_r1 = _http_req(erofs_url, headers={**alice, "Range": "bytes=0-65535"})
+            self.assertEqual(st_r1, 206)
+            self.assertEqual(hdr_r1.get("content-range"), f"bytes 0-65535/{len(erofs_bytes)}")
+            self.assertEqual(body_r1, erofs_bytes[:65536])
+
+            st_r2, hdr_r2, body_r2 = _http_req(erofs_url, headers={**alice, "Range": "bytes=-1024"})
+            self.assertEqual(st_r2, 206)
+            self.assertEqual(hdr_r2.get("content-range"), f"bytes {len(erofs_bytes) - 1024}-{len(erofs_bytes) - 1}/{len(erofs_bytes)}")
+            self.assertEqual(body_r2, erofs_bytes[-1024:])
+
+            st_r3, hdr_r3, body_r3 = _http_req(erofs_url, headers={**alice, "Range": "bytes=170000-"})
+            self.assertEqual(st_r3, 206)
+            self.assertEqual(hdr_r3.get("content-range"), f"bytes 170000-{len(erofs_bytes) - 1}/{len(erofs_bytes)}")
+            self.assertEqual(body_r3, erofs_bytes[170000:])
+
+            # 6. Out-of-bounds / invalid Range AND >4300-digit DoS Range headers return clean RFC 9110 responses (R1-M5).
+            st_416, hdr_416, body_416 = _http_req(erofs_url, headers={**alice, "Range": "bytes=9999999-"})
+            self.assertEqual(st_416, 416)
+            self.assertEqual(hdr_416.get("content-range"), f"bytes */{len(erofs_bytes)}")
+            self.assertEqual(body_416, b"")
+
+            huge_nines = "9" * 5000
+            st_huge_start, _, _ = _http_req(erofs_url, headers={**alice, "Range": f"bytes={huge_nines}-"})
+            self.assertEqual(st_huge_start, 416)
+            st_huge_end, hdr_huge_end, body_huge_end = _http_req(
+                erofs_url, headers={**alice, "Range": f"bytes=0-{huge_nines}"}
+            )
+            self.assertEqual(st_huge_end, 206)
+            self.assertEqual(hdr_huge_end.get("content-range"), f"bytes 0-{len(erofs_bytes) - 1}/{len(erofs_bytes)}")
+            self.assertEqual(len(body_huge_end), len(erofs_bytes))
+            st_huge_sfx, _, body_huge_sfx = _http_req(erofs_url, headers={**alice, "Range": f"bytes=-{huge_nines}"})
+            self.assertEqual(st_huge_sfx, 206)
+            self.assertEqual(len(body_huge_sfx), len(erofs_bytes))
+            st_huge_zero, _, _ = _http_req(erofs_url, headers={**alice, "Range": f"bytes=-{'0' * 5000}"})
+            self.assertEqual(st_huge_zero, 416)
+
+            # 7. If-None-Match returns 304 Not Modified; matching If-Range returns 206; stale If-Range returns 200.
+            st_304, _, body_304 = _http_req(erofs_url, headers={**alice, "If-None-Match": etag})
+            self.assertEqual(st_304, 304)
+            self.assertEqual(body_304, b"")
+
+            st_ir_ok, _, body_ir_ok = _http_req(
+                erofs_url,
+                headers={**alice, "Range": "bytes=10-19", "If-Range": etag},
+            )
+            self.assertEqual(st_ir_ok, 206)
+            self.assertEqual(body_ir_ok, erofs_bytes[10:20])
+
+            st_ir_stale, _, body_ir_stale = _http_req(
+                erofs_url,
+                headers={**alice, "Range": "bytes=10-19", "If-Range": '"stale-etag"'},
+            )
+            self.assertEqual(st_ir_stale, 200)
+            self.assertEqual(len(body_ir_stale), len(erofs_bytes))
+
+            # 8. Symlink escape and path traversal under /desktop/static/ fail closed (404).
+            st_sym, _, _ = _http_req(f"{base}/desktop/static/escape.txt", headers=alice)
+            self.assertEqual(st_sym, 404)
+            st_trav, _, _ = _http_req(f"{base}/desktop/static/..%2foutside-secret.txt", headers=alice)
+            self.assertEqual(st_trav, 404)
+        finally:
+            _stop_proc(proc)
+
+    def test_ninep_nonroot_uname_projection_refuses_root_zero(self) -> None:
+        work = self.tmp_dir / "work-9p"
+        work.mkdir(parents=True)
+        (work / "sample.txt").write_text("ok\n", encoding="utf-8")
+
+        def _attach_and_getattr(uname: str, n_uname: int) -> tuple[int, int]:
+            srv = NineP2000LServer(work)
+            try:
+                tattach = _pack_p9_msg(
+                    P9_TATTACH,
+                    1,
+                    struct.pack("<II", 1, P9_NOFID)
+                    + _pack_p9_str(uname)
+                    + _pack_p9_str("/work")
+                    + struct.pack("<I", n_uname),
+                )
+                rattach = srv.handle_packet(tattach)
+                self.assertEqual(rattach[4], P9_RATTACH)
+
+                tgetattr = _pack_p9_msg(P9_TGETATTR, 2, struct.pack("<IQ", 1, 0x07FF))
+                rgetattr = srv.handle_packet(tgetattr)
+                self.assertEqual(rgetattr[4], P9_RGETATTR)
+                # Rgetattr layout after 7-byte header: valid(8) + qid(13) + mode(4) + uid(4) + gid(4)
+                uid, gid = struct.unpack_from("<II", rgetattr, 7 + 8 + 13 + 4)
+                return uid, gid
+            finally:
+                srv.close()
+
+        # Default attach and Linux P9_NONUNAME with non-numeric uname keep 65532:65532.
+        self.assertEqual(_attach_and_getattr("nonroot", 65532), (65532, 65532))
+        self.assertEqual(_attach_and_getattr("nobody", 0xFFFFFFFF), (65532, 65532))
+
+        # Non-root guest uname="<uid>:<gid>" (as sent by Alpine mount-work.sh) projects cleanly.
+        self.assertEqual(_attach_and_getattr("1000:1000", 0xFFFFFFFF), (1000, 1000))
+        self.assertEqual(_attach_and_getattr("1000:2000", 0xFFFFFFFF), (1000, 2000))
+        self.assertEqual(_attach_and_getattr("1000:2000", 1000), (1000, 2000))
+        self.assertEqual(_attach_and_getattr("nobody", 1000), (1000, 1000))
+
+        # Security boundary: root (0), negative, overflow, or malformed unames MUST NEVER project UID/GID 0!
+        for bad_uname, bad_n in [
+            ("0:0", 0xFFFFFFFF),
+            ("0:1000", 0xFFFFFFFF),
+            ("1000:0", 0xFFFFFFFF),
+            ("root", 0),
+            ("nobody", 0),
+            ("-1:1000", 0xFFFFFFFF),
+            ("4294967294:4294967294", 0xFFFFFFFF),
+            ("4294967295:4294967295", 0xFFFFFFFF),
+            ("0:0", 0),
+        ]:
+            uid, gid = _attach_and_getattr(bad_uname, bad_n)
+            self.assertEqual((uid, gid), (65532, 65532), f"failed for uname={bad_uname!r}, n_uname={bad_n}")
+
+        # R1-L4: Per-fid UID/GID isolation across simultaneous multi-attach + Twalk on one server instance.
+        srv = NineP2000LServer(work)
+        try:
+            for fid, uname, n_uname in [(1, "1000:1000", 0xFFFFFFFF), (2, "nonroot", 65532)]:
+                tattach = _pack_p9_msg(
+                    P9_TATTACH,
+                    fid,
+                    struct.pack("<II", fid, P9_NOFID)
+                    + _pack_p9_str(uname)
+                    + _pack_p9_str("/work")
+                    + struct.pack("<I", n_uname),
+                )
+                self.assertEqual(srv.handle_packet(tattach)[4], P9_RATTACH)
+            for src_fid, dst_fid in [(1, 11), (2, 12)]:
+                twalk = _pack_p9_msg(
+                    P9_TWALK,
+                    dst_fid,
+                    struct.pack("<IIH", src_fid, dst_fid, 1) + _pack_p9_str("sample.txt"),
+                )
+                self.assertEqual(srv.handle_packet(twalk)[4], P9_RWALK)
+
+            def _getattr_fid(fid: int) -> tuple[int, int]:
+                r = srv.handle_packet(_pack_p9_msg(P9_TGETATTR, 100 + fid, struct.pack("<IQ", fid, 0x07FF)))
+                self.assertEqual(r[4], P9_RGETATTR)
+                return struct.unpack_from("<II", r, 7 + 8 + 13 + 4)
+
+            self.assertEqual(_getattr_fid(1), (1000, 1000))
+            self.assertEqual(_getattr_fid(11), (1000, 1000))
+            self.assertEqual(_getattr_fid(2), (65532, 65532))
+            self.assertEqual(_getattr_fid(12), (65532, 65532))
+
+            # R2-L1: In-place Twalk (newfid == fid) MUST clunk any open FD on the prior fid rather than leaking it!
+            leaked_fd = os.open(work / "sample.txt", os.O_RDONLY)
+            srv._fids[11].fd = leaked_fd
+            twalk_inplace = _pack_p9_msg(P9_TWALK, 150, struct.pack("<IIH", 11, 11, 0))
+            self.assertEqual(srv.handle_packet(twalk_inplace)[4], P9_RWALK)
+            with self.assertRaises(OSError):
+                os.fstat(leaked_fd)
+            self.assertEqual(_getattr_fid(11), (1000, 1000))
+        finally:
+            srv.close()
+
+    def test_desktop_js_manifest_entry_validation_and_wisp_bridge_parity(self) -> None:
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node binary not available in PATH")
+
+        desktop_js = DESKTOP_DIR / "ui" / "desktop.js"
+        # Syntax check first.
+        chk = subprocess.run([node_bin, "--check", str(desktop_js)], capture_output=True, text=True)
+        self.assertEqual(chk.returncode, 0, chk.stderr)
+
+        # Execute the real desktop.js inside a minimal Node vm harness and assert validateManifestEntry,
+        # buildUnkernelIframeUrl, and NexusWispBridge dual-MessagePort stream-ID parity isolation!
+        harness_js = r"""
+const fs = require("node:fs");
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+const msgListeners = [];
+const wsInstances = [];
+class MockWebSocket {
+  static CONNECTING = 0;
+  static OPEN = 1;
+  static CLOSING = 2;
+  static CLOSED = 3;
+  constructor(url) {
+    this.url = url;
+    this.readyState = MockWebSocket.CONNECTING;
+    this.listeners = {};
+    this.closedWith = null;
+    this.sent = [];
+    wsInstances.push(this);
+  }
+  addEventListener(ev, fn) {
+    (this.listeners[ev] = this.listeners[ev] || []).push(fn);
+  }
+  emit(ev, payload) {
+    for (const fn of this.listeners[ev] || []) fn(payload);
+  }
+  send(data) { this.sent.push(data); }
+  close(code, reason) {
+    this.closedWith = { code, reason };
+    this.readyState = MockWebSocket.CLOSED;
+  }
+}
+const createdChannels = [];
+class MockMessageChannel {
+  constructor() {
+    this.closedCount = 0;
+    const mk = () => ({
+      onmessage: null,
+      posted: [],
+      closed: false,
+      postMessage(msg) { this.posted.push(msg); },
+      close() { this.closed = true; },
+    });
+    this.port1 = mk();
+    this.port2 = mk();
+    createdChannels.push(this);
+  }
+}
+const sandbox = {
+  console,
+  Uint8Array,
+  DataView,
+  ArrayBuffer,
+  URLSearchParams,
+  WebSocket: MockWebSocket,
+  MessageChannel: MockMessageChannel,
+  CustomEvent: class CustomEvent { constructor(t, o) { this.type = t; this.detail = o && o.detail; } },
+  setTimeout,
+  clearTimeout,
+  document: {
+    body: { dataset: { desktopPath: "/desktop", terminalPath: "/terminal", handoverAt: "780" } },
+    querySelector: () => null,
+    getElementById: () => null,
+  },
+  window: {
+    location: { protocol: "https:", host: "stream.example.invalid", origin: "https://stream.example.invalid" },
+    addEventListener(ev, fn) { if (ev === "message") msgListeners.push(fn); },
+    dispatchEvent() {},
+  },
+  self: { crossOriginIsolated: true },
+  WebAssembly: { Suspending: function () {} },
+};
+sandbox.globalThis = sandbox;
+vm.runInNewContext(src, sandbox, { filename: "desktop.js" });
+
+const {
+  validateManifestEntry,
+  buildUnkernelIframeUrl,
+  WispHandoverClient,
+  NexusWispBridge,
+} = sandbox.window.__nexusDesktopHelpers;
+
+// 1. validateManifestEntry allowlist vs fail-closed rejections.
+assert.equal(validateManifestEntry("unkernel/index.html"), "unkernel/index.html");
+assert.equal(validateManifestEntry("boot.html"), "boot.html");
+for (const bad of [
+  null, undefined, "", 123,
+  "../escape.html", "unkernel/../escape.html", "./index.html", "a/./b.html",
+  "/abs/index.html", "https://evil.example/index.html", "javascript:alert(1)",
+  "unkernel/index.js", "unkernel/index.html?x=1", "unkernel\\index.html",
+]) {
+  assert.equal(validateManifestEntry(bad), null, `expected rejection for ${String(bad)}`);
+}
+
+// 2. buildUnkernelIframeUrl enforces same-origin relative path & RAM-only flags.
+const ramUrl = buildUnkernelIframeUrl("unkernel/index.html", { default_distro: "alpine" }, { ramOnly: true });
+assert.ok(ramUrl.startsWith("/desktop/static/unkernel/index.html?"), ramUrl);
+assert.ok(ramUrl.includes("ramonly=1"), ramUrl);
+assert.ok(ramUrl.includes("routes=0"), ramUrl);
+const cacheUrl = buildUnkernelIframeUrl("unkernel/index.html", { default_distro: "alpine" }, { ramOnly: false, indexedDbDisabled: false });
+assert.ok(!cacheUrl.includes("ramonly=1"), cacheUrl);
+assert.ok(!cacheUrl.includes("data=0"), cacheUrl);
+// R2-L5: When persistence.indexedDb is false (even in browser-cache mode), disable IndexedDB data/autosuspend!
+const noIdbUrl = buildUnkernelIframeUrl("unkernel/index.html", { default_distro: "alpine" }, { ramOnly: false, indexedDbDisabled: true });
+assert.ok(noIdbUrl.includes("data=0") && noIdbUrl.includes("autosuspend=0"), noIdbUrl);
+assert.ok(!noIdbUrl.includes("ramonly=1"), noIdbUrl);
+
+// 3. NexusWispBridge enforces strict odd (guest) / even (host) stream-ID parity isolation!
+const sentToMux = [];
+const fakeClient = {
+  sendBinary(raw) { sentToMux.push(new Uint8Array(raw)); },
+};
+const bridge = new NexusWispBridge(fakeClient, { sessionId: "tui-test", ramOnly: true });
+const guestPosted = [];
+const hostPosted = [];
+const mkPort = (bag) => ({
+  onmessage: null,
+  postMessage(msg) { bag.push(msg); },
+  close() {},
+});
+bridge.guestPort = mkPort(guestPosted);
+bridge.hostPort = mkPort(hostPosted);
+bridge._bindPort(bridge.guestPort, 1, bridge.guestStreams);
+bridge._bindPort(bridge.hostPort, 0, bridge.hostStreams);
+
+const mkPkt = (type, sid, extra = [0xaa]) => {
+  const b = new Uint8Array(5 + extra.length);
+  b[0] = type;
+  new DataView(b.buffer).setUint32(1, sid >>> 0, true);
+  b.set(extra, 5);
+  return b;
+};
+
+// Guest port accepts odd stream 1, drops even stream 2 and control stream 0.
+bridge.guestPort.onmessage({ data: { type: "wisp:tx", packet: mkPkt(0x01, 1) } });
+bridge.guestPort.onmessage({ data: { type: "wisp:tx", packet: mkPkt(0x01, 2) } });
+bridge.guestPort.onmessage({ data: { type: "wisp:tx", packet: mkPkt(0x02, 0) } });
+// Host port accepts even stream 2, drops odd stream 3 and control stream 0.
+bridge.hostPort.onmessage({ data: { type: "wisp:tx", packet: mkPkt(0x01, 2) } });
+bridge.hostPort.onmessage({ data: { type: "wisp:tx", packet: mkPkt(0x01, 3) } });
+bridge.hostPort.onmessage({ data: { type: "wisp:tx", packet: mkPkt(0x02, 0) } });
+
+assert.equal(sentToMux.length, 2, "only parity-valid stream packets may reach WispHandoverClient");
+assert.equal(new DataView(sentToMux[0].buffer).getUint32(1, true), 1);
+assert.equal(new DataView(sentToMux[1].buffer).getUint32(1, true), 2);
+
+// Inbound routing: odd -> guestPort only; even -> hostPort only; stream 0 CONTINUE -> wisp:hello on both!
+bridge.handleServerBinary(mkPkt(0x03, 0, [64, 0, 0, 0]));
+bridge.handleServerBinary(mkPkt(0x02, 1, [0x11]));
+bridge.handleServerBinary(mkPkt(0x02, 2, [0x22]));
+
+assert.equal(JSON.stringify(guestPosted.filter((m) => m.type === "wisp:hello")), JSON.stringify([{ type: "wisp:hello", credit: 64 }]));
+assert.equal(JSON.stringify(hostPosted.filter((m) => m.type === "wisp:hello")), JSON.stringify([{ type: "wisp:hello", credit: 64 }]));
+const guestRxSids = guestPosted.filter((m) => m.type === "wisp:rx").map((m) => new DataView(m.packet.buffer, m.packet.byteOffset, m.packet.byteLength).getUint32(1, true));
+const hostRxSids = hostPosted.filter((m) => m.type === "wisp:rx").map((m) => new DataView(m.packet.buffer, m.packet.byteOffset, m.packet.byteLength).getUint32(1, true));
+assert.deepEqual(guestRxSids, [1]);
+assert.deepEqual(hostRxSids, [2]);
+
+// Reset clears active stream sets and notifies both ports.
+bridge.handleServerReset("reconnect");
+assert.equal(guestPosted.some((m) => m.type === "wisp:reset"), true);
+assert.equal(hostPosted.some((m) => m.type === "wisp:reset"), true);
+
+// 4. R1-M1 + R1-L2: Duplicate nexus:iframe-ready with same bootId MUST NOT tear down live ports;
+//    genuine reload with new bootId MUST tear down old ports and advance firstGuestId/firstHostId monotonically!
+const iframePosted = [];
+const fakeContentWin = {
+  postMessage(msg) { iframePosted.push(msg); },
+};
+const bridge2 = new NexusWispBridge(fakeClient, { sessionId: "tui-boot", ramOnly: true });
+bridge2.attachIframe({ contentWindow: fakeContentWin });
+const onWinMsg = msgListeners[msgListeners.length - 1];
+onWinMsg({ origin: "https://stream.example.invalid", source: fakeContentWin, data: { type: "nexus:iframe-ready", bootId: "boot-a" } });
+assert.equal(iframePosted.length, 1);
+assert.equal(iframePosted[0].bootId, "boot-a");
+assert.equal(iframePosted[0].firstGuestId, 1);
+assert.equal(iframePosted[0].firstHostId, 2);
+const origGuestPort = bridge2.guestPort;
+const origHostPort = bridge2.hostPort;
+// Duplicate 250ms retry ping with same bootId keeps ports alive!
+onWinMsg({ origin: "https://stream.example.invalid", source: fakeContentWin, data: { type: "nexus:iframe-ready", bootId: "boot-a" } });
+assert.equal(iframePosted.length, 1, "duplicate bootId must not re-issue ports");
+assert.equal(origGuestPort.closed, false, "duplicate bootId must not close live guestPort");
+assert.equal(origHostPort.closed, false, "duplicate bootId must not close live hostPort");
+// Send traffic on sid=5 (guest) and sid=6 (host), then reload with boot-b -> monotonic IDs 7 & 8!
+bridge2.guestPort.onmessage({ data: { type: "wisp:tx", packet: mkPkt(0x01, 5) } });
+bridge2.hostPort.onmessage({ data: { type: "wisp:tx", packet: mkPkt(0x01, 6) } });
+onWinMsg({ origin: "https://stream.example.invalid", source: fakeContentWin, data: { type: "nexus:iframe-ready", bootId: "boot-b" } });
+assert.equal(origGuestPort.closed, true, "genuine reload must tear down prior guestPort");
+assert.equal(origHostPort.closed, true, "genuine reload must tear down prior hostPort");
+assert.equal(iframePosted.length, 2);
+assert.equal(iframePosted[1].bootId, "boot-b");
+assert.equal(iframePosted[1].firstGuestId, 7);
+assert.equal(iframePosted[1].firstHostId, 8);
+
+// 5. R1-M2 + R1-L1: Superseded CONNECTING socket is closed immediately, cannot corrupt healthy connId/auth,
+//    and primary close(4000) outside active swap triggers reset + reconnect!
+const resets = [];
+const wc = new WispHandoverClient("tui-r1m2");
+wc.onWispReset = (r) => resets.push(r);
+wc.connectInitial();
+const sock1 = wsInstances[wsInstances.length - 1];
+assert.equal(wc.connectingWs, sock1);
+// Second connectInitial while sock1 is still CONNECTING supersedes & closes sock1.
+wc.connectInitial();
+const sock2 = wsInstances[wsInstances.length - 1];
+assert.equal(sock1.closedWith && sock1.closedWith.code, 1000);
+assert.equal(wc.connectingWs, sock2);
+// Late open/message on sock1 MUST be ignored and cannot poison sock2!
+sock1.readyState = MockWebSocket.OPEN;
+sock1.emit("open");
+assert.equal(wc.ws, null);
+sock2.readyState = MockWebSocket.OPEN;
+sock2.emit("open");
+assert.equal(wc.ws, sock2);
+sock2.emit("message", { data: JSON.stringify({ type: "wisp_ready", conn_id: "wconn-good", epoch: 2, handover_at_seconds: 780 }) });
+assert.equal(wc.connId, "wconn-good");
+sock1.emit("message", { data: JSON.stringify({ type: "wisp_ready", conn_id: "wconn-stale", epoch: 1 }) });
+sock1.emit("message", { data: JSON.stringify({ type: "auth_expired", reason: "stale socket" }) });
+assert.equal(wc.connId, "wconn-good", "stale socket must not overwrite connId");
+assert.equal(wc.retired, false, "stale socket must not retire healthy session");
+// R1-L1: Active primary closes with 4000 outside waitingServerFence and with no pendingHandoverWs -> reset + reconnect timer!
+sock2.emit("close", { code: 4000, wasClean: true });
+assert.equal(wc.ws, null);
+assert.ok(resets.includes("handover lost"), `expected handover lost reset, got ${JSON.stringify(resets)}`);
+assert.ok(wc.reconnectTimer !== null, "expected Layer-2 reconnect timer on lost 4000 swap");
+wc.clearTimers();
+
+// 6. R2-M1: Cross-socket TCP jitter ordering: fence -> close(4000) on oldWs BEFORE handover_ack on newWs
+//    MUST complete cleanly onto ws2 with ZERO reset and ZERO reconnectTimer!
+const hoResets = [];
+const wc2 = new WispHandoverClient("tui-r2m1");
+wc2.onWispReset = (r) => hoResets.push(r);
+wc2.connectInitial();
+const oldWs = wsInstances[wsInstances.length - 1];
+oldWs.readyState = MockWebSocket.OPEN;
+oldWs.emit("open");
+oldWs.emit("message", { data: JSON.stringify({ type: "wisp_ready", conn_id: "wconn-old", epoch: 1, handover_at_seconds: 780 }) });
+// Start pending handover socket manually (matching performPreExpiryHandover after auth ping)
+const newWs = new MockWebSocket("wss://stream.example.invalid/desktop/ws/wisp/tui-r2m1?epoch=2&handover=wconn-old");
+wc2.handingOver = true;
+wc2.pendingHandoverWs = newWs;
+wc2.attachSocket(newWs, true);
+newWs.readyState = MockWebSocket.OPEN;
+newWs.emit("open");
+newWs.emit("message", { data: JSON.stringify({ type: "wisp_ready", awaiting_handover: true, epoch: 2 }) });
+// Server sends handover_server_fence THEN close(4000) on oldWs BEFORE handover_ack arrives on newWs!
+oldWs.emit("message", { data: JSON.stringify({ type: "handover_server_fence", epoch: 2 }) });
+oldWs.readyState = MockWebSocket.CLOSED;
+oldWs.emit("close", { code: 4000, wasClean: true });
+assert.equal(hoResets.length, 0, "close(4000) while pendingHandoverWs active must not reset");
+assert.equal(wc2.reconnectTimer, null, "close(4000) while pendingHandoverWs active must not schedule reconnect");
+// Now handover_ack arrives on newWs -> completes swap seamlessly!
+newWs.emit("message", { data: JSON.stringify({ type: "handover_ack", conn_id: "wconn-new", epoch: 2, handover_count: 1 }) });
+assert.equal(wc2.ws, newWs, "expected seamless swap onto newWs");
+assert.equal(wc2.connId, "wconn-new");
+assert.equal(hoResets.length, 0, "zero resets across jittered handover");
+assert.equal(wc2.reconnectTimer, null, "zero reconnect timer across jittered handover");
+// R2-L2: Once showAuthExpired retires the client, performPreExpiryHandover is a strict no-op.
+wc2.showAuthExpired("revoked");
+const beforeWsCount = wsInstances.length;
+wc2.performPreExpiryHandover();
+assert.equal(wsInstances.length, beforeWsCount, "retired client must never open a handover socket");
+wc2.clearTimers();
+
+console.log("OK");
+"""
+        run_res = subprocess.run(
+            [node_bin, "-e", harness_js, str(desktop_js)],
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+        )
+        self.assertEqual(run_res.returncode, 0, f"stdout={run_res.stdout}\nstderr={run_res.stderr}")
+        self.assertEqual(run_res.stdout.strip(), "OK")
+
+    def test_unkernel_patch_and_bundle_builder_hygiene_and_guards(self) -> None:
+        patch_path = DESKTOP_DIR / "unkernel-nexus.patch"
+        builder_path = DESKTOP_DIR / "build-unkernel-bundle.sh"
+        static_dir = DESKTOP_DIR / "static"
+
+        self.assertTrue(patch_path.is_file(), "unkernel-nexus.patch must exist")
+        self.assertTrue(builder_path.is_file(), "build-unkernel-bundle.sh must exist")
+
+        # 1. Git repository MUST remain lightweight: zero .wasm/.erofs/.img binaries under desktop/static/.
+        forbidden_exts = {".wasm", ".erofs", ".ext4", ".img"}
+        committed_binaries = [
+            p for p in static_dir.rglob("*") if p.is_file() and p.suffix.lower() in forbidden_exts
+        ]
+        self.assertEqual(committed_binaries, [], f"Large VM binaries must not live in git: {committed_binaries}")
+
+        # 2. Stub manifest remains backward-compatible (no `entry` field so existing stub tests stay green).
+        stub_manifest = json.loads((static_dir / "manifest.json").read_text(encoding="utf-8"))
+        self.assertNotIn("entry", stub_manifest)
+
+        # 3. Patch touches the required hardened Nexus integration files.
+        patch_text = patch_path.read_text(encoding="utf-8")
+        for expected_file in (
+            "js/core/net-wisp.ts",
+            "web/src/nexus-bridge.ts",
+            "web/src/nexus-exec.ts",
+            "web/src/apps/nexus/shell.ts",
+            "web/src/apps/nexus/agent.ts",
+            "web/vite.config.ts",
+            "web/public/early.js",
+        ):
+            self.assertIn(expected_file, patch_text, f"missing expected patched file: {expected_file}")
+
+        # 4. Builder script passes POSIX sh -n syntax validation and pins exact commit + SHA-256 digests.
+        sh_chk = subprocess.run(["sh", "-n", str(builder_path)], capture_output=True, text=True)
+        self.assertEqual(sh_chk.returncode, 0, sh_chk.stderr)
+
+        builder_text = builder_path.read_text(encoding="utf-8")
+        self.assertRegex(builder_text, r'UNKERNEL_COMMIT="[0-9a-f]{40}"')
+        self.assertRegex(builder_text, r'KERNEL_SHA256="[0-9a-f]{64}"')
+        self.assertRegex(builder_text, r'DERIVED_UP_WASM_SHA256="[0-9a-f]{64}"')
+        self.assertRegex(builder_text, r'DERIVED_SMP_WASM_SHA256="[0-9a-f]{64}"')
+        self.assertRegex(builder_text, r'ALPINE_SHA256="[0-9a-f]{64}"')
+        self.assertRegex(builder_text, r'DISTROS_JSON_SHA256="[0-9a-f]{64}"')
+
+        # 5. R1-H1: Builder fails closed for unsafe `--out` targets (inside repo, repo ancestor, system/temp/home
+        #    roots, symlinks, separate git worktrees, and non-empty non-bundle directories) without deleting data!
+        inside_out = REPO_ROOT / "tools" / "terminal-workbench" / "desktop" / "static" / "forbidden-out"
+        sentinel_target = self.tmp_dir / "symlink-target"
+        sentinel_target.mkdir()
+        (sentinel_target / "keep.txt").write_text("do-not-delete\n", encoding="utf-8")
+        symlink_out = self.tmp_dir / "out-symlink"
+        symlink_out.symlink_to(sentinel_target)
+
+        non_bundle_dir = self.tmp_dir / "existing-non-bundle"
+        non_bundle_dir.mkdir()
+        (non_bundle_dir / "precious.txt").write_text("keep-me\n", encoding="utf-8")
+
+        other_git_repo = self.tmp_dir / "other-git-repo"
+        other_git_repo.mkdir()
+        subprocess.run(["git", "-C", str(other_git_repo), "init", "-q"], check=True)
+        inside_other_git = other_git_repo / "sub-out"
+
+        for bad_out, expected_err in [
+            (inside_out, "git repository"),
+            (REPO_ROOT.parent, "git repository"),
+            (Path("/"), "system, root, temp-root, or home"),
+            (Path("/tmp").resolve(), "system, root, temp-root, or home"),
+            (Path("/etc").resolve(), "system, root, temp-root, or home"),
+            (Path.home(), "system, root, temp-root, or home"),
+            (symlink_out, "symlink"),
+            (inside_other_git, "git worktree"),
+            (non_bundle_dir, "refusing to overwrite"),
+        ]:
+            refuse = subprocess.run(
+                ["sh", str(builder_path), "--out", str(bad_out)],
+                capture_output=True,
+                text=True,
+                timeout=15.0,
+            )
+            self.assertNotEqual(refuse.returncode, 0, f"builder must refuse --out {bad_out}")
+            self.assertIn(expected_err, refuse.stderr, f"unexpected stderr for {bad_out}: {refuse.stderr}")
+
+        self.assertFalse(inside_out.exists())
+        self.assertTrue((sentinel_target / "keep.txt").is_file(), "symlink target must remain intact")
+        self.assertTrue((non_bundle_dir / "precious.txt").is_file(), "non-bundle directory must remain intact")
 
 
 if __name__ == "__main__":

@@ -65,14 +65,17 @@
           <div class="stage-actions">
             <button type="button" class="btn btn-ghost btn-sm" id="btn-handover-now" disabled>Trigger Pre-Expiry Handover</button>
             <button type="button" class="btn btn-ghost btn-sm" id="btn-reconnect-wisp" disabled>Reconnect Wisp</button>
+            <button type="button" class="btn btn-ghost btn-sm hidden" id="btn-toggle-log" aria-pressed="false">Show Log</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-toggle-inspector" aria-pressed="true">Hide Inspector</button>
           </div>
         </div>
         <div class="vm-canvas" id="vm-canvas" tabindex="0">
+          <div class="runtime-frame-host hidden" id="vm-frame-host"></div>
           <div class="boot-log" id="boot-log" role="log" aria-live="polite"></div>
         </div>
       </section>
 
-      <aside class="inspector" aria-label="Hybrid Desktop Security and Handover Status">
+      <aside class="inspector" id="desktop-inspector" aria-label="Hybrid Desktop Security and Handover Status">
         <div class="card">
           <div class="card-title">Same-Origin Runtime Bundle</div>
           <dl class="kv-list">
@@ -81,6 +84,7 @@
             <dt>Wasm JSPI</dt><dd id="cap-jspi">—</dd>
             <dt>Cross-Origin Isolated</dt><dd id="cap-coi">—</dd>
             <dt>Bundle Manifest</dt><dd id="bundle-status">Loading…</dd>
+            <dt>VM Runtime</dt><dd id="runtime-state">—</dd>
           </dl>
         </div>
 

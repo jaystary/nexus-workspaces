@@ -1,0 +1,2449 @@
+diff --git a/js/core/devices.ts b/js/core/devices.ts
+index 56d90a5..e9b1322 100644
+--- a/js/core/devices.ts
++++ b/js/core/devices.ts
+@@ -93,6 +93,14 @@ export interface NetSpec extends SpecCommon {
+ 			kind: "wisp"; servers: string | string[]; headers?: Record<string, string>;
+ 			/** Plain HTTP to these host names is answered with fetch() from these base URLs (net-fetch.ts fetchRoutes()). */
+ 			routes?: Record<string, string>;
++			/** Optional parent-bridged Wisp v1 MessagePort (transferred into kernel worker). */
++			port?: MessagePort;
++			/** Optional stream ID step (default 1; set to 2 for odd-only guest streams). */
++			streamIdStep?: number;
++			/** Optional starting Wisp stream ID (monotonic across iframe reloads). */
++			initialStreamId?: number;
++			/** Optional pre-seeded virtual hostnames mapped from 198.18.0.1. */
++			preseedHosts?: string[];
+ 		};
+ 	/** TCP and UDP to the gateway (10.0.2.2) go to the host's 127.0.0.1 (direct only). */
+ 	hostLoopback?: boolean;
+@@ -129,7 +137,14 @@ export const coreDevices: DeviceRegistry = {
+ 	},
+ 	backends: {
+ 		wisp: (spec: Extract<NetBackendSpec, { kind: "wisp" }>, ctx: DeviceContext) =>
+-			wispBackend(spec.servers, { headers: spec.headers, log: ctx.log }),
++			wispBackend(spec.servers, {
++				headers: spec.headers,
++				log: ctx.log,
++				port: spec.port,
++				streamIdStep: spec.streamIdStep,
++				initialStreamId: spec.initialStreamId,
++				preseedHosts: spec.preseedHosts,
++			}),
+ 	},
+ };
+ 
+diff --git a/js/core/net-wisp.ts b/js/core/net-wisp.ts
+index 74f6d25..249f4c4 100644
+--- a/js/core/net-wisp.ts
++++ b/js/core/net-wisp.ts
+@@ -45,6 +45,17 @@ export interface WispBackendOptions {
+ 	 * the server.
+ 	 */
+ 	lookup?: (name: string) => Promise<string[]>;
++	/**
++	 * Pre-authenticated parent-bridged Wisp v1 MessagePort transport (used when
++	 * an outer shell owns the single Wisp WebSocket and pre-expiry handover).
++	 */
++	port?: MessagePort;
++	/** Increment between allocated Wisp stream IDs (default 1; set to 2 for odd-only guest streams). */
++	streamIdStep?: number;
++	/** First Wisp stream ID to allocate (default 1; set monotonically across iframe reloads). */
++	initialStreamId?: number;
++	/** Virtual hostnames pre-mapped deterministically into 198.18.0.0/15 (e.g. ["pod", "gateway"]). */
++	preseedHosts?: readonly string[];
+ }
+ 
+ /** Browsers (window or worker) cannot set WebSocket handshake headers. */
+@@ -82,6 +93,12 @@ function packet(type: number, id: number, payload?: Uint8Array): Uint8Array<Arra
+ const ip4 = (s: string) => s.split(".").reduce((a, b) => ((a << 8) | Number(b)) >>> 0, 0);
+ const isIPv4 = (s: string) => /^\d{1,3}(\.\d{1,3}){3}$/.test(s);
+ 
++interface WispLink {
++	send(data: Uint8Array<ArrayBuffer>): void;
++	readonly bufferedAmount: number;
++	close(): void;
++}
++
+ interface Stream {
+ 	ev: NetConnectionEvents;
+ 	/** A UDP stream: one DATA packet per datagram, no credit. */
+@@ -106,25 +123,107 @@ interface Stream {
+ export function wispBackend(url: string | readonly string[], opts: WispBackendOptions = {}): WispBackend {
+ 	const urls = typeof url === "string" ? [url] : [...url];
+ 	const log = opts.log ?? (() => {});
++	const bridgePort = opts.port ?? null;
++	const idStep = opts.streamIdStep && opts.streamIdStep >= 1 ? Math.floor(opts.streamIdStep) : 1;
+ 	// Node's WebSocket takes { protocols, headers } as its second argument.
+ 	const wsInit = opts.headers && !isBrowser() ? ({ headers: opts.headers } as unknown as string[]) : undefined;
+-	let ws: WebSocket | null = null, ready: Promise<WebSocket> | null = null, failedAt = -Infinity, warned = false;
++	let ws: WispLink | null = null, ready: Promise<WispLink> | null = null, failedAt = -Infinity, warned = false;
+ 	let initialCredit = 0;
+-	let nextId = 1;
++	let nextId = opts.initialStreamId && opts.initialStreamId >= 1 ? Math.floor(opts.initialStreamId) : 1;
+ 	const streams = new Map<number, Stream>();
+ 	const nameToIp = new Map<string, number>(), ipToName = new Map<number, string>();
+ 	let nextFake = 1;
+ 	let udpWarned = false;
+ 	// nameToIp is kept in order of last use (lookup or connect), oldest first.
+ 	const touch = (name: string, ip: number) => { nameToIp.delete(name); nameToIp.set(name, ip); };
++	if (opts.preseedHosts?.length) {
++		for (const h of opts.preseedHosts) {
++			if (!h || isIPv4(h) || nameToIp.has(h)) continue;
++			const ip = (FAKE_BASE + nextFake++) >>> 0;
++			nameToIp.set(h, ip);
++			ipToName.set(ip, h);
++		}
++	}
+ 	let connecting: WebSocket[] = [];   // sockets racing for the handshake
++	let portOpen = false;
++	let waitHello: { resolve: (link: WispLink) => void; reject: (err: Error) => void; timer: ReturnType<typeof setTimeout> } | null = null;
++	const portLink: WispLink | null = bridgePort ? {
++		send(data) {
++			bridgePort.postMessage({ type: "wisp:tx", packet: data }, [data.buffer]);
++		},
++		get bufferedAmount() { return 0; },
++		close() {
++			portOpen = false;
++			bridgePort.close();
++		},
++	} : null;
++
++	if (bridgePort && portLink) {
++		bridgePort.onmessage = (ev: MessageEvent) => {
++			const msg = ev.data as { type?: string; credit?: number; packet?: Uint8Array | ArrayBuffer; reason?: string } | null;
++			if (!msg || typeof msg !== "object") return;
++			if (msg.type === "wisp:hello") {
++				const wasOpen = portOpen;
++				initialCredit = Math.max(1, Number(msg.credit) || 64);
++				portOpen = true;
++				ws = portLink;
++				warned = false;
++				failedAt = -Infinity;
++				if (waitHello) {
++					clearTimeout(waitHello.timer);
++					const resolve = waitHello.resolve;
++					waitHello = null;
++					resolve(portLink);
++				}
++				if (!wasOpen) log(`[net] wisp bridge connected (buffer ${initialCredit} packets)`);
++				return;
++			}
++			if (msg.type === "wisp:rx" && msg.packet) {
++				const raw = msg.packet instanceof Uint8Array ? msg.packet : new Uint8Array(msg.packet);
++				onPacket(raw);
++				return;
++			}
++			if (msg.type === "wisp:reset") {
++				const reason = typeof msg.reason === "string" && msg.reason ? msg.reason : "wisp bridge reset";
++				portOpen = false;
++				ws = null;
++				ready = null;
++				log(`[net] ${reason}`);
++				if (waitHello) {
++					clearTimeout(waitHello.timer);
++					const reject = waitHello.reject;
++					waitHello = null;
++					reject(new Error(reason));
++				}
++				for (const st of [...streams.values()]) st.closed(new Error(reason));
++			}
++		};
++		bridgePort.postMessage({ type: "wisp:ping" });
++	}
+ 
+ 	// With several URLs, all are tried at once and the first to complete the
+ 	// handshake (the stream 0 CONTINUE) wins; the others are closed.
+-	function connectWs(): Promise<WebSocket> {
++	function connectWs(): Promise<WispLink> {
++		if (portLink) {
++			if (portOpen && ws) return Promise.resolve(ws);
++			if (ready) return ready;
++			ready = new Promise<WispLink>((resolve, reject) => {
++				const timer = setTimeout(() => {
++					waitHello = null;
++					ready = null;
++					if (!warned) log("[net] wisp bridge timed out waiting for parent session");
++					warned = true;
++					reject(new Error("wisp bridge unavailable"));
++				}, HANDSHAKE_TIMEOUT_MS);
++				waitHello = { resolve, reject, timer };
++			});
++			ready.catch(() => {});
++			return ready;
++		}
+ 		if (ready) return ready;
++		if (!urls.length) return Promise.reject(new Error("no wisp server configured"));
+ 		if (performance.now() - failedAt < RETRY_MS) return Promise.reject(new Error("wisp server unavailable"));
+-		ready = new Promise<WebSocket>((resolve, reject) => {
++		ready = new Promise<WispLink>((resolve, reject) => {
+ 			const t0 = performance.now();
+ 			const sockets: WebSocket[] = (connecting = []);
+ 			let settled = false, pending = urls.length;
+@@ -153,7 +252,8 @@ export function wispBackend(url: string | readonly string[], opts: WispBackendOp
+ 					} else if (--pending === 0) fail();
+ 				};
+ 				s.onmessage = (e) => {
+-					const m = new Uint8Array(e.data as ArrayBuffer);
++					if (!(e.data instanceof ArrayBuffer)) return;
++					const m = new Uint8Array(e.data);
+ 					if (ws === s) return onPacket(m);
+ 					// The first packet must be CONTINUE on stream 0.
+ 					if (settled || m.length < 9 || m[0] !== 0x03) return;
+@@ -198,7 +298,8 @@ export function wispBackend(url: string | readonly string[], opts: WispBackendOp
+ 
+ 	/** Open a stream (CONNECT once the WebSocket is up). */
+ 	function open(type: number, host: string, port: number, ev: NetConnectionEvents): { id: number; st: Stream } {
+-		const id = nextId++;
++		const id = nextId;
++		nextId += idStep;
+ 		const udp = type === TYPE_UDP;
+ 		const name = isIPv4(host) ? ipToName.get(ip4(host)) ?? host : host;
+ 		if (name !== host) touch(name, ip4(host));
+@@ -310,7 +411,12 @@ export function wispBackend(url: string | readonly string[], opts: WispBackendOp
+ 		},
+ 		/** Drop the WebSocket (and with it every stream), or abandon a handshake in progress. */
+ 		close() {
++			if (waitHello) {
++				clearTimeout(waitHello.timer);
++				waitHello = null;
++			}
+ 			ws?.close();
++			if (portLink && ws !== portLink) portLink.close();
+ 			if (!ws) for (const s of connecting) s.close();
+ 		},
+ 	};
+diff --git a/js/core/worker-host.ts b/js/core/worker-host.ts
+index 58d29ac..4eb84b7 100644
+--- a/js/core/worker-host.ts
++++ b/js/core/worker-host.ts
+@@ -1007,7 +1007,7 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
+ 		display: opts.display ?? (opts.gpu ? true : undefined), onDisplay: opts.onDisplay, onInput: opts.onInput, sound: opts.sound, soundRing, vsock: opts.vsock ?? true, shm: opts.shm, shared,
+ 		console: consoleRing, gpu,
+ 	});
+-	let spec: WorkerBootSpec, transfer: ArrayBuffer[];
++	let spec: WorkerBootSpec, transfer: ArrayBuffer[], netPorts: MessagePort[] = [];
+ 	try {
+ 		let kernel: WorkerSource | WebAssembly.Module, kernelTransfer: ArrayBuffer[] = [], compileMs: number | undefined;
+ 		if (compileHere) {
+@@ -1027,8 +1027,10 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
+ 			: toWorkerDisks([typeof opts.distro === "string" || opts.distro instanceof URL
+ 				? distroSpecOf(opts.distro, platform.distroSpec) : readOnlySpec(opts.distro as DiskSpec)], platform)[0][0];
+ 		const [restore, restoreTransfer] = toWorkerRestore(opts.restore, !!opts.transferRestore);
++		const netSpec = opts.net as NetSpec | undefined;
++		if (netSpec?.backend.kind === "wisp" && netSpec.backend.port) netPorts = [netSpec.backend.port];
+ 		spec = {
+-			kernel, initrd, disks, distro, net: opts.net as NetSpec | undefined,
++			kernel, initrd, disks, distro, net: netSpec,
+ 			cmdline: opts.cmdline,
+ 			memoryMiB: opts.memoryMiB ?? platform.defaultMemoryMiB?.() ?? 2048,
+ 			memoryFallbackMiB: opts.memoryFallbackMiB ?? platform.defaultMemoryFallbackMiB,
+@@ -1059,7 +1061,7 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
+ 		void vm.exited.then(() => signal.removeEventListener("abort", onAbort));
+ 	}
+ 	try {
+-		endpoint.post({ t: "boot", spec }, transfer);
++		endpoint.post({ t: "boot", spec }, transfer, netPorts.length ? netPorts : undefined);
+ 	} catch (e) {
+ 		// An engine that cannot post a WebAssembly.Module to a worker: let the worker load the kernel.
+ 		const retry = compileHere && (typeof src === "string" || src instanceof URL || src instanceof ArrayBuffer || ArrayBuffer.isView(src));
+@@ -1070,7 +1072,7 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
+ 		log(`[host] the compiled kernel could not be posted to the worker (${(e as Error)?.message ?? e}); the worker loads it itself`);
+ 		try {
+ 			const [kernel, kernelTransfer] = await toWorkerSource(src, platform, "kernel", progress, signal);
+-			endpoint.post({ t: "boot", spec: { ...spec, kernel, compileMs: undefined } }, [...transfer, ...kernelTransfer]);
++			endpoint.post({ t: "boot", spec: { ...spec, kernel, compileMs: undefined } }, [...transfer, ...kernelTransfer], netPorts.length ? netPorts : undefined);
+ 		} catch (e2) {
+ 			vm.abandon((e2 as Error)?.message ?? String(e2));
+ 			throw e2;
+diff --git a/js/core/worker-protocol.ts b/js/core/worker-protocol.ts
+index 6f02f27..002b40b 100644
+--- a/js/core/worker-protocol.ts
++++ b/js/core/worker-protocol.ts
+@@ -259,7 +259,7 @@ export interface WorkerPort {
+ 
+ /** The owner's end: a started worker running serveKernel(). */
+ export interface WorkerEndpoint {
+-	post(msg: ToWorker, transfer?: ArrayBuffer[]): void;
++	post(msg: ToWorker, transfer?: ArrayBuffer[], ports?: MessagePort[]): void;
+ 	listen(handlers: {
+ 		message(msg: FromWorker): void;
+ 		/** An uncaught error in the worker. */
+diff --git a/js/web/worker.ts b/js/web/worker.ts
+index 1f32ba4..cbfe39c 100644
+--- a/js/web/worker.ts
++++ b/js/web/worker.ts
+@@ -32,7 +32,7 @@ export function spawnWebWorker(): WorkerEndpoint {
+ 	w.addEventListener("message", revoke, { once: true });
+ 	w.addEventListener("error", revoke, { once: true });
+ 	return {
+-		post: (msg, transfer) => w.postMessage(msg, transfer ?? []),
++		post: (msg, transfer, ports) => w.postMessage(msg, [...(transfer ?? []), ...(ports ?? [])]),
+ 		listen(h) {
+ 			w.addEventListener("message", (e) => h.message(e.data));
+ 			w.addEventListener("messageerror", () => h.error(new Error("a message from the kernel worker could not be read (structured clone failed)")));
+diff --git a/web/index.html b/web/index.html
+index 1fcc5f9..01d73b4 100644
+--- a/web/index.html
++++ b/web/index.html
+@@ -14,172 +14,16 @@
+ <meta name="apple-mobile-web-app-title" content="unkernel">
+ <meta name="color-scheme" content="dark">
+ <title>unkernel</title>
+-<meta name="description" content="A real Linux kernel, compiled to WebAssembly. It boots to a shell in less than a second.">
+-<meta property="og:type" content="website">
+-<meta property="og:site_name" content="unkernel">
+-<meta property="og:title" content="unkernel: real Linux, in your browser">
+-<meta property="og:description" content="A real Linux kernel, compiled to WebAssembly. It boots to a shell in less than a second.">
+-<meta property="og:url" content="https://unkernel.dev/">
+-<meta property="og:image" content="https://unkernel.dev/og.png">
+-<meta property="og:image:width" content="1200">
+-<meta property="og:image:height" content="630">
+-<meta property="og:image:alt" content="unkernel: real Linux in your browser. ARM64, Debian or Alpine, up to 16 CPUs, and your tools.">
+-<meta name="twitter:card" content="summary_large_image">
+-<!-- For agents: this site's llms.txt (public/llms.txt), which points to the docs. -->
+-<link rel="alternate" type="text/markdown" href="/llms.txt" title="llms.txt">
++<meta name="description" content="A real Linux kernel, compiled to WebAssembly. Same-origin Hybrid Desktop runtime.">
+ <link rel="stylesheet" href="/src/style.css">
+-<style>
+-/* The first paint is the desktop itself (the markup in #root below, which
+-   React replaces with the same in one frame: same ids and classes, so
+-   style.css lays both out alike), plus what both copies need here, where it
+-   works without src/style.css too (its theme tokens, with their values as
+-   fallbacks):
+-   - the console window's frame where wm.ts centres it (Workspace.tsx's size:
+-     74 % of the width, 720 to 1180 px, 84 % of the height less 64 px, at
+-     most the workspace; the whole workspace in compact mode: phones, touch,
+-     below 640 px);
+-   - the console's placeholder while it has nothing to show (#app's
+-     data-blank: before the first line, during a quiet resume);
+-   - the boot indicator (#tb-boot, components/BootIndicator.tsx) in the top
+-     bar's app slot: a ring filled to --p (0 to 1) and the step; red with the
+-     failure's title on data-error; it fades out once user space prints;
+-   - the wallpaper hint (desktop.ts HINT_KEY, applied by the script below)
+-     until desktop.ts has drawn the wallpaper (data-wallpaper-kind);
+-   - the failure card (#boot-error, outside the inert static desktop) for a
+-     failure before the page module runs. */
+-:root[data-wp-hint]:not([data-wallpaper-kind]) #app { background: var(--wp-hint); }
+-:root[data-wp-hint]:not([data-wallpaper-kind]) #desktop { background: none; }
+-.sk-place { position: absolute; inset: 0; display: grid; place-items: center; }
+-.sk-win { position: relative; width: min(clamp(720px, 74vw, 1180px), 100%); height: min(max(420px, calc((100dvh - 64px) * .84)), 100%); }
+-@media (max-width: 639.98px), (pointer: coarse) {
+-	.sk-win { width: 100%; height: 100%; border-width: 0 !important; border-radius: 0 !important; box-shadow: none !important; }
+-	.sk-win > .wm-title { height: var(--wm-strip, 30px); border-radius: 0; border-bottom-color: var(--color-line, #242424); background: #0a0a0a !important; }
+-	.sk-win > .wm-body { border-radius: 0; }
+-}
+-@media (pointer: coarse) { .sk-win > .wm-title { height: 40px; } }
+-:root.kw-mobile .sk-win { width: 100%; height: 100%; border-width: 0 !important; border-radius: 0 !important; box-shadow: none !important; }
+-:root.kw-mobile .sk-win > .wm-title { height: 40px; border-radius: 0; border-bottom-color: var(--color-line, #242424); background: #0a0a0a !important; }
+-:root.kw-mobile .sk-win > .wm-body { border-radius: 0; }
+-
+-#app[data-blank] #win-terminal-1 > .wm-body::after {
+-	position: absolute; top: 6px; left: 10px; z-index: 1; pointer-events: none;
+-	font: 13px/1.4 var(--font-mono, ui-monospace, monospace); color: var(--color-faint, #7d7d7d); opacity: .7;
+-}
+-@media (max-width: 599.98px) { #app[data-blank] #win-terminal-1 > .wm-body::after { top: 4px; left: 8px; font-size: 12px; } }
+-#app[data-blank="start"] #win-terminal-1 > .wm-body::after { content: "Starting…"; }
+-#app[data-blank="resume"] #win-terminal-1 > .wm-body::after { content: "Resuming…"; }
+-
+-.tb-boot { display: flex; flex: 0 1 auto; min-width: 0; height: 100%; align-items: center; transition: opacity .18s ease-out; }
+-.tb-boot[data-hide] { opacity: 0; pointer-events: none; }
+-.tb-boot-btn { flex: 0 1 auto; min-width: 0; justify-content: flex-start; gap: 7px; padding: 0 8px; }
+-.tb-boot-ring { flex: none; }
+-.tb-boot-track { stroke: rgb(255 255 255 / 26%); }
+-.tb-boot-arc {
+-	stroke: currentColor; stroke-dasharray: 100px; stroke-dashoffset: calc((1 - var(--p, 0)) * 100px);
+-	transition: stroke-dashoffset .25s ease-out;
+-	/* Breathes once the boot has taken a second: a fast one never shows it moving. */
+-	animation: tb-boot-breathe 1.4s ease-in-out 1s infinite alternate;
+-}
+-@keyframes tb-boot-breathe { to { opacity: .45; } }
+-.tb-boot-msg, .tb-boot-title { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+-.tb-boot-msg { color: rgb(237 237 237 / 72%); }
+-.tb-boot-detail { color: rgb(237 237 237 / 45%); font-variant-numeric: tabular-nums; }
+-.tb-boot-title { font-weight: 600; }
+-#tb-boot[data-error] { color: var(--color-err, #ff6166); }
+-#tb-boot[data-error] .tb-boot-arc { stroke-dashoffset: 0; animation: none; }
+-@media (max-width: 639.98px) { .tb-boot-detail { display: none; } }
+-
+-#boot-error {
+-	position: fixed; inset: 0; z-index: var(--z-boot-error, 30); display: grid; place-items: center; padding: 16px;
+-	font: 13px/1.4 var(--font-sans, system-ui, sans-serif); color: var(--color-fg, #ededed);
+-}
+-#boot-error > section { background: var(--alert-bg, #111); border: 1px solid var(--alert-border, #333); border-radius: 16px; padding: 20px; text-align: center; }
+-#boot-error[hidden] { display: none; }
+-#boot-error .alert-detail { max-height: 10rem; white-space: pre-wrap; }
+-@media (prefers-reduced-motion: reduce) {
+-	.tb-boot, .tb-boot-arc { transition: none; animation: none; }
+-}
+-</style>
+-<script>
+-// Runs before the page module, so a module that fails to load or throw
+-// still ends up on screen: on the static desktop below (the markup React
+-// replaces once src/main.tsx runs) the boot indicator turns red and the
+-// failure card shows the message; src/ui.ts shows everything recorded here
+-// once it runs. Also what the first paint needs from storage: the saved
+-// wallpaper's hint (desktop.ts HINT_KEY) and compact mode for a mobile
+-// user agent without a touch screen (config.ts mobile).
+-(() => {
+-	const KW = window.KW = { t0: Date.now(), errors: [], ui: null, started: false };
+-	const root = document.documentElement;
+-	try {
+-		const h = JSON.parse(localStorage.getItem("kw.wallpaper-hint") || "null");
+-		if (h && typeof h.css === "string") {
+-			root.style.setProperty("--wp-hint", h.css);
+-			root.setAttribute("data-wp-hint", "");
+-			root.setAttribute("data-wallpaper", h.light ? "light" : "dark");
+-		}
+-	} catch {}
+-	if (/Android|iPhone|iPad|Mobi/i.test(navigator.userAgent)) root.classList.add("kw-mobile");
+-	const el = (id) => document.getElementById(id);
+-	// Before src/ui.ts takes over: the indicator and the card on the static desktop.
+-	KW.early = (e) => {
+-		if (!e.fatal || !el("tb-boot")) return;
+-		el("tb-boot").setAttribute("data-error", "");
+-		const title = el("tb-boot-title"), msg = el("tb-boot-msg"), card = el("boot-error");
+-		if (title) { title.textContent = "Couldn't start"; title.hidden = false; }
+-		if (msg) { msg.textContent = e.message; msg.className = "sr-only"; }
+-		if (card) {
+-			el("boot-error-msg").textContent = e.message;
+-			el("boot-error-detail").textContent = e.detail || "";
+-			el("boot-error-detail").hidden = !e.detail;
+-			card.hidden = false;
+-		}
+-	};
+-	KW.report = (kind, message, detail, fatal) => {
+-		const e = { t: Date.now() - KW.t0, kind, message: String(message), detail: detail ? String(detail) : "", fatal: !!fatal };
+-		KW.errors.push(e);
+-		try { if (KW.ui) KW.ui.onError(e); else KW.early(e); } catch { KW.early(e); }
+-		return e;
+-	};
+-	addEventListener("error", (ev) => {
+-		const t = ev.target;
+-		if (t && t !== window && t.tagName) {
+-			const url = t.src || t.href || "";
+-			// A failed script is fatal; a failed stylesheet only degrades the look.
+-			KW.report("resource", "Failed to load " + (t.type === "module" ? "the page module " + url + " or a module it imports" : url),
+-				"<" + t.tagName.toLowerCase() + "> load error (404, network or MIME type)", t.tagName === "SCRIPT");
+-			return;
+-		}
+-		KW.report("exception", ev.message || "Script error", ev.error?.stack || (ev.filename ? ev.filename + ":" + ev.lineno + ":" + ev.colno : ""), !KW.started);
+-	}, true);
+-	addEventListener("unhandledrejection", (ev) => {
+-		const r = ev.reason;
+-		KW.report("rejection", "Unhandled promise rejection: " + (r?.message ?? String(r)), r?.stack ?? "", !KW.started);
+-	});
+-	setTimeout(() => {
+-		if (!KW.ui) KW.report("watchdog", "The page script did not run",
+-			"The page module failed to load or parse, or the browser is too old for it (Chrome/Edge 137+, Firefox 153+ or Safari 27+ is needed anyway). Check the network and the server log.", true);
+-	}, 8000);
+-})();
+-</script>
++<script src="./early.js"></script>
+ <link rel="icon" type="image/svg+xml" href="../assets/logo.svg">
+-<!-- The home screen icon (iOS takes no SVG here): assets/logo.svg full bleed, inside its border, at 6x. -->
+-<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+-<!-- Installable as an app (public/manifest.webmanifest). -->
+-<link rel="manifest" href="/manifest.webmanifest">
++<link rel="apple-touch-icon" href="./apple-touch-icon.png">
++<link rel="manifest" href="./manifest.webmanifest">
+ </head>
+ <body>
+-<!-- React (src/main.tsx) renders the page here. Until then, and if the page
+-     module never runs, this is what shows: the desktop as components/App.tsx
+-     first draws it (inert): the console's window (Workspace.tsx) with its
+-     placeholder, the Dock (Dock.tsx: Apps, dimmed until the system runs,
+-     the console's tile, Settings) and the top bar (TopBar.tsx: the mark, the
+-     boot indicator, the power button); the failure card is for a failure
+-     before then. -->
+ <div id="root">
+ 	<div id="app" data-state="checking" data-blank="start" inert class="fixed inset-x-0 top-0 flex h-dvh flex-col">
+-		<!-- Compact mode (Workspace.tsx useCompact()): the Dock's lower bar (style.css #app.compact). -->
+-		<script>if (document.documentElement.classList.contains("kw-mobile") || matchMedia("(max-width: 639.98px), (pointer: coarse)").matches) document.getElementById("app").classList.add("compact");</script>
+ 		<div class="relative flex min-h-0 flex-1">
+ 			<main id="desktop" class="relative min-h-0 min-w-0 flex-1">
+ 				<div id="workspace" class="absolute isolate top-[calc(var(--st)+var(--tb-space,0px))] right-(--sr) bottom-0 left-(--sl)">
+@@ -201,7 +45,7 @@
+ 		<header id="topbar">
+ 			<nav class="tb-left">
+ 				<div id="tb-boot" role="status" aria-live="polite" class="tb-boot">
+-					<button type="button" class="tb-btn tb-boot-btn"><svg class="tb-boot-ring" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true" style="--p: 0"><circle cx="8" cy="8" r="6" stroke-width="2" class="tb-boot-track" /><circle cx="8" cy="8" r="6" stroke-width="2" pathLength="100" transform="rotate(-90 8 8)" class="tb-boot-arc" /></svg><span id="tb-boot-title" class="tb-boot-title" hidden></span><span id="tb-boot-msg" class="tb-boot-msg">Starting…</span></button>
++					<button type="button" class="tb-btn tb-boot-btn"><svg class="tb-boot-ring tb-boot-ring-init" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="6" stroke-width="2" class="tb-boot-track" /><circle cx="8" cy="8" r="6" stroke-width="2" pathLength="100" transform="rotate(-90 8 8)" class="tb-boot-arc" /></svg><span id="tb-boot-title" class="tb-boot-title" hidden></span><span id="tb-boot-msg" class="tb-boot-msg">Starting…</span></button>
+ 				</div>
+ 			</nav>
+ 			<div class="tb-right">
+@@ -211,11 +55,11 @@
+ 	</div>
+ 	<div id="boot-error" hidden>
+ 		<section role="alert" aria-labelledby="boot-error-title" class="alert alert-wide">
+-			<div aria-hidden="true" class="relative mx-auto" style="width: 48px; height: 48px"><svg width="48" height="48" viewBox="0 0 32 32"><rect x="0.5" y="0.5" width="31" height="31" rx="7.5" fill="#000" stroke="#333" /><path d="M9 11l5.5 5L9 21" stroke="#ededed" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round" /><path d="M16.5 21.5H23" stroke="#ededed" stroke-width="2.4" stroke-linecap="round" /></svg><svg width="24" height="24" viewBox="0 0 24 24" class="absolute -right-1.5 -bottom-1.5" style="position: absolute; right: -6px; bottom: -6px"><circle cx="12" cy="12" r="10.2" fill="#e5484d" stroke="#111" stroke-width="1.6" /><path d="M12 6.8v6.4" stroke="#fff" stroke-width="2.2" stroke-linecap="round" /><circle cx="12" cy="16.9" r="1.3" fill="#fff" /></svg></div>
++			<div aria-hidden="true" class="relative mx-auto boot-error-icon"><svg width="48" height="48" viewBox="0 0 32 32"><rect x="0.5" y="0.5" width="31" height="31" rx="7.5" fill="#000" stroke="#333" /><path d="M9 11l5.5 5L9 21" stroke="#ededed" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round" /><path d="M16.5 21.5H23" stroke="#ededed" stroke-width="2.4" stroke-linecap="round" /></svg><svg width="24" height="24" viewBox="0 0 24 24" class="absolute -right-1.5 -bottom-1.5 boot-error-badge"><circle cx="12" cy="12" r="10.2" fill="#e5484d" stroke="#111" stroke-width="1.6" /><path d="M12 6.8v6.4" stroke="#fff" stroke-width="2.2" stroke-linecap="round" /><circle cx="12" cy="16.9" r="1.3" fill="#fff" /></svg></div>
+ 			<h2 id="boot-error-title" class="alert-title">Couldn't start</h2>
+ 			<p id="boot-error-msg" class="alert-msg"></p>
+ 			<p id="boot-error-detail" class="alert-detail" hidden></p>
+-			<div class="alert-actions"><button type="button" class="btn btn-alert btn-primary" onclick="location.reload()">Reload</button></div>
++			<div class="alert-actions"><button type="button" id="boot-error-reload" class="btn btn-alert btn-primary">Reload</button></div>
+ 		</section>
+ 	</div>
+ </div>
+diff --git a/web/public/early.js b/web/public/early.js
+new file mode 100644
+index 0000000..95bd33c
+--- /dev/null
++++ b/web/public/early.js
+@@ -0,0 +1,102 @@
++// SPDX-License-Identifier: MIT
++// Externalized early boot bootstrap (zero inline scripts for strict CSP).
++(() => {
++	const KW = (window.KW = { t0: Date.now(), errors: [], ui: null, started: false });
++	const root = document.documentElement;
++	const ramOnly = new URLSearchParams(location.search).get("ramonly") === "1";
++	if (!ramOnly) {
++		try {
++			const h = JSON.parse(localStorage.getItem("kw.wallpaper-hint") || "null");
++			if (h && typeof h.css === "string") {
++				root.style.setProperty("--wp-hint", h.css);
++				root.setAttribute("data-wp-hint", "");
++				root.setAttribute("data-wallpaper", h.light ? "light" : "dark");
++			}
++		} catch {}
++	}
++	if (/Android|iPhone|iPad|Mobi/i.test(navigator.userAgent)) root.classList.add("kw-mobile");
++	const el = (id) => document.getElementById(id);
++	KW.early = (e) => {
++		if (!e.fatal || !el("tb-boot")) return;
++		el("tb-boot").setAttribute("data-error", "");
++		const title = el("tb-boot-title");
++		const msg = el("tb-boot-msg");
++		const card = el("boot-error");
++		if (title) {
++			title.textContent = "Couldn't start";
++			title.hidden = false;
++		}
++		if (msg) {
++			msg.textContent = e.message;
++			msg.className = "sr-only";
++		}
++		if (card) {
++			const msgEl = el("boot-error-msg");
++			const detailEl = el("boot-error-detail");
++			if (msgEl) msgEl.textContent = e.message;
++			if (detailEl) {
++				detailEl.textContent = e.detail || "";
++				detailEl.hidden = !e.detail;
++			}
++			card.hidden = false;
++		}
++	};
++	KW.report = (kind, message, detail, fatal) => {
++		const e = { t: Date.now() - KW.t0, kind, message: String(message), detail: detail ? String(detail) : "", fatal: !!fatal };
++		KW.errors.push(e);
++		try {
++			if (KW.ui) KW.ui.onError(e);
++			else KW.early(e);
++		} catch {
++			KW.early(e);
++		}
++		return e;
++	};
++	addEventListener(
++		"error",
++		(ev) => {
++			const t = ev.target;
++			if (t && t !== window && t.tagName) {
++				const url = t.src || t.href || "";
++				KW.report(
++					"resource",
++					"Failed to load " + (t.type === "module" ? "the page module " + url + " or a module it imports" : url),
++					"<" + t.tagName.toLowerCase() + "> load error (404, network or MIME type)",
++					t.tagName === "SCRIPT"
++				);
++				return;
++			}
++			KW.report(
++				"exception",
++				ev.message || "Script error",
++				ev.error?.stack || (ev.filename ? ev.filename + ":" + ev.lineno + ":" + ev.colno : ""),
++				!KW.started
++			);
++		},
++		true
++	);
++	addEventListener("unhandledrejection", (ev) => {
++		const r = ev.reason;
++		KW.report("rejection", "Unhandled promise rejection: " + (r?.message ?? String(r)), r?.stack ?? "", !KW.started);
++	});
++	addEventListener("DOMContentLoaded", () => {
++		const app = el("app");
++		if (app && (root.classList.contains("kw-mobile") || matchMedia("(max-width: 639.98px), (pointer: coarse)").matches)) {
++			app.classList.add("compact");
++		}
++		const reloadBtn = el("boot-error-reload");
++		if (reloadBtn) {
++			reloadBtn.addEventListener("click", () => location.reload());
++		}
++	});
++	setTimeout(() => {
++		if (!KW.ui) {
++			KW.report(
++				"watchdog",
++				"The page script did not run",
++				"The page module failed to load or parse, or the browser is too old for it (Chrome/Edge 137+, Firefox 153+ or Safari 27+ is needed anyway). Check the network and the server log.",
++				true
++			);
++		}
++	}, 8000);
++})();
+diff --git a/web/public/manifest.webmanifest b/web/public/manifest.webmanifest
+index b287d58..373c8a0 100644
+--- a/web/public/manifest.webmanifest
++++ b/web/public/manifest.webmanifest
+@@ -1,19 +1,19 @@
+ {
+-	"id": "/",
++	"id": "./",
+ 	"name": "unkernel",
+ 	"short_name": "unkernel",
+ 	"description": "A real Linux kernel, compiled to WebAssembly, running Alpine Linux in the browser.",
+-	"start_url": "/",
+-	"scope": "/",
++	"start_url": "./",
++	"scope": "./",
+ 	"display": "standalone",
+ 	"orientation": "any",
+ 	"background_color": "#000000",
+ 	"theme_color": "#000000",
+ 	"categories": ["developer", "utilities"],
+ 	"icons": [
+-		{ "src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+-		{ "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+-		{ "src": "/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" },
+-		{ "src": "/apple-touch-icon.png", "sizes": "180x180", "type": "image/png", "purpose": "any" }
++		{ "src": "./icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
++		{ "src": "./icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
++		{ "src": "./icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" },
++		{ "src": "./apple-touch-icon.png", "sizes": "180x180", "type": "image/png", "purpose": "any" }
+ 	]
+ }
+diff --git a/web/scripts/kernel.ts b/web/scripts/kernel.ts
+index 9ee94a2..be7f078 100644
+--- a/web/scripts/kernel.ts
++++ b/web/scripts/kernel.ts
+@@ -538,7 +538,7 @@ let once: Promise<PageSource> | undefined;
+  */
+ export function pageSource(dev: boolean): Promise<PageSource> {
+ 	return (once ??= choose().then(withGl).then(withVk).then((s) => {
+-		if (!s.remote) for (const d of s.distros) d.url = `/distros/${dev ? path.basename(d.file) : servedName(d)}`;
++		if (!s.remote) for (const d of s.distros) d.url = dev ? `/distros/${path.basename(d.file)}` : `distros/${servedName(d)}`;
+ 		if (dev) log(`${describe(s)} (${s.why})`);
+ 		else {
+ 			const line = "=".repeat(72);
+diff --git a/web/src/apk.ts b/web/src/apk.ts
+index cf4f278..539490b 100644
+--- a/web/src/apk.ts
++++ b/web/src/apk.ts
+@@ -39,6 +39,7 @@
+ import { backendConnect } from "./download.ts";
+ import { fmtMiB } from "./format.ts";
+ import { DEFAULT_WISP_SERVERS } from "./net.ts";
++import { isLocalStorageBlocked } from "./nexus-bridge.ts";
+ import { fetchOver, wispBackend, type GuestConnect, type KernelHandle } from "./sdk.ts";
+ import { execAsRoot } from "./sudo.ts";
+ 
+@@ -103,8 +104,9 @@ async function cacheName(indexUrl: string): Promise<string> {
+ 	return `APKINDEX.${[...h.subarray(0, 4)].map((x) => x.toString(16).padStart(2, "0")).join("")}.tar.gz`;
+ }
+ 
+-/** The page's index cache, or null where the Cache API is missing or refused. */
++/** The page's index cache, or null where the Cache API is missing, disabled, or refused. */
+ async function openCache(): Promise<Cache | null> {
++	if (isLocalStorageBlocked()) return null;
+ 	try { return typeof caches === "undefined" ? null : await caches.open(CACHE_NAME); } catch { return null; }
+ }
+ 
+diff --git a/web/src/apps/index.ts b/web/src/apps/index.ts
+index a21fddd..f7403b7 100644
+--- a/web/src/apps/index.ts
++++ b/web/src/apps/index.ts
+@@ -7,19 +7,10 @@
+ // the folders.
+ // A new app: a file in its group's folder, added to that folder's index.ts.
+ // A new group: a folder with an index.ts (defineGroup()), added below.
+-import agents from "./agents/index.ts";
+-import browsers from "./browsers/index.ts";
+-import desktop from "./desktop/index.ts";
+-import games from "./games/index.ts";
+-import gl from "./gl/index.ts";
+-import linux from "./linux/index.ts";
+-import media from "./media/index.ts";
+-import runtimes from "./runtimes/index.ts";
+-import servers from "./servers/index.ts";
++import nexus from "./nexus/index.ts";
+ import system from "./system/index.ts";
+-import tools from "./tools/index.ts";
+ import type { App, Group } from "./types.ts";
+ 
+-export const GROUPS: Group[] = [system, agents, tools, runtimes, servers, linux, browsers, desktop, games, media, gl];
++export const GROUPS: Group[] = [system, nexus];
+ /** Every app, hidden ones too, in the groups' order. */
+ export const APPS: App[] = GROUPS.flatMap((g) => g.apps);
+diff --git a/web/src/apps/nexus/agent.ts b/web/src/apps/nexus/agent.ts
+new file mode 100644
+index 0000000..3480225
+--- /dev/null
++++ b/web/src/apps/nexus/agent.ts
+@@ -0,0 +1,35 @@
++// SPDX-License-Identifier: MIT
++// Pod Agent: launches an interactive pod-side session over zero-SSH nexus-exec (pod:7682)
++// with /work mounted over 9p2000.L (pod:5640) and zero static API keys in the browser tab.
++import type { TerminalApp } from "../types.ts";
++import { MOUNT_WORK_SH } from "./shell.ts";
++
++const LAUNCH_AGENT_SH = `#!/bin/sh
++set -eu
++sh ./mount-work.sh
++cd /work
++printf '\\033[36m[nexus]\\033[0m Starting pod-side workspace shell via nexus-exec (pod:7682, zero-key SPIFFE gateway)\\n'
++if [ -t 0 ]; then
++	OLD_TTY="$(stty -g 2>/dev/null || true)"
++	trap '[ -n "$OLD_TTY" ] && stty "$OLD_TTY" 2>/dev/null || stty sane 2>/dev/null || true' EXIT INT TERM
++	stty raw -echo 2>/dev/null || true
++	nexus-exec --tty --cwd /work -- /bin/sh -l
++else
++	nexus-exec --cwd /work -- /bin/sh -l
++fi
++`;
++
++export default {
++	id: "pod-agent",
++	title: "Pod agent",
++	desc: "Interactive Kata pod workspace over zero-SSH nexus-exec with pod SPIFFE gateway",
++	icon: { svg: '<path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="m7 8-4 4 4 4m10-8 4 4-4 4"/><path d="M12 7c.4 2.9 1.6 4.1 4.5 4.5-2.9.4-4.1 1.6-4.5 4.5-.4-2.9-1.6-4.1-4.5-4.5C10.4 11.1 11.6 9.9 12 7Z"/>' },
++	colors: ["#27272a", "#09090b"],
++	needs: { net: true },
++	terminal: "window",
++	files: {
++		"mount-work.sh": { content: MOUNT_WORK_SH, mode: 0o755 },
++		"launch.sh": { content: LAUNCH_AGENT_SH, mode: 0o755 },
++	},
++	commands: ["sh ./launch.sh"],
++} satisfies TerminalApp;
+diff --git a/web/src/apps/nexus/index.ts b/web/src/apps/nexus/index.ts
+new file mode 100644
+index 0000000..4b545e7
+--- /dev/null
++++ b/web/src/apps/nexus/index.ts
+@@ -0,0 +1,10 @@
++// SPDX-License-Identifier: MIT
++// Nexus Hybrid Desktop pod apps (inline at top level of the launcher).
++import { defineGroup } from "../types.ts";
++import agent from "./agent.ts";
++import shell from "./shell.ts";
++
++export default defineGroup(
++	{ id: "nexus", title: "Pod", desc: "Isolated Kata pod compute and /work disk over locked Wisp", inline: true },
++	[shell, agent],
++);
+diff --git a/web/src/apps/nexus/shell.ts b/web/src/apps/nexus/shell.ts
+new file mode 100644
+index 0000000..cdab5a3
+--- /dev/null
++++ b/web/src/apps/nexus/shell.ts
+@@ -0,0 +1,196 @@
++// SPDX-License-Identifier: MIT
++// Nexus Pod Shell: mounts the isolated Kata pod's /work over locked Wisp 9p2000.L (pod:5640)
++// and starts an air-gapped deterministic hybrid routing shell using zero-SSH nexus-exec (pod:7682).
++import type { TerminalApp } from "../types.ts";
++
++export const MOUNT_WORK_SH = `#!/bin/sh
++set -eu
++SUDO=
++[ "$(id -u)" = 0 ] || SUDO=sudo
++
++if grep -qs ' /work 9p ' /proc/mounts && timeout 5 ls /work >/dev/null 2>&1; then
++	exit 0
++fi
++
++$SUDO umount -l /work 2>/dev/null || true
++$SUDO mkdir -p /work
++POD_IP="$(getent hosts pod 2>/dev/null | awk '{print $1; exit}' || true)"
++[ -n "$POD_IP" ] || POD_IP="198.18.0.1"
++GUEST_UID="$(id -u)"
++GUEST_GID="$(id -g)"
++UNAME_OPT=""
++if [ "$GUEST_UID" != "0" ] && [ "$GUEST_GID" != "0" ]; then
++	UNAME_OPT=",uname=\${GUEST_UID}:\${GUEST_GID}"
++fi
++$SUDO mount -t 9p -o "trans=tcp,port=5640,version=9p2000.L,aname=/work,access=any\${UNAME_OPT},cache=readahead,noxattr,msize=65536" "$POD_IP" /work
++`;
++
++const ROUTING_SH = `# Air-gapped deterministic Nexus Hybrid Desktop router (zero sshd / zero SSH keys).
++NEXUS_ROUTING_JUDGE="\${NEXUS_ROUTING_JUDGE:-table-only}"
++NEXUS_VERDICTS_FILE="\${NEXUS_VERDICTS_FILE:-/work/.tabsplit/verdicts}"
++NEXUS_CPU_DEMOTE_MS="\${NEXUS_CPU_DEMOTE_MS:-2000}"
++NEXUS_EXEC_BIN="\${NEXUS_EXEC_BIN:-nexus-exec}"
++
++NEXUS_ROUTE_TAB_CMDS=" ls cat head tail pwd echo printf clear cd export unset alias which type true false wc cut tr sort uniq basename dirname date stat readlink realpath env id uname mkdir rmdir touch cp mv rm ln chmod less more vi "
++NEXUS_ROUTE_POD_CMDS=" git cargo rustc go python python3 pytest node npm pnpm yarn make cmake ninja gcc g++ clang cc ld docker podman kubectl helm tofu terraform curl wget rsync tar gzip zstd xz find grep awk sed diff patch strace perf gdb lldb "
++
++_nexus_now_ms() {
++	if [ -r /proc/uptime ]; then
++		local _up _rest _sec _cs
++		IFS=' ' read -r _up _rest < /proc/uptime
++		_sec="\${_up%%.*}"
++		_cs="\${_up#*.}"
++		[ "\$_cs" = "\$_up" ] && _cs="00"
++		_cs="\$(printf '%.2s' "\${_cs}00")"
++		_cs="\${_cs#0}"
++		[ -n "\$_cs" ] || _cs="0"
++		printf '%s\\n' "\$((_sec * 1000 + _cs * 10))"
++		return 0
++	fi
++	printf '%s000\\n' "\$(date +%s)"
++}
++
++_nexus_valid_cmd_token() {
++	case "\$1" in
++		""|*[!A-Za-z0-9._+-]*) return 1 ;;
++		*) return 0 ;;
++	esac
++}
++
++nexus_route_cache_lookup() {
++	local _cmd="\$1"
++	local _file="\$NEXUS_VERDICTS_FILE"
++	_nexus_valid_cmd_token "\$_cmd" || return 1
++	[ -f "\$_file" ] && [ ! -L "\$_file" ] || return 1
++	local _found="" _k _v _rest
++	while IFS=' ' read -r _k _v _rest; do
++		case "\$_k" in ""|\\#*) continue ;; esac
++		if [ "\$_k" = "\$_cmd" ] && { [ "\$_v" = "tab" ] || [ "\$_v" = "pod" ]; }; then
++			_found="\$_v"
++		fi
++	done < "\$_file"
++	if [ -n "\$_found" ]; then
++		printf '%s\\n' "\$_found"
++		return 0
++	fi
++	return 1
++}
++
++nexus_route_cache_write() {
++	local _cmd="\$1" _verdict="\$2" _file="\$NEXUS_VERDICTS_FILE"
++	_nexus_valid_cmd_token "\$_cmd" || return 1
++	case "\$_verdict" in tab|pod) ;; *) return 1 ;; esac
++	local _dir
++	_dir="\$(dirname "\$_file")"
++	mkdir -p "\$_dir" 2>/dev/null || return 1
++	[ -L "\$_file" ] && return 1
++	local _tmp="\${_file}.tmp.\$\$"
++	: > "\$_tmp" || return 1
++	if [ -f "\$_file" ]; then
++		local _k _v _rest
++		while IFS=' ' read -r _k _v _rest; do
++			case "\$_k" in ""|\\#*) continue ;; esac
++			if [ "\$_k" != "\$_cmd" ] && { [ "\$_v" = "tab" ] || [ "\$_v" = "pod" ]; }; then
++				printf '%s %s\\n' "\$_k" "\$_v" >> "\$_tmp"
++			fi
++		done < "\$_file"
++	fi
++	printf '%s %s\\n' "\$_cmd" "\$_verdict" >> "\$_tmp"
++	mv -f "\$_tmp" "\$_file"
++}
++
++nexus_route_decide() {
++	local _cmd
++	_cmd="\$(basename -- "\$1" 2>/dev/null || printf '%s' "\$1")"
++	if ! _nexus_valid_cmd_token "\$_cmd"; then
++		printf 'pod\\n'
++		return 0
++	fi
++	local _cached=""
++	if _cached="\$(nexus_route_cache_lookup "\$_cmd")"; then
++		printf '%s\\n' "\$_cached"
++		return 0
++	fi
++	case "\$NEXUS_ROUTE_POD_CMDS" in *" \$_cmd "*) printf 'pod\\n'; return 0 ;; esac
++	case "\$NEXUS_ROUTE_TAB_CMDS" in *" \$_cmd "*) printf 'tab\\n'; return 0 ;; esac
++	printf 'pod\\n'
++	return 0
++}
++
++nexus_route_record_timing() {
++	local _cmd="\$1" _elapsed_ms="\$2"
++	_nexus_valid_cmd_token "\$_cmd" || return 0
++	case "\$_elapsed_ms" in ""|*[!0-9]*) return 0 ;; esac
++	if [ "\$_elapsed_ms" -gt "\$NEXUS_CPU_DEMOTE_MS" ]; then
++		nexus_route_cache_write "\$_cmd" "pod" >/dev/null 2>&1 || true
++	fi
++	return 0
++}
++
++pod() {
++	if [ "\$#" -eq 0 ]; then
++		printf 'usage: pod <command> [args...]\\n' >&2
++		return 2
++	fi
++	local _cwd="\${PWD:-/work}"
++	case "\$_cwd" in /work|/work/*) ;; *) _cwd="/work" ;; esac
++	"\$NEXUS_EXEC_BIN" --cwd "\$_cwd" -- "\$@"
++}
++
++tab() {
++	if [ "\$#" -eq 0 ]; then
++		printf 'usage: tab <command> [args...]\\n' >&2
++		return 2
++	fi
++	"\$@"
++}
++
++r() {
++	if [ "\$#" -eq 0 ]; then
++		printf 'usage: r <command> [args...]\\n' >&2
++		return 2
++	fi
++	local _base _target _t0 _t1 _elapsed _rc
++	_base="\$(basename -- "\$1" 2>/dev/null || printf '%s' "\$1")"
++	_target="\$(nexus_route_decide "\$_base")"
++	if [ "\$_target" = "pod" ]; then
++		pod "\$@"
++		return \$?
++	fi
++	_t0="\$(_nexus_now_ms)"
++	"\$@"
++	_rc=\$?
++	_t1="\$(_nexus_now_ms)"
++	_elapsed=\$((_t1 - _t0))
++	nexus_route_record_timing "\$_base" "\$_elapsed"
++	return "\$_rc"
++}
++
++PS1='\\033[36mnexus\\033[0m:\\033[1m\${PWD}\\033[0m \$ '
++printf '\\033[32m[nexus]\\033[0m /work mounted via 9p2000.L (pod:5640) · remote exec via nexus-exec (pod:7682)\\n'
++printf '\\033[90mCommands: pod <cmd> (Kata pod) · tab <cmd> (browser tab) · r <cmd> (hybrid router) · nexus-info\\033[0m\\n'
++`;
++
++const ENTER_SH = `#!/bin/sh
++set -eu
++APP_DIR="$PWD"
++sh "$APP_DIR/mount-work.sh"
++cd /work
++ENV="$APP_DIR/routing-sh" exec /bin/sh -i
++`;
++
++export default {
++	id: "pod-shell",
++	title: "Pod shell",
++	desc: "Hybrid shell on pod /work (9p2000.L pod:5640 + zero-SSH nexus-exec pod:7682)",
++	icon: { svg: '<path fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" d="m5 7 5 5-5 5m8 0h6"/>' },
++	colors: ["#1b6f7a", "#0a2b30"],
++	needs: { net: true },
++	terminal: "window",
++	files: {
++		"mount-work.sh": { content: MOUNT_WORK_SH, mode: 0o755 },
++		"routing-sh": { content: ROUTING_SH, mode: 0o644 },
++		"enter.sh": { content: ENTER_SH, mode: 0o755 },
++	},
++	commands: ["sh ./enter.sh"],
++} satisfies TerminalApp;
+diff --git a/web/src/apps/system/index.ts b/web/src/apps/system/index.ts
+index 73496a3..14b5a06 100644
+--- a/web/src/apps/system/index.ts
++++ b/web/src/apps/system/index.ts
+@@ -6,9 +6,8 @@
+ // folders. One file per app in this folder, listed below in the order shown.
+ import { defineGroup } from "../types.ts";
+ import browser from "./browser.ts";
+-import docs from "./docs.ts";
+ import settings from "./settings.ts";
+ import system from "./system.ts";
+ import terminal from "./terminal.ts";
+ 
+-export default defineGroup({ id: "system", title: "System", desc: "The page's own apps", inline: true }, [terminal, browser, settings, system, docs]);
++export default defineGroup({ id: "system", title: "System", desc: "The page's own apps", inline: true }, [terminal, browser, settings, system]);
+diff --git a/web/src/boot.ts b/web/src/boot.ts
+index a1f83c4..f3c23f8 100644
+--- a/web/src/boot.ts
++++ b/web/src/boot.ts
+@@ -35,6 +35,8 @@ import { agoSince, capitalize, fmtMiB, fmtS, fmtSize, plural } from "./format.ts
+ import { KW } from "./kw.ts";
+ import { showcaseFromUrl, waitPort } from "./launcher.ts";
+ import { browserNet, browserNetSpec } from "./net.ts";
++import { isNexusEmbedded, isRamOnly, reportNexusBootStatus, takeGuestWispPort, waitNexusBridge } from "./nexus-bridge.ts";
++import { createNexusCommands } from "./nexus-exec.ts";
+ import { openCommand } from "./open.ts";
+ import { attachPreview, closePreview, openPreview, previewState, previewSupported, previewUrl } from "./preview.ts";
+ import { isRunning, isStopped, ui$ } from "./store.ts";
+@@ -105,6 +107,7 @@ const STEP: Record<string, string> = { kernel: "Download the kernel", compile: "
+  */
+ const AUTO_REBOOT_KEY = "kw-auto-reboot", AUTO_REBOOT_MAX = 3, AUTO_REBOOT_WINDOW = 60000;
+ function autoRebootAllowed(): boolean {
++	if (isRamOnly()) return false;
+ 	const now = Date.now();
+ 	let times: number[] = [];
+ 	try {
+@@ -423,8 +426,8 @@ export function start(): void {
+ 	KW.ready = () => guestReady;
+ 	// ?showcase: the scripted tour of the demos (launcher.ts).
+ 	void guestReady.then(showcaseFromUrl, () => {});
+-	// Fresh apk indexes, fetched by the page over Wisp and pushed in once user space runs (apk.ts).
+-	if (cfg.net && alpine) void guestReady.then((vm) => prefetchApkIndexes(vm, { servers: cfg.wisp, log: (m) => ui.log(m, "h") }), () => {});
++	// Fresh apk indexes, fetched by the page over Wisp and pushed in once user space runs (skipped in locked Nexus mode).
++	if (cfg.net && alpine && !isNexusEmbedded()) void guestReady.then((vm) => prefetchApkIndexes(vm, { servers: cfg.wisp, log: (m) => ui.log(m, "h") }), () => {});
+ 	// What the base booted (/run/kw-base: the image id, the upper layer), for the
+ 	// Environment rows, About and diagnostics.
+ 	void guestReady.then(showBase, () => {});
+@@ -537,6 +540,7 @@ export function start(): void {
+ 		ui.stage("userspace", "done", why);
+ 		ui.setState("running");
+ 		ui.bootDone(); // the boot indicator fades out as what is below is written, in this same task
++		reportNexusBootStatus({ state: "running", distro: cfg.guest, cpus: vm?.stats().cpus ?? 1 });
+ 		if (!resumed) autoHide.arm(); // a resumed session's windows stay as they were
+ 		if (phase === "boot" && !cfg.verbose) {
+ 			phase = "user";
+@@ -844,6 +848,7 @@ export function start(): void {
+ 			return { bytes: h.bytes, ms: 0 };
+ 		}
+ 		if (!vm || ended() || !running) throw new Error("the system is not running");
++		if (cfg.ramOnly) throw new Error("suspend is disabled in RAM-only ephemeral mode");
+ 		if (suspending) throw new Error("a suspend is in progress");
+ 		if (typeof indexedDB === "undefined") throw new Error("this browser has no IndexedDB to keep the session in");
+ 		// The SMP kernel on one CPU (the worker could not start their threads): no load would boot that again.
+@@ -1123,6 +1128,23 @@ export function start(): void {
+ 	 * make the reload try the same again: then the caller reports the failure.
+ 	 */
+ 	function bootUpOnce(reason: string, resume = false, inline = false): boolean {
++		if (cfg.ramOnly) {
++			const next = new URL(location.href);
++			if (inline) {
++				if (next.searchParams.get("worker") === "0") return false;
++				next.searchParams.set("worker", "0");
++				next.searchParams.set("cpus", "1");
++			} else {
++				if (next.searchParams.get("cpus") === "1") return false;
++				next.searchParams.set("cpus", "1");
++			}
++			const what = inline ? "on the page's thread" : "on one CPU";
++			ui.hostLog(`[host] booting ${what} instead: ${reason}`);
++			KW.term?.notice(`[host] booting ${what} instead: ${reason}`);
++			allowLeave();
++			location.replace(next.toString());
++			return true;
++		}
+ 		try {
+ 			sessionStorage.setItem(inline ? INLINE_ONCE_KEY : UP_ONCE_KEY, reason);
+ 		} catch {
+@@ -1143,6 +1165,7 @@ export function start(): void {
+ 		: cfg.smpBlocked ?? cfg.smpWhy ?? (n > cfg.cpuMax ? `this device reports ${cfg.cpuMax} CPU threads` : null);
+ 	/** Reload this tab once on `n` CPUs (config.ts reads CPUS_ONCE_KEY) and resume the suspended session. False if sessionStorage refuses. */
+ 	function resumeOnCpus(n: number, reason: string): boolean {
++		if (cfg.ramOnly) return false;
+ 		try {
+ 			sessionStorage.setItem(CPUS_ONCE_KEY, String(n));
+ 		} catch {
+@@ -1480,6 +1503,8 @@ export function start(): void {
+ 	async function boot() {
+ 		ui.setState("loading", "Downloading");
+ 		setLive(" .... ", "Downloading");
++		const bridgeReady = isNexusEmbedded() ? waitNexusBridge() : Promise.resolve(false);
++		reportNexusBootStatus({ state: "downloading", distro: cfg.guest });
+ 		const t0 = performance.now();
+ 		// The kernel downloads and compiles on this thread in both modes (the engine compiles
+ 		// off-thread while it streams), so it overlaps the terminal's start and, in worker
+@@ -1507,7 +1532,7 @@ export function start(): void {
+ 			? openDistroDisk(distro.url, { log: (m) => { console.log(m); ui.hostLog(m); } }).then((d) => ({ d, ms: performance.now() - tDistro }))
+ 			: null;
+ 		distroOpening?.catch(() => {}); // awaited below
+-		const session = sessionInfo();
++		const session = cfg.ramOnly ? Promise.resolve(null) : sessionInfo();
+ 		session.catch(() => {});
+ 		if (resumeRequest === null && quietResume) {
+ 			// A plain load: quiet only if there is a session it can resume as it is (offerResume() decides for good,
+@@ -1671,6 +1696,8 @@ export function start(): void {
+ 		// A session on this load's CPU count (another: offerResumeCpus(), above).
+ 		const resume = await offerResume(session, dataDisks);
+ 		if (!resume) unquiet(); // a fresh boot
++		await bridgeReady;
++		const guestWispPort = takeGuestWispPort();
+ 		kernelStarting = true;
+ 		try {
+ 			const create = (restore?: KernelSnapshot) => {
+@@ -1684,7 +1711,7 @@ export function start(): void {
+ 					shared: cfg.shared ? undefined : false, // shared memory where the page is cross-origin isolated (?shared=0: never)
+ 					disks: dataDisks as DiskSpec[], onDiskError: (_i, e) => saveError(e),
+ 					distro: distro?.url, // a spec the page makes (relative to the page); the worker opens it
+-					net: browserNetSpec({ enabled: cfg.net, servers: cfg.wisp, routes: cfg.routes }), // Wisp, in the worker (net.ts)
++					net: browserNetSpec({ enabled: cfg.net, servers: cfg.wisp, routes: cfg.routes, port: guestWispPort }), // Wisp, in the worker (net.ts)
+ 					restore, transferRestore: true, // the snapshot is read for this boot only
+ 				});
+ 				return cfg.worker
+@@ -1695,7 +1722,7 @@ export function start(): void {
+ 					})
+ 					: createKernel({
+ 						...common, ...glDevices(), kernel: module, disks: dataDisks as BlockDevice[], restore, distro: distroDisk ?? undefined,
+-						net: browserNet({ enabled: cfg.net, servers: cfg.wisp, routes: cfg.routes, log }), // Wisp (net.ts)
++						net: browserNet({ enabled: cfg.net, servers: cfg.wisp, routes: cfg.routes, port: guestWispPort, log }), // Wisp (net.ts)
+ 					});
+ 			};
+ 			if (resume) {
+@@ -1720,6 +1747,14 @@ export function start(): void {
+ 					ui.toast(`Could not resume: ${why}`);
+ 					ui.check("session", "Suspended session", "warn", "not resumed", why);
+ 					dropSessionGl();
++					if (isNexusEmbedded()) {
++						// guestWispPort was already transferred on the failed resume attempt; clear the stale session
++						// and reload so the iframe acquires fresh MessagePorts instead of failing with DataCloneError.
++						await clearSession().catch(() => {});
++						allowLeave();
++						location.reload();
++						return;
++					}
+ 					vm = await create();
+ 				}
+ 				// Resumed or refused, it is used up: the running machine changes the disk. Resumed on several
+@@ -1770,6 +1805,21 @@ export function start(): void {
+ 		});
+ 		for (const name of ["open", "xdg-open"])
+ 			vm.addCommand(name, openUrl, { timeout: 120000 }).catch((e: Error) => ui.hostLog(`[host] the guest's ${name}: ${e.message}`));
++		if (isNexusEmbedded()) {
++			const nexusCmds = createNexusCommands();
++			void Promise.all(
++				Object.entries(nexusCmds).map(([name, fn]) =>
++					vm!.addCommand(name, fn, { timeout: 120000 }).catch((e: Error) => {
++						ui.hostLog(`[host] the guest's ${name}: ${e.message}`);
++						return false;
++					})
++				)
++			).then((results) => {
++				if (results.every((r) => r !== false)) {
++					reportNexusBootStatus({ state: "commands-ready", commands: Object.keys(nexusCmds) });
++				}
++			});
++		}
+ 		checkReady();
+ 		const inst = local();
+ 		if (inst) {
+@@ -1894,6 +1944,7 @@ export function start(): void {
+ 
+ 	boot().catch((e: StageError) => {
+ 		console.error(e);
++		reportNexusBootStatus({ state: "error", message: e.message });
+ 		stopTerminals("the boot failed");
+ 		unquiet();
+ 		failed(e.kind === "distro" ? `Open the ${cfg.guest} image` : STEP[e.stageId ?? ""] ?? "Boot");
+diff --git a/web/src/components/DesktopSettings.tsx b/web/src/components/DesktopSettings.tsx
+index afba2ea..0bfab2d 100644
+--- a/web/src/components/DesktopSettings.tsx
++++ b/web/src/components/DesktopSettings.tsx
+@@ -19,13 +19,8 @@
+ // in DesktopSettings below.
+ import { useState, type ReactNode } from "react";
+ import { AUTO_HIDE_MS, hideConsolePref, setHideConsolePref } from "../autohide.ts";
+-import {
+-	DIM_MAX, PHOTOS, PRESETS, keepRandom, morePhotos, nextRandom, photoLink, setBlur, setDim, setWallpaper, thumbUrl, useDesktop, wallpaperKey,
+-	type Photo, type Wallpaper,
+-} from "../desktop.ts";
+-import { useAppVisible } from "../sysapps.ts";
+-import { H3, useSection } from "./AppShell.tsx";
+-import { PinIcon, ShuffleIcon } from "./icons.tsx";
++import { PRESETS, setWallpaper, useDesktop, wallpaperKey, type Wallpaper } from "../desktop.ts";
++import { H3 } from "./AppShell.tsx";
+ 
+ /** The default wallpaper in a thumbnail: style.css's #app gradient and #desktop mark. */
+ const DEFAULT_THUMB = {
+@@ -38,9 +33,6 @@ export function DesktopSettings() {
+ 		<>
+ 			<H3>Wallpaper</H3>
+ 			<Builtins />
+-			<H3>Photos</H3>
+-			<Photos />
+-			<PhotoOptions />
+ 			<ConsoleOptions />
+ 		</>
+ 	);
+@@ -63,117 +55,22 @@ function Tile({ label, w, children }: { label: string; w: Wallpaper; children: R
+ }
+ 
+ function Builtins() {
+-	const random = useDesktop((s) => s.prefs.wallpaper.kind === "random");
+-	// The photo shown (Random's pick, or the placeholder): its decoded copy, no request.
+-	const url = useDesktop((s) => (s.prefs.wallpaper.kind === "random" ? s.shown?.url : undefined));
+-	const shownPhoto = useDesktop((s) => s.shown?.photo);
+-	const rolling = useDesktop((s) => s.pending === "random");
+ 	return (
+ 		<>
+ 			<div className={GRID}>
+-				<Tile label="Random photo, a new one each load" w={{ kind: "random" }}>
+-					{url ? <img src={url} alt="" draggable={false} className="absolute inset-0 size-full object-cover" />
+-						: <span className="absolute inset-0 bg-[linear-gradient(135deg,#1d2c52,#432150_50%,#1a382f)]" />}
+-					<span className="absolute inset-0 grid place-items-center bg-black/25 text-white drop-shadow-[0_1px_2px_rgb(0_0_0/60%)]"><ShuffleIcon size={18} /></span>
+-				</Tile>
+ 				<Tile label="Default" w={{ kind: "default" }}><span className="absolute inset-0" style={DEFAULT_THUMB} /></Tile>
+ 				{PRESETS.map((p) => (
+ 					<Tile key={p.id} label={p.name} w={{ kind: "preset", id: p.id }}><span className="absolute inset-0" style={{ background: p.css }} /></Tile>
+ 				))}
+ 			</div>
+-			{random && (
+-				<div className="mt-3 flex flex-wrap gap-2">
+-					<button id="desktop-next" type="button" className="btn btn-sm" disabled={rolling} onClick={() => void nextRandom()}>
+-						{rolling ? <Spinner /> : <ShuffleIcon size={13} />}Next
+-					</button>
+-					<button id="desktop-keep" type="button" className="btn btn-sm" disabled={!shownPhoto} title="Keep this photo as the wallpaper" onClick={keepRandom}>
+-						<PinIcon />Keep
+-					</button>
+-				</div>
+-			)}
+-		</>
+-	);
+-}
+-
+-/** A Picsum thumbnail (CORS, so it loads in the cross-origin isolated page; no referrer). */
+-function Thumb({ photo }: { photo: Photo }) {
+-	const [failed, setFailed] = useState(false);
+-	return failed ? <span className="absolute inset-0 bg-hover" />
+-		: <img src={thumbUrl(photo.id)} alt="" crossOrigin="anonymous" referrerPolicy="no-referrer" loading="lazy" decoding="async" draggable={false}
+-			onError={() => setFailed(true)} className="absolute inset-0 size-full object-cover" />;
+-}
+-
+-function Photos() {
+-	// The thumbnails load once the section has been seen (it is rendered all the time, hidden).
+-	const section = useSection("settings"), visible = useAppVisible("settings");
+-	const [seen, setSeen] = useState(false);
+-	if (section === "desktop" && visible && !seen) setSeen(true);
+-	const more = useDesktop((s) => s.more);
+-	const moreBusy = useDesktop((s) => s.moreBusy);
+-	const error = useDesktop((s) => s.error);
+-	const wp = useDesktop((s) => s.prefs.wallpaper);
+-	const credit = useDesktop((s) => s.shown?.photo);
+-	const photos = [...PHOTOS, ...more];
+-	// The chosen photo, from More on an earlier load: shown too.
+-	if (wp.kind === "photo" && !photos.some((p) => p.id === wp.photo.id)) photos.unshift(wp.photo);
+-	const remote = wp.kind === "random" || wp.kind === "photo";
+-	return (
+-		<>
+-			{seen && (
+-				<div className={GRID}>
+-					{photos.map((p) => <Tile key={p.id} label={`Photo by ${p.author}`} w={{ kind: "photo", photo: p }}><Thumb photo={p} /></Tile>)}
+-					<button type="button" title="More photos" aria-label="More photos" disabled={moreBusy} onClick={() => void morePhotos()}
+-						className="grid aspect-[16/10] place-items-center rounded-md border border-dashed border-line-strong text-muted transition-colors outline-none hover:border-[#555] hover:text-fg focus-visible:ring-2 focus-visible:ring-accent disabled:cursor-progress">
+-						{moreBusy ? <Spinner /> : <ShuffleIcon />}
+-					</button>
+-				</div>
+-			)}
+-			{error && <p role="status" className="mt-2.5 font-sans text-[12px] text-warn">{error}</p>}
+ 			<p className="mt-2.5 font-sans text-[12px] text-faint">
+-				{credit && remote && <>Photo by <Ext href={photoLink(credit)}>{credit.author}</Ext> on Unsplash. </>}
+-				Photos come from <Ext href="https://picsum.photos/">Lorem Picsum</Ext>
+-				{remote ? ", which this page contacts on every load; Default and the presets make no request." : ", contacted only while this section is open."}
++				Built-in CSS themes only (external wallpaper fetches are disabled in air-gapped mode).
+ 			</p>
+ 		</>
+ 	);
+ }
+ 
+-const Ext = ({ href, children }: { href: string; children: ReactNode }) => (
+-	<a href={href} target="_blank" rel="noopener noreferrer" className="text-muted underline decoration-line-strong underline-offset-2 hover:text-fg">{children}</a>
+-);
+-
+-/** Dim and Blur, while the wallpaper is a photo (Random's or a chosen one). */
+-function PhotoOptions() {
+-	const photo = useDesktop((s) => s.prefs.wallpaper.kind === "photo" || s.prefs.wallpaper.kind === "random");
+-	const dim = useDesktop((s) => s.prefs.dim);
+-	const blur = useDesktop((s) => s.prefs.blur);
+-	if (!photo) return null;
+-	const pct = Math.round(dim * 100), max = Math.round(DIM_MAX * 100);
+-	return (
+-		<>
+-			<H3>Photo</H3>
+-			<div className="flex max-w-sm flex-col gap-4">
+-				<div className="flex flex-col gap-1.5 text-[11.5px] text-faint [--thumb:12px]">
+-					<div className="flex items-baseline justify-between gap-2">
+-						<label htmlFor="desktop-dim">Dim</label>
+-						<output htmlFor="desktop-dim" className="font-mono text-[12px] text-fg tabular-nums">{pct}%</output>
+-					</div>
+-					<input id="desktop-dim" type="range" min={0} max={max} step={5} value={pct} onChange={(e) => setDim(Number(e.currentTarget.value) / 100)}
+-						className="slider w-full" style={{ "--fill": `calc(${pct / max} * (100% - var(--thumb)) + var(--thumb) / 2)` } as never} />
+-				</div>
+-				<label className="flex cursor-pointer items-center gap-2 text-muted select-none hover:text-fg">
+-					<input id="desktop-blur" type="checkbox" checked={blur} onChange={(e) => void setBlur(e.currentTarget.checked)} className="peer sr-only" />
+-					<span aria-hidden="true" className="whitespace-pre peer-focus-visible:outline-2 peer-focus-visible:outline-accent">
+-						<span className="text-faint">[</span><span className={blur ? "text-ok" : ""}>{blur ? "x" : " "}</span><span className="text-faint">]</span>
+-					</span>
+-					<span className={blur ? "text-fg" : ""}>Blur</span>
+-				</label>
+-			</div>
+-		</>
+-	);
+-}
+-
+-/** Hide the console after boot (autohide.ts): a checkbox like Blur's, kept in this browser. */
++/** Hide the console after boot (autohide.ts): a checkbox kept in this browser. */
+ function ConsoleOptions() {
+ 	const [on, setOn] = useState(hideConsolePref);
+ 	return (
+diff --git a/web/src/config.ts b/web/src/config.ts
+index 3e0442e..46fd937 100644
+--- a/web/src/config.ts
++++ b/web/src/config.ts
+@@ -170,6 +170,7 @@
+ import { DEFAULT_MEMORY_FALLBACK_MIB, autoMemoryMiB, glUrl, kernelSmpUrl, kernelUrl, vkShaderUrl, webCpuBlocker } from "./sdk.ts";
+ import { distros as DISTROS } from "virtual:unkernel-kernel";
+ import { autoSuspendDefault, parseAutoSuspend } from "./autosuspend.ts";
++import { isLocalStorageBlocked, isRamOnly } from "./nexus-bridge.ts";
+ 
+ /** A distro image the page offers (virtual:unkernel-kernel). */
+ export interface DistroEntry {
+@@ -192,7 +193,6 @@ export const DEFAULT_DISTRO = DISTROS_OFFERED.find((d) => d.name === "debian")?.
+  * apt sources. ?routes=0 turns them off.
+  */
+ export const DEFAULT_ROUTES: Readonly<Record<string, string>> = Object.freeze({
+-	"deb.debian.org": "https://mirror.unkernel.dev/deb",
+ 	// The mirror's other paths, under its own name: /github/OWNER/REPO/releases/download/TAG/ASSET
+ 	// (llama.cpp's and Ollama's) and /ollama/v2/library/NAME/{manifests/TAG,blobs/sha256:HEX}
+ 	// (Ollama's registry), which the llama.cpp and Ollama apps' scripts ask first (apps/agents), and
+@@ -200,9 +200,6 @@ export const DEFAULT_ROUTES: Readonly<Record<string, string>> = Object.freeze({
+ 	// first where the name resolves to a routed address (guest/base/rootfs/usr/lib/kw/shim).
+ 	// And /ppa/OWNER/PPA/ubuntu and /ports/ubuntu-ports (Launchpad's and ports.ubuntu.com's dists
+ 	// and pool, arm64 and all), which VLC's script asks first likewise (apps/media/vlc.ts).
+-	"mirror.unkernel.dev": "https://mirror.unkernel.dev",
+-	// Ladybird's apt repository (apps/browsers/ladybird.ts), as Debian's.
+-	"apt.ladybird.org": "https://mirror.unkernel.dev/ladybird",
+ });
+ 
+ /** The project's source, linked from About and the boot notes. */
+@@ -242,8 +239,9 @@ export const SETTINGS_KEY = "kw.settings";
+ /** The settings' names. ?net=0 is read as ?wisp=0 and never saved. */
+ export const SETTING_NAMES: readonly string[] = ["mem", "append", "net", "wisp", "jit", "verbose", "display", "sound", "data", "datasize", "distro", "root", "worker", "shared", "cpus", "autosuspend", "askleave", "gl", "vk"];
+ 
+-/** The saved settings ({} where there are none or localStorage refuses). */
++/** The saved settings ({} where there are none, embedded/RAM-only mode, or localStorage refuses). */
+ export function loadSettings(): Record<string, string> {
++	if (isLocalStorageBlocked()) return {};
+ 	try {
+ 		const v: unknown = JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? "{}");
+ 		if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).filter(([k, x]) => SETTING_NAMES.includes(k) && typeof x === "string"));
+@@ -251,8 +249,9 @@ export function loadSettings(): Record<string, string> {
+ 	return {};
+ }
+ 
+-/** Saves the settings for the next load (none: removes the key); false where localStorage refuses. */
++/** Saves the settings for the next load (none: removes the key); false where embedded/RAM-only or localStorage refuses. */
+ export function saveSettings(s: Record<string, string>): boolean {
++	if (isLocalStorageBlocked()) return false;
+ 	const keep = Object.entries(s).filter(([k]) => SETTING_NAMES.includes(k) && k !== "net");
+ 	try {
+ 		if (keep.length) localStorage.setItem(SETTINGS_KEY, JSON.stringify(Object.fromEntries(keep)));
+@@ -381,6 +380,8 @@ export interface Config {
+ 	/** Ask before the page is closed or left while a used machine runs (?askleave=0: never). */
+ 	askLeave: boolean;
+ 	/** A touch device or a mobile user agent. */
++	/** RAM-only ephemeral mode (?ramonly=1): disables IndexedDB, localStorage, sessionStorage, and Cache API writes. */
++	ramOnly: boolean;
+ 	mobile: boolean;
+ 	/** A coarse primary pointer (touch): the page focuses nothing by itself (a terminal, a field), which would raise the on-screen keyboard. */
+ 	coarse: boolean;
+@@ -488,6 +489,7 @@ export const INLINE_ONCE_KEY = "kw-inline-once";
+ /** sessionStorage: boot this tab's next load on this many CPUs, to resume the session suspended on them (boot.ts offerResumeCpus()). */
+ export const CPUS_ONCE_KEY = "kw-cpus-once";
+ function takeOnce(key: string): string | null {
++	if (isRamOnly()) return null;
+ 	try {
+ 		const v = sessionStorage.getItem(key);
+ 		sessionStorage.removeItem(key);
+@@ -564,6 +566,7 @@ export function readConfig(search: string = location.search, saved: Record<strin
+ 	const vkParam = vkAsked ? params.get("vk") === "1" : true;
+ 	const vkBlocked = vkBlocker();
+ 	const vkWhy = !vkParam ? null : vkBlocked ?? (VK_DISTROS.includes(distro?.name ?? "none") ? null : `guest Vulkan needs ${VK_DISTROS.join(" or ")}, not ${distro?.name ?? "the base shell"}`);
++	const ramOnly = url.get("ramonly") === "1";
+ 	return {
+ 		settings: Object.fromEntries(params),
+ 		kernelUrl: pageRef(kernelUrl),
+@@ -582,11 +585,11 @@ export function readConfig(search: string = location.search, saved: Record<strin
+ 		cmdlineGiven: !!append || !!root,
+ 		net: wispParam !== "0",
+ 		wisp: wisp?.length ? wisp : null,
+-		routes: url.get("routes") === "0" ? null : { ...DEFAULT_ROUTES },
++		routes: null,
+ 		jit: params.get("jit") !== "0",
+ 		display: params.get("display") !== "0",
+ 		sound: params.get("sound") !== "0",
+-		data: params.get("data") !== "0",
++		data: ramOnly ? false : params.get("data") !== "0",
+ 		dataSizeGiB: dataSizeParam(params.get("datasize")),
+ 		root,
+ 		worker: workerParam || cpus > 1,
+@@ -605,10 +608,10 @@ export function readConfig(search: string = location.search, saved: Record<strin
+ 		shared: params.get("shared") !== "0",
+ 		verbose: params.get("verbose") === "1",
+ 		simulate: (url.get("simulate") || "").split(",").filter(Boolean),
+-		autosuspend: autosuspend.delayS,
+-		autosuspendParam: autosuspend.value,
++		autosuspend: ramOnly ? null : autosuspend.delayS,
++		autosuspendParam: ramOnly ? "0" : autosuspend.value,
+ 		autosuspendDefault: autoSuspendDefault(mobile),
+-		askLeave: params.get("askleave") !== "0",
++		askLeave: ramOnly ? false : params.get("askleave") !== "0",
+ 		gl: glParam && !glWhy,
+ 		glParam,
+ 		glAsked,
+@@ -627,6 +630,7 @@ export function readConfig(search: string = location.search, saved: Record<strin
+ 		shm: url.get("shm") !== "0",
+ 		wlGpu: url.get("wlgpu") !== "0",
+ 		va: url.get("va") !== "0" && distro?.name === "debian" && typeof (globalThis as { VideoDecoder?: unknown }).VideoDecoder === "function" ? (url.get("va") === "cpu" ? { upload: "cpu" } : true) : false,
++		ramOnly,
+ 		mobile,
+ 		coarse,
+ 		mobileUA,
+diff --git a/web/src/desktop.ts b/web/src/desktop.ts
+index ec85e27..8d4c132 100644
+--- a/web/src/desktop.ts
++++ b/web/src/desktop.ts
+@@ -39,9 +39,10 @@
+ //   others).
+ // The helpers above the runtime part need no DOM.
+ import { useSyncExternalStore } from "react";
++import { isLocalStorageBlocked } from "./nexus-bridge.ts";
+ import { createStore } from "./store.ts";
+ 
+-export const PICSUM = "https://picsum.photos";
++export const PICSUM = "";
+ /** The Cache API's cache of the photo shown last (one entry). */
+ export const CACHE_NAME = "kw-wallpaper-v1";
+ const CACHE_PATH = "/__kw/wallpaper";
+@@ -135,15 +136,16 @@ export function parsePhoto(v: unknown): Photo | null {
+ 	return { id: p.id, author: p.author, src: p.src, w: isNum(p.w) && p.w > 0 ? p.w : 5000, h: isNum(p.h) && p.h > 0 ? p.h : 5000 };
+ }
+ 
++const NEXUS_DEFAULT_PREFS: Prefs = { wallpaper: { kind: "default" }, dim: DIM_DEFAULT, blur: false, last: null };
++
+ /** The saved preferences (the defaults for anything missing or malformed). */
+ export function parsePrefs(raw: string | null): Prefs {
+ 	let v: Partial<Record<keyof Prefs, unknown>>;
+-	try { v = JSON.parse(raw ?? "{}") ?? {}; } catch { return { ...DEFAULT_PREFS }; }
++	try { v = JSON.parse(raw ?? "{}") ?? {}; } catch { return { ...NEXUS_DEFAULT_PREFS }; }
+ 	const w = v.wallpaper as { kind?: unknown; id?: unknown; photo?: unknown } | undefined;
+-	let wallpaper: Wallpaper = { kind: "random" };
++	let wallpaper: Wallpaper = { kind: "default" };
+ 	if (w?.kind === "default") wallpaper = { kind: "default" };
+ 	else if (w?.kind === "preset" && PRESETS.some((p) => p.id === w.id)) wallpaper = { kind: "preset", id: w.id as string };
+-	else if (w?.kind === "photo") { const photo = parsePhoto(w.photo); if (photo) wallpaper = { kind: "photo", photo }; }
+ 	return {
+ 		wallpaper,
+ 		dim: isNum(v.dim) ? clamp(v.dim, 0, DIM_MAX) : DIM_DEFAULT,
+@@ -250,12 +252,15 @@ interface State {
+ }
+ 
+ function readPrefs(): Prefs {
+-	try { return parsePrefs(localStorage.getItem(PREFS_KEY)); } catch { return { ...DEFAULT_PREFS }; }
++	if (isLocalStorageBlocked()) return { ...NEXUS_DEFAULT_PREFS };
++	try { return parsePrefs(localStorage.getItem(PREFS_KEY)); } catch { return { ...NEXUS_DEFAULT_PREFS }; }
+ }
+ function savePrefs(p: Prefs): void {
++	if (isLocalStorageBlocked()) return;
+ 	try { localStorage.setItem(PREFS_KEY, JSON.stringify(p)); } catch { /* kept for this load only */ }
+ }
+ function readHint(): WallpaperHint | null {
++	if (isLocalStorageBlocked()) return null;
+ 	try {
+ 		const h = JSON.parse(localStorage.getItem(HINT_KEY) ?? "null") as WallpaperHint | null;
+ 		return h && typeof h.css === "string" && isNum(h.luma) ? h : null;
+@@ -279,7 +284,7 @@ function applyRoot(writeHint = true): void {
+ 	root.dataset.wallpaper = t.light ? "light" : "dark";
+ 	root.style.setProperty("--wallpaper-luma", String(t.luma));
+ 	if (shown) root.dataset.wallpaperKind = kind;
+-	if (!writeHint || !shown) return;
++	if (!writeHint || !shown || isLocalStorageBlocked()) return;
+ 	try {
+ 		if (shown.key === "default") localStorage.removeItem(HINT_KEY);
+ 		else {
+@@ -301,6 +306,7 @@ function revokeLater(...urls: (string | undefined)[]): void {
+ }
+ 
+ async function openCache(): Promise<Cache | null> {
++	if (isLocalStorageBlocked()) return null;
+ 	try { return typeof caches === "undefined" ? null : await caches.open(CACHE_NAME); } catch { return null; }
+ }
+ const cacheKey = () => new URL(CACHE_PATH, location.href).href;
+@@ -335,14 +341,10 @@ async function decode(photo: Photo, blob: Blob): Promise<Ready> {
+ /** A plain request: CORS, no credentials, no referrer. */
+ const plain = (ms: number): RequestInit => ({ mode: "cors", credentials: "omit", referrerPolicy: "no-referrer", signal: AbortSignal.timeout(ms) });
+ 
+-/** The photo from the network at this viewport's size; low priority on load (`low`), so the kernel's downloads go first. */
+-async function fetchPhoto(photo: Photo, low = false): Promise<Blob> {
+-	const { w, h } = photoSize(innerWidth, innerHeight, devicePixelRatio, photo);
+-	const r = await fetch(photoUrl(photo.id, w, h), { ...plain(30_000), ...(low ? { priority: "low" } : {}) } as RequestInit);
+-	if (!r.ok) throw new Error(`HTTP ${r.status}`);
+-	const blob = await r.blob();
+-	if (!blob.type.startsWith("image/")) throw new Error("not an image");
+-	return blob;
++/** External photo fetches are disabled in air-gapped same-origin Nexus bundles. */
++async function fetchPhoto(_photo: Photo, _low = false): Promise<Blob> {
++	void plain;
++	throw new Error("external wallpaper fetches are disabled");
+ }
+ 
+ /** The cached photo (this one only, if `key`), with its credit, or null. */
+@@ -483,21 +485,9 @@ export async function setBlur(on: boolean): Promise<void> {
+ 	else if (blurUrl) URL.revokeObjectURL(blurUrl);
+ }
+ 
+-/** Another page of Picsum's list (Settings' More): a dozen landscape photos not in PHOTOS. */
++/** External photo listing is disabled in air-gapped same-origin Nexus bundles. */
+ export async function morePhotos(): Promise<void> {
+-	if (desktop$.get().moreBusy) return;
+-	desktop$.set({ moreBusy: true, error: null });
+-	try {
+-		const page = 1 + Math.floor(Math.random() * 33); // about 990 photos, 30 a page
+-		const r = await fetch(`${PICSUM}/v2/list?page=${page}&limit=30`, plain(20_000));
+-		if (!r.ok) throw new Error(`HTTP ${r.status}`);
+-		const known = new Set(PHOTOS.map((p) => p.id));
+-		desktop$.set({ more: parseList(await r.json()).filter((p) => !known.has(p.id)).slice(0, 12) });
+-	} catch {
+-		desktop$.set({ error: "Could not reach picsum.photos." });
+-	} finally {
+-		desktop$.set({ moreBusy: false });
+-	}
++	desktop$.set({ error: "External wallpaper photos are disabled in air-gapped mode.", moreBusy: false });
+ }
+ 
+ let started = false;
+diff --git a/web/src/download.ts b/web/src/download.ts
+index aa8c48e..5933f16 100644
+--- a/web/src/download.ts
++++ b/web/src/download.ts
+@@ -33,6 +33,7 @@
+ //   tar.
+ 
+ import { DEFAULT_WISP_SERVERS } from "./net.ts";
++import { isLocalStorageBlocked } from "./nexus-bridge.ts";
+ import { fetchOver, wispBackend, type ByteDuplex, type GuestConnect, type KernelHandle, type NetBackend } from "./sdk.ts";
+ 
+ const CACHE_NAME = "kw-files-v1";
+@@ -138,6 +139,7 @@ async function mirrorFetch(url: string, signal?: AbortSignal): Promise<Response>
+ }
+ 
+ async function openCache(): Promise<Cache | null> {
++	if (isLocalStorageBlocked()) return null;
+ 	try { return typeof caches === "undefined" ? null : await caches.open(CACHE_NAME); } catch { return null; }
+ }
+ 
+diff --git a/web/src/net.ts b/web/src/net.ts
+index 56b4b98..deaaf8a 100644
+--- a/web/src/net.ts
++++ b/web/src/net.ts
+@@ -4,32 +4,46 @@
+ // plain-HTTP hosts of the route table (config.ts DEFAULT_ROUTES) answered by
+ // fetch() (the SDK's fetchRoutes()).
+ import { NetStack, fetchRoutes, wispBackend, type NetSpec } from "./sdk.ts";
++import { getGuestInitialStreamId } from "./nexus-bridge.ts";
+ 
+ /**
+- * The page's Wisp server, the project's own. It accepts only the page's
+- * origins (unkernel.dev, and localhost for the dev server); a page served
+- * elsewhere needs its own (?wisp=).
++ * Default Wisp servers: empty in same-origin Nexus bundles (zero external wisp.unkernel.dev fetches).
++ * When embedded in the Nexus Hybrid Desktop shell, traffic flows over the parent-transferred MessagePort.
+  */
+-export const DEFAULT_WISP_SERVERS: readonly string[] = Object.freeze(["wss://wisp.unkernel.dev:6680/"]);
++export const DEFAULT_WISP_SERVERS: readonly string[] = Object.freeze([]);
++const NEXUS_PRESEED_HOSTS = ["pod", "gateway"];
+ 
+ /** Guest-visible host name to base URL; null or empty: none. */
+ type Routes = Record<string, string> | null;
+ 
+ /**
+- * The page's network: a NetStack whose backend is the fastest of the Wisp
+- * servers (default: DEFAULT_WISP_SERVERS), or none when `enabled` is
+- * false (config.ts: `?net=0`, `?wisp=0`; `?wisp=URL[,URL...]` sets `servers`;
+- * `routes` is config.ts DEFAULT_ROUTES unless `?routes=0`).
++ * The page's network: a NetStack whose backend is the parent-bridged Wisp MessagePort
++ * (when embedded in Nexus) or explicit ?wisp= servers.
+  */
+-export function browserNet(opts: { enabled: boolean; servers: string[] | null; routes: Routes; log?: (m: string) => void }): NetStack | undefined {
++export function browserNet(opts: { enabled: boolean; servers: string[] | null; routes: Routes; port?: MessagePort | null; log?: (m: string) => void }): NetStack | undefined {
+ 	if (!opts.enabled) return undefined;
+-	const wisp = wispBackend(opts.servers ?? [...DEFAULT_WISP_SERVERS], { log: opts.log });
++	const servers = opts.servers ?? [...DEFAULT_WISP_SERVERS];
++	if (!opts.port && !servers.length) return undefined;
++	const wisp = wispBackend(servers, {
++		log: opts.log,
++		...(opts.port ? { port: opts.port, streamIdStep: 2, initialStreamId: getGuestInitialStreamId(), preseedHosts: NEXUS_PRESEED_HOSTS } : {}),
++	});
+ 	const backend = opts.routes && Object.keys(opts.routes).length ? fetchRoutes(wisp, opts.routes, { log: opts.log }) : wisp;
+ 	return new NetStack({ backend, log: opts.log });
+ }
+ 
+-/** The same network as a spec, for worker mode (?worker=1): the worker builds the NetStack and opens the WebSocket. */
+-export function browserNetSpec(opts: { enabled: boolean; servers: string[] | null; routes: Routes }): NetSpec | undefined {
++/** The same network as a spec, for worker mode (?worker=1): the worker builds the NetStack and adopts the transferred MessagePort. */
++export function browserNetSpec(opts: { enabled: boolean; servers: string[] | null; routes: Routes; port?: MessagePort | null }): NetSpec | undefined {
+ 	if (!opts.enabled) return undefined;
+-	return { kind: "net", backend: { kind: "wisp", servers: opts.servers ?? [...DEFAULT_WISP_SERVERS], routes: opts.routes ?? undefined } };
++	const servers = opts.servers ?? [...DEFAULT_WISP_SERVERS];
++	if (!opts.port && !servers.length) return undefined;
++	return {
++		kind: "net",
++		backend: {
++			kind: "wisp",
++			servers,
++			routes: opts.routes ?? undefined,
++			...(opts.port ? { port: opts.port, streamIdStep: 2, initialStreamId: getGuestInitialStreamId(), preseedHosts: [...NEXUS_PRESEED_HOSTS] } : {}),
++		},
++	};
+ }
+diff --git a/web/src/nexus-bridge.ts b/web/src/nexus-bridge.ts
+new file mode 100644
+index 0000000..dd6e948
+--- /dev/null
++++ b/web/src/nexus-bridge.ts
+@@ -0,0 +1,337 @@
++// SPDX-License-Identifier: MIT
++// Same-origin parent iframe bridge for Nexus Hybrid Desktop.
++// Receives two transferred MessagePorts from the outer desktop shell:
++//   - guestPort: handed to Unkernel's NetStack/wispBackend (odd stream IDs 1, 3, 5, ...)
++//   - hostPort:  retained on this iframe's main thread for host commands such as nexus-exec (even stream IDs 2, 4, 6, ...)
++// Both ports multiplex over the outer shell's single authenticated WispHandoverClient
++// so 13-minute pre-expiry dual-socket HANDOVER never drops open 9p or exec streams.
++
++const WISP_CONNECT = 0x01;
++const WISP_DATA = 0x02;
++const WISP_CONTINUE = 0x03;
++const WISP_CLOSE = 0x04;
++const WISP_TCP = 0x01;
++const MAX_WISP_DATA_BYTES = 16384;
++
++const CLOSE_REASONS: Record<number, string> = {
++	0x01: "unspecified",
++	0x02: "closed",
++	0x03: "network error",
++	0x41: "invalid destination",
++	0x42: "host unreachable",
++	0x43: "connect timed out",
++	0x44: "connection refused",
++	0x47: "blocked by broker allowlist",
++	0x48: "throttled",
++};
++
++export interface NexusBridgeConfig {
++	sessionId?: string;
++	storageMode?: string;
++	ramOnly?: boolean;
++	routingJudge?: string;
++	workVolumeMode?: string;
++	agentMode?: string;
++}
++
++export interface HostWispStream {
++	readonly id: number;
++	write(chunk: Uint8Array): Promise<void>;
++	close(): void;
++}
++
++export interface HostWispHandlers {
++	onData: (bytes: Uint8Array) => void;
++	onClose: (err: Error | null) => void;
++}
++
++interface ActiveHostStream {
++	id: number;
++	handlers: HostWispHandlers;
++	credit: number;
++	closed: boolean;
++	queue: Array<{ bytes: Uint8Array; resolve: () => void; reject: (err: Error) => void }>;
++}
++
++const enc = new TextEncoder();
++
++const BOOT_ID =
++	typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
++		? crypto.randomUUID()
++		: `boot-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
++
++export function isNexusEmbedded(): boolean {
++	return typeof window !== "undefined" && window.parent !== window;
++}
++
++export function isRamOnly(): boolean {
++	return typeof location !== "undefined" && new URLSearchParams(location.search).get("ramonly") === "1";
++}
++
++/** Matches storage_guard.py: localStorage and Cache API are always suppressed in embedded Nexus mode. */
++export function isLocalStorageBlocked(): boolean {
++	return isRamOnly() || isNexusEmbedded();
++}
++
++function makeWispPacket(type: number, id: number, payload?: Uint8Array): Uint8Array<ArrayBuffer> {
++	const out = new Uint8Array(5 + (payload?.length ?? 0));
++	out[0] = type;
++	new DataView(out.buffer).setUint32(1, id, true);
++	if (payload) out.set(payload, 5);
++	return out;
++}
++
++let guestPortHeld: MessagePort | null = null;
++let guestInitialStreamId = 1;
++let hostPort: MessagePort | null = null;
++let hostConnected = false;
++let hostInitialCredit = 64;
++let nextHostStreamId = 2;
++let bridgeConfig: NexusBridgeConfig = {};
++const hostStreams = new Map<number, ActiveHostStream>();
++let helloWaiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
++
++function flushHelloWaiters(err: Error | null): void {
++	const list = helloWaiters;
++	helloWaiters = [];
++	for (const w of list) {
++		if (err) w.reject(err);
++		else w.resolve();
++	}
++}
++
++function pumpHostStream(st: ActiveHostStream): void {
++	if (!hostPort || !hostConnected || st.closed) return;
++	while (st.queue.length > 0 && st.credit > 0) {
++		const item = st.queue.shift()!;
++		const pkt = makeWispPacket(WISP_DATA, st.id, item.bytes);
++		hostPort.postMessage({ type: "wisp:tx", packet: pkt }, [pkt.buffer]);
++		st.credit -= 1;
++		item.resolve();
++	}
++}
++
++function closeHostStreamLocal(st: ActiveHostStream, err: Error | null): void {
++	if (st.closed) return;
++	st.closed = true;
++	hostStreams.delete(st.id);
++	const pending = st.queue.splice(0);
++	const qErr = err ?? new Error("wisp stream closed");
++	for (const item of pending) item.reject(qErr);
++	st.handlers.onClose(err);
++}
++
++function attachHostPort(port: MessagePort): void {
++	if (hostPort) {
++		try {
++			hostPort.close();
++		} catch {
++			// ignore
++		}
++	}
++	hostPort = port;
++	hostConnected = false;
++	port.onmessage = (ev: MessageEvent) => {
++		const msg = ev.data as { type?: string; credit?: number; packet?: Uint8Array | ArrayBuffer; reason?: string } | null;
++		if (!msg || typeof msg !== "object") return;
++		if (msg.type === "wisp:hello") {
++			hostInitialCredit = Math.max(1, Number(msg.credit) || 64);
++			hostConnected = true;
++			flushHelloWaiters(null);
++			for (const st of hostStreams.values()) pumpHostStream(st);
++			return;
++		}
++		if (msg.type === "wisp:reset") {
++			const reason = typeof msg.reason === "string" && msg.reason ? msg.reason : "wisp bridge reset";
++			hostConnected = false;
++			flushHelloWaiters(new Error(reason));
++			for (const st of [...hostStreams.values()]) closeHostStreamLocal(st, new Error(reason));
++			return;
++		}
++		if (msg.type === "wisp:rx" && msg.packet) {
++			const raw = msg.packet instanceof Uint8Array ? msg.packet : new Uint8Array(msg.packet);
++			if (raw.length < 5) return;
++			const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
++			const ptype = raw[0]!;
++			const sid = dv.getUint32(1, true);
++			const st = hostStreams.get(sid);
++			if (!st) return;
++			if (ptype === WISP_DATA) {
++				st.handlers.onData(raw.subarray(5));
++			} else if (ptype === WISP_CONTINUE && raw.length >= 9) {
++				st.credit = dv.getUint32(5, true);
++				pumpHostStream(st);
++			} else if (ptype === WISP_CLOSE) {
++				const reasonCode = raw.length > 5 ? raw[5]! : 0x01;
++				if (reasonCode === 0x02) {
++					closeHostStreamLocal(st, null);
++				} else {
++					const desc = CLOSE_REASONS[reasonCode] ?? `close reason 0x${reasonCode.toString(16)}`;
++					closeHostStreamLocal(st, new Error(`wisp: ${desc}`));
++				}
++			}
++		}
++	};
++	port.postMessage({ type: "wisp:ping" });
++}
++
++let bridgePromise: Promise<boolean> | null = null;
++
++/** Perform the strict same-origin parent iframe handshake to obtain Wisp MessagePorts. */
++export function waitNexusBridge(timeoutMs = 15000): Promise<boolean> {
++	if (!isNexusEmbedded()) return Promise.resolve(false);
++	if (bridgePromise) return bridgePromise;
++	bridgePromise = new Promise<boolean>((resolve) => {
++		let settled = false;
++		const finish = (ok: boolean) => {
++			if (settled) return;
++			settled = true;
++			clearInterval(retryTimer);
++			clearTimeout(timeoutTimer);
++			window.removeEventListener("message", onMessage);
++			resolve(ok);
++		};
++		const onMessage = (ev: MessageEvent) => {
++			if (ev.origin !== window.location.origin || ev.source !== window.parent) return;
++			const data = ev.data as {
++				type?: string;
++				bootId?: string;
++				guestPort?: MessagePort;
++				hostPort?: MessagePort;
++				firstGuestId?: number;
++				firstHostId?: number;
++				config?: NexusBridgeConfig;
++			} | null;
++			if (!data || data.type !== "nexus:wisp-ports") return;
++			if (typeof data.bootId === "string" && data.bootId !== BOOT_ID) return;
++			if (!(data.guestPort instanceof MessagePort) || !(data.hostPort instanceof MessagePort)) return;
++			if (typeof data.firstGuestId === "number" && data.firstGuestId >= 1 && (data.firstGuestId & 1) === 1) {
++				guestInitialStreamId = Math.max(guestInitialStreamId, Math.floor(data.firstGuestId));
++			}
++			if (typeof data.firstHostId === "number" && data.firstHostId >= 2 && (data.firstHostId & 1) === 0) {
++				nextHostStreamId = Math.max(nextHostStreamId, Math.floor(data.firstHostId));
++			}
++			guestPortHeld = data.guestPort;
++			bridgeConfig = data.config && typeof data.config === "object" ? { ...data.config } : {};
++			attachHostPort(data.hostPort);
++			finish(true);
++		};
++		window.addEventListener("message", onMessage);
++		const sendReady = () => {
++			try {
++				window.parent.postMessage({ type: "nexus:iframe-ready", version: 1, bootId: BOOT_ID }, window.location.origin);
++			} catch {
++				// ignore if parent not reachable yet
++			}
++		};
++		sendReady();
++		const retryTimer = setInterval(sendReady, 250);
++		const timeoutTimer = setTimeout(() => finish(false), timeoutMs);
++	});
++	return bridgePromise;
++}
++
++/** Return the monotonic starting odd Wisp stream ID assigned for this iframe boot. */
++export function getGuestInitialStreamId(): number {
++	return guestInitialStreamId;
++}
++
++/** Take ownership of the guest Wisp MessagePort once (for transfer to the kernel worker). */
++export function takeGuestWispPort(): MessagePort | null {
++	const p = guestPortHeld;
++	guestPortHeld = null;
++	return p;
++}
++
++export function getNexusConfig(): Readonly<NexusBridgeConfig> {
++	return bridgeConfig;
++}
++
++export function isHostWispReady(): boolean {
++	return hostConnected;
++}
++
++export function reportNexusBootStatus(detail: Record<string, unknown>): void {
++	if (!isNexusEmbedded()) return;
++	try {
++		window.parent.postMessage({ type: "nexus:boot-status", ...detail }, window.location.origin);
++	} catch {
++		// ignore
++	}
++}
++
++async function waitHostWispReady(timeoutMs = 15000): Promise<void> {
++	if (hostConnected && hostPort) return;
++	await waitNexusBridge(timeoutMs);
++	if (hostConnected && hostPort) return;
++	if (!hostPort) throw new Error("nexus Wisp bridge is not connected to parent shell");
++	hostPort.postMessage({ type: "wisp:ping" });
++	await new Promise<void>((resolve, reject) => {
++		const timer = setTimeout(() => {
++			helloWaiters = helloWaiters.filter((w) => w.resolve !== wrappedResolve);
++			reject(new Error("timed out waiting for parent Wisp session"));
++		}, timeoutMs);
++		const wrappedResolve = () => {
++			clearTimeout(timer);
++			resolve();
++		};
++		const wrappedReject = (err: Error) => {
++			clearTimeout(timer);
++			reject(err);
++		};
++		helloWaiters.push({ resolve: wrappedResolve, reject: wrappedReject });
++	});
++}
++
++/** Open an even-numbered Wisp TCP stream over hostPort (used by nexus-exec to pod:7682). */
++export async function openHostWispStream(host: string, port: number, handlers: HostWispHandlers): Promise<HostWispStream> {
++	await waitHostWispReady();
++	if (!hostPort || !hostConnected) throw new Error("Wisp host channel unavailable");
++	const id = nextHostStreamId;
++	nextHostStreamId += 2;
++	const st: ActiveHostStream = {
++		id,
++		handlers,
++		credit: hostInitialCredit,
++		closed: false,
++		queue: [],
++	};
++	hostStreams.set(id, st);
++	const hostBytes = enc.encode(host);
++	const payload = new Uint8Array(3 + hostBytes.length);
++	payload[0] = WISP_TCP;
++	new DataView(payload.buffer).setUint16(1, port & 0xffff, true);
++	payload.set(hostBytes, 3);
++	const connectPkt = makeWispPacket(WISP_CONNECT, id, payload);
++	hostPort.postMessage({ type: "wisp:tx", packet: connectPkt }, [connectPkt.buffer]);
++
++	return {
++		id,
++		async write(chunk: Uint8Array): Promise<void> {
++			if (st.closed) throw new Error("wisp stream closed");
++			if (!chunk.length) return;
++			for (let off = 0; off < chunk.length; off += MAX_WISP_DATA_BYTES) {
++				const slice = chunk.slice(off, Math.min(chunk.length, off + MAX_WISP_DATA_BYTES));
++				await new Promise<void>((resolve, reject) => {
++					if (st.closed) {
++						reject(new Error("wisp stream closed"));
++						return;
++					}
++					st.queue.push({ bytes: slice, resolve, reject });
++					pumpHostStream(st);
++				});
++			}
++		},
++		close(): void {
++			if (st.closed) return;
++			st.closed = true;
++			hostStreams.delete(id);
++			const pending = st.queue.splice(0);
++			for (const item of pending) item.reject(new Error("wisp stream closed"));
++			if (hostPort && hostConnected) {
++				const closePkt = makeWispPacket(WISP_CLOSE, id, Uint8Array.of(0x02));
++				hostPort.postMessage({ type: "wisp:tx", packet: closePkt }, [closePkt.buffer]);
++			}
++		},
++	};
++}
+diff --git a/web/src/nexus-exec.ts b/web/src/nexus-exec.ts
+new file mode 100644
+index 0000000..45e4c82
+--- /dev/null
++++ b/web/src/nexus-exec.ts
+@@ -0,0 +1,323 @@
++// SPDX-License-Identifier: MIT
++// Host commands registered into Unkernel's /run/kw/bin via kwcmd/vsock:
++//   - nexus-exec: non-root remote execution over broker-locked Wisp pod:7682 (zero sshd / zero SSH keys)
++//   - nexus-info: read-only diagnostic status of the Nexus Hybrid Desktop bridge
++
++import type { HostCommand, HostCommandContext } from "./sdk.ts";
++import { getNexusConfig, isHostWispReady, isNexusEmbedded, openHostWispStream } from "./nexus-bridge.ts";
++
++const EXEC_START = 0x01;
++const EXEC_STDIN = 0x02;
++const EXEC_STDIN_EOF = 0x03;
++const EXEC_STDOUT = 0x04;
++const EXEC_STDERR = 0x05;
++const EXEC_SIGNAL = 0x07;
++const EXEC_EXIT = 0x08;
++const EXEC_ERROR = 0x09;
++
++const MAX_EXEC_FRAME_BYTES = 512 * 1024;
++const MAX_STDIN_CHUNK = 16384;
++
++const enc = new TextEncoder();
++const dec = new TextDecoder();
++
++function encodeExecFrame(msgType: number, payload: Uint8Array = new Uint8Array(0)): Uint8Array {
++	const bodyLen = 1 + payload.length;
++	const out = new Uint8Array(4 + bodyLen);
++	const dv = new DataView(out.buffer);
++	dv.setUint32(0, bodyLen, false);
++	out[4] = msgType & 0xff;
++	if (payload.length) out.set(payload, 5);
++	return out;
++}
++
++class ExecFrameDecoder {
++	#buf: Uint8Array = new Uint8Array(0);
++
++	feed(chunk: Uint8Array): Array<{ type: number; payload: Uint8Array }> {
++		if (chunk.length) {
++			const merged = new Uint8Array(this.#buf.length + chunk.length);
++			merged.set(this.#buf, 0);
++			merged.set(chunk, this.#buf.length);
++			this.#buf = merged;
++		}
++		const frames: Array<{ type: number; payload: Uint8Array }> = [];
++		let off = 0;
++		while (this.#buf.length - off >= 4) {
++			const dv = new DataView(this.#buf.buffer, this.#buf.byteOffset + off, 4);
++			const bodyLen = dv.getUint32(0, false);
++			if (bodyLen < 1 || bodyLen > MAX_EXEC_FRAME_BYTES) {
++				throw new Error(`invalid exec frame length: ${bodyLen}`);
++			}
++			const total = 4 + bodyLen;
++			if (this.#buf.length - off < total) break;
++			const type = this.#buf[off + 4]!;
++			const payload = this.#buf.slice(off + 5, off + total);
++			off += total;
++			frames.push({ type, payload });
++		}
++		if (off > 0) this.#buf = this.#buf.slice(off);
++		return frames;
++	}
++}
++
++interface ParsedExecArgs {
++	addr: string;
++	cwd: string;
++	env: Record<string, string>;
++	tty: boolean;
++	help: boolean;
++	argv: string[];
++}
++
++function parseExecArgs(args: readonly string[], ctx: HostCommandContext): ParsedExecArgs {
++	let addr = "pod:7682";
++	let cwd = "";
++	const env: Record<string, string> = {};
++	let wantTty = false;
++	let wantStdio = false;
++	const argv: string[] = [];
++
++	let i = 0;
++	let afterSep = false;
++	while (i < args.length) {
++		const a = args[i]!;
++		if (afterSep) {
++			argv.push(a);
++			i += 1;
++			continue;
++		}
++		if (a === "--") {
++			afterSep = true;
++			i += 1;
++			continue;
++		}
++		if (a === "--tty" || a === "-t") {
++			wantTty = true;
++			i += 1;
++			continue;
++		}
++		if (a === "--stdio") {
++			wantStdio = true;
++			i += 1;
++			continue;
++		}
++		if (a === "--cwd" && i + 1 < args.length) {
++			cwd = args[i + 1]!;
++			i += 2;
++			continue;
++		}
++		if (a.startsWith("--cwd=")) {
++			cwd = a.slice("--cwd=".length);
++			i += 1;
++			continue;
++		}
++		if (a === "--addr" && i + 1 < args.length) {
++			addr = args[i + 1]!;
++			i += 2;
++			continue;
++		}
++		if (a.startsWith("--addr=")) {
++			addr = a.slice("--addr=".length);
++			i += 1;
++			continue;
++		}
++		if (a === "--env" && i + 1 < args.length) {
++			const spec = args[i + 1]!;
++			const eq = spec.indexOf("=");
++			if (eq > 0) env[spec.slice(0, eq)] = spec.slice(eq + 1);
++			else if (spec in ctx.env) env[spec] = ctx.env[spec]!;
++			i += 2;
++			continue;
++		}
++		if (a.startsWith("--env=")) {
++			const spec = a.slice("--env=".length);
++			const eq = spec.indexOf("=");
++			if (eq > 0) env[spec.slice(0, eq)] = spec.slice(eq + 1);
++			else if (spec in ctx.env) env[spec] = ctx.env[spec]!;
++			i += 1;
++			continue;
++		}
++		if (a === "-h" || a === "--help") {
++			return { addr, cwd, env, tty: false, help: true, argv: [] };
++		}
++		// First non-option token starts the remote command.
++		argv.push(...args.slice(i));
++		break;
++	}
++
++	if (!cwd) {
++		cwd = ctx.cwd === "/work" || ctx.cwd.startsWith("/work/") ? ctx.cwd : "/work";
++	}
++	return { addr, cwd, env, tty: wantTty && !wantStdio, help: false, argv };
++}
++
++async function runNexusExecCommand(ctx: HostCommandContext): Promise<number> {
++	const parsed = parseExecArgs(ctx.args, ctx);
++	if (parsed.help) {
++		const w = ctx.stdout.getWriter();
++		await w.write("usage: nexus-exec [--cwd /work/...] [--env KEY=VAL] [--tty|--stdio] [--] <command> [args...]\n");
++		w.releaseLock();
++		return 0;
++	}
++	if (!parsed.argv.length) {
++		const w = ctx.stderr.getWriter();
++		await w.write("nexus-exec: missing remote command\n");
++		w.releaseLock();
++		return 2;
++	}
++	if (parsed.addr !== "pod:7682") {
++		const w = ctx.stderr.getWriter();
++		await w.write(`nexus-exec: destination ${parsed.addr} refused (only pod:7682 is permitted)\n`);
++		w.releaseLock();
++		return 1;
++	}
++
++	const outWriter = ctx.stdout.getWriter();
++	const errWriter = ctx.stderr.getWriter();
++	const decoder = new ExecFrameDecoder();
++	let writeTail: Promise<void> = Promise.resolve();
++	const queueOut = (bytes: Uint8Array) => {
++		writeTail = writeTail.then(() => outWriter.write(bytes)).catch(() => {});
++	};
++	const queueErr = (bytes: Uint8Array | string) => {
++		writeTail = writeTail.then(() => errWriter.write(bytes)).catch(() => {});
++	};
++
++	let done = false;
++	let sawExecError = false;
++	let exitCode = 255;
++	let resolveDone!: () => void;
++	const finished = new Promise<void>((r) => {
++		resolveDone = r;
++	});
++	const markDone = (code: number) => {
++		if (done) return;
++		done = true;
++		exitCode = code;
++		resolveDone();
++	};
++
++	let stream;
++	try {
++		stream = await openHostWispStream("pod", 7682, {
++			onData(chunk) {
++				if (done) return;
++				let frames;
++				try {
++					frames = decoder.feed(chunk);
++				} catch (err) {
++					queueErr(`nexus-exec: protocol error: ${(err as Error).message}\n`);
++					markDone(255);
++					return;
++				}
++				for (const f of frames) {
++					if (f.type === EXEC_STDOUT) {
++						queueOut(f.payload);
++					} else if (f.type === EXEC_STDERR) {
++						queueErr(f.payload);
++					} else if (f.type === EXEC_ERROR) {
++						sawExecError = true;
++						queueErr(`nexus-exec: ${dec.decode(f.payload)}\n`);
++					} else if (f.type === EXEC_EXIT && f.payload.length === 4) {
++						const dv = new DataView(f.payload.buffer, f.payload.byteOffset, 4);
++						const rawCode = dv.getInt32(0, false);
++						markDone(rawCode < 0 ? (128 + Math.abs(rawCode)) & 0xff : rawCode & 0xff);
++						return;
++					}
++				}
++			},
++			onClose(err) {
++				if (!done) {
++					if (err) queueErr(`nexus-exec: ${err.message}\n`);
++					// Fail closed non-zero whenever the stream closes without an EXEC_EXIT frame
++					// (e.g. EXEC_ERROR on invalid cwd/argv or crashed pod).
++					markDone(err ? 255 : sawExecError ? 1 : 255);
++				}
++			},
++		});
++	} catch (err) {
++		queueErr(`nexus-exec: connection failed: ${(err as Error).message}\n`);
++		await writeTail;
++		outWriter.releaseLock();
++		errWriter.releaseLock();
++		return 255;
++	}
++
++	const onAbort = () => {
++		if (done) return;
++		void stream
++			.write(encodeExecFrame(EXEC_SIGNAL, Uint8Array.of(2)))
++			.catch(() => {})
++			.finally(() => stream.close());
++		markDone(130);
++	};
++	if (ctx.signal.aborted) {
++		onAbort();
++	} else {
++		ctx.signal.addEventListener("abort", onAbort, { once: true });
++	}
++
++	const startSpec: Record<string, unknown> = {
++		argv: parsed.argv,
++		cwd: parsed.cwd,
++		tty: parsed.tty,
++		cols: ctx.cols > 0 ? ctx.cols : 120,
++		rows: ctx.rows > 0 ? ctx.rows : 36,
++	};
++	if (Object.keys(parsed.env).length > 0) startSpec.env = parsed.env;
++
++	try {
++		await stream.write(encodeExecFrame(EXEC_START, enc.encode(JSON.stringify(startSpec))));
++	} catch (err) {
++		queueErr(`nexus-exec: failed to start command: ${(err as Error).message}\n`);
++		markDone(255);
++	}
++
++	const stdinReader = ctx.stdin.getReader();
++	void (async () => {
++		try {
++			while (!done) {
++				const r = await stdinReader.read();
++				if (done) break;
++				if (r.done) {
++					await stream.write(encodeExecFrame(EXEC_STDIN_EOF));
++					break;
++				}
++				const buf = r.value;
++				for (let off = 0; off < buf.length && !done; off += MAX_STDIN_CHUNK) {
++					const part = buf.subarray(off, Math.min(buf.length, off + MAX_STDIN_CHUNK));
++					await stream.write(encodeExecFrame(EXEC_STDIN, part));
++				}
++			}
++		} catch {
++			// stream closed or command exited
++		} finally {
++			stdinReader.releaseLock();
++		}
++	})();
++
++	await finished;
++	ctx.signal.removeEventListener("abort", onAbort);
++	void stdinReader.cancel().catch(() => {});
++	stream.close();
++	await writeTail;
++	outWriter.releaseLock();
++	errWriter.releaseLock();
++	return exitCode;
++}
++
++export function createNexusCommands(): Record<string, HostCommand> {
++	return {
++		"nexus-exec": runNexusExecCommand,
++		"nexus-info": () =>
++			`${JSON.stringify({
++				embedded: isNexusEmbedded(),
++				wispReady: isHostWispReady(),
++				podAddr: "198.18.0.1",
++				execTarget: "pod:7682",
++				ninePTarget: "pod:5640",
++				config: getNexusConfig(),
++			})}\n`,
++	};
++}
+diff --git a/web/src/pins.ts b/web/src/pins.ts
+index 3363480..8f2df69 100644
+--- a/web/src/pins.ts
++++ b/web/src/pins.ts
+@@ -32,10 +32,10 @@ import { store } from "./prefs.ts";
+ const KEY = "pins";
+ /** A stored group entry's prefix. */
+ const GROUP = "group:";
+-/** A fresh profile's pins: the console's Terminal, Settings and Docs. */
+-export const DEFAULT_PINS: readonly string[] = ["terminal", "settings", "docs"];
+-/** The default pins a stored list predates: each is added to it once (see the top of this file). */
+-const LATER_PINS: readonly string[] = ["docs"];
++/** A fresh profile's pins: Terminal, Pod shell, Pod agent and Settings. */
++export const DEFAULT_PINS: readonly string[] = ["terminal", "pod-shell", "pod-agent", "settings"];
++/** The default pins a stored list predates: none in Nexus air-gapped bundles. */
++const LATER_PINS: readonly string[] = [];
+ /** The key of the LATER_PINS already added. */
+ const ADDED_KEY = "pins-added";
+ 
+diff --git a/web/src/prefs.ts b/web/src/prefs.ts
+index d010368..73e277e 100644
+--- a/web/src/prefs.ts
++++ b/web/src/prefs.ts
+@@ -6,8 +6,11 @@
+ // Storage may be refused (a private window, blocked site data): reads then
+ // give null and writes do nothing.
+ 
+-/** Read preference k (null: unset or no storage), or with v, write it (returns null). */
++import { isLocalStorageBlocked } from "./nexus-bridge.ts";
++
++/** Read preference k (null: unset, embedded/RAM-only mode, or no storage), or with v, write it (returns null). */
+ export function store(k: string, v?: string): string | null {
++	if (isLocalStorageBlocked()) return null;
+ 	try {
+ 		if (v === undefined) return localStorage.getItem(`kw.${k}`);
+ 		localStorage.setItem(`kw.${k}`, v);
+diff --git a/web/src/style.css b/web/src/style.css
+index 6edafab..c24d8e8 100644
+--- a/web/src/style.css
++++ b/web/src/style.css
+@@ -834,3 +834,56 @@ button.kc-shift:hover { background: rgb(255 255 255 / 20%); }
+ 
+ /* ---- reduced motion ------------------------------------------------------ */
+ @media (prefers-reduced-motion: reduce) { *, *::before, *::after, ::backdrop { animation: none !important; transition: none !important; } }
++
++/* ---- first-paint shell & boot indicator (externalized from index.html for strict CSP) ---- */
++:root[data-wp-hint]:not([data-wallpaper-kind]) #app { background: var(--wp-hint); }
++:root[data-wp-hint]:not([data-wallpaper-kind]) #desktop { background: none; }
++.sk-place { position: absolute; inset: 0; display: grid; place-items: center; }
++.sk-win { position: relative; width: min(clamp(720px, 74vw, 1180px), 100%); height: min(max(420px, calc((100dvh - 64px) * .84)), 100%); }
++@media (max-width: 639.98px), (pointer: coarse) {
++	.sk-win { width: 100%; height: 100%; border-width: 0 !important; border-radius: 0 !important; box-shadow: none !important; }
++	.sk-win > .wm-title { height: var(--wm-strip, 30px); border-radius: 0; border-bottom-color: var(--color-line, #242424); background: #0a0a0a !important; }
++	.sk-win > .wm-body { border-radius: 0; }
++}
++@media (pointer: coarse) { .sk-win > .wm-title { height: 40px; } }
++:root.kw-mobile .sk-win { width: 100%; height: 100%; border-width: 0 !important; border-radius: 0 !important; box-shadow: none !important; }
++:root.kw-mobile .sk-win > .wm-title { height: 40px; border-radius: 0; border-bottom-color: var(--color-line, #242424); background: #0a0a0a !important; }
++:root.kw-mobile .sk-win > .wm-body { border-radius: 0; }
++#app[data-blank] #win-terminal-1 > .wm-body::after {
++	position: absolute; top: 6px; left: 10px; z-index: 1; pointer-events: none;
++	font: 13px/1.4 var(--font-mono, ui-monospace, monospace); color: var(--color-faint, #7d7d7d); opacity: .7;
++}
++@media (max-width: 599.98px) { #app[data-blank] #win-terminal-1 > .wm-body::after { top: 4px; left: 8px; font-size: 12px; } }
++#app[data-blank="start"] #win-terminal-1 > .wm-body::after { content: "Starting…"; }
++#app[data-blank="resume"] #win-terminal-1 > .wm-body::after { content: "Resuming…"; }
++.tb-boot { display: flex; flex: 0 1 auto; min-width: 0; height: 100%; align-items: center; transition: opacity .18s ease-out; }
++.tb-boot[data-hide] { opacity: 0; pointer-events: none; }
++.tb-boot-btn { flex: 0 1 auto; min-width: 0; justify-content: flex-start; gap: 7px; padding: 0 8px; }
++.tb-boot-ring { flex: none; }
++.tb-boot-ring-init { --p: 0; }
++.tb-boot-track { stroke: rgb(255 255 255 / 26%); }
++.tb-boot-arc {
++	stroke: currentColor; stroke-dasharray: 100px; stroke-dashoffset: calc((1 - var(--p, 0)) * 100px);
++	transition: stroke-dashoffset .25s ease-out;
++	animation: tb-boot-breathe 1.4s ease-in-out 1s infinite alternate;
++}
++@keyframes tb-boot-breathe { to { opacity: .45; } }
++.tb-boot-msg, .tb-boot-title { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
++.tb-boot-msg { color: rgb(237 237 237 / 72%); }
++.tb-boot-detail { color: rgb(237 237 237 / 45%); font-variant-numeric: tabular-nums; }
++.tb-boot-title { font-weight: 600; }
++#tb-boot[data-error] { color: var(--color-err, #ff6166); }
++#tb-boot[data-error] .tb-boot-arc { stroke-dashoffset: 0; animation: none; }
++@media (max-width: 639.98px) { .tb-boot-detail { display: none; } }
++#boot-error {
++	position: fixed; inset: 0; z-index: var(--z-boot-error, 30); display: grid; place-items: center; padding: 16px;
++	font: 13px/1.4 var(--font-sans, system-ui, sans-serif); color: var(--color-fg, #ededed);
++}
++#boot-error > section { background: var(--alert-bg, #111); border: 1px solid var(--alert-border, #333); border-radius: 16px; padding: 20px; text-align: center; }
++#boot-error[hidden] { display: none; }
++#boot-error .alert-detail { max-height: 10rem; white-space: pre-wrap; }
++.boot-error-icon { width: 48px; height: 48px; }
++.boot-error-badge { position: absolute; right: -6px; bottom: -6px; }
++@media (prefers-reduced-motion: reduce) {
++	.tb-boot, .tb-boot-arc { transition: none; animation: none; }
++}
+diff --git a/web/src/sw.ts b/web/src/sw.ts
+index e74f34d..c65116f 100644
+--- a/web/src/sw.ts
++++ b/web/src/sw.ts
+@@ -10,8 +10,12 @@ const SCOPE = "/vm/";
+ /** The tab came back after this long: check for a new vm-sw.js again. */
+ const RECHECK_MS = 3600_000;
+ 
+-/** Service workers exist (secure contexts: https, localhost). */
+-export const swSupported = (): boolean => typeof navigator !== "undefined" && "serviceWorker" in navigator && isSecureContext;
++/** Service workers exist (secure contexts: https, localhost), disabled when mounted under a subpath. */
++export const swSupported = (): boolean =>
++	typeof navigator !== "undefined" &&
++	"serviceWorker" in navigator &&
++	isSecureContext &&
++	(typeof location === "undefined" || location.pathname === "/" || location.pathname === "/index.html");
+ 
+ let reg: Promise<ServiceWorkerRegistration> | null = null;
+ /** When this page last looked for a new vm-sw.js. */
+diff --git a/web/vite.config.ts b/web/vite.config.ts
+index e3d36cc..4df1750 100644
+--- a/web/vite.config.ts
++++ b/web/vite.config.ts
+@@ -125,6 +125,8 @@ function licenses(bundled: BundledPackage[]): string {
+ 
+ /** The build output's directories and preset (Nitro's), known once Nitro has compiled. */
+ let output: { dir: string; publicDir: string; preset: string } | undefined;
++/** The built index.html captured from the client bundle so static-only hosts receive public/index.html. */
++let builtIndexHtml: string | undefined;
+ 
+ /** The dev server's images as they are now (sizes and hashes read again: an image may have been rebuilt). */
+ let devImages: Promise<PageImage[]> | undefined;
+@@ -163,6 +165,7 @@ function wlandPkgPlugin(dir: string): Plugin {
+ }
+ 
+ export default defineConfig({
++	base: "./",
+ 	// Every interface, so a phone on the LAN can open http://<this-machine>:8080/.
+ 	server: {
+ 		host: true,
+@@ -190,6 +193,15 @@ export default defineConfig({
+ 	// The SDK's worker mode (?worker=1): js/web/worker.ts starts a module worker.
+ 	worker: { format: "es" },
+ 	plugins: [
++		{
++			// Rewrite root-relative /licenses.md in About.tsx to ./licenses.md for subpath bundles (before JSX transform).
++			name: "unkernel:relative-licenses",
++			enforce: "pre",
++			transform(code, id) {
++				if (!id.endsWith("/About.tsx") && !id.endsWith("\\About.tsx")) return null;
++				return code.replaceAll('href="/licenses.md"', 'href="./licenses.md"');
++			},
++		},
+ 		{
+ 			// The kernel and the images first: picked (and fetched) before the
+ 			// build resolves them, and __KW_BUILD__ reads the base's banner.
+@@ -334,6 +346,8 @@ export default defineConfig({
+ 				order: "post", // after vite:license
+ 				handler(_, bundle) {
+ 					if (this.environment.name !== "client") return;
++					const idx = bundle["index.html"];
++					if (idx?.type === "asset") builtIndexHtml = String(idx.source);
+ 					const list = bundle[BUNDLED_LICENSES];
+ 					if (list?.type !== "asset") throw new Error(`[licenses] Vite gave no ${BUNDLED_LICENSES}`);
+ 					delete bundle[BUNDLED_LICENSES];
+@@ -346,11 +360,8 @@ export default defineConfig({
+ 		tailwindcss(),
+ 		nitro({
+ 			...(wlandPkg ? { buildDir: path.join(wlandLocal, "build"), output: { dir: path.join(wlandLocal, "output") } } : {}),
+-			// The kernel (9 MiB) is sent br/zstd/gzip-encoded by the Node server.
+-			// Every file in the output's public directory is compressed (types
+-			// it does not know count as text), which is why the distro images
+-			// are copied in only afterwards (unkernel:distro-images).
+-			compressPublicAssets: true,
++			// Nexus static bundles are served raw by terminal-broker with Range support; skip duplicate .br/.gz/.zst files.
++			compressPublicAssets: false,
+ 			// An earlier dev server's links to the images (web/public/distros/,
+ 			// gitignored): never part of a build.
+ 			ignore: ["public/distros/**"],
+@@ -400,6 +411,7 @@ export default defineConfig({
+ 				async handler() {
+ 					const s = await pageSource(false);
+ 					if (!output) throw new Error("[kernel] Nitro gave no output directory for the images");
++					if (builtIndexHtml) await writeFile(path.join(output.publicDir, "index.html"), builtIndexHtml, "utf8");
+ 					const dir = path.join(output.publicDir, "distros");
+ 					await rm(dir, { recursive: true, force: true });
+ 					if (s.remote) return console.log(`[kernel] distro images: on the release mirror, none in the output`);

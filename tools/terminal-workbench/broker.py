@@ -16,6 +16,7 @@ import secrets
 import shlex
 import shutil
 import signal
+import stat
 import sys
 import time
 from typing import Any, Awaitable, Callable, Mapping
@@ -162,6 +163,28 @@ DESKTOP_CSP = (
     "frame-ancestors 'none'"
 )
 
+# Same-origin static runtime bundle CSP strictly scoped to <desktop.path>static/*:
+# permits framing ONLY by the same-origin <desktop.path>/ shell (`frame-ancestors 'self'`),
+# keeps `script-src 'self' 'wasm-unsafe-eval'` (zero unsafe-inline/unsafe-eval) and `connect-src 'self'`.
+# `style-src-attr 'unsafe-inline'` allows `@wterm/dom` ANSI span style attributes while keeping
+# `style-src 'self'` (blocking inline `<style>` tags).
+DESKTOP_STATIC_CSP = (
+    "default-src 'none'; "
+    "script-src 'self' 'wasm-unsafe-eval'; "
+    "style-src 'self'; "
+    "style-src-attr 'unsafe-inline'; "
+    "connect-src 'self'; "
+    "img-src 'self' data: blob:; "
+    "font-src 'self' data:; "
+    "manifest-src 'self'; "
+    "worker-src 'self' blob:; "
+    "child-src 'self' blob:; "
+    "frame-src 'self' blob:; "
+    "base-uri 'none'; "
+    "form-action 'self'; "
+    "frame-ancestors 'self'"
+)
+
 DESKTOP_UI_ASSETS: dict[str, tuple[str, str]] = {
     "/assets/desktop.js": ("desktop.js", "application/javascript; charset=utf-8"),
     "/assets/desktop.css": ("desktop.css", "text/css; charset=utf-8"),
@@ -172,17 +195,99 @@ DESKTOP_STATIC_MIME: dict[str, str] = {
     ".mjs": "application/javascript; charset=utf-8",
     ".wasm": "application/wasm",
     ".json": "application/json; charset=utf-8",
+    ".webmanifest": "application/manifest+json; charset=utf-8",
     ".css": "text/css; charset=utf-8",
     ".html": "text/html; charset=utf-8",
     ".svg": "image/svg+xml",
     ".png": "image/png",
+    ".webp": "image/webp",
+    ".ico": "image/x-icon",
+    ".woff": "font/woff",
     ".woff2": "font/woff2",
+    ".txt": "text/plain; charset=utf-8",
+    ".md": "text/markdown; charset=utf-8",
+    ".erofs": "application/octet-stream",
+    ".ext4": "application/octet-stream",
     ".bin": "application/octet-stream",
     ".img": "application/octet-stream",
     ".tar": "application/x-tar",
     ".gz": "application/gzip",
     ".zst": "application/zstd",
 }
+
+DESKTOP_STATIC_CHUNK_BYTES = 256 * 1024
+
+
+def _parse_single_byte_range(range_header: str, total_size: int) -> tuple[int, int] | None | str:
+    """Parses a single RFC 9110 `Range: bytes=...` header.
+
+    Returns:
+      - `(start, end)` inclusive byte indices for a satisfiable single byte range,
+      - `"unsatisfiable"` when the range is syntactically invalid or outside `[0, total_size)`,
+      - `None` when the unit is not `bytes=` or multiple ranges are requested (caller serves 200 OK).
+    """
+    raw = range_header.strip()
+    if not raw.lower().startswith("bytes="):
+        return None
+    spec = raw[6:].strip()
+    if not spec or "," in spec:
+        return None
+    if "-" not in spec:
+        return "unsatisfiable"
+    if total_size <= 0:
+        return "unsatisfiable"
+    start_s, end_s = spec.split("-", 1)
+    start_s = start_s.strip()
+    end_s = end_s.strip()
+    if not start_s and not end_s:
+        return "unsatisfiable"
+    if not start_s:
+        # Suffix range: bytes=-N (bound digit length before int() to prevent Python 3.11+ DoS ValueError).
+        if not (end_s.isascii() and end_s.isdigit()):
+            return "unsatisfiable"
+        norm_end = end_s.lstrip("0") or "0"
+        if norm_end == "0":
+            return "unsatisfiable"
+        if len(norm_end) > 19:
+            return (0, total_size - 1)
+        suffix = int(norm_end)
+        start = max(0, total_size - suffix)
+        return (start, total_size - 1)
+    if not (start_s.isascii() and start_s.isdigit()):
+        return "unsatisfiable"
+    norm_start = start_s.lstrip("0") or "0"
+    if len(norm_start) > 19:
+        return "unsatisfiable"
+    start = int(norm_start)
+    if start >= total_size:
+        return "unsatisfiable"
+    if not end_s:
+        return (start, total_size - 1)
+    if not (end_s.isascii() and end_s.isdigit()):
+        return "unsatisfiable"
+    norm_end = end_s.lstrip("0") or "0"
+    if len(norm_end) > 19:
+        return (start, total_size - 1)
+    end = int(norm_end)
+    if end < start:
+        return "unsatisfiable"
+    return (start, min(end, total_size - 1))
+
+
+def _etag_matches_if_none_match(header_value: str, strong_etag: str) -> bool:
+    """Evaluates RFC 9110 §13.1.2 weak comparison for `If-None-Match`."""
+    raw = header_value.strip()
+    if not raw:
+        return False
+    if raw == "*":
+        return True
+    for part in raw.split(","):
+        cand = part.strip()
+        if cand.startswith("W/"):
+            cand = cand[2:].strip()
+        if cand == strong_etag:
+            return True
+    return False
 
 ALLOWED_DESKTOP_STORAGE_MODES: frozenset[str] = frozenset({"ephemeral", "browser-cache"})
 ALLOWED_DESKTOP_ROUTING_JUDGES: frozenset[str] = frozenset({"table-only", "gateway-systemone"})
@@ -740,14 +845,21 @@ class TerminalBroker:
             "Permissions-Policy: camera=(), microphone=(), geolocation=()",
         ]
 
-    def _desktop_security_headers(self, *, clear_storage_boot: bool = False) -> list[str]:
+    def _desktop_security_headers(
+        self,
+        *,
+        clear_storage_boot: bool = False,
+        static_frame: bool = False,
+    ) -> list[str]:
         pol = self._desktop_storage_policy
+        csp = DESKTOP_STATIC_CSP if static_frame else DESKTOP_CSP
+        frame_opt = "SAMEORIGIN" if static_frame else "DENY"
         hdrs = [
             "Cross-Origin-Opener-Policy: same-origin",
             "Cross-Origin-Embedder-Policy: require-corp",
             "Cross-Origin-Resource-Policy: same-origin",
-            f"Content-Security-Policy: {DESKTOP_CSP}",
-            "X-Frame-Options: DENY",
+            f"Content-Security-Policy: {csp}",
+            f"X-Frame-Options: {frame_opt}",
             "X-Content-Type-Options: nosniff",
             "Referrer-Policy: no-referrer",
             (
@@ -776,9 +888,13 @@ class TerminalBroker:
         extra_headers: list[str] | None = None,
         desktop_headers: bool = False,
         clear_storage_boot: bool = False,
+        static_frame: bool = False,
     ) -> None:
         sec_hdrs = (
-            self._desktop_security_headers(clear_storage_boot=clear_storage_boot)
+            self._desktop_security_headers(
+                clear_storage_boot=clear_storage_boot,
+                static_frame=static_frame,
+            )
             if desktop_headers
             else self._security_headers()
         )
@@ -794,6 +910,145 @@ class TerminalBroker:
         writer.write(("\r\n".join(hdrs) + "\r\n\r\n").encode("ascii") + body)
         await writer.drain()
 
+    async def _send_desktop_static_file(
+        self,
+        writer: asyncio.StreamWriter,
+        method: str,
+        target: Path,
+        headers: dict[str, str],
+    ) -> None:
+        """Streams a same-origin `/desktop/static/*` asset with RFC 9110 Range, ETag, and HEAD support."""
+        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(target, open_flags)
+        except OSError:
+            if method == "HEAD":
+                await self._send_response(
+                    writer,
+                    404,
+                    "Not Found",
+                    b"",
+                    content_type="application/json; charset=utf-8",
+                    desktop_headers=True,
+                    static_frame=True,
+                )
+            else:
+                await self._send_json(
+                    writer,
+                    404,
+                    {"error": "static asset not found"},
+                    desktop_headers=True,
+                    static_frame=True,
+                )
+            return
+
+        try:
+            with os.fdopen(fd, "rb") as fh:
+                st = os.fstat(fh.fileno())
+                if not stat.S_ISREG(st.st_mode):
+                    if method == "HEAD":
+                        await self._send_response(
+                            writer,
+                            404,
+                            "Not Found",
+                            b"",
+                            content_type="application/json; charset=utf-8",
+                            desktop_headers=True,
+                            static_frame=True,
+                        )
+                    else:
+                        await self._send_json(
+                            writer,
+                            404,
+                            {"error": "static asset not found"},
+                            desktop_headers=True,
+                            static_frame=True,
+                        )
+                    return
+
+                total_size = st.st_size
+                etag = f'"{total_size:x}-{st.st_mtime_ns:x}"'
+                ctype = DESKTOP_STATIC_MIME.get(target.suffix.lower(), "application/octet-stream")
+                sec_hdrs = self._desktop_security_headers(static_frame=True)
+                lower = {k.lower(): v for k, v in headers.items()}
+
+                inm = lower.get("if-none-match", "")
+                if inm and _etag_matches_if_none_match(inm, etag):
+                    hdrs = [
+                        "HTTP/1.1 304 Not Modified",
+                        f"ETag: {etag}",
+                        "Accept-Ranges: bytes",
+                        *sec_hdrs,
+                        "Connection: close",
+                    ]
+                    writer.write(("\r\n".join(hdrs) + "\r\n\r\n").encode("ascii"))
+                    await writer.drain()
+                    return
+
+                range_hdr = lower.get("range", "") if method == "GET" else ""
+                if_range = lower.get("if-range", "").strip()
+                if range_hdr and if_range and if_range != etag:
+                    # RFC 9110 §13.1.5: mismatched If-Range falls back to a full 200 OK representation.
+                    range_hdr = ""
+
+                start = 0
+                end = total_size - 1
+                status = 200
+                reason = "OK"
+                extra_hdrs = [
+                    f"ETag: {etag}",
+                    "Accept-Ranges: bytes",
+                ]
+
+                if range_hdr:
+                    parsed = _parse_single_byte_range(range_hdr, total_size)
+                    if parsed == "unsatisfiable":
+                        hdrs = [
+                            "HTTP/1.1 416 Range Not Satisfiable",
+                            f"Content-Range: bytes */{total_size}",
+                            f"ETag: {etag}",
+                            "Accept-Ranges: bytes",
+                            "Content-Length: 0",
+                            *sec_hdrs,
+                            "Connection: close",
+                        ]
+                        writer.write(("\r\n".join(hdrs) + "\r\n\r\n").encode("ascii"))
+                        await writer.drain()
+                        return
+                    if isinstance(parsed, tuple):
+                        start, end = parsed
+                        status = 206
+                        reason = "Partial Content"
+                        extra_hdrs.append(f"Content-Range: bytes {start}-{end}/{total_size}")
+
+                content_length = (end - start + 1) if total_size > 0 else 0
+                hdrs = [
+                    f"HTTP/1.1 {status} {reason}",
+                    f"Content-Type: {ctype}",
+                    f"Content-Length: {content_length}",
+                    *extra_hdrs,
+                    *sec_hdrs,
+                    "Connection: close",
+                ]
+                writer.write(("\r\n".join(hdrs) + "\r\n\r\n").encode("ascii"))
+                await writer.drain()
+
+                if method == "HEAD" or content_length == 0:
+                    return
+
+                remaining = content_length
+                if start > 0:
+                    fh.seek(start)
+                while remaining > 0:
+                    chunk = fh.read(min(DESKTOP_STATIC_CHUNK_BYTES, remaining))
+                    if not chunk:
+                        break
+                    writer.write(chunk)
+                    await writer.drain()
+                    remaining -= len(chunk)
+        except (ConnectionError, OSError):
+            return
+
     async def _send_json(
         self,
         writer: asyncio.StreamWriter,
@@ -802,6 +1057,7 @@ class TerminalBroker:
         *,
         extra_headers: list[str] | None = None,
         desktop_headers: bool = False,
+        static_frame: bool = False,
     ) -> None:
         reason = {
             200: "OK",
@@ -825,6 +1081,7 @@ class TerminalBroker:
             body,
             extra_headers=extra_headers,
             desktop_headers=desktop_headers,
+            static_frame=static_frame,
         )
 
     async def _send_redirect(
@@ -2143,21 +2400,30 @@ class TerminalBroker:
             return False
 
         # 2. Same-origin pre-baked Unkernel static bundle (`<desktop.path>static/...`).
-        if method == "GET" and subpath.startswith("/static/"):
+        if method in ("GET", "HEAD") and subpath.startswith("/static/"):
             rel = subpath[len("/static/") :]
             target = self._resolve_desktop_static_file(rel)
             if target is None:
-                await self._send_json(writer, 404, {"error": "static asset not found"}, desktop_headers=True)
+                if method == "HEAD":
+                    await self._send_response(
+                        writer,
+                        404,
+                        "Not Found",
+                        b"",
+                        content_type="application/json; charset=utf-8",
+                        desktop_headers=True,
+                        static_frame=True,
+                    )
+                else:
+                    await self._send_json(
+                        writer,
+                        404,
+                        {"error": "static asset not found"},
+                        desktop_headers=True,
+                        static_frame=True,
+                    )
                 return False
-            ctype = DESKTOP_STATIC_MIME.get(target.suffix.lower(), "application/octet-stream")
-            await self._send_response(
-                writer,
-                200,
-                "OK",
-                target.read_bytes(),
-                content_type=ctype,
-                desktop_headers=True,
-            )
+            await self._send_desktop_static_file(writer, method, target, headers)
             return False
 
         # 3. Same-origin pre-expiry OIDC ping (`GET <desktop.path>api/auth/ping`).

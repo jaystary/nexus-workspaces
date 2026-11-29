@@ -88,12 +88,20 @@ deploy/sample-terminal/push-terminal-artifacts.sh \
   --registry <registry-host>
 
 # Build and push the Hybrid Desktop flavor (`Containerfile.desktop`, same-origin SHA-256 static bundle):
+# 1. Build the reproducible same-origin Unkernel bundle outside the Git repository:
+sh tools/terminal-workbench/desktop/build-unkernel-bundle.sh \
+  --out /tmp/nexus-unkernel-bundle
+
+# 2. Bake the verified bundle into the multi-arch desktop OCI image and push image + chart:
 deploy/sample-terminal/push-terminal-artifacts.sh \
   --flavor desktop \
+  --bundle-dir /tmp/nexus-unkernel-bundle \
   --registry <registry-host>
 ```
 
-The helper tags each build with a commit-unique tag (`3.14.10-alpine3.24-<git-short-12-sha>`, refusing mutable `latest`), reads `containerimage.digest` atomically from BuildKit's `--metadata-file`, verifies same-origin desktop static bundle SHA-256 digests offline when `--flavor desktop` is selected (also runnable directly via `sh tools/terminal-workbench/build-image.sh --desktop --verify-bundle-only` or `make desktop-workbench-image`), refuses to overwrite an existing OCI chart version unless `--force-chart` is passed, and prints the exact immutable multi-arch image digest (`sha256:...`) and OCI chart reference. `charts/terminal-workbench` fails closed if `image.digest` is empty, all-zero, or the vanilla upstream Python base digest.
+`build-unkernel-bundle.sh` checks out pinned `pithings/unkernel`, applies `tools/terminal-workbench/desktop/unkernel-nexus.patch`, verifies pinned kernel, Alpine EROFS, and derived UP/SMP `.wasm` SHA-256 digests, audits built assets against an explicit URL allowlist with zero inline `<script>` tags, generates `manifest.json` (`"entry": "unkernel/index.html"`) and `sha256sums.json`, and verifies every asset via `sh tools/terminal-workbench/build-image.sh --desktop --bundle-dir /tmp/nexus-unkernel-bundle --verify-bundle-only` (refusing symlinks, repo descendants/ancestors, system/home/temp roots, any git worktree, and non-empty non-bundle directories so multi-MiB `.wasm`/`.erofs` binaries are never committed and existing user paths cannot be clobbered). To test the built bundle locally before pushing, run `python3 tools/terminal-workbench/broker.py --dev-login --desktop-enabled --desktop-static-dir /tmp/nexus-unkernel-bundle`.
+
+The helper tags each build with a commit-unique tag (`3.14.10-alpine3.24-<git-short-12-sha>`, refusing mutable `latest`), reads `containerimage.digest` atomically from BuildKit's `--metadata-file`, verifies same-origin desktop static bundle SHA-256 digests offline when `--flavor desktop` is selected (also runnable directly via `sh tools/terminal-workbench/build-image.sh --desktop --bundle-dir /tmp/nexus-unkernel-bundle --verify-bundle-only` or `DESKTOP_ASSET_BUNDLE_DIR=/tmp/nexus-unkernel-bundle make desktop-workbench-image`), refuses to overwrite an existing OCI chart version unless `--force-chart` is passed, and prints the exact immutable multi-arch image digest (`sha256:...`) and OCI chart reference. `charts/terminal-workbench` fails closed if `image.digest` is empty, all-zero, or the vanilla upstream Python base digest.
 
 ## 3. Deploy `charts/terminal-workbench` inside the Stream
 
@@ -166,7 +174,7 @@ Pass `--ca-file /path/to/ca.pem` when the installation uses a private CA. `nexus
 
 ## 5. Hybrid Desktop runtime (`/desktop/`)
 
-When `stream.terminal.desktop.enabled: true`, `terminal-broker` serves a 100% same-origin Unkernel desktop shell at `https://<stream>.<entry.appDomain>/desktop/` with strict cross-origin isolation (`Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Embedder-Policy: require-corp`, `Cross-Origin-Resource-Policy: same-origin`), strict Desktop CSP (`script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'`), zero external CDN fetches, and a broker-locked Wisp v1 multiplexer accepting **only** `pod:7682` (`nexus-exec` remote execution, zero `sshd`/`sudo`/SSH keys) and `pod:5640` (non-root `9p2000.L` `/work` export as UID `65532`) routed strictly to the caller's own isolated Kata pod (all raw IPs, IMDS, cluster DNS, external hosts, and UDP targets fail closed with `WISP_CLOSE_BLOCKED 0x47`).
+When `stream.terminal.desktop.enabled: true`, `terminal-broker` serves a 100% same-origin Unkernel desktop shell at `https://<stream>.<entry.appDomain>/desktop/` with strict cross-origin isolation (`Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Embedder-Policy: require-corp`, `Cross-Origin-Resource-Policy: same-origin`), strict Desktop CSP (`script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'`; top-level `/desktop/` stays `frame-ancestors 'none'` + `X-Frame-Options: DENY`, while `/desktop/static/*` uses `frame-ancestors 'self'`, `style-src 'self'; style-src-attr 'unsafe-inline'`, `X-Frame-Options: SAMEORIGIN`, and RFC 9110 byte-`Range` streaming for `.wasm`/`.erofs` assets), zero external CDN fetches, and a broker-locked Wisp v1 multiplexer accepting **only** `pod:7682` (`nexus-exec` remote execution, zero `sshd`/`sudo`/SSH keys) and `pod:5640` (non-root `9p2000.L` `/work` export) routed strictly to the caller's own isolated Kata pod (all raw IPs, IMDS, cluster DNS, external hosts, and UDP targets fail closed with `WISP_CLOSE_BLOCKED 0x47`). When `/desktop/static/manifest.json` declares a built Unkernel entry (`"entry": "unkernel/index.html"`), `desktop.js` mounts the Linux-in-WebAssembly desktop inside `#vm-canvas`, bridges both the kernel's `net-wisp` stack (`9p2000.L` `pod:5640`) and the Unkernel host command `nexus-exec` (`pod:7682`) over dual `MessagePort`s through `WispHandoverClient` (`13m` `HANDOVER`), and pins hardened **Pod shell** (`mount-work.sh` + air-gapped `routing-sh`) and **Pod agent** apps in the desktop dock.
 
 ### `/work` `9p2000.L` storage (`ephemeral` vs `persistent-per-user`, zero bytes on laptop SSD)
 
