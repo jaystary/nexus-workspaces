@@ -2149,7 +2149,7 @@ class TestWiredBrokerSessionAgentAndK8sE2E(unittest.TestCase):
         auth = Authenticator(dev_login=False, allowed_roles=("developer",))
         transport = _MockK8sPodAndPvcTransport()
         pod_cfg = SessionPodConfig(
-            image="registry.example.invalid/spiegel/nexus-workspaces/desktop-workbench:3.14.10-alpine3.24@sha256:"
+            image="registry.example.invalid/spiegel/nexus-workspaces/desktop-workbench:3.15.2-alpine3.24@sha256:"
             + ("4" * 64),
             work_dir="/work",
             codex_mode="tab",
@@ -2892,7 +2892,7 @@ class TestWiredBrokerSessionAgentAndK8sE2E(unittest.TestCase):
 
         transport = _MockK8sPodAndPvcTransport()
         pod_cfg = SessionPodConfig(
-            image="registry.example.invalid/spiegel/nexus-workspaces/desktop-workbench:3.14.10-alpine3.24@sha256:"
+            image="registry.example.invalid/spiegel/nexus-workspaces/desktop-workbench:3.15.2-alpine3.24@sha256:"
             + ("d" * 64),
             work_dir="/work",
             codex_mode="pod",

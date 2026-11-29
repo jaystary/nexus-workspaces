@@ -39,7 +39,7 @@ Options:
   --flavor <name>         Image flavor: `terminal` (default, Containerfile), `desktop` (Containerfile.desktop), or `harness` (Containerfile.harness)
   --bundle-dir <path>     Optional verified same-origin desktop static asset bundle (`--flavor desktop` or `harness`)
   --image-repo <path>     Image repository path (default: spiegel/nexus-workspaces/{terminal,desktop,harness}-workbench)
-  --image-tag <tag>       Unique immutable image tag (default: 3.14.10-alpine3.24-<git-short-12-sha>; `latest` forbidden)
+  --image-tag <tag>       Unique immutable image tag (default: 3.15.2-alpine3.24-<git-short-12-sha>; `latest` forbidden)
   --chart-repo <path>     OCI chart repository prefix (default: spiegel/nexus-workspaces/charts)
   --platforms <list>      Comma-separated BuildKit platforms (default: linux/amd64,linux/arm64)
   --skip-image            Package and push only the Helm chart
@@ -178,14 +178,14 @@ if [ "$SKIP_IMAGE" -eq 1 ] && [ "$SKIP_CHART" -eq 1 ]; then
     die "cannot specify both --skip-image and --skip-chart"
 fi
 
-# Default to a commit-unique tag (`3.14.10-alpine3.24-<12-char-git-sha>`) so pushes never
+# Default to a commit-unique tag (`3.15.2-alpine3.24-<12-char-git-sha>`) so pushes never
 # untag prior images still pinned by digest in running Streams.
 if [ -z "$IMAGE_TAG" ]; then
     GIT_SHORT_SHA="$(git -C "$REPO_ROOT" rev-parse --short=12 HEAD 2>/dev/null || true)"
     if [ -z "$GIT_SHORT_SHA" ]; then
         die "--image-tag is required outside a Git checkout"
     fi
-    IMAGE_TAG="3.14.10-alpine3.24-${GIT_SHORT_SHA}"
+    IMAGE_TAG="3.15.2-alpine3.24-${GIT_SHORT_SHA}"
 fi
 
 # Strip optional URL scheme and trailing slashes cleanly.

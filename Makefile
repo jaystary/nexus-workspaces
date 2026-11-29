@@ -1,5 +1,5 @@
 # Feature: WS0b, WS-INST-1, WS-INST-3, WS-INST-4, WS-ONT-1, WS-UX-4e. Offline verification entry points for local work and CI.
-.PHONY: pre-ci check-rules check-tests check-ontology ontology-deps-install check-helm check-rust deny deny-install helm-install verify-kernel-live verify-identity-live verify-git-jwt-live probe-identity-host probe-terminal probe-desktop e2e-sandbox kani-install kani-proofs controller-image-install controller-image terminal-workbench-image desktop-workbench-image harness-workbench-image throwaway-base-up throwaway-base-down throwaway-core-up throwaway-core-down throwaway-snapshots-up throwaway-snapshots-down throwaway-gateway-up throwaway-gateway-down throwaway-acceptance-up throwaway-acceptance-down
+.PHONY: pre-ci check-rules check-tests check-ontology python-deps-install ontology-deps-install check-helm check-rust deny deny-install helm-install verify-kernel-live verify-identity-live verify-git-jwt-live probe-identity-host probe-terminal probe-desktop e2e-sandbox kani-install kani-proofs controller-image-install controller-image terminal-workbench-image desktop-workbench-image harness-workbench-image throwaway-base-up throwaway-base-down throwaway-core-up throwaway-core-down throwaway-snapshots-up throwaway-snapshots-down throwaway-gateway-up throwaway-gateway-down throwaway-acceptance-up throwaway-acceptance-down
 
 export DENY_VERSION = 0.20.2
 DENY_SHA256_X86_64 = 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
@@ -9,10 +9,38 @@ export HELM_VERSION = 3.22.1
 HELM_SHA256_X86_64 = 896cf63684a42a723d61c980369d6e588330927deb13676ca0d85006dd6da0ea
 HELM_SHA256_AARCH64 = 4c29e286b279d170fa048ddfc3e4e83dcd069ca9c52102766ba672d7149e694d
 HELM_INSTALL_DIR ?= $(HOME)/.local/bin
+PYTHON_DEPS_DIR ?= .python-deps
+PYTHON_DEPS_PYTHONPATH ?=
 ONTOLOGY_DEPS_DIR ?= .ontology-deps
 ONTOLOGY_PYTHONPATH ?=
 ONTOLOGY_PIP_WHEEL = https://files.pythonhosted.org/packages/69/00/5ac7aa77688ec4d34148b423d34dc0c9bc4febe0d872a9a1ad9860b2f6f1/pip-26.0-py3-none-any.whl
 ONTOLOGY_PIP_SHA256 = 98436feffb9e31bc9339cf369fd55d3331b1580b6a6f1173bacacddcf9c34754
+PYTHON_DEPS_KEY_PY = import hashlib, pathlib, sys; h = hashlib.sha256(); h.update(pathlib.Path("tools/requirements.txt").read_bytes()); h.update(b"$(ONTOLOGY_PIP_SHA256)"); h.update(sys.version.encode("utf-8")); print(h.hexdigest())
+PYTHON_DEPS_VERIFY_PY = import importlib.metadata as m, pathlib, re, sys, cryptography, jsonschema, yaml; raw_paths = [p for p in sys.argv[1].split(":") if p]; resolved_paths = [pathlib.Path(p).resolve() for p in raw_paths]; found = {re.sub(r"[-_.]+", "-", d.metadata["Name"]).lower(): d.version for d in m.distributions(path=raw_paths)}; text = re.sub(r"\\\r?\n", " ", pathlib.Path("tools/requirements.txt").read_text(encoding="utf-8")); req = {}; [req.setdefault(re.sub(r"[-_.]+", "-", k.group(1)).lower(), k.group(2)) for line in text.splitlines() if (k := re.match(r"^([A-Za-z0-9_.-]+)==([A-Za-z0-9._+-]+)\s+--hash=sha256:[0-9a-f]{64}", line.strip()))]; bad = [(k, v, found.get(k)) for k, v in sorted(req.items()) if found.get(k) != v]; sys.exit(f"error: Python validation dependency pin mismatch in {sys.argv[1]}: {bad}; run `make python-deps-install`") if (not req or bad) else None; bad_origin = [(mod.__name__, mod.__file__) for mod in (cryptography, jsonschema, yaml) if not mod.__file__ or not any(pathlib.Path(mod.__file__).resolve().is_relative_to(rp) for rp in resolved_paths)]; sys.exit(0 if (not bad_origin and hasattr(jsonschema, "Draft202012Validator")) else f"error: Python validation imports resolved outside pinned PYTHONPATH {sys.argv[1]}: {bad_origin}")
+RESOLVE_PYTHON_DEPS = py_extra="$(PYTHON_DEPS_PYTHONPATH)"; \
+	if [ -n "$$py_extra" ]; then \
+		PYTHONPATH="$$py_extra" python3 -c '$(PYTHON_DEPS_VERIFY_PY)' "$$py_extra"; \
+	else \
+		py_deps_dir="$(PYTHON_DEPS_DIR)"; \
+		case "$$py_deps_dir" in \
+			""|"/"|"."|".."|*[[:space:]]*) printf 'error: unsafe PYTHON_DEPS_DIR: %s\n' "$$py_deps_dir" >&2; exit 2 ;; \
+		esac; \
+		case "/$$py_deps_dir/" in \
+			*/../*) printf 'error: PYTHON_DEPS_DIR must not contain .. segments: %s\n' "$$py_deps_dir" >&2; exit 2 ;; \
+		esac; \
+		case "$$py_deps_dir" in \
+			/*) abs_py_deps_dir="$$py_deps_dir" ;; \
+			*) abs_py_deps_dir="$(CURDIR)/$$py_deps_dir" ;; \
+		esac; \
+		if [ -d "$$abs_py_deps_dir/site" ]; then \
+			py_key=$$(python3 -c '$(PYTHON_DEPS_KEY_PY)'); \
+			if [ ! -f "$$abs_py_deps_dir/installed-$$py_key" ]; then \
+				printf 'error: pinned Python validation dependencies in %s are stale for %s; run `make python-deps-install`\n' "$(PYTHON_DEPS_DIR)" "$$(python3 -VV)" >&2; \
+				exit 1; \
+			fi; \
+			py_extra="$$abs_py_deps_dir/site"; \
+		fi; \
+	fi
 export KANI_VERSION = 0.68.0
 KANI_SHA256_X86_64 = 32e2b484d73ede0bbf64a2cf0879c4259422497d8aec4ee67d448de9ae7843d3
 KANI_SHA256_AARCH64 = 0042d2688bf1550270def4a79c96aaeea138631818cb4ab5480120f2d51a942c
@@ -30,11 +58,20 @@ IDENTITY_LIVE_TESTS = keycloak_live_registers_rotates_removes_and_refuses_foreig
 pre-ci: check-rules check-tests check-ontology check-helm check-rust deny
 
 check-rules:
-	python3 tools/check-rules/check_rules.py
+	@set -eu; \
+	$(RESOLVE_PYTHON_DEPS); \
+	if [ -n "$$py_extra" ]; then \
+		export PYTHONPATH="$$py_extra$${PYTHONPATH:+:$$PYTHONPATH}"; \
+	fi; \
+	python3 tools/check-rules/check_rules.py; \
 	python3 -m unittest discover -s tools/check-rules -p 'test_*.py' -v
 
 check-tests:
 	@set -eu; \
+	$(RESOLVE_PYTHON_DEPS); \
+	if [ -n "$$py_extra" ]; then \
+		export PYTHONPATH="$$py_extra$${PYTHONPATH:+:$$PYTHONPATH}"; \
+	fi; \
 	found=0; \
 	for dir in schemas/tests charts/tests harness/tests; do \
 		if [ -d "$$dir" ]; then \
@@ -51,6 +88,37 @@ check-tests:
 	if [ "$$found" -eq 0 ]; then \
 		printf 'Notice: no schema/chart/harness test suites present yet; skipping.\n'; \
 	fi
+
+# Installs hash-pinned Python validation and offline test packages (`tools/requirements.txt`:
+# PyYAML, jsonschema, and cryptography) using the SHA-256-verified pip 26.0 wheel (aligned with
+# nexus-enterprise/Makefile). Keyed on full `sys.version` so interpreter switches rebuild cleanly.
+python-deps-install:
+	@set -eu; \
+	deps_dir="$(PYTHON_DEPS_DIR)"; \
+	case "$$deps_dir" in \
+		""|"/"|"."|".."|*[[:space:]]*) printf 'error: unsafe PYTHON_DEPS_DIR: %s\n' "$$deps_dir" >&2; exit 2 ;; \
+	esac; \
+	case "/$$deps_dir/" in \
+		*/../*) printf 'error: PYTHON_DEPS_DIR must not contain .. segments: %s\n' "$$deps_dir" >&2; exit 2 ;; \
+	esac; \
+	case "$$deps_dir" in \
+		/*) abs_deps_dir="$$deps_dir" ;; \
+		*) abs_deps_dir="$(CURDIR)/$$deps_dir" ;; \
+	esac; \
+	key=$$(python3 -c '$(PYTHON_DEPS_KEY_PY)'); \
+	stamp="$$abs_deps_dir/installed-$$key"; \
+	site_dir="$$abs_deps_dir/site"; \
+	if [ -f "$$stamp" ] && [ -d "$$site_dir" ]; then \
+		if PYTHONPATH="$$site_dir" python3 -c '$(PYTHON_DEPS_VERIFY_PY)' "$$site_dir" >/dev/null 2>&1; then \
+			exit 0; \
+		fi; \
+	fi; \
+	mkdir -p "$$abs_deps_dir"; \
+	rm -rf "$$site_dir" "$$abs_deps_dir/pip.whl" "$$abs_deps_dir"/installed-*; \
+	curl -fsSL -o "$$abs_deps_dir/pip.whl" "$(ONTOLOGY_PIP_WHEEL)"; \
+	python3 -c 'import hashlib, pathlib, sys; got = hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest(); sys.exit(0 if got == sys.argv[2] else f"pip.whl sha256 mismatch: {got}")' "$$abs_deps_dir/pip.whl" "$(ONTOLOGY_PIP_SHA256)"; \
+	PIP_CONFIG_FILE=/dev/null python3 "$$abs_deps_dir/pip.whl/pip" install --isolated -q --no-cache-dir --disable-pip-version-check --require-hashes --only-binary :all: --target "$$site_dir" -r tools/requirements.txt; \
+	touch "$$stamp"
 
 # Installs hash-pinned pure-Python RDF 1.1 / SHACL 1.0 validation packages (`ontology/requirements.txt`)
 # using the SHA-256-verified pip 26.0 wheel (matching nexus-enterprise/Makefile).
@@ -109,8 +177,10 @@ check-ontology:
 		extra_py="$$site_dir"; \
 	fi; \
 	PYTHONPATH="$$extra_py" python3 -c 'import importlib.metadata as m, pathlib, re, sys, rdflib, pyshacl; raw_paths = [p for p in sys.argv[1].split(":") if p]; resolved_paths = [pathlib.Path(p).resolve() for p in raw_paths]; found = {d.metadata["Name"].lower(): d.version for d in m.distributions(path=raw_paths)}; req = {}; [req.setdefault(k.group(1).lower(), k.group(2)) for line in pathlib.Path("ontology/requirements.txt").read_text(encoding="utf-8").splitlines() if (k := re.match(r"^([A-Za-z0-9_.-]+)==([A-Za-z0-9._+-]+)\s+--hash=sha256:[0-9a-f]{64}$$", line.strip()))]; bad = [(k, v, found.get(k)) for k, v in sorted(req.items()) if found.get(k) != v]; sys.exit(f"error: ontology dependency pin mismatch in {sys.argv[1]}: {bad}; run `make ontology-deps-install`") if (not req or bad) else None; bad_origin = [(mod.__name__, mod.__file__) for mod in (rdflib, pyshacl) if not mod.__file__ or not any(pathlib.Path(mod.__file__).resolve().is_relative_to(rp) for rp in resolved_paths)]; sys.exit(0 if not bad_origin else f"error: ontology imports resolved outside pinned PYTHONPATH {sys.argv[1]}: {bad_origin}")' "$$extra_py"; \
-	PYTHONPATH="$$extra_py" python3 ontology/validate.py; \
-	PYTHONPATH="$$extra_py" python3 -m unittest discover -s ontology/tests -p 'test_*.py' -v
+	$(RESOLVE_PYTHON_DEPS); \
+	full_py="$$extra_py$${py_extra:+:$$py_extra}"; \
+	PYTHONPATH="$$full_py" python3 ontology/validate.py; \
+	PYTHONPATH="$$full_py" python3 -m unittest discover -s ontology/tests -p 'test_*.py' -v
 
 check-helm:
 	@set -eu; \
@@ -143,8 +213,13 @@ check-helm:
 	fi
 
 check-rust:
-	cargo fmt --manifest-path controller/Cargo.toml --all --check
-	CLIPPY_CONF_DIR="$(CURDIR)/controller" cargo clippy --manifest-path controller/Cargo.toml --workspace --all-targets --all-features --locked -- -D warnings
+	@set -eu; \
+	$(RESOLVE_PYTHON_DEPS); \
+	if [ -n "$$py_extra" ]; then \
+		export PYTHONPATH="$$py_extra$${PYTHONPATH:+:$$PYTHONPATH}"; \
+	fi; \
+	cargo fmt --manifest-path controller/Cargo.toml --all --check; \
+	CLIPPY_CONF_DIR="$(CURDIR)/controller" cargo clippy --manifest-path controller/Cargo.toml --workspace --all-targets --all-features --locked -- -D warnings; \
 	cargo test --manifest-path controller/Cargo.toml --workspace --all-features --locked
 
 # Live binary integration verification of ALL 5 controller kernel calls (`gate`, `usage-append`,
@@ -313,6 +388,10 @@ e2e-sandbox:
 	if [ "$${E2E_DRY_RUN:-}" = "1" ] || [ "$${E2E_DRY_RUN:-}" = "true" ]; then \
 		set -- "$$@" --dry-run; \
 	fi; \
+	$(RESOLVE_PYTHON_DEPS); \
+	if [ -n "$$py_extra" ]; then \
+		export PYTHONPATH="$$py_extra$${PYTHONPATH:+:$$PYTHONPATH}"; \
+	fi; \
 	python3 -m harness.probes.e2e_kernel "$$@"
 
 # Fetches the RustSec advisory database unless CARGO_DENY_FLAGS=--offline is set with a cached DB.
@@ -453,6 +532,11 @@ IDENTITY_HOST_FILE ?= harness/probes/identity_host/host.example.yaml
 IDENTITY_HOST_EVIDENCE ?=
 IDENTITY_HOST_FAULT ?=
 probe-identity-host:
+	@set -eu; \
+	$(RESOLVE_PYTHON_DEPS); \
+	if [ -n "$$py_extra" ]; then \
+		export PYTHONPATH="$$py_extra$${PYTHONPATH:+:$$PYTHONPATH}"; \
+	fi; \
 	python3 -m harness.probes.identity_host.probe run --host-file "$(IDENTITY_HOST_FILE)" $(if $(IDENTITY_HOST_EVIDENCE),--evidence "$(IDENTITY_HOST_EVIDENCE)") $(if $(IDENTITY_HOST_FAULT),--plant-fault "$(IDENTITY_HOST_FAULT)")
 
 # Feature: WS-UX-3c (#174). Real-cluster 6-check multi-user acceptance probe for interactive per-Stream
@@ -461,6 +545,11 @@ probe-identity-host:
 TERMINAL_PROBE_CONFIG ?= harness/probes/terminal/probe.example.yaml
 TERMINAL_PROBE_EVIDENCE ?=
 probe-terminal:
+	@set -eu; \
+	$(RESOLVE_PYTHON_DEPS); \
+	if [ -n "$$py_extra" ]; then \
+		export PYTHONPATH="$$py_extra$${PYTHONPATH:+:$$PYTHONPATH}"; \
+	fi; \
 	python3 -m harness.probes.terminal run --config "$(TERMINAL_PROBE_CONFIG)" $(if $(TERMINAL_PROBE_EVIDENCE),--evidence "$(TERMINAL_PROBE_EVIDENCE)")
 
 # Feature: WS-UX-4e (#186). Real-cluster 6-check multi-user Hybrid Desktop E2E acceptance probe covering
@@ -470,6 +559,11 @@ probe-terminal:
 DESKTOP_PROBE_CONFIG ?= harness/probes/terminal/probe.desktop.example.yaml
 DESKTOP_PROBE_EVIDENCE ?=
 probe-desktop:
+	@set -eu; \
+	$(RESOLVE_PYTHON_DEPS); \
+	if [ -n "$$py_extra" ]; then \
+		export PYTHONPATH="$$py_extra$${PYTHONPATH:+:$$PYTHONPATH}"; \
+	fi; \
 	python3 -m harness.probes.terminal run --desktop --config "$(DESKTOP_PROBE_CONFIG)" $(if $(DESKTOP_PROBE_EVIDENCE),--evidence "$(DESKTOP_PROBE_EVIDENCE)")
 
 # Feature: WS-INST-1. Installs the pinned docker-buildx CLI plugin verified by SHA-256 digest.

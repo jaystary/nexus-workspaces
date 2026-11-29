@@ -129,8 +129,8 @@
 {{- if hasSuffix "@sha256:0000000000000000000000000000000000000000000000000000000000000000" $img -}}
 {{- fail "image.digest must not be an all-zero placeholder digest" -}}
 {{- end -}}
-{{- /* H2: Reject the vanilla upstream python:3.14.10-alpine3.24 base digest (lacks /opt/terminal-workbench/). */ -}}
-{{- if hasSuffix "@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67" $img -}}
+{{- /* H2: Reject vanilla upstream python base digests (3.15.2-alpine3.24 and prior 3.14.10-alpine3.24; lack /opt/terminal-workbench/). */ -}}
+{{- if or (hasSuffix "@sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd" $img) (hasSuffix "@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67" $img) -}}
 {{- fail "image.digest must reference the built Terminal Workbench OCI image, not the vanilla python base digest (H2)" -}}
 {{- end -}}
 {{- /* Optional Hybrid Desktop runtime validation (WS-UX-4c, #184; inactive when desktop.enabled is false). */ -}}

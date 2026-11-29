@@ -110,7 +110,7 @@ installation:
         vcluster: registry.nordwerk.example.org/mirror/loft-sh/vcluster-oss:0.37.7@sha256:3333333333333333333333333333333333333333333333333333333333333333
         kubernetes: registry.nordwerk.example.org/mirror/loft-sh/kubernetes:1.35.10@sha256:4444444444444444444444444444444444444444444444444444444444444444
         coredns: registry.nordwerk.example.org/mirror/coredns/coredns:1.12.1@sha256:5555555555555555555555555555555555555555555555555555555555555555
-        snapshot: registry.nordwerk.example.org/mirror/library/python:3.14.10-alpine3.24@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67
+        snapshot: registry.nordwerk.example.org/mirror/library/python:3.15.2-alpine3.24@sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd
     "1":
       vclusterChart: oci://registry.nordwerk.example.org/charts/vcluster:0.37.7@sha256:1111111111111111111111111111111111111111111111111111111111111111
       boundaryChart: oci://registry.nordwerk.example.org/charts/boundary:0.1.0@sha256:2222222222222222222222222222222222222222222222222222222222222222
@@ -119,7 +119,7 @@ installation:
         vcluster: registry.nordwerk.example.org/mirror/loft-sh/vcluster-oss:0.37.7@sha256:3333333333333333333333333333333333333333333333333333333333333333
         kubernetes: registry.nordwerk.example.org/mirror/loft-sh/kubernetes:1.35.10@sha256:4444444444444444444444444444444444444444444444444444444444444444
         coredns: registry.nordwerk.example.org/mirror/coredns/coredns:1.12.1@sha256:5555555555555555555555555555555555555555555555555555555555555555
-        snapshot: registry.nordwerk.example.org/mirror/library/python:3.14.10-alpine3.24@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67
+        snapshot: registry.nordwerk.example.org/mirror/library/python:3.15.2-alpine3.24@sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd
         rewriteHosts: registry.nordwerk.example.org/mirror/library/alpine:3.21.3@sha256:6666666666666666666666666666666666666666666666666666666666666666
   sizes:
     small:

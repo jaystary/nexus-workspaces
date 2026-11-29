@@ -28,7 +28,7 @@ make verify-identity-live    # the identity adapter against Keycloak in a contai
 make controller-image        # the controller's OCI image archive (Docker BuildKit)
 ```
 
-`make pre-ci` needs `python3` 3.11 or newer with PyYAML and jsonschema, `helm` 3.22.1, the Rust toolchain of [`rust-toolchain.toml`](../../rust-toolchain.toml) (rustup installs it on first use) and `cargo-deny` 0.20.2 (`make deny-install` and `make helm-install` fetch pinned builds on Linux). The other targets need more than the repository (a cluster namespace, the kernel's binaries or a container runtime); each says what it misses. Dependencies are pinned in [`deps.txt`](../../deps.txt); [`AGENTS.md`](../../AGENTS.md) has the rules for changes.
+`make pre-ci` needs `python3` 3.12 or 3.15 (target: 3.15; `make python-deps-install` fetches hash-pinned PyYAML, jsonschema, and cryptography binary wheels for Linux `x86_64`/`aarch64` manylinux and macOS `arm64`, and `make ontology-deps-install` fetches hash-pinned RDFLib/pySHACL wheels), `helm` 3.22.1, the Rust toolchain of [`rust-toolchain.toml`](../../rust-toolchain.toml) (rustup installs it on first use) and `cargo-deny` 0.20.2 (`make deny-install` and `make helm-install` fetch pinned builds on Linux). The other targets need more than the repository (a cluster namespace, the kernel's binaries or a container runtime); each says what it misses. Dependencies are pinned in [`deps.txt`](../../deps.txt); [`AGENTS.md`](../../AGENTS.md) has the rules for changes.
 
 ## Reference
 

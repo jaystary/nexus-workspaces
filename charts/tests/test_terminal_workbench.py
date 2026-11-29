@@ -31,7 +31,8 @@ CONTAINERFILE = WORKBENCH_DIR / "Containerfile"
 DEPS_PATH = REPO_ROOT / "deps.txt"
 CHECK_RULES_PATH = REPO_ROOT / "tools" / "check-rules" / "check_rules.py"
 
-VANILLA_PYTHON_BASE_DIGEST = "sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67"
+VANILLA_PYTHON_BASE_DIGEST = "sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd"
+LEGACY_VANILLA_PYTHON_BASE_DIGEST = "sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67"
 
 sys.path.insert(0, str(WORKBENCH_DIR))
 from k8s_backend import SessionPodConfig, build_warm_pod_manifest  # noqa: E402
@@ -107,6 +108,7 @@ def _assert_restricted_pod_spec(test: unittest.TestCase, pod_spec: dict[str, Any
         img = str(c.get("image", ""))
         test.assertRegex(img, r"@sha256:[0-9a-f]{64}$", f"{label}/{c['name']}: image must be digest-pinned")
         test.assertNotIn(VANILLA_PYTHON_BASE_DIGEST, img, f"{label}/{c['name']}: must not use vanilla base digest")
+        test.assertNotIn(LEGACY_VANILLA_PYTHON_BASE_DIGEST, img, f"{label}/{c['name']}: must not use legacy vanilla base digest")
         csc = c.get("securityContext") or {}
         test.assertIs(csc.get("runAsNonRoot"), True)
         test.assertIs(csc.get("allowPrivilegeEscalation"), False)
@@ -305,6 +307,7 @@ class TestTerminalWorkbenchChart(unittest.TestCase):
         _mut("empty-digest", lambda v: v["image"].__setitem__("digest", ""))
         _mut("zero-digest", lambda v: v["image"].__setitem__("digest", "sha256:" + ("0" * 64)))
         _mut("vanilla-python-base-digest", lambda v: v["image"].__setitem__("digest", VANILLA_PYTHON_BASE_DIGEST))
+        _mut("legacy-vanilla-python-base-digest", lambda v: v["image"].__setitem__("digest", LEGACY_VANILLA_PYTHON_BASE_DIGEST))
         _mut("unpinned-digest", lambda v: v["image"].__setitem__("digest", "latest"))
         _mut("agent-port-equals-broker-port", lambda v: v["terminal"].__setitem__("agentPort", 7681))
 
@@ -1004,7 +1007,7 @@ class TestTerminalWorkbenchChart(unittest.TestCase):
                 "--flavor",
                 "harness",
                 "--image-tag",
-                "3.14.10-alpine3.24-deadbeef0001",
+                "3.15.2-alpine3.24-deadbeef0001",
                 "--dry-run",
             ],
             capture_output=True,

@@ -51,7 +51,7 @@ Fixtures under `fixtures/` separate valid declarations (`nordwerk`, `suedlicht`,
 
 | Method | Claim | Where | Command | CI job | Runs on |
 |---|---|---|---|---|---|
-| Rule guard + planted violations | Tested: feature ids, universality (W7), pins and 7-day ages, action SHAs, hygiene, test-doc coverage | `tools/check-rules` | `make check-rules` (in `make pre-ci`) | `pre-ci` | `nexus-workspaces-runner` |
+| Rule guard + planted violations | Tested: feature ids, universality (W7), pins and 7-day ages, `tools/requirements.txt` and `ontology/requirements.txt` wheel-pin reconciliation, action SHAs, hygiene, test-doc coverage | `tools/check-rules`, `tools/requirements.txt` | `make check-rules` (in `make pre-ci`; preceded in CI by `make python-deps-install` and `make ontology-deps-install`) | `pre-ci` | `nexus-workspaces-runner` |
 | Schema tests | Tested: Draft 2020-12 schemas valid; valid fixtures pass and invalid fixtures are refused | `schemas/tests`, `fixtures/` | `make check-tests` (in `make pre-ci`) | `pre-ci` | `nexus-workspaces-runner` |
 | Tier-2 platform ontology & 4-tier contract (WS-ONT-1) | Tested: RDF 1.1 Turtle + SHACL profile (`O7`), boundary guards (`k:`, `ex:`, Cell/run-state, `W7`), 1-to-1 schema parity, multi-enterprise 4-tier composition, and fail-closed negative tests | `ontology/` | `make check-ontology` (in `make pre-ci`) | `pre-ci` | `nexus-workspaces-runner` |
 | Chart render tests | Tested: rendered objects for boundary, admission, Argo CD, supply chain, vCluster values schema | `charts/tests` | `make check-tests` (in `make pre-ci`) | `pre-ci` | `nexus-workspaces-runner` |

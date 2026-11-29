@@ -2281,6 +2281,65 @@ class RepositoryChecksTest(unittest.TestCase):
                 nested_findings,
             )
 
+    def test_python_deps_reconciled_with_deps_txt_and_root_only_cache_skip(self) -> None:
+        dep_entries, dep_findings = check_rules.parse_deps_ledger(REPO_ROOT, date(2026, 11, 27))
+        self.assertEqual(dep_findings, [])
+        self.assertEqual(check_rules.check_python_deps(REPO_ROOT, dep_entries), [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _create_clean_repo(Path(tmp))
+            tools_dir = root / "tools"
+            tools_dir.mkdir(parents=True, exist_ok=True)
+            req = tools_dir / "requirements.txt"
+
+            # Unlisted package fails closed.
+            req.write_text("unlistedpkg==1.0.0 --hash=sha256:" + ("a" * 64) + "\n", encoding="utf-8")
+            self.assertIn("DEP_UNLISTED", {f.code for f in check_rules.check_python_deps(root, dep_entries)})
+
+            # Version mismatch against deps.txt fails closed.
+            req.write_text("pyyaml==6.0.1 --hash=sha256:" + ("a" * 64) + "\n", encoding="utf-8")
+            self.assertIn("DEP_PIN_MISMATCH", {f.code for f in check_rules.check_python_deps(root, dep_entries)})
+
+            # Missing hash, zero hash, duplicate hash, and empty file all fail closed.
+            req.write_text("pyyaml==6.0.4\n", encoding="utf-8")
+            self.assertIn("DEP_NOT_PINNED", {f.code for f in check_rules.check_python_deps(root, dep_entries)})
+            req.write_text("pyyaml==6.0.4 --hash=sha256:" + ("0" * 64) + "\n", encoding="utf-8")
+            self.assertIn("DEP_NOT_PINNED", {f.code for f in check_rules.check_python_deps(root, dep_entries)})
+            req.write_text(
+                "pyyaml==6.0.4 \\\n    --hash=sha256:" + ("a" * 64) + " \\\n    --hash=sha256:" + ("a" * 64) + "\n",
+                encoding="utf-8",
+            )
+            self.assertIn("DEPS_DUPLICATE", {f.code for f in check_rules.check_python_deps(root, dep_entries)})
+            req.write_text("# empty\n", encoding="utf-8")
+            self.assertIn("DEP_NOT_PINNED", {f.code for f in check_rules.check_python_deps(root, dep_entries)})
+
+            # Missing tools/requirements.txt fails closed when tools/check-rules/ exists (L1).
+            req.unlink()
+            (tools_dir / "check-rules").mkdir(parents=True, exist_ok=True)
+            self.assertIn("DEP_NOT_PINNED", {f.code for f in check_rules.check_python_deps(root, dep_entries)})
+
+            # Pip wheel pin is verified by check_python_deps even when ontology/ is absent (L2).
+            req.write_text(
+                "pyyaml==6.0.4 --hash=sha256:" + ("a" * 64) + "\n",
+                encoding="utf-8",
+            )
+            (root / "Makefile").write_text("all:\n\t@true\n", encoding="utf-8")
+            self.assertIn("DEP_NOT_PINNED", {f.code for f in check_rules.check_python_deps(root, dep_entries)})
+
+            # Root .python-deps is ignored by hygiene, while nested .python-deps is still scanned.
+            sample_arn = "arn:aws:iam::" + ("1234" * 3) + ":root\n"
+            (root / ".python-deps").mkdir(parents=True, exist_ok=True)
+            (root / ".python-deps" / "cache.txt").write_text(sample_arn, encoding="utf-8")
+            self.assertEqual(check_rules.check_hygiene(root), [])
+            nested = root / "docs" / ".python-deps"
+            nested.mkdir(parents=True, exist_ok=True)
+            (nested / "leaked.txt").write_text(sample_arn, encoding="utf-8")
+            nested_findings = check_rules.check_hygiene(root)
+            self.assertTrue(
+                any(f.code == "HYGIENE_AWS_ACCOUNT" and "docs/.python-deps/leaked.txt" in f.path for f in nested_findings),
+                nested_findings,
+            )
+
     def test_makefile_kani_buildx_buildkit_pins_match_deps_txt(self) -> None:
         for var_name, mutated in (
             ("DENY_VERSION", "0.19.9"),

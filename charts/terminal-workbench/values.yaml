@@ -17,7 +17,7 @@ devLogin: false
 
 image:
   repository: spiegel/nexus-workspaces/terminal-workbench
-  tag: 3.14.10-alpine3.24
+  tag: 3.15.2-alpine3.24
   # Immutable OCI digest (`sha256:<64-lowercase-hex>`) of the built Terminal Workbench image.
   # MUST be supplied on deploy via `-f` or `--set`; empty, all-zero, or vanilla base-image digests fail closed (H2).
   digest: ""

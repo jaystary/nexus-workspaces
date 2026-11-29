@@ -75,8 +75,8 @@ Verify each core/Zentrale service endpoint:
 1. **In-cluster OCI Registry (`200 OK` over verified TLS):**
    ```sh
    kubectl -n registry-sys run verify-reg --rm --attach --restart=Never \
-     --image=docker.io/library/python:3.14.10-alpine3.24@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67 \
-     --overrides='{"spec":{"volumes":[{"name":"ca","configMap":{"name":"registry-ca"}}],"containers":[{"name":"verify-reg","image":"docker.io/library/python:3.14.10-alpine3.24@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67","command":["python3","-c","import ssl,urllib.request; ctx=ssl.create_default_context(cafile=\"/ca/ca.pem\"); r=urllib.request.urlopen(\"https://oci-registry.registry-sys.svc.cluster.local:5000/v2/\",context=ctx); print(r.status, r.read().decode())"],"volumeMounts":[{"name":"ca","mountPath":"/ca","readOnly":true}]}]}}'
+     --image=docker.io/library/python:3.15.2-alpine3.24@sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd \
+     --overrides='{"spec":{"volumes":[{"name":"ca","configMap":{"name":"registry-ca"}}],"containers":[{"name":"verify-reg","image":"docker.io/library/python:3.15.2-alpine3.24@sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd","command":["python3","-c","import ssl,urllib.request; ctx=ssl.create_default_context(cafile=\"/ca/ca.pem\"); r=urllib.request.urlopen(\"https://oci-registry.registry-sys.svc.cluster.local:5000/v2/\",context=ctx); print(r.status, r.read().decode())"],"volumeMounts":[{"name":"ca","mountPath":"/ca","readOnly":true}]}]}}'
    ```
 
 2. **PostgreSQL TLS `verify-full` & isolated roles (`kern_owner`, `kern_node`, `forgejo`, `keycloak`):**
@@ -107,8 +107,8 @@ Verify each core/Zentrale service endpoint:
 5. **Keycloak `>= 26.6` HTTPS OIDC discovery & JWKS:**
    ```sh
    kubectl -n id-sys run verify-kc --rm --attach --restart=Never \
-     --image=docker.io/library/python:3.14.10-alpine3.24@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67 \
-     --overrides='{"spec":{"volumes":[{"name":"ca","configMap":{"name":"identity-ca"}}],"containers":[{"name":"verify-kc","image":"docker.io/library/python:3.14.10-alpine3.24@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67","command":["python3","-c","import json,ssl,urllib.request; ctx=ssl.create_default_context(cafile=\"/ca/ca.pem\"); d=json.loads(urllib.request.urlopen(\"https://keycloak.id-sys.svc.cluster.local:8443/realms/master/.well-known/openid-configuration\",context=ctx).read()); print(d[\"issuer\"], d[\"jwks_uri\"])"],"volumeMounts":[{"name":"ca","mountPath":"/ca","readOnly":true}]}]}}'
+     --image=docker.io/library/python:3.15.2-alpine3.24@sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd \
+     --overrides='{"spec":{"volumes":[{"name":"ca","configMap":{"name":"identity-ca"}}],"containers":[{"name":"verify-kc","image":"docker.io/library/python:3.15.2-alpine3.24@sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd","command":["python3","-c","import json,ssl,urllib.request; ctx=ssl.create_default_context(cafile=\"/ca/ca.pem\"); d=json.loads(urllib.request.urlopen(\"https://keycloak.id-sys.svc.cluster.local:8443/realms/master/.well-known/openid-configuration\",context=ctx).read()); print(d[\"issuer\"], d[\"jwks_uri\"])"],"volumeMounts":[{"name":"ca","mountPath":"/ca","readOnly":true}]}]}}'
    ```
 
 6. **Argo CD `v3.6.1` CRDs & controllers:**
@@ -120,7 +120,7 @@ Verify each core/Zentrale service endpoint:
 7. **Prometheus `/api/v1/query`:**
    ```sh
    kubectl -n obs-sys run verify-prom --rm --attach --restart=Never \
-     --image=docker.io/library/python:3.14.10-alpine3.24@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67 \
+     --image=docker.io/library/python:3.15.2-alpine3.24@sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd \
      -- python3 -c 'import json,urllib.request; d=json.loads(urllib.request.urlopen("http://prometheus.obs-sys.svc.cluster.local:9090/api/v1/query?query=up").read()); print(d["status"], [(x["metric"].get("job"), x["value"][1]) for x in d["data"]["result"]])'
    ```
 
