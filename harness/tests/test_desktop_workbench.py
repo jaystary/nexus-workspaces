@@ -3461,7 +3461,7 @@ process.stdout.write(JSON.stringify(mod.exports));
             chk = subprocess.run(["sh", "-n", str(p)], capture_output=True, text=True, timeout=10)
             self.assertEqual(chk.returncode, 0, f"sh -n failed for {fname}: {chk.stderr}")
 
-        # Mock `nexus-exec` that also returns dynamic pod `/usr/local/bin` discoveries including unsafe names!
+        # Mock `nexus-exec` that also returns dynamic pod `/usr/local/bin` discoveries including unsafe names & globs!
         mock_bin = self.tmp_dir / "mock-bin"
         mock_bin.mkdir()
         mock_exec = mock_bin / "nexus-exec"
@@ -3469,7 +3469,7 @@ process.stdout.write(JSON.stringify(mod.exports));
             "#!/bin/sh\n"
             "for a in \"$@\"; do\n"
             "  case \"$a\" in\n"
-            "    *'/usr/local/bin/*'*) printf 'custom-agent-cli\\n../escape\\n-badflag\\nsh\\nnexus-exec\\ngit-credential-nexus\\nls\\n'; exit 0 ;;\n"
+            "    *'/usr/local/bin/*'*) printf 'custom-agent-cli\\n*\\n.hidden\\n+pluscmd\\nspace name\\n../escape\\n-badflag\\nsh\\nnexus-exec\\ngit-credential-nexus\\nls\\n'; exit 0 ;;\n"
             "  esac\n"
             "done\n"
             "printf 'POD_ROUTED:'\n"
@@ -3484,6 +3484,15 @@ process.stdout.write(JSON.stringify(mod.exports));
             fake_timeout.write_text("#!/bin/sh\nshift\nexec \"$@\"\n", encoding="utf-8")
             os.chmod(fake_timeout, 0o755)
 
+        # Pre-seed a stale symlink in `$SHIM_DIR` and a decoy file in cwd to prove stale cleanup & `set -f` no-glob (M4).
+        shim_dir = sandbox_home / ".nexus-route-bin"
+        shim_dir.mkdir(parents=True, exist_ok=True)
+        stale_link = shim_dir / "stale-removed-tool"
+        stale_link.symlink_to(".nexus-route-exec")
+        glob_cwd = self.tmp_dir / "glob-cwd"
+        glob_cwd.mkdir()
+        (glob_cwd / "decoy-from-glob").write_text("decoy\n", encoding="utf-8")
+
         run_env = {
             "HOME": str(sandbox_home),
             "PATH": f"{mock_bin}:/usr/bin:/bin",
@@ -3491,6 +3500,7 @@ process.stdout.write(JSON.stringify(mod.exports));
         }
         setup_res = subprocess.run(
             ["sh", str(app_dir / "setup-route-shims.sh")],
+            cwd=str(glob_cwd),
             env=run_env,
             capture_output=True,
             text=True,
@@ -3498,16 +3508,33 @@ process.stdout.write(JSON.stringify(mod.exports));
         )
         self.assertEqual(setup_res.returncode, 0, setup_res.stderr)
 
-        shim_dir = sandbox_home / ".nexus-route-bin"
         dispatcher = shim_dir / ".nexus-route-exec"
         self.assertTrue(dispatcher.is_file())
         self.assertNotIn("eval ", dispatcher.read_text(encoding="utf-8"))
+        self.assertFalse(stale_link.exists() or stale_link.is_symlink(), "stale symlink in $SHIM_DIR must be cleared")
         for expected_shim in ("pi", "python3", "git", "rg", "make", "cargo", "g++", "custom-agent-cli"):
             self.assertTrue((shim_dir / expected_shim).is_symlink(), f"missing auto-route shim for {expected_shim}")
-        for forbidden_shim in ("../escape", "-badflag", "sh", "nexus-exec", "git-credential-nexus", "ls"):
-            self.assertFalse((shim_dir / forbidden_shim).exists() or (shim_dir / forbidden_shim).is_symlink())
+        for forbidden_shim in (
+            "*",
+            "decoy-from-glob",
+            ".hidden",
+            "+pluscmd",
+            "space",
+            "name",
+            "space name",
+            "../escape",
+            "-badflag",
+            "sh",
+            "nexus-exec",
+            "git-credential-nexus",
+            "ls",
+        ):
+            self.assertFalse(
+                (shim_dir / forbidden_shim).exists() or (shim_dir / forbidden_shim).is_symlink(),
+                f"forbidden shim created: {forbidden_shim!r}",
+            )
 
-        # Execute bare shims AND explicit `tab`/`pod` overrides under routing-sh!
+        # Execute bare shims AND explicit `tab`/`pod`/`r` overrides under routing-sh (including special builtins — M4)!
         probe_sh = (
             f'NEXUS_BASE_PATH="$PATH"\n'
             f'PATH="{shim_dir}:$PATH"\n'
@@ -3517,6 +3544,13 @@ process.stdout.write(JSON.stringify(mod.exports));
             f'printf "BARE_PI=%s\\n" "$(pi --help)"\n'
             f'printf "BARE_CUSTOM=%s\\n" "$(custom-agent-cli --msg "a; b c")"\n'
             f'printf "TAB_PATH=%s\\n" "$(tab sh -c \'printf %s "$PATH"\')"\n'
+            f'tab export FOO_TEST=1\n'
+            f'printf "AFTER_TAB_EXPORT_FOO=%s\\n" "$FOO_TEST"\n'
+            f'printf "AFTER_TAB_EXPORT_PATH=%s\\n" "$PATH"\n'
+            f'printf "AFTER_TAB_EXPORT_PY=%s\\n" "$(python3 --version)"\n'
+            f'r export BAR_TEST=2\n'
+            f'printf "AFTER_R_EXPORT_BAR=%s\\n" "$BAR_TEST"\n'
+            f'printf "AFTER_R_EXPORT_PATH=%s\\n" "$PATH"\n'
             f'printf "POD_EXPLICIT=%s\\n" "$(pod uname -a)"\n'
         )
         probe_res = subprocess.run(["sh", "-c", probe_sh], env=run_env, capture_output=True, text=True, timeout=10)
@@ -3526,14 +3560,21 @@ process.stdout.write(JSON.stringify(mod.exports));
         self.assertEqual(kv["BARE_PI"], "POD_ROUTED:[--cwd][/work][--][pi][--help]")
         self.assertEqual(kv["BARE_CUSTOM"], "POD_ROUTED:[--cwd][/work][--][custom-agent-cli][--msg][a; b c]")
         self.assertNotIn(str(shim_dir), kv["TAB_PATH"], "tab override must bypass .nexus-route-bin shims")
+        self.assertEqual(kv["AFTER_TAB_EXPORT_FOO"], "1")
+        self.assertIn(str(shim_dir), kv["AFTER_TAB_EXPORT_PATH"], "tab export must not clobber $PATH shims (M4)")
+        self.assertEqual(kv["AFTER_TAB_EXPORT_PY"], "POD_ROUTED:[--cwd][/work][--][python3][--version]")
+        self.assertEqual(kv["AFTER_R_EXPORT_BAR"], "2")
+        self.assertIn(str(shim_dir), kv["AFTER_R_EXPORT_PATH"], "r export must not clobber $PATH shims (M4)")
         self.assertEqual(kv["POD_EXPLICIT"], "POD_ROUTED:[--cwd][/work][--][uname][-a]")
 
-        # 2. Verify `/desktop/` shell HTML & JS invariants (slim topbar, default-collapsed rail, popover drawer, zero localStorage).
+        # 2. Verify `/desktop/` shell HTML & JS invariants (slim topbar, default-collapsed rail, popover drawer, blur dismiss, zero localStorage).
         desktop_html = (DESKTOP_DIR / "ui" / "index.html").read_text(encoding="utf-8")
         desktop_js = (DESKTOP_DIR / "ui" / "desktop.js").read_text(encoding="utf-8")
         self.assertIn('class="fx-side" id="nexus-sidebar" data-rail="true"', desktop_html)
         self.assertIn('popovertarget="connection-drawer"', desktop_html)
-        self.assertIn('id="connection-drawer" class="diag-popover" popover="auto"', desktop_html)
+        self.assertIn('id="connection-drawer" class="diag-popover" popover="auto" role="dialog"', desktop_html)
+        self.assertIn('class="fx-skip"', desktop_html)
+        self.assertIn('window.addEventListener("blur"', desktop_js)
         self.assertIn("Open Terminal (__TERMINAL_LABEL__)", desktop_html)
         for required_id in (
             'id="btn-handover-now"',

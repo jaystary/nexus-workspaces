@@ -130,6 +130,7 @@ pub fn render_connect_page_html(view: &ConnectPageView) -> String {
     html.push_str(CONNECT_PAGE_CSS);
     html.push_str("\n</style>\n</head>\n<body>\n");
 
+    html.push_str("<a class=\"fx-skip\" href=\"#accessible-workspaces\">Skip to workspaces</a>\n");
     html.push_str("<div class=\"fx-shell\">\n");
     html.push_str("<input type=\"checkbox\" id=\"sidebar-toggle\" class=\"fx-side-check\" aria-label=\"Toggle navigation sidebar\">\n");
     html.push_str("<nav class=\"fx-side\" aria-label=\"Primary navigation\">\n");
@@ -139,7 +140,8 @@ pub fn render_connect_page_html(view: &ConnectPageView) -> String {
     html.push_str("\n</a>\n");
     html.push_str("<label for=\"sidebar-toggle\" class=\"fx-side-toggle\" title=\"Collapse or expand sidebar\" aria-label=\"Collapse or expand sidebar\">\n");
     html.push_str("<svg viewBox=\"0 0 24 24\" width=\"18\" height=\"18\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"m15 18-6-6 6-6\"/></svg>\n");
-    html.push_str("</label>\n</div>\n");
+    html.push_str("</label>\n");
+    html.push_str("<label for=\"sidebar-toggle\" class=\"fx-btn fx-nav-toggle\" aria-label=\"Toggle navigation menu\">Navigation</label>\n</div>\n");
 
     html.push_str("<div class=\"fx-switch\" aria-label=\"Portal scope\">\n");
     html.push_str("<span class=\"fx-switch-head\"><b>");
@@ -153,7 +155,7 @@ pub fn render_connect_page_html(view: &ConnectPageView) -> String {
 
     html.push_str("<div class=\"fx-nav-links\">\n");
     html.push_str("<div class=\"fx-nav-group\">\n<div class=\"fx-navh\">Overview</div>\n");
-    html.push_str("<a class=\"fx-nav\" href=\"#accessible-workspaces\" aria-current=\"page\" title=\"Accessible Workspaces\">\n");
+    html.push_str("<a class=\"fx-nav\" href=\"#accessible-workspaces\" aria-current=\"location\" title=\"Accessible Workspaces\">\n");
     html.push_str("<svg viewBox=\"0 0 24 24\" width=\"18\" height=\"18\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><rect x=\"3\" y=\"3\" width=\"7\" height=\"7\" rx=\"1\"/><rect x=\"14\" y=\"3\" width=\"7\" height=\"7\" rx=\"1\"/><rect x=\"3\" y=\"14\" width=\"7\" height=\"7\" rx=\"1\"/><rect x=\"14\" y=\"14\" width=\"7\" height=\"7\" rx=\"1\"/></svg>\n");
     html.push_str("<span>Accessible Workspaces</span>\n</a>\n</div>\n");
 
@@ -204,7 +206,7 @@ pub fn render_connect_page_html(view: &ConnectPageView) -> String {
     html.push_str(&caller);
     html.push_str(" <span class=\"caret\" aria-hidden=\"true\">&#9662;</span></span>\n");
     html.push_str("</span>\n</button>\n");
-    html.push_str("<div id=\"identity-menu\" class=\"profile-popover\" popover=\"auto\" role=\"region\" aria-label=\"Account and verified groups\">\n");
+    html.push_str("<div id=\"identity-menu\" class=\"profile-popover\" popover=\"auto\" role=\"dialog\" aria-label=\"Account and verified groups\">\n");
     html.push_str(
         "<div class=\"profile-section\">\n<div class=\"profile-kicker\">Verified identity</div>\n",
     );
@@ -834,6 +836,19 @@ code, pre, .fx-code { font-family: var(--fx-mono); font-size: 13.5px; }
 :focus-visible { outline: 2px solid var(--fx-accent); outline-offset: 2px; border-radius: 6px; }
 .fx-num { font-variant-numeric: tabular-nums; }
 .fx-clip { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.fx-skip {
+  position: absolute;
+  inset: 8px auto auto 8px;
+  z-index: 50;
+  padding: 10px 16px;
+  background: var(--db-adaptive-bg-basic-level-1-default);
+  border: 1px solid var(--fx-accent);
+  border-radius: var(--fx-radius-sm);
+  color: var(--fx-link);
+  text-decoration: none;
+  transform: translateY(-200%);
+}
+.fx-skip:focus { transform: none; }
 
 /* ---------- Unified Nexus Management Plane v3 Collapsible Left Sidebar (zero-JS CSS) ---------- */
 .fx-shell {
@@ -893,29 +908,39 @@ code, pre, .fx-code { font-family: var(--fx-mono); font-size: 13.5px; }
   cursor: pointer;
 }
 .fx-side-toggle:hover { background: var(--db-adaptive-bg-basic-transparent-hovered); }
-.fx-side-check:focus-visible ~ .fx-side .fx-side-toggle {
+.fx-btn.fx-nav-toggle {
+  display: none;
+  flex: none;
+  height: 36px;
+  padding: 0 12px;
+  font-size: 14px;
+  white-space: nowrap;
+}
+.fx-side-check:focus-visible ~ .fx-side :is(.fx-side-toggle, .fx-nav-toggle) {
   outline: 2px solid var(--fx-accent);
   outline-offset: 2px;
 }
-.fx-shell:has(> #sidebar-toggle:checked) {
-  grid-template-columns: 70px minmax(0, 1fr);
-}
-#sidebar-toggle:checked ~ .fx-side .fx-side-head { flex-direction: column; }
-#sidebar-toggle:checked ~ .fx-side .fx-brand { padding: 4px 0; }
-#sidebar-toggle:checked ~ .fx-side .fx-brand svg { aspect-ratio: 1; }
-#sidebar-toggle:checked ~ .fx-side .fx-side-toggle svg { transform: rotate(180deg); }
-#sidebar-toggle:checked ~ .fx-side :is(.fx-nav > span:not(.fx-ws-badge), .fx-navh, .fx-nav-empty, .fx-switch, .fx-side-sub) {
-  display: none;
-}
-#sidebar-toggle:checked ~ .fx-side .fx-nav {
-  width: 46px;
-  height: 46px;
-  padding: 0;
-  justify-content: center;
-}
-#sidebar-toggle:checked ~ .fx-side .fx-nav-links > .fx-nav-group + .fx-nav-group {
-  border-top: 1px solid var(--db-adaptive-on-bg-basic-emphasis-50-default);
-  padding-top: 10px;
+@media (min-width: 901px) {
+  .fx-shell:has(> #sidebar-toggle:checked) {
+    grid-template-columns: 70px minmax(0, 1fr);
+  }
+  #sidebar-toggle:checked ~ .fx-side .fx-side-head { flex-direction: column; }
+  #sidebar-toggle:checked ~ .fx-side .fx-brand { padding: 4px 0; }
+  #sidebar-toggle:checked ~ .fx-side .fx-brand svg { aspect-ratio: 1; }
+  #sidebar-toggle:checked ~ .fx-side .fx-side-toggle svg { transform: rotate(180deg); }
+  #sidebar-toggle:checked ~ .fx-side :is(.fx-nav > span:not(.fx-ws-badge), .fx-navh, .fx-nav-empty, .fx-switch, .fx-side-sub) {
+    display: none;
+  }
+  #sidebar-toggle:checked ~ .fx-side .fx-nav {
+    width: 46px;
+    height: 46px;
+    padding: 0;
+    justify-content: center;
+  }
+  #sidebar-toggle:checked ~ .fx-side .fx-nav-links > .fx-nav-group + .fx-nav-group {
+    border-top: 1px solid var(--db-adaptive-on-bg-basic-emphasis-50-default);
+    padding-top: 10px;
+  }
 }
 .fx-switch {
   border: 1px solid var(--db-adaptive-on-bg-basic-emphasis-50-default);
@@ -994,12 +1019,14 @@ code, pre, .fx-code { font-family: var(--fx-mono); font-size: 13.5px; }
   flex: none;
 }
 .fx-nav:hover { background: var(--db-adaptive-bg-basic-transparent-hovered); }
-.fx-nav[aria-current="page"] {
+.fx-nav[aria-current="page"],
+.fx-nav[aria-current="location"] {
   background: var(--db-adaptive-bg-basic-level-3-default);
   color: var(--db-adaptive-on-bg-basic-emphasis-100-default);
   font-weight: 500;
 }
-.fx-nav[aria-current="page"] svg { color: var(--db-adaptive-on-bg-basic-emphasis-100-default); }
+.fx-nav[aria-current="page"] svg,
+.fx-nav[aria-current="location"] svg { color: var(--db-adaptive-on-bg-basic-emphasis-100-default); }
 .fx-ws-entry {
   display: flex;
   flex-direction: column;
@@ -1136,6 +1163,7 @@ code, pre, .fx-code { font-family: var(--fx-mono); font-size: 13.5px; }
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
+  margin-left: auto;
 }
 .fx-avatar {
   width: 32px;
@@ -1206,12 +1234,25 @@ code, pre, .fx-code { font-family: var(--fx-mono); font-size: 13.5px; }
   color: var(--db-adaptive-on-bg-basic-emphasis-100-default);
   box-shadow: 0 12px 32px rgba(0, 0, 0, .55);
 }
+@position-try --viewport-fit {
+  left: 12px;
+  right: 12px;
+  width: auto;
+}
+@position-try --viewport-fit-above {
+  top: auto;
+  bottom: calc(anchor(top) + 8px);
+  left: 12px;
+  right: 12px;
+  width: auto;
+}
 @supports (position-anchor: --identity-trigger) and (top: anchor(bottom)) {
   .profile-popover {
     position-anchor: --identity-trigger;
     inset: auto;
     top: calc(anchor(bottom) + 8px);
     right: anchor(right);
+    position-try-fallbacks: flip-inline, flip-block, --viewport-fit, --viewport-fit-above;
   }
 }
 .profile-popover:not(:popover-open) {
@@ -1286,9 +1327,9 @@ code, pre, .fx-code { font-family: var(--fx-mono); font-size: 13.5px; }
   font-size: 14.5px;
 }
 main.wrap { padding-top: 22px; padding-bottom: 32px; }
+.stream-card { scroll-margin-top: 96px; }
 @media (max-width: 900px) {
-  .fx-shell,
-  .fx-shell:has(> #sidebar-toggle:checked) {
+  .fx-shell {
     grid-template-columns: 1fr;
   }
   .fx-side {
@@ -1296,7 +1337,16 @@ main.wrap { padding-top: 22px; padding-bottom: 32px; }
     height: auto;
     border-right: 0;
     border-bottom: 1px solid var(--db-adaptive-on-bg-basic-emphasis-50-default);
+    padding: 12px 14px;
+    gap: 10px;
   }
+  .fx-side-toggle { display: none; }
+  .fx-btn.fx-nav-toggle { display: inline-flex; }
+  #sidebar-toggle:not(:checked) ~ .fx-side :is(.fx-switch, .fx-nav-links, .fx-side-portal) {
+    display: none;
+  }
+  .topbar { position: static; padding: 12px 16px; }
+  .wrap { padding: 0 16px; }
 }
 .mb-karte {
   display: flex;
@@ -1337,7 +1387,7 @@ main.wrap { padding-top: 22px; padding-bottom: 32px; }
   color: var(--db-adaptive-on-bg-basic-emphasis-80-default);
 }
 .qs-meta strong { font-weight: 500; color: var(--db-adaptive-on-bg-basic-emphasis-70-default); }
-.qs-meta code { color: var(--db-adaptive-on-bg-basic-emphasis-100-default); }
+.qs-meta code { color: var(--db-adaptive-on-bg-basic-emphasis-100-default); overflow-wrap: anywhere; }
 .section-head {
   display: flex;
   align-items: center;
@@ -1682,12 +1732,20 @@ mod tests {
         assert!(html.contains("<dt>OIDC client</dt>"));
         // Native zero-JS HTML popover="auto" identity menu + zero-JS collapsible left sidebar + Account Console + Sign out.
         assert!(html.contains("popovertarget=\"identity-menu\""));
-        assert!(
-            html.contains("<div id=\"identity-menu\" class=\"profile-popover\" popover=\"auto\"")
-        );
+        assert!(html.contains(
+            "<div id=\"identity-menu\" class=\"profile-popover\" popover=\"auto\" role=\"dialog\""
+        ));
         assert!(!html.contains("<details class=\"profile-menu\">"));
+        assert!(html.contains("<a class=\"fx-skip\" href=\"#accessible-workspaces\">"));
+        assert!(html.contains("aria-current=\"location\""));
         assert!(html.contains("<input type=\"checkbox\" id=\"sidebar-toggle\""));
         assert!(html.contains("<label for=\"sidebar-toggle\" class=\"fx-side-toggle\""));
+        assert!(html.contains("<label for=\"sidebar-toggle\" class=\"fx-btn fx-nav-toggle\""));
+        assert!(html.contains(
+            "position-try-fallbacks: flip-inline, flip-block, --viewport-fit, --viewport-fit-above;"
+        ));
+        assert!(html.contains("@media (min-width: 901px)"));
+        assert!(html.contains("scroll-margin-top: 96px;"));
         assert!(html.contains("href=\"#stream-orchard\""));
         assert!(html.contains("box-sizing: border-box;"));
         assert!(html.contains("uid-&lt;xss&gt;"));

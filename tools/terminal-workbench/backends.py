@@ -12,6 +12,7 @@ import fcntl
 import os
 from pathlib import Path
 import pty
+import re
 import secrets
 import shutil
 import signal
@@ -223,11 +224,17 @@ def _sanitized_sandbox_env(
         "TMPDIR": str(tmp_dir),
         "PWD": str(workspace_dir),
         "NEXUS_WORK_DIR": str(workspace_dir),
+        "XDG_CONFIG_HOME": str(home_dir / ".config"),
+        "XDG_CACHE_HOME": str(tmp_dir / ".cache"),
+        "PI_CODING_AGENT_DIR": str(home_dir / ".pi"),
         "PS1": "nexus:\\w$ ",
         "BASH_SILENCE_DEPRECATION_WARNING": "1",
         "NEXUS_SLOT_ID": slot_id,
         "NEXUS_SANDBOX": "isolated",
     }
+    node_opts = os.environ.get("NODE_OPTIONS", "").strip()
+    if node_opts and re.fullmatch(r"--max-old-space-size=[0-9]{2,5}", node_opts):
+        env["NODE_OPTIONS"] = node_opts
     if extra_env:
         for k, v in extra_env.items():
             ks, vs = str(k), str(v)

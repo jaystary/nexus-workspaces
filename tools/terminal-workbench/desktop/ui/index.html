@@ -17,6 +17,7 @@
   data-max-ws-lifetime="__MAX_WS_LIFETIME__"
   data-handover-at="__HANDOVER_AT__"
 >
+  <a class="fx-skip" href="#vm-stage">Skip to desktop</a>
   <div class="fx-shell">
     <nav class="fx-side" id="nexus-sidebar" data-rail="true" aria-label="Primary navigation">
       <div class="fx-side-head">
@@ -47,6 +48,15 @@
           title="Expand sidebar"
         >
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+        </button>
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm fx-nav-toggle"
+          id="btn-mobile-nav-toggle"
+          aria-expanded="false"
+          aria-controls="sidebar-nav-links"
+        >
+          Navigation
         </button>
       </div>
 
@@ -118,7 +128,7 @@
               <span class="caret" aria-hidden="true">&#9662;</span>
             </button>
 
-            <div id="connection-drawer" class="diag-popover" popover="auto" role="region" aria-label="Connection and diagnostics">
+            <div id="connection-drawer" class="diag-popover" popover="auto" role="dialog" aria-label="Connection and diagnostics">
               <div class="diag-head">Connection &amp; Diagnostics</div>
               <dl class="diag-kv">
                 <dt>Session</dt><dd><code class="meta-code" id="session-id-code">session: —</code></dd>

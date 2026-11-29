@@ -58,7 +58,7 @@ Prerequisites in `installation.yaml` and host cluster:
 - `installation.entry.appDomain` is set (wildcard TLS listener `*.<entry.appDomain>` on `entry.gateway`).
 - `installation.runtimes.sandboxed` names the host's Kata `RuntimeClass` (for example `kata` or `kata-clh-runtime-rs`).
 - `stream.isolatedConfirmationOrigin` is absent/`false` (`W5`) and `stream.pushBroker` is absent (`W26`).
-- **Warm-pool `workload-quota` CPU sizing (`limits.cpu >= 4`):** For Streams running `terminal-broker`, active session pod(s), concurrent warm-pool replacement pods, and Kata microVM per-pod overhead (`~250m` CPU/pod), size `stream.quota` (`workload-quota`) to **`limits.cpu >= 4`** (`cpu: "4"` or higher). Lower CPU ceilings (such as `2`) starve warm-pool replenishment and cause `< 200 ms` Throwaway Reset to fail closed with `503` while the retiring pod is still terminating.
+- **Warm-pool `workload-quota` CPU sizing (`limits.cpu >= 4` *(Vorschlag)*):** For Streams running `terminal-broker`, active session pod(s), concurrent warm-pool replacement pods, and Kata microVM per-pod overhead (`~250m` CPU/pod *(Vorschlag)*), sizing `stream.quota` (`workload-quota`) to **`limits.cpu >= 4`** (`cpu: "4"` or higher *(Vorschlag)*) is recommended. Lower CPU ceilings (such as `2`) can starve warm-pool replenishment and cause `< 200 ms` *(Vorschlag)* Throwaway Reset to fail closed with `503` *(unverified)* while the retiring pod is still terminating.
 - **Additional Hybrid Desktop prerequisites (`stream.terminal.desktop.enabled: true`):**
   - When `desktop.gateway.enabled: true`, the host cluster runs the `csi.spiffe.io` CSI driver DaemonSet and SPIRE issues `spiffe://<installation.core.trustDomain>/stream/<stream>` to synced Stream workload pods (`U23`, `A8`).
   - When `desktop.workVolume.mode: persistent-per-user`, the host cluster provides an encrypted `ReadWriteOnce` / `ReadWriteOncePod` `StorageClass` reachable by the Stream vCluster's PVC syncer (`charts/vcluster-values` keeps `fromHost.storageClasses` disabled by default, so name the host `StorageClass` explicitly via `desktop.workVolume.storageClassName` and use `reclaimPolicy: Delete` if user-initiated `Wipe /work` should release the backing volume).
@@ -99,9 +99,10 @@ deploy/sample-terminal/push-terminal-artifacts.sh \
   --bundle-dir /tmp/nexus-unkernel-bundle \
   --registry <registry-host>
 
-# Or build and push the air-gapped Coding-Harness flavor (`Containerfile.harness`,
-# pre-installing `git`, `ripgrep`, `zsh`, `tmux`, `nodejs`/`npm`, and SHA-256/SRI-verified
-# `@mariozechner/pi-coding-agent` `pi` CLI + optional build-time `EXTRA_AGENT_*` binary):
+# Or build and push the air-gapped multi-stage Coding-Harness flavor (`Containerfile.harness`,
+# exact-pinned Alpine 3.24 `git`, `ripgrep`, `zsh`, `tmux`, `nodejs` with zero `curl`/`npm` in the final runtime stage,
+# lockfile/SRI-verified `@earendil-works/pi-coding-agent` `1.6.0` `pi` CLI + optional build-time `EXTRA_AGENT_*` binary;
+# full multi-arch image build & live `pi` + `OPENAI_BASE_URL` gateway inference remain *(unverified)* until run live):
 deploy/sample-terminal/push-terminal-artifacts.sh \
   --flavor harness \
   --bundle-dir /tmp/nexus-unkernel-bundle \
@@ -173,13 +174,13 @@ When `allowNativeAttach: true`, you can co-attach your local terminal emulator (
 
 ```sh
 NEXUS_ATTACH_TOKEN='<single-use-token>' \
-  ./tools/terminal-workbench/nexus-attach \
+  nexus-attach \
   --url https://<stream>.<entry.appDomain>/terminal \
   --session <session-id> \
   --token-env NEXUS_ATTACH_TOKEN
 ```
 
-Pass `--ca-file /path/to/ca.pem` when the installation uses a private CA. When reaching a private cluster through an HTTP forward proxy or local SSH / `kubectl port-forward` tunnel, pass either:
+Install `nexus-attach` on your `PATH` (for example by symlinking `tools/terminal-workbench/nexus-attach` into `~/.local/bin/nexus-attach`). Pass `--ca-file /path/to/ca.pem` when the installation uses a private CA. When reaching a private cluster through an HTTP `CONNECT` forward proxy (not SOCKS5 `ssh -D`) or a local SSH `-L` / `kubectl port-forward` TCP tunnel, pass either:
 - `--proxy http://127.0.0.1:8888` (tunnels TLS through an HTTP `CONNECT` proxy while preserving full TLS verification), or
 - `--connect-to 127.0.0.1:8443` (connects TCP to the local tunnel while preserving TLS SNI `server_hostname` and the HTTP `Host:` header from `--url`, never disabling TLS verification; mutually exclusive with `--proxy`).
 

@@ -69,16 +69,17 @@ use workspace_controller::identity::{
     MAPPER_MCP_APPLICATION_ROLES, MAPPER_MCP_CHANNEL, MAPPER_MCP_DESTINATION_CLEARANCE,
     MAPPER_MCP_HUMAN, MAPPER_MCP_KERNEL_APPLICATION_ROLES, MAPPER_MCP_KERNEL_AUDIENCE,
     MAPPER_MCP_KERNEL_CHANNEL, MAPPER_MCP_KERNEL_EXCHANGE_AUDIENCE, MAPPER_MCP_KERNEL_HUMAN,
-    MAPPER_MCP_RESOURCE_AUDIENCE, MAPPER_MCP_TRUST_TIER, MAPPER_STREAM_AUDIENCE,
-    MAPPER_STREAM_GROUPS, MAPPER_STREAM_HUMAN, MCP_LOOPBACK_REDIRECT_URI, MCP_SCOPE_DRAFT,
-    MCP_SCOPE_READ, MCP_SCOPE_UPLOAD, McpOperation, PublicJwks, RFC7523_JWT_BEARER_ASSERTION_TYPE,
-    RFC8693_ACCESS_TOKEN_TYPE, RFC8693_TOKEN_EXCHANGE_GRANT_TYPE, ReconcileAction,
-    STREAM_KERNEL_EXCHANGE_SUBJECT, STREAM_MCP_EXCHANGE_SUBJECT, StreamClientIdTemplate,
-    StreamIdentitySource, StreamIdentityTarget, StreamMcpRegistration, StreamSaIssuer,
-    TRUST_TIER_CLOUD_CONNECTOR, TRUST_TIER_MANAGED_MTLS, TRUST_TIER_PUBLIC_LOOPBACK, UpsertOutcome,
-    VirtualClusterTlsPolicy, VirtualJwksFetcher, check_first_party_channel_write,
-    check_managed_presenter_binding, check_mcp_admission, check_mcp_operation_scope,
-    fetch_jwks_from_kubeconfig_yaml, seed_access, send_access_changes,
+    MAPPER_MCP_KERNEL_ROLES, MAPPER_MCP_RESOURCE_AUDIENCE, MAPPER_MCP_TRUST_TIER,
+    MAPPER_STREAM_AUDIENCE, MAPPER_STREAM_GROUPS, MAPPER_STREAM_HUMAN, MCP_LOOPBACK_REDIRECT_URI,
+    MCP_SCOPE_DRAFT, MCP_SCOPE_READ, MCP_SCOPE_UPLOAD, McpOperation, PublicJwks,
+    RFC7523_JWT_BEARER_ASSERTION_TYPE, RFC8693_ACCESS_TOKEN_TYPE,
+    RFC8693_TOKEN_EXCHANGE_GRANT_TYPE, ReconcileAction, STREAM_KERNEL_EXCHANGE_SUBJECT,
+    STREAM_MCP_EXCHANGE_SUBJECT, StreamClientIdTemplate, StreamIdentitySource,
+    StreamIdentityTarget, StreamMcpRegistration, StreamSaIssuer, TRUST_TIER_CLOUD_CONNECTOR,
+    TRUST_TIER_MANAGED_MTLS, TRUST_TIER_PUBLIC_LOOPBACK, UpsertOutcome, VirtualClusterTlsPolicy,
+    VirtualJwksFetcher, check_first_party_channel_write, check_managed_presenter_binding,
+    check_mcp_admission, check_mcp_operation_scope, fetch_jwks_from_kubeconfig_yaml, seed_access,
+    send_access_changes,
 };
 use workspace_controller::leader::{LeaseStore, LeaseStoreError};
 use workspace_controller::logging::build_json_subscriber;
@@ -7574,6 +7575,7 @@ async fn ux1a_mcp_clients_lifecycle_drift_repair_scopes_roles_isolation_and_remo
     let mut cfg = server.adapter_config(sa_path.clone(), StreamClientIdTemplate::default());
     cfg.app_domain = Some(app_domain.to_owned());
     cfg.kernel_audience = Some(kernel_audience.to_owned());
+    cfg.factory_name = Some("nordwerk".to_owned());
     cfg.lowest_data_class = DEFAULT_LOWEST_DATA_CLASS.to_owned();
     cfg.hosted_model_clearance = DEFAULT_HOSTED_MODEL_CLEARANCE.to_owned();
 
@@ -7830,6 +7832,7 @@ async fn ux1a_mcp_clients_lifecycle_drift_repair_scopes_roles_isolation_and_remo
             MAPPER_MCP_KERNEL_AUDIENCE.to_owned(),
             MAPPER_MCP_KERNEL_CHANNEL.to_owned(),
             MAPPER_MCP_KERNEL_HUMAN.to_owned(),
+            MAPPER_MCP_KERNEL_ROLES.to_owned(),
         ])
     );
     assert_eq!(
@@ -7839,6 +7842,28 @@ async fn ux1a_mcp_clients_lifecycle_drift_repair_scopes_roles_isolation_and_remo
     assert_eq!(
         find_mapper(&mcp_ke, MAPPER_MCP_KERNEL_AUDIENCE)["config"]["included.custom.audience"],
         kernel_audience
+    );
+    let scoped_roles_mapper = find_mapper(&mcp_ke, MAPPER_MCP_KERNEL_ROLES);
+    assert_eq!(
+        scoped_roles_mapper["protocolMapper"],
+        "oidc-usermodel-client-role-mapper"
+    );
+    assert_eq!(
+        scoped_roles_mapper["config"]["usermodel.clientRoleMapping.clientId"],
+        "stream-alpha"
+    );
+    assert_eq!(
+        scoped_roles_mapper["config"]["usermodel.clientRoleMapping.rolePrefix"],
+        "/nordwerk/alpha/"
+    );
+    assert_eq!(scoped_roles_mapper["config"]["claim.name"], "roles");
+    assert!(
+        !mcp_ke["protocolMappers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["protocolMapper"] == "oidc-group-membership-mapper"),
+        "stream-alpha-mcp-kernel must NEVER attach oidc-group-membership-mapper"
     );
 
     // Realm-level MCP client scopes carry `display.on.consent.screen: "false"`,
@@ -8540,6 +8565,11 @@ fn ux1a_runtime_config_wires_mcp_exchange_subject_and_clearances_fail_closed() {
         ),
         ("WORKSPACE_CONTROLLER_LOWEST_DATA_CLASS", "public"),
         ("WORKSPACE_CONTROLLER_HOSTED_MODEL_CLEARANCE", "internal"),
+        ("WORKSPACE_CONTROLLER_FACTORY_NAME", "nordwerk"),
+        (
+            "WORKSPACE_CONTROLLER_GROUP_SCHEME",
+            "/org/{factory}/ws/{stream}/role/{role}",
+        ),
     ]);
     let cfg = IdentityRuntimeConfig::from_controller_config_and_env(&ctrl_cfg, |k| {
         ok_env.get(k).map(|v| (*v).to_owned())
@@ -8552,6 +8582,25 @@ fn ux1a_runtime_config_wires_mcp_exchange_subject_and_clearances_fail_closed() {
     );
     assert_eq!(cfg.keycloak().lowest_data_class, "public");
     assert_eq!(cfg.keycloak().hosted_model_clearance, "internal");
+    assert_eq!(cfg.keycloak().factory_name.as_deref(), Some("nordwerk"));
+    assert_eq!(
+        cfg.keycloak().group_scheme,
+        "/org/{factory}/ws/{stream}/role/{role}"
+    );
+
+    // Invalid WORKSPACE_CONTROLLER_GROUP_SCHEME fails closed.
+    let bad_scheme_env = base_env(&[("WORKSPACE_CONTROLLER_GROUP_SCHEME", "/{factory}/{stream}")]);
+    let err_scheme = IdentityRuntimeConfig::from_controller_config_and_env(&ctrl_cfg, |k| {
+        bad_scheme_env.get(k).map(|v| (*v).to_owned())
+    })
+    .unwrap_err();
+    assert!(matches!(
+        err_scheme,
+        IdentityError::InvalidConfig {
+            field: "groupScheme",
+            ..
+        }
+    ));
 
     // Setting mcpExchangeSubject without KERNEL_AUDIENCE fails closed.
     let no_ka_env = base_env(&[(
@@ -8752,6 +8801,7 @@ async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isola
     cfg.sa_token_path = sa_path.clone();
     cfg.app_domain = Some(app_domain.to_owned());
     cfg.kernel_audience = Some(kernel_audience.to_owned());
+    cfg.factory_name = Some("werkhof".to_owned());
     cfg.lowest_data_class = DEFAULT_LOWEST_DATA_CLASS.to_owned();
     cfg.hosted_model_clearance = DEFAULT_HOSTED_MODEL_CLEARANCE.to_owned();
 
@@ -9288,8 +9338,13 @@ async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isola
     );
     let mcp_ex_json = decode_jwt_part(mcp_exchanged["access_token"].as_str().unwrap(), 1).unwrap();
     assert!(
-        mcp_ex_json.get("roles").is_none() && mcp_ex_json.get("groups").is_none(),
-        "stream-alpha-mcp-kernel must NEVER leak foreign-Stream realm groups/roles: {mcp_ex_json}"
+        mcp_ex_json.get("groups").is_none(),
+        "stream-alpha-mcp-kernel must NEVER carry realm groups: {mcp_ex_json}"
+    );
+    assert_eq!(
+        mcp_ex_json.get("roles"),
+        Some(&json!(["/werkhof/alpha/admin"])),
+        "stream-alpha-mcp-kernel must carry strictly Stream-scoped roles with zero foreign-Stream leak: {mcp_ex_json}"
     );
     let mcp_ex_claims = DecodedJwtClaims::from_json_value(&mcp_ex_json).unwrap();
     assert!(mcp_ex_claims.aud.iter().any(|a| a == kernel_audience));

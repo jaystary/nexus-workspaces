@@ -7,6 +7,7 @@ import asyncio
 import base64
 from dataclasses import dataclass
 import hashlib
+import ipaddress
 import os
 import re
 import socket
@@ -524,25 +525,32 @@ class AsyncWebSocketClient:
             raise WebSocketError(f"unsupported upstream opcode 0x{opcode:x}")
 
 
-_SAFE_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
-_SAFE_IPV6_RE = re.compile(r"^[0-9A-Fa-f:]+$")
-_HTTP_CONNECT_OK_RE = re.compile(r"^HTTP/1\.[01] 200(?: |$)")
+_SAFE_HOSTNAME_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+_HTTP_CONNECT_OK_RE = re.compile(r"^HTTP/1\.[01] 2[0-9]{2}(?: |$)")
 
 
 def _validate_host_token(raw_host: str, *, label: str) -> str:
-    """Validates a hostname or IP literal strictly against CR/LF, whitespace, and injection characters."""
+    """Validates a hostname (including trailing-dot FQDNs) or IP literal against control/injection chars."""
     if not isinstance(raw_host, str):
         raise ValueError(f"invalid {label}: must be a string")
     host = raw_host.strip()
     if host.startswith("[") and host.endswith("]"):
         host = host[1:-1]
-    if not host or len(host) > 253 or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in host):
+    if not host or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in host):
         raise ValueError(f"invalid {label} {raw_host!r}: control or whitespace characters forbidden")
     if ":" in host:
-        if not _SAFE_IPV6_RE.fullmatch(host):
-            raise ValueError(f"invalid IPv6 {label} {raw_host!r}")
+        if "%" in host:
+            raise ValueError(f"invalid IPv6 {label} {raw_host!r}: zone identifiers forbidden")
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError as exc:
+            raise ValueError(f"invalid IPv6 {label} {raw_host!r}") from exc
         return host
-    if not _SAFE_HOSTNAME_RE.fullmatch(host):
+    core = host[:-1] if host.endswith(".") else host
+    if not core or len(core) > 253:
+        raise ValueError(f"invalid {label} {raw_host!r}")
+    labels = core.split(".")
+    if not all(_SAFE_HOSTNAME_LABEL_RE.fullmatch(lbl) for lbl in labels):
         raise ValueError(f"invalid {label} {raw_host!r}")
     return host
 

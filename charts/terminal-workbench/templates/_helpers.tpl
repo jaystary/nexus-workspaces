@@ -15,11 +15,19 @@
 {{- end -}}
 {{- $connectUrl := trim (toString (.Values.connectUrl | default "")) -}}
 {{- if ne $connectUrl "" -}}
-{{- if or (gt (len $connectUrl) 512) (not (regexMatch "^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$" $connectUrl)) -}}
-{{- fail (printf "connectUrl %q must be a safe https:// URL without credentials, query, fragment, or whitespace" $connectUrl) -}}
+{{- if or (gt (len $connectUrl) 512) (not (regexMatch "^https://[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$" $connectUrl)) -}}
+{{- fail (printf "connectUrl %q must be a safe https:// URL with RFC 1123 host labels and no credentials, query, fragment, or whitespace" $connectUrl) -}}
 {{- end -}}
 {{- $cuNoScheme := trimPrefix "https://" $connectUrl -}}
 {{- $cuAuthority := (splitList "/" $cuNoScheme) | first -}}
+{{- $cuPath := trimPrefix $cuAuthority $cuNoScheme -}}
+{{- if or (contains "/../" (printf "%s/" $cuPath)) (eq $cuPath "/..") -}}
+{{- fail (printf "connectUrl %q path must not contain '..' segments" $connectUrl) -}}
+{{- end -}}
+{{- $cuHostOnly := first (splitList ":" $cuAuthority) -}}
+{{- if gt (len $cuHostOnly) 253 -}}
+{{- fail (printf "connectUrl %q host exceeds 253 characters" $connectUrl) -}}
+{{- end -}}
 {{- if contains ":" $cuAuthority -}}
 {{- $cuPort := int ((splitList ":" $cuAuthority) | last) -}}
 {{- if or (lt $cuPort 1) (gt $cuPort 65535) -}}

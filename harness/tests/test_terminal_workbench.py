@@ -2190,12 +2190,64 @@ assert.ok(allLines.some((l) => l.includes(line1)), "line1 was horizontally clipp
 assert.ok(allLines.some((l) => l.includes(line2)), "line2 was horizontally clipped across resize");
 assert.ok(allLines.some((l) => l.includes("SCROLLBACK_ROW_34_ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789")), "recent row was clipped or dropped");
 
-// 3. CSI 2J clears full stored width even past current cols (keeping same row count so scrollback stays above).
+// 3. CSI 2J clears full stored width even past current cols AND growing after clear MUST NOT resurrect scrollback (H2).
 term.resize(30, 10);
 term.writeText("\x1b[2J\x1b[H");
-term.resize(149, 10);
+term.resize(149, 25);
 const screenAfterClear = term.state.grid.map(rowText).filter(Boolean);
-assert.strictEqual(screenAfterClear.length, 0, "CSI 2J must clear full stored row beyond narrow cols");
+assert.strictEqual(screenAfterClear.length, 0, "CSI 2J + grow must not resurrect scrollback: " + JSON.stringify(screenAfterClear));
+
+// Also verify clear + new prompt on row 0 followed by grow keeps blank tail without resurrecting scrollback.
+term.resize(80, 10);
+term.writeText("\x1b[2J\x1b[H$ ready");
+term.resize(80, 20);
+const linesAfterPromptClearGrow = term.state.grid.map(rowText).filter(Boolean);
+assert.strictEqual(JSON.stringify(linesAfterPromptClearGrow), JSON.stringify(["$ ready"]), "clear + prompt + grow must not resurrect scrollback");
+
+// 4. ?1049h -> grow -> ?1049l (and shrink) MUST shift mainState.savedCy by net scrollback delta (H2).
+const termAlt = new sandbox.window.NexusTerminalEmulator(container, { onResize: () => {} });
+termAlt.resize(80, 10);
+for (let i = 0; i < 15; i += 1) {
+  termAlt.writeText("HIST_" + String(i).padStart(2, "0") + "\r\n");
+}
+termAlt.writeText("PROMPT_LINE> ");
+assert.strictEqual(termAlt.state.cy, 9, "prompt should sit on bottom row 9");
+assert.ok(termAlt.mainState.scrollback.length >= 6);
+termAlt.writeText("\x1b[?1049h");
+assert.strictEqual(termAlt.usingAlt, true);
+termAlt.resize(80, 14); // pulls 4 rows from scrollback -> prompt row moves from 9 to 13!
+termAlt.writeText("\x1b[?1049l");
+assert.strictEqual(termAlt.usingAlt, false);
+assert.strictEqual(termAlt.state.cy, 13, "savedCy must track +4 scrollback shift across ?1049h->grow->?1049l");
+assert.strictEqual(rowText(termAlt.state.grid[termAlt.state.cy]), "PROMPT_LINE>", "cursor must land back on prompt row");
+termAlt.writeText("after-vim");
+assert.strictEqual(rowText(termAlt.state.grid[13]), "PROMPT_LINE> after-vim");
+
+// Also verify ?1049h -> shrink -> ?1049l shifts savedCy upward cleanly.
+termAlt.writeText("\x1b[?1049h");
+termAlt.resize(80, 8);
+termAlt.writeText("\x1b[?1049l");
+assert.strictEqual(termAlt.state.cy, 7);
+assert.strictEqual(rowText(termAlt.state.grid[7]), "PROMPT_LINE> after-vim");
+
+// 5. CSI P (DCH) and CSI @ (ICH) on a retained wide row MUST clamp to cols and never pull hidden wide text into view (H2).
+const termEdit = new sandbox.window.NexusTerminalEmulator(container, { onResize: () => {} });
+termEdit.resize(60, 6);
+termEdit.writeText("0123456789abcdefghijSECRET_HIDDEN_TAIL_XYZ");
+termEdit.resize(20, 6);
+assert.ok(termEdit.state.grid[0].length > 20, "wide row should be retained before active edit");
+termEdit.writeText("\x1b[1;6H\x1b[3P"); // delete 3 chars at col 5 (0-based)
+const afterDch = rowText(termEdit.state.grid[0]);
+assert.strictEqual(afterDch, "0123489abcdefghij", "CSI P must not pull SECRET_HIDDEN_TAIL_XYZ into visible cols: " + afterDch);
+assert.ok(!afterDch.includes("SECRET"), "hidden wide tail leaked on CSI P");
+
+termEdit.resize(60, 6);
+termEdit.writeText("\x1b[2;1HABCDEFGHIJKLMNOPQRSTSECRET_TAIL_2");
+termEdit.resize(20, 6);
+termEdit.writeText("\x1b[2;5H\x1b[2@"); // insert 2 spaces at col 4 (0-based)
+const afterIch = rowText(termEdit.state.grid[1]);
+assert.strictEqual(afterIch, "ABCD  EFGHIJKLMNOPQR", "CSI @ must clamp active row cleanly to cols: " + afterIch);
+assert.ok(!afterIch.includes("SECRET"), "hidden wide tail leaked on CSI @");
 console.log("OK");
 """
         res = subprocess.run([node_bin, "-e", harness_js, str(terminal_js)], capture_output=True, text=True, timeout=15)
@@ -2207,15 +2259,30 @@ console.log("OK");
         import threading
         from ws_protocol import compute_accept_key, parse_connect_to, parse_http_proxy_url, validate_ws_upgrade_headers
 
-        # 1. Unit parser checks (positive + fail-closed negative).
+        # 1. Unit parser checks (positive + fail-closed negative, including trailing-dot FQDNs & strict IPv6 — L2).
         self.assertEqual(parse_connect_to("127.0.0.1:8443"), ("127.0.0.1", 8443))
         self.assertEqual(parse_connect_to("[::1]:9443"), ("::1", 9443))
+        self.assertEqual(parse_connect_to("[2001:db8::1]:443"), ("2001:db8::1", 443))
+        self.assertEqual(parse_connect_to("stream.apps.example.invalid.:443"), ("stream.apps.example.invalid.", 443))
         self.assertEqual(parse_http_proxy_url("http://127.0.0.1:8888"), ("127.0.0.1", 8888, None))
+        self.assertEqual(parse_http_proxy_url("http://proxy.example.invalid.:3128"), ("proxy.example.invalid.", 3128, None))
         px_h, px_p, px_auth = parse_http_proxy_url("http://alice:s3cr3t@127.0.0.1:8888")
         self.assertEqual((px_h, px_p), ("127.0.0.1", 8888))
         self.assertEqual(px_auth, "Basic " + base64.b64encode(b"alice:s3cr3t").decode("ascii"))
-        for bad_ct in ("", "localhost", "127.0.0.1:0", "127.0.0.1:70000", "bad host:443", "host\r\n:443"):
-            with self.assertRaises((ValueError, WebSocketError)):
+        for bad_ct in (
+            "",
+            "localhost",
+            "127.0.0.1:0",
+            "127.0.0.1:70000",
+            "bad host:443",
+            "host\r\n:443",
+            ".:443",
+            "..:443",
+            "-bad.example.invalid:443",
+            "[:::]:443",
+            "[2001:db8::1%eth0]:443",
+        ):
+            with self.assertRaises((ValueError, WebSocketError), msg=f"parse_connect_to unexpectedly admitted {bad_ct!r}"):
                 parse_connect_to(bad_ct)
         for bad_px in (
             "",
@@ -2254,9 +2321,11 @@ console.log("OK");
         token = tok_doc["token"]
         self.assertIn("--proxy", tok_doc.get("cli_proxy_command", ""))
         self.assertIn("--connect-to", tok_doc.get("cli_connect_to_command", ""))
+        self.assertTrue(str(tok_doc.get("cli_command", "")).startswith("nexus-attach "), tok_doc.get("cli_command"))
+        self.assertNotIn("./tools/terminal-workbench/nexus-attach", str(tok_doc.get("cli_env_command", "")))
 
         proxy_log: list[tuple[str, str]] = []
-        proxy_deny = {"status": None}
+        proxy_deny: dict[str, Any] = {"status": None, "ok_code": 200}
         proxy_stop = threading.Event()
         proxy_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         proxy_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -2305,7 +2374,8 @@ console.log("OK");
                 parts = req_line.split(" ")
                 target_host, target_port_str = parts[1].rsplit(":", 1)
                 up = socket.create_connection((target_host, int(target_port_str)), timeout=5.0)
-                conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                ok_code = int(proxy_deny.get("ok_code", 200))
+                conn.sendall(f"HTTP/1.1 {ok_code} Connection Established\r\n\r\n".encode("ascii"))
                 rem = bytes(buf[head_end + 4 :])
                 if rem:
                     up.sendall(rem)
@@ -2390,7 +2460,24 @@ console.log("OK");
                     time.sleep(0.03)
             self.assertIn(b"PROXY_TUNNEL_OK", bytes(out_buf))
 
-            # Non-200 proxy response MUST fail closed!
+            # Any HTTP 2xx on CONNECT (e.g. 204 per RFC 9110 §9.3.6) MUST succeed (L2).
+            st_tok2, _, tok_raw2 = _http_req(
+                f"{base}/api/sessions/{sid}/attach-token", method="POST", headers=alice, body={}
+            )
+            self.assertEqual(st_tok2, 200)
+            token2 = json.loads(tok_raw2)["token"]
+            proxy_deny["ok_code"] = 204
+            ws_204 = SyncWebSocketClient.connect(
+                "127.0.0.1",
+                broker_port,
+                f"/ws/attach/{sid}",
+                headers={"X-Nexus-Attach-Token": token2},
+                proxy=f"http://127.0.0.1:{proxy_port}",
+            )
+            ws_204.close()
+            proxy_deny["ok_code"] = 200
+
+            # Non-2xx proxy response MUST fail closed!
             proxy_deny["status"] = 407
             with self.assertRaises(WebSocketError) as ctx_407:
                 SyncWebSocketClient.connect(
@@ -2533,70 +2620,211 @@ console.log("OK");
     def test_shared_work_dir_default_cwd_and_connect_url_api_me(self) -> None:
         # 1. Verify SessionAgentServer starts PTY shells directly in writable `work_dir` (`/work`),
         #    creates ~/workspace -> work_dir symlink, shares files written into work_dir without `cd`,
-        #    and exports OPENAI_BASE_URL when gateway_url is configured in `pod` mode.
-        async def _verify_agent_work_dir() -> None:
-            with tempfile.TemporaryDirectory(prefix="nexus-shared-work-") as td:
-                work_dir = Path(td) / "work"
-                work_dir.mkdir(mode=0o755)
-                (work_dir / "shared-proof.txt").write_text("FROM_DESKTOP_POD_SHELL_9P\n", encoding="utf-8")
-                secret_file = Path(td) / "agent-secret"
-                secret_val = secrets.token_hex(32)
-                secret_file.write_text(secret_val, encoding="utf-8")
-                os.chmod(secret_file, 0o600)
+        #    exports OPENAI_BASE_URL strictly when loopback gateway `/healthz` is reachable (M6),
+        #    and preserves only safe `--max-old-space-size=...` NODE_OPTIONS (L4).
+        from backends import _sanitized_sandbox_env
+        from broker import _validate_connect_url
+        from desktop.exec_9p import build_exec_env
 
-                agent = SessionAgentServer(
-                    host="127.0.0.1",
-                    port=0,
-                    secret_file=secret_file,
-                    backend_mode="local-pty",
-                    work_dir=work_dir,
-                    gateway_url="http://127.0.0.1:18080",
-                    route_tier="hosted",
-                    codex_mode="pod",
-                )
-                await agent.start()
-                port = agent.bound_port
+        old_node_opts = os.environ.get("NODE_OPTIONS")
+        try:
+            os.environ["NODE_OPTIONS"] = "--max-old-space-size=1024"
+            with tempfile.TemporaryDirectory(prefix="nexus-l4-env-") as env_td:
+                ep = Path(env_td)
+                s_env = _sanitized_sandbox_env("slot-l4", ep / "h", ep / "t", ep / "w")
+                e_env = build_exec_env(ep / "w", "slot-l4", home_dir=ep / "h", tmp_dir=ep / "t")
+                self.assertEqual(s_env.get("NODE_OPTIONS"), "--max-old-space-size=1024")
+                self.assertEqual(e_env.get("NODE_OPTIONS"), "--max-old-space-size=1024")
+                self.assertEqual(s_env.get("PI_CODING_AGENT_DIR"), str(ep / "h" / ".pi"))
+                self.assertEqual(e_env.get("PI_CODING_AGENT_DIR"), str((ep / "h").resolve() / ".pi"))
+            os.environ["NODE_OPTIONS"] = "--require=/tmp/evil.js"
+            with tempfile.TemporaryDirectory(prefix="nexus-l4-bad-") as env_td:
+                ep = Path(env_td)
+                self.assertNotIn("NODE_OPTIONS", _sanitized_sandbox_env("slot-l4", ep / "h", ep / "t", ep / "w"))
+                self.assertNotIn("NODE_OPTIONS", build_exec_env(ep / "w", "slot-l4", home_dir=ep / "h", tmp_dir=ep / "t"))
+        finally:
+            if old_node_opts is None:
+                os.environ.pop("NODE_OPTIONS", None)
+            else:
+                os.environ["NODE_OPTIONS"] = old_node_opts
+
+        async def _verify_agent_work_dir() -> None:
+            # Start a tiny loopback /healthz responder to verify M6 reachability gating.
+            async def _gw_healthz(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
                 try:
-                    sid_work = "tui-workcwd01"
-                    owner_hash = "aabbccddeeff"
-                    ts = str(int(time.time()))
-                    nonce = secrets.token_hex(12)
-                    sig = compute_agent_signature(secret_val, ts, nonce, sid_work, owner_hash, channel="pty")
-                    hdrs = {
-                        "X-Nexus-Agent-Timestamp": ts,
-                        "X-Nexus-Agent-Nonce": nonce,
-                        "X-Nexus-Agent-Signature": sig,
-                        "X-Nexus-Session-Id": sid_work,
-                        "X-Nexus-Owner-Hash": owner_hash,
-                    }
-                    ws = await AsyncWebSocketClient.connect("127.0.0.1", port, "/pty", headers=hdrs)
-                    try:
-                        await ws.send_binary(
-                            b'printf "CWD=%s\\n" "$(pwd -P)"; '
-                            b'printf "FILE=%s\\n" "$(cat shared-proof.txt)"; '
-                            b'printf "LINK=%s\\n" "$(readlink "$HOME/workspace" || true)"; '
-                            b'printf "GW=%s\\n" "${OPENAI_BASE_URL:-}"; '
-                            b'echo WORK_CWD"_"DONE\r'
-                        )
-                        out = bytearray()
-                        deadline = time.monotonic() + 6.0
-                        while time.monotonic() < deadline and b"WORK_CWD_DONE" not in out:
-                            frame = await asyncio.wait_for(ws.recv(), timeout=2.0)
-                            if frame.opcode == OP_BINARY:
-                                out.extend(frame.payload)
-                        text = out.decode("utf-8", errors="replace")
-                        self.assertIn(f"CWD={work_dir.resolve()}", text)
-                        self.assertIn("FILE=FROM_DESKTOP_POD_SHELL_9P", text)
-                        self.assertIn(f"LINK={work_dir.resolve()}", text)
-                        self.assertIn("GW=http://127.0.0.1:18080/v1/hosted", text)
-                    finally:
-                        await ws.close()
+                    await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=2.0)
+                    writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    await writer.drain()
+                except Exception:
+                    pass
                 finally:
-                    await agent.shutdown()
+                    writer.close()
+
+            gw_srv = await asyncio.start_server(_gw_healthz, "127.0.0.1", 0)
+            gw_port = int((gw_srv.sockets or [])[0].getsockname()[1])
+            # Pick a closed loopback port for the negative reachability check.
+            closed_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            closed_sock.bind(("127.0.0.1", 0))
+            closed_port = int(closed_sock.getsockname()[1])
+            closed_sock.close()
+
+            try:
+                with tempfile.TemporaryDirectory(prefix="nexus-shared-work-") as td:
+                    work_dir = Path(td) / "work"
+                    work_dir.mkdir(mode=0o755)
+                    (work_dir / "shared-proof.txt").write_text("FROM_DESKTOP_POD_SHELL_9P\n", encoding="utf-8")
+                    secret_file = Path(td) / "agent-secret"
+                    secret_val = secrets.token_hex(32)
+                    secret_file.write_text(secret_val, encoding="utf-8")
+                    os.chmod(secret_file, 0o600)
+
+                    agent = SessionAgentServer(
+                        host="127.0.0.1",
+                        port=0,
+                        secret_file=secret_file,
+                        backend_mode="local-pty",
+                        work_dir=work_dir,
+                        gateway_url=f"http://127.0.0.1:{gw_port}",
+                        gateway_loopback_port=gw_port,
+                        route_tier="hosted",
+                        codex_mode="pod",
+                    )
+                    await agent.start()
+                    port = agent.bound_port
+                    try:
+                        sid_work = "tui-workcwd01"
+                        owner_hash = "aabbccddeeff"
+                        ts = str(int(time.time()))
+                        nonce = secrets.token_hex(12)
+                        sig = compute_agent_signature(secret_val, ts, nonce, sid_work, owner_hash, channel="pty")
+                        hdrs = {
+                            "X-Nexus-Agent-Timestamp": ts,
+                            "X-Nexus-Agent-Nonce": nonce,
+                            "X-Nexus-Agent-Signature": sig,
+                            "X-Nexus-Session-Id": sid_work,
+                            "X-Nexus-Owner-Hash": owner_hash,
+                        }
+                        ws = await AsyncWebSocketClient.connect("127.0.0.1", port, "/pty", headers=hdrs)
+                        try:
+                            await ws.send_binary(
+                                b'printf "CWD=%s\\n" "$(pwd -P)"; '
+                                b'printf "FILE=%s\\n" "$(cat shared-proof.txt)"; '
+                                b'printf "LINK=%s\\n" "$(readlink "$HOME/workspace" || true)"; '
+                                b'printf "GW=%s\\n" "${OPENAI_BASE_URL:-}"; '
+                                b'echo WORK_CWD"_"DONE\r'
+                            )
+                            out = bytearray()
+                            deadline = time.monotonic() + 6.0
+                            while time.monotonic() < deadline and b"WORK_CWD_DONE" not in out:
+                                frame = await asyncio.wait_for(ws.recv(), timeout=2.0)
+                                if frame.opcode == OP_BINARY:
+                                    out.extend(frame.payload)
+                            text = out.decode("utf-8", errors="replace")
+                            self.assertIn(f"CWD={work_dir.resolve()}", text)
+                            self.assertIn("FILE=FROM_DESKTOP_POD_SHELL_9P", text)
+                            self.assertIn(f"LINK={work_dir.resolve()}", text)
+                            self.assertIn(f"GW=http://127.0.0.1:{gw_port}/v1/hosted", text)
+                        finally:
+                            await ws.close()
+                    finally:
+                        await agent.shutdown()
+
+                    # Negative M6 check: when loopback forwarder is NOT reachable, OPENAI_BASE_URL MUST NOT be exported.
+                    agent_down = SessionAgentServer(
+                        host="127.0.0.1",
+                        port=0,
+                        secret_file=secret_file,
+                        backend_mode="local-pty",
+                        work_dir=work_dir,
+                        gateway_url=f"http://127.0.0.1:{closed_port}",
+                        gateway_loopback_port=closed_port,
+                        route_tier="hosted",
+                        codex_mode="pod",
+                    )
+                    await agent_down.start()
+                    try:
+                        sid_down = "tui-gwdown01"
+                        ts2 = str(int(time.time()))
+                        nonce2 = secrets.token_hex(12)
+                        sig2 = compute_agent_signature(secret_val, ts2, nonce2, sid_down, "aabbccddeeff", channel="pty")
+                        ws2 = await AsyncWebSocketClient.connect(
+                            "127.0.0.1",
+                            agent_down.bound_port,
+                            "/pty",
+                            headers={
+                                "X-Nexus-Agent-Timestamp": ts2,
+                                "X-Nexus-Agent-Nonce": nonce2,
+                                "X-Nexus-Agent-Signature": sig2,
+                                "X-Nexus-Session-Id": sid_down,
+                                "X-Nexus-Owner-Hash": "aabbccddeeff",
+                            },
+                        )
+                        try:
+                            await ws2.send_binary(b'printf "GW_DOWN=<%s>\\n" "${OPENAI_BASE_URL:-}"; echo GW_DOWN"_"DONE\r')
+                            out2 = bytearray()
+                            deadline2 = time.monotonic() + 6.0
+                            while time.monotonic() < deadline2 and b"GW_DOWN_DONE" not in out2:
+                                frame2 = await asyncio.wait_for(ws2.recv(), timeout=2.0)
+                                if frame2.opcode == OP_BINARY:
+                                    out2.extend(frame2.payload)
+                            self.assertIn("GW_DOWN=<>", out2.decode("utf-8", errors="replace"))
+                        finally:
+                            await ws2.close()
+                    finally:
+                        await agent_down.shutdown()
+            finally:
+                gw_srv.close()
+                await gw_srv.wait_closed()
 
         asyncio.run(_verify_agent_work_dir())
 
-        # 2. Verify broker.py `--connect-url` validation, `/api/me` exposure, and `/terminal/` UI invariants.
+        # 2. Verify M7 `_validate_connect_url` parity (negative + positive relative `/connect/`) and JS `isSafeConnectUrl`.
+        self.assertEqual(_validate_connect_url("/connect/"), "/connect/")
+        self.assertEqual(_validate_connect_url("https://connect.example.invalid/"), "https://connect.example.invalid/")
+        for bad_cu in (
+            "//evil.com",
+            "/\t/x",
+            "/connect/../secret",
+            "https://-/",
+            "https://../",
+            "https://connect.example.invalid/?q=1",
+            "https://connect.example.invalid/#frag",
+            "https://connect.example.invalid/../x",
+            "https://user:pass@connect.example.invalid/",
+            "javascript:alert(1)",
+        ):
+            with self.assertRaises(ValueError, msg=f"_validate_connect_url unexpectedly admitted {bad_cu!r}"):
+                _validate_connect_url(bad_cu)
+
+        node_bin = shutil.which("node")
+        if node_bin:
+            js_check = r"""
+const fs = require("fs");
+const assert = require("assert");
+for (const fp of process.argv.slice(1)) {
+  const src = fs.readFileSync(fp, "utf8");
+  const m = src.match(/function isSafeConnectUrl\([\s\S]*?\n  \}/);
+  assert.ok(m, "isSafeConnectUrl not found in " + fp);
+  const fn = new Function(m[0] + "\nreturn isSafeConnectUrl;")();
+  assert.strictEqual(fn("/connect/"), true, fp + " /connect/");
+  assert.strictEqual(fn("https://connect.example.invalid/"), true, fp + " https");
+  for (const bad of ["//evil.com", "/\t/x", "/a/../b", "https://-/", "https://../", "https://connect.example.invalid/?q=1", "https://connect.example.invalid/#f", "javascript:alert(1)"]) {
+    assert.strictEqual(fn(bad), false, fp + " admitted " + JSON.stringify(bad));
+  }
+}
+console.log("JS_CONNECT_URL_OK");
+"""
+            js_res = subprocess.run(
+                [node_bin, "-e", js_check, str(WORKBENCH_DIR / "ui" / "app.js"), str(WORKBENCH_DIR / "desktop" / "ui" / "desktop.js")],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            self.assertEqual(js_res.returncode, 0, js_res.stderr)
+            self.assertEqual(js_res.stdout.strip(), "JS_CONNECT_URL_OK")
+
+        # 3. Verify broker.py `--connect-url` validation (negative + positive relative `/connect/`), `/api/me` exposure, and `/terminal/` UI invariants.
         bad_broker = subprocess.run(
             [
                 sys.executable,
@@ -2617,6 +2845,26 @@ console.log("OK");
             check=False,
         )
         self.assertNotEqual(bad_broker.returncode, 0, "broker must refuse non-http(s) --connect-url")
+
+        proc_rel, info_rel = _spawn_broker_subprocess(
+            [
+                "--backend",
+                "local-pty",
+                "--allow-unverified-local-headers",
+                "--warm-pool-size",
+                "1",
+                "--connect-url",
+                "/connect/",
+            ]
+        )
+        self.procs.append(proc_rel)
+        rel_port = int(info_rel["port"])
+        st_rel, _, rel_raw = _http_req(
+            f"http://127.0.0.1:{rel_port}/api/me",
+            headers={"X-Forwarded-User": "sub-rel", "X-Forwarded-Preferred-Username": "alice", "Origin": _origin_for(rel_port)},
+        )
+        self.assertEqual(st_rel, 200)
+        self.assertEqual(json.loads(rel_raw).get("connect_url"), "/connect/")
 
         proc, info = _spawn_broker_subprocess(
             [

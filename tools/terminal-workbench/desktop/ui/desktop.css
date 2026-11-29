@@ -60,6 +60,20 @@ code, pre, .fx-code, .boot-log {
 
 .hidden { display: none !important; }
 
+.fx-skip {
+  position: absolute;
+  inset: 8px auto auto 8px;
+  z-index: 50;
+  padding: 10px 16px;
+  background: var(--db-adaptive-bg-basic-level-1-default);
+  border: 1px solid var(--fx-accent);
+  border-radius: var(--fx-radius-sm);
+  color: var(--fx-link);
+  text-decoration: none;
+  transform: translateY(-200%);
+}
+.fx-skip:focus { transform: none; }
+
 /* ---------- Unified Nexus Management Plane v3 Collapsible Left Sidebar ---------- */
 .fx-shell {
   display: grid;
@@ -67,10 +81,6 @@ code, pre, .fx-code, .boot-log {
   height: 100vh;
   overflow: hidden;
   background: var(--db-adaptive-bg-basic-level-1-default);
-}
-
-.fx-shell:has(> .fx-side[data-rail]) {
-  grid-template-columns: 70px minmax(0, 1fr);
 }
 
 .fx-side {
@@ -122,16 +132,27 @@ code, pre, .fx-code, .boot-log {
   background: var(--db-adaptive-bg-basic-transparent-hovered);
 }
 
-.fx-side[data-rail] .fx-side-head { flex-direction: column; }
-.fx-side[data-rail] .fx-brand { padding: 4px 0; }
-.fx-side[data-rail] .fx-brand svg { aspect-ratio: 1; }
-.fx-side[data-rail] .fx-side-toggle svg { transform: rotate(180deg); }
-.fx-side[data-rail] :is(.fx-nav > span, .fx-navh, .fx-switch) { display: none; }
-.fx-side[data-rail] .fx-nav {
-  width: 46px;
-  height: 46px;
-  padding: 0;
-  justify-content: center;
+.btn.fx-nav-toggle {
+  display: none;
+  flex: none;
+  white-space: nowrap;
+}
+
+@media (min-width: 901px) {
+  .fx-shell:has(> .fx-side[data-rail]) {
+    grid-template-columns: 70px minmax(0, 1fr);
+  }
+  .fx-side[data-rail] .fx-side-head { flex-direction: column; }
+  .fx-side[data-rail] .fx-brand { padding: 4px 0; }
+  .fx-side[data-rail] .fx-brand svg { aspect-ratio: 1; }
+  .fx-side[data-rail] .fx-side-toggle svg { transform: rotate(180deg); }
+  .fx-side[data-rail] :is(.fx-nav > span, .fx-navh, .fx-switch) { display: none; }
+  .fx-side[data-rail] .fx-nav {
+    width: 46px;
+    height: 46px;
+    padding: 0;
+    justify-content: center;
+  }
 }
 
 .fx-switch {
@@ -263,12 +284,13 @@ code, pre, .fx-code, .boot-log {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  height: 46px;
-  padding: 0 16px;
+  gap: 8px 12px;
+  min-height: 46px;
+  padding: 6px 16px;
   background: var(--db-adaptive-bg-basic-level-1-default);
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
+  flex-wrap: wrap;
 }
 
 .topbar-left, .topbar-right {
@@ -276,6 +298,11 @@ code, pre, .fx-code, .boot-log {
   align-items: center;
   gap: 10px;
   min-width: 0;
+  flex-wrap: wrap;
+}
+
+.topbar-right {
+  margin-left: auto;
 }
 
 .brand {
@@ -348,12 +375,27 @@ code, pre, .fx-code, .boot-log {
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
 }
 
+@position-try --viewport-fit {
+  left: 12px;
+  right: 12px;
+  width: auto;
+}
+
+@position-try --viewport-fit-above {
+  top: auto;
+  bottom: calc(anchor(top) + 8px);
+  left: 12px;
+  right: 12px;
+  width: auto;
+}
+
 @supports (position-anchor: --desk-diag-trigger) and (top: anchor(bottom)) {
   .diag-popover {
     position-anchor: --desk-diag-trigger;
     inset: auto;
     top: calc(anchor(bottom) + 8px);
     right: anchor(right);
+    position-try-fallbacks: flip-inline, flip-block, --viewport-fit, --viewport-fit-above;
   }
 }
 
@@ -574,8 +616,7 @@ code, pre, .fx-code, .boot-log {
 .val-ok { color: var(--ok); }
 
 @media (max-width: 900px) {
-  .fx-shell,
-  .fx-shell:has(> .fx-side[data-rail]) {
+  .fx-shell {
     grid-template-columns: 1fr;
     height: auto;
     min-height: 100vh;
@@ -585,7 +626,18 @@ code, pre, .fx-code, .boot-log {
     height: auto;
     border-right: 0;
     border-bottom: 1px solid var(--border);
+    padding: 10px 14px;
+    gap: 10px;
+  }
+  .fx-side-toggle { display: none; }
+  .btn.fx-nav-toggle { display: inline-flex; }
+  .fx-side:not([data-mobile-open="true"]) :is(.fx-switch, .fx-nav-links, .fx-side-portal) {
+    display: none;
+  }
+  .desktop-shell {
+    height: auto;
+    min-height: calc(100vh - 56px);
   }
   .desktop-main { grid-template-columns: 1fr; }
-  .vm-stage { border-right: none; border-bottom: 1px solid var(--border); }
+  .vm-stage { border-right: none; border-bottom: 1px solid var(--border); min-height: 60vh; }
 }

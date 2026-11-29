@@ -529,7 +529,13 @@ class SessionAgentServer:
         await srv.start()
         self.git_credential_server = srv
 
-    def _refresh_session_env(self, owner_hash: str, session_id: str) -> None:
+    def _refresh_session_env(
+        self,
+        owner_hash: str,
+        session_id: str,
+        *,
+        gateway_ready_port: int | None = None,
+    ) -> None:
         env: dict[str, str] = {}
         for k, v in self._git_identity_env.items():
             if k in ALLOWED_GIT_IDENTITY_ENV_KEYS and v:
@@ -539,9 +545,8 @@ class SessionAgentServer:
             env["NEXUS_GIT_CREDENTIAL_TOKEN"] = self._git_loopback_secret
             env["NEXUS_SESSION_ID"] = session_id
             env["NEXUS_OWNER_SUB_HASH"] = owner_hash
-        if self.gateway_url and self.codex_mode == "pod" and self.gateway_loopback_port > 0:
-            gw_port = self.gateway_forwarder.bound_port if self.gateway_forwarder is not None else self.gateway_loopback_port
-            env["OPENAI_BASE_URL"] = f"http://127.0.0.1:{gw_port}/v1/{self.route_tier}"
+        if self.gateway_url and self.codex_mode == "pod" and gateway_ready_port is not None and gateway_ready_port > 0:
+            env["OPENAI_BASE_URL"] = f"http://127.0.0.1:{gateway_ready_port}/v1/{self.route_tier}"
         self._session_extra_env = env
 
     def _probe_gateway_loopback_ready_sync(self) -> tuple[bool, int]:
@@ -565,7 +570,12 @@ class SessionAgentServer:
             self._latched_owner = owner_hash
             self._latched_session_id = session_id
         await self._ensure_git_credential_server(owner_hash, session_id)
-        self._refresh_session_env(owner_hash, session_id)
+        gw_ready_port: int | None = None
+        if self.gateway_url and self.codex_mode == "pod" and self.gateway_loopback_port > 0:
+            gw_ready, probed_port = await asyncio.to_thread(self._probe_gateway_loopback_ready_sync)
+            if gw_ready and probed_port > 0:
+                gw_ready_port = probed_port
+        self._refresh_session_env(owner_hash, session_id, gateway_ready_port=gw_ready_port)
         if self._slot is None:
             if isinstance(self.backend, (LocalTmuxBackend, LocalPtyBackend)):
                 slot, _warm, _ms = await self.backend.claim_slot(
@@ -576,7 +586,7 @@ class SessionAgentServer:
             if slot._pty_proc is not None and slot._pty_proc.pid:
                 register_tracked_child(slot._pty_proc.pid)
             self._slot = slot
-            await self._provision_slot_runtime_configs(slot)
+            await self._provision_slot_runtime_configs(slot, gateway_ready_port=gw_ready_port)
         elif isinstance(self.backend, LocalTmuxBackend) and self._session_extra_env:
             await asyncio.to_thread(self.backend.update_slot_env_sync, self._slot, self._session_extra_env)
         return self._slot
@@ -585,15 +595,20 @@ class SessionAgentServer:
         async with self._lock:
             return await self._ensure_slot_locked(owner_hash, session_id)
 
-    async def _provision_slot_runtime_configs(self, slot: SlotHandle) -> None:
+    async def _provision_slot_runtime_configs(
+        self, slot: SlotHandle, *, gateway_ready_port: int | None = None
+    ) -> None:
         """Writes zero-key pod-mode TOML configs ONLY when the loopback forwarder is live, and
         writes host-pinned `.gitconfig` ONLY when the loopback Git credential server is live.
         """
         if not _DESKTOP_AVAILABLE:
             return
         if self.gateway_url and self.codex_mode == "pod":
-            gw_ready, port = await asyncio.to_thread(self._probe_gateway_loopback_ready_sync)
-            if gw_ready:
+            port = gateway_ready_port
+            if port is None:
+                gw_ready, probed_port = await asyncio.to_thread(self._probe_gateway_loopback_ready_sync)
+                port = probed_port if gw_ready else None
+            if port is not None and port > 0:
                 configs = generate_agent_configs(
                     codex_mode="pod",
                     route_tier=self.route_tier,

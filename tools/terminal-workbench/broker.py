@@ -506,26 +506,44 @@ def _render_dev_login_html(base_path: str, error_msg: str = "") -> bytes:
     return page.encode("utf-8")
 
 
+_CONNECT_URL_HOST_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$"
+)
+
+
 def _validate_connect_url(raw: str, *, allow_loopback_http: bool = False) -> str:
     """Validates optional Connect Portal URL (`https://...`, safe relative `/...`, or loopback HTTP in dev)."""
     val = (raw or "").strip()
     if not val:
         return ""
-    if len(val) > 512 or any(ord(c) <= 0x20 or ord(c) == 0x7F or c in "\"'<>" for c in val):
-        raise ValueError(f"invalid connect_url {raw!r}: contains control, whitespace, or unsafe characters")
+    if len(val) > 512 or any(ord(c) <= 0x20 or ord(c) == 0x7F or c in "\"'<>\\?#" for c in val):
+        raise ValueError(f"invalid connect_url {raw!r}: contains control, whitespace, query, fragment, or unsafe characters")
     if val.startswith("/"):
-        if val.startswith("//") or "\\" in val:
+        if val.startswith("//") or ".." in val.split("/"):
             raise ValueError(f"invalid relative connect_url {raw!r}")
         return val
     parsed = urlsplit(val)
     scheme = parsed.scheme.lower()
     if parsed.username is not None or parsed.password is not None:
         raise ValueError(f"connect_url must not contain credentials: {raw!r}")
-    if not parsed.hostname:
+    if parsed.query or parsed.fragment:
+        raise ValueError(f"connect_url must not contain query or fragment: {raw!r}")
+    if ".." in parsed.path.split("/"):
+        raise ValueError(f"connect_url path must not contain '..' segments: {raw!r}")
+    host = parsed.hostname
+    if not host:
         raise ValueError(f"connect_url missing host: {raw!r}")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"invalid connect_url port: {raw!r}") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"connect_url port must be in 1..65535: {raw!r}")
     if scheme == "https":
+        if len(host) > 253 or not _CONNECT_URL_HOST_RE.fullmatch(host):
+            raise ValueError(f"connect_url host must use valid RFC 1123 labels: {raw!r}")
         return val
-    if scheme == "http" and allow_loopback_http and is_strict_loopback_host(parsed.hostname):
+    if scheme == "http" and allow_loopback_http and is_strict_loopback_host(host):
         return val
     raise ValueError(f"connect_url must use https:// or a safe relative path, got {raw!r}")
 
@@ -2098,12 +2116,12 @@ class TerminalBroker:
                 # M1: Native attach uses dedicated `/ws/attach/<session_id>` route.
                 ws_path = f"{self.base_path}/ws/attach/{sess.session_id}"
                 cli_cmd = (
-                    f"./tools/terminal-workbench/nexus-attach "
+                    f"nexus-attach "
                     f"--url {shlex.quote(base_url)} --session {shlex.quote(sess.session_id)} "
                     f"--token {shlex.quote(token)}"
                 )
                 cli_env_cmd = (
-                    f"NEXUS_ATTACH_TOKEN={shlex.quote(token)} ./tools/terminal-workbench/nexus-attach "
+                    f"NEXUS_ATTACH_TOKEN={shlex.quote(token)} nexus-attach "
                     f"--url {shlex.quote(base_url)} --session {shlex.quote(sess.session_id)} "
                     f"--token-env NEXUS_ATTACH_TOKEN"
                 )

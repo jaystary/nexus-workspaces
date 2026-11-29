@@ -1,30 +1,21 @@
 # Feature: WS-UX-3 — Hybrid Desktop Coding-Harness Runtime (WS-UX-5, #193)
 #
-# Multi-arch (linux/amd64 + linux/arm64) hardened non-root OCI image extending the
-# Hybrid Desktop runtime (`Containerfile.desktop`) with pre-installed developer and
-# coding-harness tooling (`git`, `ripgrep`, `zsh`, `tmux`, `nodejs`/`npm`, and
-# SHA-256/SRI-verified `@mariozechner/pi-coding-agent` `pi` CLI) plus optional
-# build-time SHA-256-verified extra static coding-agent CLI binary injection.
+# Multi-stage, multi-arch (linux/amd64 + linux/arm64) hardened non-root OCI image
+# extending the Hybrid Desktop runtime (`Containerfile.desktop`) with exact-pinned
+# Alpine 3.24 developer tooling (`git`, `ripgrep`, `zsh`, `tmux`, `nodejs`) and
+# lockfile/SRI-verified `@earendil-works/pi-coding-agent` (`pi` CLI), plus optional
+# build-time fail-closed SHA-256-verified extra static coding-agent CLI installation.
 #
+# Builder-only tools (`curl`, `npm`) NEVER enter the final runtime stage.
 # Zero runtime package installs, zero external CDN fetches, zero baked API keys
 # (runtime inference routes exclusively through `OPENAI_BASE_URL` on loopback
 # SPIFFE gateway sidecar `127.0.0.1:18080/v1/...`), UID/GID 65532:65532,
 # readOnlyRootFilesystem: true compatible.
-# Base image matches the exact multi-arch digest pin in ../../deps.txt.
+# Both stages match the exact multi-arch digest pin in ../../deps.txt.
 
-FROM docker.io/library/python:3.14.10-alpine3.24@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67
+FROM docker.io/library/python:3.14.10-alpine3.24@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67 AS harness-builder
 
 ARG TARGETARCH
-ARG SOURCE_DATE_EPOCH=0
-ARG DESKTOP_STATIC_DIR=desktop/static
-
-ARG PI_AGENT_VERSION=0.73.1
-ARG PI_AGENT_TARBALL_URL=https://registry.npmjs.org/@mariozechner/pi-coding-agent/-/pi-coding-agent-0.73.1.tgz
-ARG PI_AGENT_TARBALL_SHA256=7bf5d492670c04fd7c599dee7e6eaabff964084affd216766107e6741df7a2e1
-ARG PI_AGENT_TARBALL_SRI=sha512-gXQh3SaZmWTfVMc4Ao5+LGbVeKvzyO7tolok0nLsZgq9nGjZx/EEU3NM8C+qUnB4Nvs2rswG5qOVgLzQkq0fHQ==
-
-# Optional build-time fail-closed SHA-256-verified static musl CLI binary
-# (per-arch `*_AMD64`/`*_ARM64` args override generic `EXTRA_AGENT_TARBALL_*`).
 ARG EXTRA_AGENT_TARBALL_URL=""
 ARG EXTRA_AGENT_TARBALL_URL_AMD64=""
 ARG EXTRA_AGENT_TARBALL_URL_ARM64=""
@@ -33,123 +24,70 @@ ARG EXTRA_AGENT_TARBALL_SHA256_AMD64=""
 ARG EXTRA_AGENT_TARBALL_SHA256_ARM64=""
 ARG EXTRA_AGENT_BIN=""
 
+RUN set -eu \
+    && apk add --no-cache \
+        ca-certificates=20261020-r0 \
+        curl=8.23.0-r0 \
+        nodejs=24.22.3-r0 \
+        npm=11.12.1-r0
+
+WORKDIR /opt/nexus-harness
+
+COPY --chmod=0444 harness-package.json ./package.json
+COPY --chmod=0444 harness-package-lock.json ./package-lock.json
+COPY --chmod=0555 install_extra_agent.py /tmp/install_extra_agent.py
+
+RUN set -eu \
+    && mkdir -p /opt/nexus-extra-bin /tmp/.npm-cache \
+    && NPM_CONFIG_CACHE=/tmp/.npm-cache npm ci \
+        --prefix /opt/nexus-harness \
+        --omit=optional \
+        --ignore-scripts \
+        --no-audit \
+        --no-fund \
+    && chmod -R a+rX /opt/nexus-harness \
+    && /opt/nexus-harness/node_modules/.bin/pi --version \
+    && python3 /tmp/install_extra_agent.py \
+        --target-arch "${TARGETARCH}" \
+        --dest-dir /opt/nexus-extra-bin \
+        --existing-bin-dir /usr/local/bin \
+        --bin-name "${EXTRA_AGENT_BIN}" \
+        --url "${EXTRA_AGENT_TARBALL_URL}" \
+        --url-amd64 "${EXTRA_AGENT_TARBALL_URL_AMD64}" \
+        --url-arm64 "${EXTRA_AGENT_TARBALL_URL_ARM64}" \
+        --sha256 "${EXTRA_AGENT_TARBALL_SHA256}" \
+        --sha256-amd64 "${EXTRA_AGENT_TARBALL_SHA256_AMD64}" \
+        --sha256-arm64 "${EXTRA_AGENT_TARBALL_SHA256_ARM64}" \
+    && rm -rf /tmp/.npm-cache /tmp/install_extra_agent.py /root/.npm
+
+FROM docker.io/library/python:3.14.10-alpine3.24@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67
+
+ARG SOURCE_DATE_EPOCH=0
+ARG DESKTOP_STATIC_DIR=desktop/static
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     HOME=/home/nonroot \
     TMPDIR=/tmp \
     NEXUS_WORK_DIR=/work \
     NEXUS_DESKTOP_STATIC_DIR=/opt/terminal-workbench/desktop/static \
-    NPM_CONFIG_CACHE=/tmp/.npm-cache \
     XDG_CONFIG_HOME=/home/nonroot/.config \
     XDG_CACHE_HOME=/tmp/.cache \
     PI_CODING_AGENT_DIR=/home/nonroot/.pi \
     NODE_OPTIONS=--max-old-space-size=1024
 
+# Exact Alpine 3.24 runtime tool pins (identical across linux/amd64 and linux/arm64; zero curl/npm in final image).
 RUN set -eu \
-    && apk add --no-cache ca-certificates curl git nodejs npm ripgrep tmux zsh \
-    && mkdir -p /opt/nexus-harness /tmp/.npm-cache \
-    && curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 \
-        -o /tmp/pi-coding-agent.tgz "${PI_AGENT_TARBALL_URL}" \
-    && python3 - /tmp/pi-coding-agent.tgz "${PI_AGENT_TARBALL_SHA256}" "${PI_AGENT_TARBALL_SRI}" <<'PY'
-import base64
-import hashlib
-import pathlib
-import sys
+    && apk add --no-cache \
+        ca-certificates=20261020-r0 \
+        git=2.54.1-r0 \
+        nodejs=24.22.3-r0 \
+        ripgrep=15.1.0-r0 \
+        tmux=3.7c-r0 \
+        zsh=5.9-r7
 
-raw = pathlib.Path(sys.argv[1]).read_bytes()
-exp_sha256 = sys.argv[2].strip().lower()
-exp_sri = sys.argv[3].strip()
-got_sha256 = hashlib.sha256(raw).hexdigest()
-got_sri = "sha512-" + base64.b64encode(hashlib.sha512(raw).digest()).decode("ascii")
-if len(exp_sha256) != 64 or got_sha256 != exp_sha256:
-    sys.exit(f"pi-coding-agent sha256 mismatch: expected {exp_sha256}, got {got_sha256}")
-if got_sri != exp_sri:
-    sys.exit(f"pi-coding-agent SRI mismatch: expected {exp_sri}, got {got_sri}")
-PY
-    && npm install --prefix /opt/nexus-harness --omit=optional --ignore-scripts --no-audit --no-fund /tmp/pi-coding-agent.tgz \
-    && ln -sf /opt/nexus-harness/node_modules/.bin/pi /usr/local/bin/pi \
-    && chmod -R a+rX /opt/nexus-harness \
-    && /usr/local/bin/pi --version \
-    && rm -rf /tmp/pi-coding-agent.tgz /tmp/.npm-cache /root/.npm
-
-RUN set -eu \
-    && python3 - "${TARGETARCH}" "${EXTRA_AGENT_BIN}" \
-        "${EXTRA_AGENT_TARBALL_URL}" "${EXTRA_AGENT_TARBALL_URL_AMD64}" "${EXTRA_AGENT_TARBALL_URL_ARM64}" \
-        "${EXTRA_AGENT_TARBALL_SHA256}" "${EXTRA_AGENT_TARBALL_SHA256_AMD64}" "${EXTRA_AGENT_TARBALL_SHA256_ARM64}" <<'PY'
-import hashlib
-import os
-import pathlib
-import re
-import shutil
-import subprocess
-import sys
-import tarfile
-import tempfile
-
-arch, bin_name, url_gen, url_amd64, url_arm64, sha_gen, sha_amd64, sha_arm64 = [a.strip() for a in sys.argv[1:9]]
-if arch == "amd64":
-    url = url_amd64 or url_gen
-    sha = sha_amd64 or sha_gen
-elif arch == "arm64":
-    url = url_arm64 or url_gen
-    sha = sha_arm64 or sha_gen
-else:
-    url = url_gen
-    sha = sha_gen
-
-any_set = any((bin_name, url_gen, url_amd64, url_arm64, sha_gen, sha_amd64, sha_arm64))
-if not any_set:
-    sys.exit(0)
-
-if not bin_name or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", bin_name):
-    sys.exit(f"invalid EXTRA_AGENT_BIN: {bin_name!r}")
-if not url or not url.startswith("https://"):
-    sys.exit(f"missing or non-HTTPS extra agent tarball URL for arch={arch!r}")
-if not sha or not re.fullmatch(r"[0-9a-fA-F]{64}", sha):
-    sys.exit(f"missing or invalid 64-hex EXTRA_AGENT_TARBALL_SHA256 for arch={arch!r}")
-
-with tempfile.TemporaryDirectory(prefix="nexus-extra-agent-") as tmp:
-    archive = pathlib.Path(tmp) / "agent.tar.gz"
-    subprocess.run(
-        ["curl", "-fsSL", "--proto", "=https", "--tlsv1.2", "--retry", "3", "--retry-delay", "2", "-o", str(archive), url],
-        check=True,
-    )
-    got_sha = hashlib.sha256(archive.read_bytes()).hexdigest()
-    if got_sha != sha.lower():
-        sys.exit(f"extra agent sha256 mismatch for {bin_name}: expected {sha.lower()}, got {got_sha}")
-
-    with tarfile.open(archive, "r:*") as tf:
-        members = tf.getmembers()
-        candidates = []
-        for m in members:
-            if m.issym() or m.islnk() or m.isdev():
-                sys.exit(f"unsafe link/device member in extra agent archive: {m.name!r}")
-            parts = pathlib.PurePosixPath(m.name).parts
-            if not parts or parts[0] == "/" or ".." in parts:
-                sys.exit(f"unsafe path traversal member in extra agent archive: {m.name!r}")
-            if m.isfile():
-                candidates.append(m)
-        if not candidates:
-            sys.exit("extra agent archive contains no regular files")
-        exact = [m for m in candidates if pathlib.PurePosixPath(m.name).name == bin_name]
-        if len(exact) == 1:
-            chosen = exact[0]
-        elif len(candidates) == 1:
-            chosen = candidates[0]
-        else:
-            exec_only = [m for m in candidates if (m.mode & 0o111) != 0]
-            if len(exec_only) == 1:
-                chosen = exec_only[0]
-            else:
-                sys.exit(f"unable to unambiguously pick binary {bin_name!r} from archive members {[m.name for m in candidates]}")
-        src = tf.extractfile(chosen)
-        if src is None:
-            sys.exit(f"failed to read archive member {chosen.name!r}")
-        dest = pathlib.Path("/usr/local/bin") / bin_name
-        with dest.open("wb") as fh:
-            shutil.copyfileobj(src, fh)
-        os.chmod(dest, 0o755)
-PY
+COPY --from=harness-builder /opt/nexus-harness /opt/nexus-harness
+COPY --from=harness-builder /opt/nexus-extra-bin /opt/nexus-extra-bin
 
 WORKDIR /opt/terminal-workbench
 
@@ -160,16 +98,28 @@ COPY --chmod=0444 desktop/routing-zshrc ./desktop/routing-zshrc
 COPY desktop/ui/ ./desktop/ui/
 COPY ${DESKTOP_STATIC_DIR}/ ./desktop/static/
 
-# Fail-closed build-time SHA-256 verification (rejects mismatches, missing files, symlinks, `..`, and unlisted files)
-# and normalizes directory (0755) + file (0444) permissions so nested static subdirs stay traversable by UID 65532.
-RUN python3 -c 'import hashlib, json, os, pathlib, sys; root = pathlib.Path("/opt/terminal-workbench/desktop/static").resolve(); sums = json.loads((root / "sha256sums.json").read_text(encoding="utf-8")); files = sums.get("files") or {}; assert isinstance(files, dict) and files, "empty sha256sums.json"; expected_set = set(); [sys.exit(f"unsafe path {rel!r}") for rel in files if not isinstance(rel, str) or not rel or rel.startswith("/") or ".." in rel.split("/")]; [expected_set.add(rel) for rel in files]; actual_set = set(); [(sys.exit(f"symlink forbidden: {p}") if p.is_symlink() else actual_set.add(p.relative_to(root).as_posix())) for dp, dns, fns in os.walk(root, followlinks=False) for p in ([pathlib.Path(dp) / d for d in dns if (pathlib.Path(dp) / d).is_symlink()] + [pathlib.Path(dp) / f for f in fns if not (pathlib.Path(dp) == root and f == "sha256sums.json")])]; assert actual_set == expected_set, f"bundle file set mismatch: extra={sorted(actual_set - expected_set)} missing={sorted(expected_set - actual_set)}"; [sys.exit(f"sha256 mismatch for {rel}") for rel, exp in sorted(files.items()) if not (root / rel).is_file() or hashlib.sha256((root / rel).read_bytes()).hexdigest() != str(exp).lower()]' \
+# Fail-closed build-time SHA-256 verification (rejects mismatches, missing files, symlinks, `..`, and unlisted files),
+# installs verified harness CLI symlinks without overwriting existing /usr/local/bin entries, and normalizes permissions.
+RUN set -eu \
+    && python3 -c 'import hashlib, json, os, pathlib, sys; root = pathlib.Path("/opt/terminal-workbench/desktop/static").resolve(); sums = json.loads((root / "sha256sums.json").read_text(encoding="utf-8")); files = sums.get("files") or {}; assert isinstance(files, dict) and files, "empty sha256sums.json"; expected_set = set(); [sys.exit(f"unsafe path {rel!r}") for rel in files if not isinstance(rel, str) or not rel or rel.startswith("/") or ".." in rel.split("/")]; [expected_set.add(rel) for rel in files]; actual_set = set(); [(sys.exit(f"symlink forbidden: {p}") if p.is_symlink() else actual_set.add(p.relative_to(root).as_posix())) for dp, dns, fns in os.walk(root, followlinks=False) for p in ([pathlib.Path(dp) / d for d in dns if (pathlib.Path(dp) / d).is_symlink()] + [pathlib.Path(dp) / f for f in fns if not (pathlib.Path(dp) == root and f == "sha256sums.json")])]; assert actual_set == expected_set, f"bundle file set mismatch: extra={sorted(actual_set - expected_set)} missing={sorted(expected_set - actual_set)}"; [sys.exit(f"sha256 mismatch for {rel}") for rel, exp in sorted(files.items()) if not (root / rel).is_file() or hashlib.sha256((root / rel).read_bytes()).hexdigest() != str(exp).lower()]' \
     && find /opt/terminal-workbench/ui /opt/terminal-workbench/desktop/ui /opt/terminal-workbench/desktop/static -type d -exec chmod 0755 {} + \
     && find /opt/terminal-workbench/ui /opt/terminal-workbench/desktop/ui /opt/terminal-workbench/desktop/static -type f -exec chmod 0444 {} + \
     && mkdir -p /home/nonroot /work \
     && chmod 0755 /opt/terminal-workbench /opt/terminal-workbench/desktop /home/nonroot /work \
     && ln -sf /opt/terminal-workbench/desktop/git-credential-nexus /usr/local/bin/git-credential-nexus \
     && ln -sf /opt/terminal-workbench/desktop/nexus-gateway-token /usr/local/bin/nexus-gateway-token \
-    && ln -sf /opt/terminal-workbench/desktop/nexus-exec /usr/local/bin/nexus-exec
+    && ln -sf /opt/terminal-workbench/desktop/nexus-exec /usr/local/bin/nexus-exec \
+    && ln -sf /opt/nexus-harness/node_modules/.bin/pi /usr/local/bin/pi \
+    && for extra in /opt/nexus-extra-bin/*; do \
+        [ -f "$extra" ] || continue; \
+        bname="$(basename -- "$extra")"; \
+        if [ -e "/usr/local/bin/$bname" ] || [ -L "/usr/local/bin/$bname" ]; then \
+            printf 'error: refusing to overwrite existing /usr/local/bin/%s\n' "$bname" >&2; \
+            exit 1; \
+        fi; \
+        ln -s "$extra" "/usr/local/bin/$bname"; \
+    done \
+    && /usr/local/bin/pi --version
 
 USER 65532:65532
 

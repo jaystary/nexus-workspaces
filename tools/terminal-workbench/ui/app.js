@@ -21,7 +21,10 @@
     tokenCountdownTimer: 0,
     tokenExpiresAt: 0,
     tokenSessionId: null,
+    tokenKnownCliIds: new Set(),
     mintingToken: false,
+    mintRequestSeq: 0,
+    mintTargetSessionId: null,
     lastTokenCommands: { env: "", direct: "", proxy: "", connectTo: "" },
     lastNonCliView: "cockpit",
     term: null,
@@ -116,14 +119,58 @@
       });
     }
 
+    const mobileToggle = $("btn-mobile-nav-toggle");
+    const side = $("nexus-sidebar");
+    const closeMobileNav = () => {
+      if (!side || !mobileToggle) return;
+      side.removeAttribute("data-mobile-open");
+      mobileToggle.setAttribute("aria-expanded", "false");
+    };
+    if (mobileToggle && side) {
+      mobileToggle.addEventListener("click", () => {
+        const nextOpen = side.getAttribute("data-mobile-open") !== "true";
+        if (nextOpen) side.setAttribute("data-mobile-open", "true");
+        else side.removeAttribute("data-mobile-open");
+        mobileToggle.setAttribute("aria-expanded", String(nextOpen));
+      });
+      document.addEventListener("click", (ev) => {
+        if (
+          side.getAttribute("data-mobile-open") === "true" &&
+          ev.target instanceof Node &&
+          !side.contains(ev.target)
+        ) {
+          closeMobileNav();
+        }
+      });
+      document.addEventListener("keydown", (ev) => {
+        if (ev.key === "Escape" && side.getAttribute("data-mobile-open") === "true") {
+          closeMobileNav();
+          mobileToggle.focus();
+        }
+      });
+      if (typeof window.matchMedia === "function") {
+        const wideMq = window.matchMedia("(min-width: 901px)");
+        const onMedia = () => {
+          if (wideMq.matches) closeMobileNav();
+        };
+        if (wideMq.addEventListener) wideMq.addEventListener("change", onMedia);
+      }
+    }
+
     const termNav = $("sidebar-terminal-link");
     if (termNav) {
-      termNav.addEventListener("click", () => setView(state.lastNonCliView || "cockpit"));
+      termNav.addEventListener("click", () => {
+        closeMobileNav();
+        setView(state.lastNonCliView || "cockpit");
+      });
     }
 
     const cliNav = $("sidebar-cli-link");
     if (cliNav) {
-      cliNav.addEventListener("click", () => setView("cli"));
+      cliNav.addEventListener("click", () => {
+        closeMobileNav();
+        setView("cli");
+      });
     }
 
     configureSidebarLinks(
@@ -136,13 +183,23 @@
 
   function isSafeConnectUrl(raw) {
     const clean = (raw || "").trim();
-    if (!clean) return false;
-    if (clean.startsWith("/") && !clean.startsWith("//") && !clean.includes("\\")) return true;
+    if (!clean || clean.length > 512) return false;
+    if (/[\u0000-\u0020\u007f"'<>\\?#]/.test(clean)) return false;
+    if (clean.startsWith("/")) {
+      if (clean.startsWith("//")) return false;
+      if (clean.split("/").includes("..")) return false;
+      return true;
+    }
     try {
       const parsed = new URL(clean);
-      if (parsed.username || parsed.password || !parsed.hostname) return false;
-      if (parsed.protocol === "https:") return true;
-      if (parsed.protocol === "http:" && (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "[::1]")) {
+      if (parsed.username || parsed.password || !parsed.hostname || parsed.search || parsed.hash) return false;
+      if (parsed.pathname.split("/").includes("..")) return false;
+      const host = parsed.hostname;
+      const isRfc1123 =
+        host.length <= 253 &&
+        /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/.test(host);
+      if (parsed.protocol === "https:") return isRfc1123;
+      if (parsed.protocol === "http:" && (host === "127.0.0.1" || host === "localhost" || host === "[::1]")) {
         return true;
       }
     } catch (_e) {
@@ -240,10 +297,10 @@
     if (state.me) {
       $("stream-badge").textContent = state.me.stream_name;
       if ($("backend-badge")) $("backend-badge").textContent = state.me.backend;
-      const persistLabel = state.me.backend === "local-tmux" ? "tmux persistent" : "persistent PTY";
+      const persistLabel = state.me.backend === "local-tmux" ? "tmux" : "PTY";
       const hintEl = $("footer-hint");
       if (hintEl) {
-        hintEl.textContent = "Persistent (" + persistLabel + ") across disconnect · /work shared with Desktop";
+        hintEl.textContent = "Persistent " + persistLabel + " session across disconnect · /work shared with Desktop";
       }
       const displayName = state.me.username || state.me.sub || "User";
       $("user-name").textContent = displayName;
@@ -391,18 +448,46 @@
       : iso.tmux_socket || "isolated-pty:" + sess.slot_id;
   }
 
+  function clearAttachTokenState(message, ttlMessage) {
+    window.clearInterval(state.tokenCountdownTimer);
+    state.tokenCountdownTimer = 0;
+    state.tokenExpiresAt = 0;
+    state.tokenSessionId = null;
+    state.tokenKnownCliIds = new Set();
+    state.lastTokenCommands = { env: "", direct: "", proxy: "", connectTo: "" };
+    if (message !== undefined && $("cli-cmd-env")) {
+      $("cli-cmd-env").textContent = message;
+    }
+    if ($("cli-cmd-direct")) $("cli-cmd-direct").textContent = "—";
+    if ($("cli-cmd-proxy")) $("cli-cmd-proxy").textContent = "—";
+    if ($("cli-cmd-connect-to")) $("cli-cmd-connect-to").textContent = "—";
+    if ($("btn-copy-cmd-env")) $("btn-copy-cmd-env").disabled = true;
+    if ($("btn-copy-cmd-direct")) $("btn-copy-cmd-direct").disabled = true;
+    if ($("btn-copy-cmd-proxy")) $("btn-copy-cmd-proxy").disabled = true;
+    if ($("btn-copy-cmd-connect-to")) $("btn-copy-cmd-connect-to").disabled = true;
+    const ttlEl = $("cli-ttl-pill");
+    if (ttlEl) {
+      if (ttlMessage) {
+        ttlEl.textContent = ttlMessage;
+        ttlEl.classList.remove("hidden");
+      } else {
+        ttlEl.classList.add("hidden");
+      }
+    }
+  }
+
   function renderCliSurface() {
     const sess = getActiveSession();
     $("cli-session-pill").textContent = "Session: " + (sess ? sess.session_id : "none");
     $("cli-coattach-pill").textContent = "Clients: " + formatClientsSummary(sess ? sess.attached_clients : []);
-    const disabled = !sess || (state.me && state.me.capabilities && !state.me.capabilities.allow_native_attach);
-    $("btn-mint-token").disabled = Boolean(disabled);
-    if (!sess) {
-      $("cli-cmd-env").textContent = "Create or select a terminal session first.";
-      $("btn-copy-cmd-env").disabled = true;
-      $("btn-copy-cmd-direct").disabled = true;
-      if ($("btn-copy-cmd-proxy")) $("btn-copy-cmd-proxy").disabled = true;
-      if ($("btn-copy-cmd-connect-to")) $("btn-copy-cmd-connect-to").disabled = true;
+    const nativeDisabled = Boolean(state.me && state.me.capabilities && !state.me.capabilities.allow_native_attach);
+    $("btn-mint-token").disabled = Boolean(!sess || nativeDisabled || state.mintingToken);
+    if (nativeDisabled) {
+      clearAttachTokenState("Native local terminal attach is disabled for this Stream.");
+    } else if (!sess) {
+      clearAttachTokenState("Create or select a terminal session first.");
+    } else if (state.tokenSessionId && state.tokenSessionId !== sess.session_id) {
+      clearAttachTokenState("Click Refresh Token to mint a single-use attach command.");
     }
   }
 
@@ -412,9 +497,10 @@
     if (state.me && state.me.capabilities && !state.me.capabilities.allow_native_attach) return;
     const stillFresh =
       state.tokenSessionId === sess.session_id &&
-      state.lastTokenCommands.env &&
+      Boolean(state.lastTokenCommands.env) &&
       state.tokenExpiresAt - Date.now() > 15000;
-    if (stillFresh || state.mintingToken) return;
+    if (stillFresh) return;
+    if (state.mintingToken && state.mintTargetSessionId === sess.session_id) return;
     mintAttachToken(true);
   }
 
@@ -477,6 +563,17 @@
         if (msg.type === "ready" || msg.type === "clients") {
           if (sess && Array.isArray(msg.clients)) {
             sess.attached_clients = msg.clients;
+            if (state.tokenSessionId === sess.session_id && state.lastTokenCommands.env) {
+              const cliIds = msg.clients
+                .filter((c) => c && c.kind === "cli")
+                .map((c) => c.client_id || "");
+              if (cliIds.some((id) => !state.tokenKnownCliIds.has(id))) {
+                clearAttachTokenState(
+                  "Single-use attach token used by local CLI — click Refresh Token to attach another terminal.",
+                  "Token used — click Refresh Token"
+                );
+              }
+            }
             renderInspector();
             renderCliSurface();
           }
@@ -491,6 +588,10 @@
           refreshState();
         } else if (msg.type === "session_closed") {
           state.manualDisconnect = true;
+          state.mintRequestSeq += 1;
+          state.mintingToken = false;
+          state.mintTargetSessionId = null;
+          clearAttachTokenState("Session closed.");
           setWsVisual("disconnected", "Session closed");
           showToast("Session closed");
           refreshState();
@@ -559,7 +660,18 @@
 
   function selectSession(sessionId) {
     if (state.activeSessionId === sessionId && state.wsConnected) return;
+    const changed = state.activeSessionId !== sessionId;
     state.activeSessionId = sessionId;
+    if (changed) {
+      state.mintRequestSeq += 1;
+      state.mintingToken = false;
+      state.mintTargetSessionId = null;
+      clearAttachTokenState(
+        document.body.getAttribute("data-view") === "cli"
+          ? "Minting single-use attach token…"
+          : "Click Refresh Token to mint a single-use attach command."
+      );
+    }
     if (state.term) state.term.reset();
     renderTabs();
     renderInspector();
@@ -615,12 +727,22 @@
     try {
       await apiFetch("/api/sessions/" + encodeURIComponent(sessionId), { method: "DELETE" });
       state.sessions = state.sessions.filter((s) => s.session_id !== sessionId);
+      if (state.tokenSessionId === sessionId || state.mintTargetSessionId === sessionId) {
+        state.mintRequestSeq += 1;
+        state.mintingToken = false;
+        state.mintTargetSessionId = null;
+        clearAttachTokenState("Create or select a terminal session first.");
+      }
       if (state.activeSessionId === sessionId) {
         disconnectWs(true);
         if (state.sessions.length > 0) {
           selectSession(state.sessions[0].session_id);
         } else {
           state.activeSessionId = null;
+          state.mintRequestSeq += 1;
+          state.mintingToken = false;
+          state.mintTargetSessionId = null;
+          clearAttachTokenState("Create or select a terminal session first.");
           if (state.term) state.term.reset();
         }
       }
@@ -635,20 +757,39 @@
 
   async function mintAttachToken(silent) {
     const sess = getActiveSession();
-    if (!sess || state.mintingToken) return;
+    if (!sess) return;
+    if (state.me && state.me.capabilities && !state.me.capabilities.allow_native_attach) {
+      renderCliSurface();
+      return;
+    }
+    const targetSessionId = sess.session_id;
+    if (state.mintingToken && state.mintTargetSessionId === targetSessionId) return;
+    const reqSeq = ++state.mintRequestSeq;
     state.mintingToken = true;
+    state.mintTargetSessionId = targetSessionId;
+    clearAttachTokenState("Minting single-use attach token…");
     $("btn-mint-token").disabled = true;
     try {
-      const data = await apiFetch("/api/sessions/" + encodeURIComponent(sess.session_id) + "/attach-token", {
+      const data = await apiFetch("/api/sessions/" + encodeURIComponent(targetSessionId) + "/attach-token", {
         method: "POST",
         body: {},
       });
+      if (reqSeq !== state.mintRequestSeq || state.activeSessionId !== targetSessionId) {
+        return;
+      }
+      const liveSess = getActiveSession();
+      if (!liveSess || liveSess.session_id !== targetSessionId) {
+        return;
+      }
       const envCmd = data.cli_env_command || "";
       const directCmd = data.cli_command || "";
       const proxyCmd = data.cli_proxy_command || (envCmd ? envCmd + " --proxy " + ["http", "127.0.0.1:8888"].join("://") : "");
       const connectToCmd = data.cli_connect_to_command || (envCmd ? envCmd + " --connect-to 127.0.0.1:8443" : "");
 
-      state.tokenSessionId = sess.session_id;
+      state.tokenSessionId = targetSessionId;
+      state.tokenKnownCliIds = new Set(
+        (liveSess.attached_clients || []).filter((c) => c && c.kind === "cli").map((c) => c.client_id || "")
+      );
       state.lastTokenCommands.env = envCmd;
       state.lastTokenCommands.direct = directCmd;
       state.lastTokenCommands.proxy = proxyCmd;
@@ -669,23 +810,45 @@
       ttlEl.classList.remove("hidden");
       window.clearInterval(state.tokenCountdownTimer);
       const tick = () => {
+        if (state.tokenSessionId !== targetSessionId || state.activeSessionId !== targetSessionId) {
+          window.clearInterval(state.tokenCountdownTimer);
+          state.tokenCountdownTimer = 0;
+          return;
+        }
         const rem = Math.max(0, Math.ceil((state.tokenExpiresAt - Date.now()) / 1000));
         if (rem <= 0) {
-          ttlEl.textContent = "Token expired — click Refresh Token";
-          window.clearInterval(state.tokenCountdownTimer);
+          clearAttachTokenState(
+            "Token expired — click Refresh Token to mint a new single-use command.",
+            "Token expired — click Refresh Token"
+          );
         } else {
           ttlEl.textContent = "Expires in " + rem + "s · single-use";
         }
       };
       tick();
-      state.tokenCountdownTimer = window.setInterval(tick, 1000);
+      if (state.tokenSessionId === targetSessionId) {
+        state.tokenCountdownTimer = window.setInterval(tick, 1000);
+      }
       if (!silent) showToast("Fresh 60s attach token ready");
     } catch (err) {
-      $("cli-cmd-env").textContent = "Unable to mint attach token: " + err.message;
-      showToast(err.message);
+      if (reqSeq === state.mintRequestSeq && state.activeSessionId === targetSessionId) {
+        clearAttachTokenState("Unable to mint attach token: " + err.message);
+        showToast(err.message);
+      }
     } finally {
-      state.mintingToken = false;
+      if (reqSeq === state.mintRequestSeq) {
+        state.mintingToken = false;
+        state.mintTargetSessionId = null;
+      }
       renderCliSurface();
+      if (
+        document.body.getAttribute("data-view") === "cli" &&
+        state.activeSessionId &&
+        state.activeSessionId !== targetSessionId &&
+        !state.mintingToken
+      ) {
+        maybeAutoMintAttachToken();
+      }
     }
   }
 
@@ -713,11 +876,34 @@
     renderCliSurface();
   }
 
+  function fallbackCopyText(text, label) {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      ta.style.pointerEvents = "none";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = typeof document.execCommand === "function" && document.execCommand("copy");
+      ta.remove();
+      showToast(ok ? "Copied " + label : "Clipboard unavailable — select and copy manually");
+    } catch (_e) {
+      showToast("Clipboard unavailable — select and copy manually");
+    }
+  }
+
   function copyText(text, label) {
     if (!text) return;
     if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(() => showToast("Copied " + label)).catch(() => showToast("Copy failed"));
+      navigator.clipboard
+        .writeText(text)
+        .then(() => showToast("Copied " + label))
+        .catch(() => fallbackCopyText(text, label));
+      return;
     }
+    fallbackCopyText(text, label);
   }
 
   async function bootstrap() {

@@ -43,6 +43,8 @@
     btnToggleInspector: document.getElementById("btn-toggle-inspector"),
     sidebar: document.getElementById("nexus-sidebar"),
     btnSidebarToggle: document.getElementById("btn-sidebar-toggle"),
+    btnMobileNavToggle: document.getElementById("btn-mobile-nav-toggle"),
+    connectionDrawer: document.getElementById("connection-drawer"),
     sidebarFactoryRow: document.getElementById("sidebar-factory-row"),
     sidebarConnectSwitch: document.getElementById("sidebar-connect-switch"),
     sidebarPortalWrap: document.getElementById("sidebar-portal-wrap"),
@@ -820,13 +822,23 @@
 
   function isSafeConnectUrl(raw) {
     const clean = (raw || "").trim();
-    if (!clean) return false;
-    if (clean.startsWith("/") && !clean.startsWith("//") && !clean.includes("\\")) return true;
+    if (!clean || clean.length > 512) return false;
+    if (/[\u0000-\u0020\u007f"'<>\\?#]/.test(clean)) return false;
+    if (clean.startsWith("/")) {
+      if (clean.startsWith("//")) return false;
+      if (clean.split("/").includes("..")) return false;
+      return true;
+    }
     try {
       const parsed = new URL(clean);
-      if (parsed.username || parsed.password || !parsed.hostname) return false;
-      if (parsed.protocol === "https:") return true;
-      if (parsed.protocol === "http:" && (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "[::1]")) {
+      if (parsed.username || parsed.password || !parsed.hostname || parsed.search || parsed.hash) return false;
+      if (parsed.pathname.split("/").includes("..")) return false;
+      const host = parsed.hostname;
+      const isRfc1123 =
+        host.length <= 253 &&
+        /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/.test(host);
+      if (parsed.protocol === "https:") return isRfc1123;
+      if (parsed.protocol === "http:" && (host === "127.0.0.1" || host === "localhost" || host === "[::1]")) {
         return true;
       }
     } catch (_err) {
@@ -860,6 +872,75 @@
         els.btnSidebarToggle.title = label;
       });
     }
+    if (els.btnMobileNavToggle && els.sidebar) {
+      const setMobileOpen = (open) => {
+        if (open) {
+          els.sidebar.setAttribute("data-mobile-open", "true");
+        } else {
+          els.sidebar.removeAttribute("data-mobile-open");
+        }
+        els.btnMobileNavToggle.setAttribute("aria-expanded", String(Boolean(open)));
+      };
+      els.btnMobileNavToggle.addEventListener("click", () => {
+        setMobileOpen(els.sidebar.getAttribute("data-mobile-open") !== "true");
+      });
+      document.addEventListener("click", (ev) => {
+        if (
+          els.sidebar.getAttribute("data-mobile-open") === "true" &&
+          ev.target instanceof Node &&
+          !els.sidebar.contains(ev.target)
+        ) {
+          setMobileOpen(false);
+        }
+      });
+      document.addEventListener("keydown", (ev) => {
+        if (ev.key === "Escape" && els.sidebar.getAttribute("data-mobile-open") === "true") {
+          setMobileOpen(false);
+          els.btnMobileNavToggle.focus();
+        }
+      });
+      if (typeof window.matchMedia === "function") {
+        const wideMq = window.matchMedia("(min-width: 901px)");
+        const onMedia = () => {
+          if (wideMq.matches) setMobileOpen(false);
+        };
+        if (wideMq.addEventListener) wideMq.addEventListener("change", onMedia);
+      }
+    }
+    // M2: Dismiss native popover="auto" diagnostics drawer when focus leaves the host window
+    // (e.g. clicking inside the Unkernel iframe or switching browser windows).
+    window.addEventListener("blur", dismissConnectionDrawer);
+  }
+
+  function dismissConnectionDrawer() {
+    const drawer = els.connectionDrawer || document.getElementById("connection-drawer");
+    if (drawer && typeof drawer.hidePopover === "function") {
+      try {
+        if (drawer.matches(":popover-open")) {
+          drawer.hidePopover();
+        }
+      } catch (_err) {
+        /* ignore */
+      }
+    }
+  }
+
+  function bindIframeDrawerDismiss(iframe) {
+    if (!iframe) return;
+    const attach = () => {
+      try {
+        const doc = iframe.contentDocument;
+        if (!doc) return;
+        doc.removeEventListener("pointerdown", dismissConnectionDrawer, true);
+        doc.removeEventListener("focusin", dismissConnectionDrawer, true);
+        doc.addEventListener("pointerdown", dismissConnectionDrawer, true);
+        doc.addEventListener("focusin", dismissConnectionDrawer, true);
+      } catch (_err) {
+        /* cross-origin fallback relies on window blur */
+      }
+    };
+    iframe.addEventListener("load", attach);
+    attach();
   }
 
   function wireStageControls() {
@@ -899,6 +980,7 @@
     iframe.setAttribute("referrerpolicy", "no-referrer");
 
     bridge.attachIframe(iframe);
+    bindIframeDrawerDismiss(iframe);
 
     const frameUrl = buildUnkernelIframeUrl(safeEntry, manifest, desktopCfg);
     els.vmCanvas.classList.add("live-runtime");

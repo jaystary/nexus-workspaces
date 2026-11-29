@@ -182,6 +182,7 @@
       this.rows = rows;
       [this.mainState, this.altState].forEach((st) => {
         const isMain = st === this.mainState;
+        let scrollShift = 0;
         if (st.grid.length > rows) {
           if (isMain) {
             while (st.grid.length > rows && st.grid.length - 1 > st.cy) {
@@ -198,16 +199,22 @@
               if (st.scrollback.length > this.maxScrollback) {
                 st.scrollback.shift();
               }
-              if (st.cy > 0) st.cy -= 1;
+              scrollShift -= 1;
             }
           } else {
             st.grid.length = rows;
           }
         }
         if (isMain && st.grid.length < rows && st.scrollback.length > 0) {
-          while (st.grid.length < rows && st.scrollback.length > 0) {
-            st.grid.unshift(st.scrollback.pop());
-            st.cy += 1;
+          const hasBlankTailBelowCursor =
+            st.grid.length - 1 > st.cy &&
+            this._rowContentLength(st.grid[st.grid.length - 1]) === 0;
+          const hasScreenContent = st.grid.some((row) => this._rowContentLength(row) > 0);
+          if (!hasBlankTailBelowCursor && hasScreenContent) {
+            while (st.grid.length < rows && st.scrollback.length > 0) {
+              st.grid.unshift(st.scrollback.pop());
+              scrollShift += 1;
+            }
           }
         }
         while (st.grid.length < rows) {
@@ -224,7 +231,8 @@
           }
         }
         st.cx = Math.max(0, Math.min(st.cx, cols - 1));
-        st.cy = Math.max(0, Math.min(st.cy, rows - 1));
+        st.cy = Math.max(0, Math.min(st.cy + scrollShift, rows - 1));
+        st.savedCy = Math.max(0, Math.min(st.savedCy + scrollShift, rows - 1));
         st.scrollTop = 0;
         st.scrollBottom = rows - 1;
         st.wrapNext = false;
@@ -582,16 +590,18 @@
           break;
         }
         case "P": {
-          const n = Math.max(1, Math.min(this.cols, param(0, 1)));
+          const n = Math.max(1, Math.min(Math.max(1, this.cols - st.cx), param(0, 1)));
           const row = st.grid[st.cy];
+          if (row.length > this.cols) row.length = this.cols;
           row.splice(st.cx, n);
           while (row.length < this.cols) row.push({ ch: " ", attr: defaultAttr() });
           this._markRow(st.cy);
           break;
         }
         case "@": {
-          const n = Math.max(1, Math.min(this.cols, param(0, 1)));
+          const n = Math.max(1, Math.min(Math.max(1, this.cols - st.cx), param(0, 1)));
           const row = st.grid[st.cy];
+          if (row.length > this.cols) row.length = this.cols;
           for (let i = 0; i < n; i += 1) row.splice(st.cx, 0, { ch: " ", attr: defaultAttr() });
           row.length = this.cols;
           this._markRow(st.cy);

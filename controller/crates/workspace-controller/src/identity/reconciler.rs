@@ -1616,6 +1616,10 @@ impl IdentityRuntimeConfig {
         if let Some(group_claim) = non_empty("WORKSPACE_CONTROLLER_IDENTITY_GROUP_CLAIM") {
             keycloak.group_claim = group_claim;
         }
+        keycloak.factory_name = non_empty("WORKSPACE_CONTROLLER_FACTORY_NAME");
+        if let Some(group_scheme) = non_empty("WORKSPACE_CONTROLLER_GROUP_SCHEME") {
+            keycloak.group_scheme = group_scheme;
+        }
 
         if let Some(raw_redirect_uris) =
             non_empty("WORKSPACE_CONTROLLER_IDENTITY_LOGIN_REDIRECT_URIS_JSON")
