@@ -337,7 +337,7 @@ SKIP_DIRS: frozenset[str] = frozenset(
     }
 )
 # Root-only generated tool caches skipped solely at the repository root (never nested tracked dirs).
-ROOT_ONLY_SKIP_DIRS: frozenset[str] = frozenset({".ontology-deps"})
+ROOT_ONLY_SKIP_DIRS: frozenset[str] = frozenset({".ontology-deps", ".python-deps"})
 
 # Assembled without embedding literal banned tokens in this file.
 _BRAND_TOKENS: tuple[str, ...] = tuple(
@@ -5092,6 +5092,40 @@ def line_has_aws_account(line: str) -> bool:
     return False
 
 
+def _check_makefile_pip_wheel_pin(root: Path, tools_by_name: dict[str, DepEntry], req_label: str) -> list[Finding]:
+    """Verifies Makefile ONTOLOGY_PIP_WHEEL and ONTOLOGY_PIP_SHA256 against deps.txt."""
+    findings: list[Finding] = []
+    makefile_path = root / "Makefile"
+    if not makefile_path.is_file():
+        return findings
+    pip_wheel: str | None = None
+    pip_sha: str | None = None
+    for line in makefile_path.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        mw = MAKEFILE_ONTOLOGY_PIP_WHEEL_RE.match(stripped)
+        if mw and pip_wheel is None:
+            pip_wheel = mw.group(1)
+        ms = MAKEFILE_ONTOLOGY_PIP_SHA256_RE.match(stripped)
+        if ms and pip_sha is None:
+            pip_sha = ms.group(1)
+    if pip_wheel is None:
+        findings.append(Finding("DEP_NOT_PINNED", "Makefile", f"missing ONTOLOGY_PIP_WHEEL pin for {req_label}"))
+    else:
+        mv = ONTOLOGY_PIP_WHEEL_VER_RE.search(pip_wheel)
+        if not mv or not pip_wheel.startswith("https://"):
+            findings.append(Finding("DEP_NOT_PINNED", "Makefile", f"ONTOLOGY_PIP_WHEEL `{pip_wheel}` must pin exact HTTPS py3-none-any wheel"))
+        else:
+            pip_ver = mv.group(1)
+            pip_entry = tools_by_name.get("pip")
+            if pip_entry is None:
+                findings.append(Finding("DEP_UNLISTED", "deps.txt", f"missing `tool | pip` entry for ONTOLOGY_PIP_WHEEL `{pip_ver}`"))
+            elif pip_entry.pin != pip_ver:
+                findings.append(Finding("DEP_PIN_MISMATCH", "Makefile", f"ONTOLOGY_PIP_WHEEL version `{pip_ver}` differs from deps.txt pip pin `{pip_entry.pin}`"))
+    if pip_sha is None or not re.fullmatch(r"[0-9a-f]{64}", pip_sha) or pip_sha == "0" * 64:
+        findings.append(Finding("DEP_NOT_PINNED", "Makefile", "ONTOLOGY_PIP_SHA256 must be a non-zero 64-hex SHA-256 digest"))
+    return findings
+
+
 def check_ontology_deps(root: Path, dep_entries: list[DepEntry]) -> list[Finding]:
     """Reconciles ontology/requirements.txt and Makefile ONTOLOGY_PIP_WHEEL against deps.txt."""
     findings: list[Finding] = []
@@ -5150,34 +5184,128 @@ def check_ontology_deps(root: Path, dep_entries: list[DepEntry]) -> list[Finding
             )
         )
 
-    makefile_path = root / "Makefile"
-    if makefile_path.is_file():
-        pip_wheel: str | None = None
-        pip_sha: str | None = None
-        for line in makefile_path.read_text(encoding="utf-8").splitlines():
-            stripped = line.strip()
-            mw = MAKEFILE_ONTOLOGY_PIP_WHEEL_RE.match(stripped)
-            if mw and pip_wheel is None:
-                pip_wheel = mw.group(1)
-            ms = MAKEFILE_ONTOLOGY_PIP_SHA256_RE.match(stripped)
-            if ms and pip_sha is None:
-                pip_sha = ms.group(1)
-        if pip_wheel is None:
-            findings.append(Finding("DEP_NOT_PINNED", "Makefile", "missing ONTOLOGY_PIP_WHEEL pin for ontology/requirements.txt"))
-        else:
-            mv = ONTOLOGY_PIP_WHEEL_VER_RE.search(pip_wheel)
-            if not mv or not pip_wheel.startswith("https://"):
-                findings.append(Finding("DEP_NOT_PINNED", "Makefile", f"ONTOLOGY_PIP_WHEEL `{pip_wheel}` must pin exact HTTPS py3-none-any wheel"))
-            else:
-                pip_ver = mv.group(1)
-                pip_entry = tools_by_name.get("pip")
-                if pip_entry is None:
-                    findings.append(Finding("DEP_UNLISTED", "deps.txt", f"missing `tool | pip` entry for ONTOLOGY_PIP_WHEEL `{pip_ver}`"))
-                elif pip_entry.pin != pip_ver:
-                    findings.append(Finding("DEP_PIN_MISMATCH", "Makefile", f"ONTOLOGY_PIP_WHEEL version `{pip_ver}` differs from deps.txt pip pin `{pip_entry.pin}`"))
-        if pip_sha is None or not re.fullmatch(r"[0-9a-f]{64}", pip_sha) or pip_sha == "0" * 64:
-            findings.append(Finding("DEP_NOT_PINNED", "Makefile", "ONTOLOGY_PIP_SHA256 must be a non-zero 64-hex SHA-256 digest"))
+    findings.extend(_check_makefile_pip_wheel_pin(root, tools_by_name, "ontology/requirements.txt"))
+    return findings
 
+
+PYTHON_REQ_SPEC_RE = re.compile(r"^([A-Za-z0-9_.-]+)==([A-Za-z0-9._+-]+)$")
+PYTHON_REQ_HASH_RE = re.compile(r"^--hash=sha256:([0-9a-f]{64})$")
+
+
+def check_python_deps(root: Path, dep_entries: list[DepEntry]) -> list[Finding]:
+    """Reconciles tools/requirements.txt (multi-hash pinned wheels) and pip wheel pin against deps.txt."""
+    findings: list[Finding] = []
+    req_path = root / "tools" / "requirements.txt"
+    check_rules_dir = root / "tools" / "check-rules"
+    if not req_path.exists() and not req_path.is_symlink():
+        if check_rules_dir.is_dir():
+            findings.append(
+                Finding(
+                    "DEP_NOT_PINNED",
+                    "tools/requirements.txt",
+                    "tools/check-rules/ exists without a regular pinned tools/requirements.txt file",
+                )
+            )
+        return findings
+    if not req_path.is_file() or req_path.is_symlink():
+        findings.append(
+            Finding(
+                "DEP_NOT_PINNED",
+                "tools/requirements.txt",
+                "tools/requirements.txt must be a regular hash-pinned requirements file",
+            )
+        )
+        return findings
+
+    tools_by_name = {re.sub(r"[-_.]+", "-", e.name).lower(): e for e in dep_entries if e.kind == "tool"}
+    logical_lines: list[tuple[int, str]] = []
+    buf: list[str] = []
+    start_line = 0
+    for line_no, raw_line in enumerate(req_path.read_text(encoding="utf-8").splitlines(), start=1):
+        stripped = raw_line.strip()
+        if not buf:
+            if not stripped or stripped.startswith("#"):
+                continue
+            start_line = line_no
+        if stripped.endswith("\\"):
+            buf.append(stripped[:-1].strip())
+            continue
+        buf.append(stripped)
+        logical_lines.append((start_line, " ".join(part for part in buf if part)))
+        buf = []
+    if buf:
+        findings.append(
+            Finding(
+                "DEP_NOT_PINNED",
+                f"tools/requirements.txt:{start_line}",
+                "unterminated line continuation in tools/requirements.txt",
+            )
+        )
+
+    seen_pkgs: set[str] = set()
+    for line_no, logical in logical_lines:
+        loc = f"tools/requirements.txt:{line_no}"
+        tokens = logical.split()
+        if len(tokens) < 2:
+            findings.append(
+                Finding(
+                    "DEP_NOT_PINNED",
+                    loc,
+                    "python requirement must pin `pkg==version` with at least one `--hash=sha256:<64-hex>`",
+                )
+            )
+            continue
+        sm = PYTHON_REQ_SPEC_RE.fullmatch(tokens[0])
+        if not sm:
+            findings.append(
+                Finding(
+                    "DEP_NOT_PINNED",
+                    loc,
+                    f"python requirement `{tokens[0]}` must be exact `pkg==version`",
+                )
+            )
+            continue
+        pkg_raw, ver = sm.group(1), sm.group(2)
+        pkg = re.sub(r"[-_.]+", "-", pkg_raw).lower()
+        seen_hashes: set[str] = set()
+        for tok in tokens[1:]:
+            hm = PYTHON_REQ_HASH_RE.fullmatch(tok)
+            if not hm:
+                findings.append(
+                    Finding(
+                        "DEP_NOT_PINNED",
+                        loc,
+                        f"unexpected or malformed hash token `{tok}` for `{pkg_raw}`",
+                    )
+                )
+                continue
+            digest = hm.group(1)
+            if digest == "0" * 64:
+                findings.append(Finding("DEP_NOT_PINNED", loc, f"placeholder zero sha256 hash for `{pkg_raw}`"))
+            if digest in seen_hashes:
+                findings.append(Finding("DEPS_DUPLICATE", loc, f"duplicate sha256 hash for `{pkg_raw}`"))
+            seen_hashes.add(digest)
+        if pkg in seen_pkgs:
+            findings.append(Finding("DEPS_DUPLICATE", loc, f"duplicate python requirement `{pkg_raw}`"))
+        seen_pkgs.add(pkg)
+        entry = tools_by_name.get(pkg)
+        if entry is None:
+            findings.append(
+                Finding("DEP_UNLISTED", loc, f"python requirement `{pkg_raw}` ({ver}) is missing `tool | {pkg}` in deps.txt")
+            )
+        elif entry.pin != ver:
+            findings.append(
+                Finding("DEP_PIN_MISMATCH", loc, f"python requirement `{pkg_raw}=={ver}` differs from deps.txt pin `{entry.pin}`")
+            )
+    if not seen_pkgs and not findings:
+        findings.append(
+            Finding(
+                "DEP_NOT_PINNED",
+                "tools/requirements.txt",
+                "tools/requirements.txt must declare at least one hash-pinned dependency",
+            )
+        )
+    findings.extend(_check_makefile_pip_wheel_pin(root, tools_by_name, "tools/requirements.txt"))
     return findings
 
 
@@ -5225,6 +5353,7 @@ MAKEFILE_TARGET_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)\s*:(?![=])")
 EXCLUDED_MAKE_TARGETS = frozenset({
     "deny-install",
     "helm-install",
+    "python-deps-install",
     "ontology-deps-install",
     "kani-install",
     "controller-image-install",
@@ -5553,6 +5682,7 @@ def run_all_checks(root: Path, today: date | None = None) -> list[Finding]:
     findings.extend(check_w7_universality(root))
     findings.extend(check_rust_workspace(root, dep_entries, banned_crates))
     findings.extend(check_ontology_deps(root, dep_entries))
+    findings.extend(check_python_deps(root, dep_entries))
     findings.extend(check_charts(root, dep_entries))
     findings.extend(check_workflows(root, dep_entries))
     findings.extend(check_host_service_scope(root, dep_entries))
@@ -5560,7 +5690,8 @@ def run_all_checks(root: Path, today: date | None = None) -> list[Finding]:
     findings.extend(check_ocr_model_license_denylist(root))
     findings.extend(check_testing_doc(root))
     findings.extend(check_hygiene(root))
-    return sorted(findings, key=lambda f: (f.path, f.code, f.message))
+    deduped = list({(f.path, f.code, f.message): f for f in findings}.values())
+    return sorted(deduped, key=lambda f: (f.path, f.code, f.message))
 
 
 def main(argv: list[str] | None = None) -> int:

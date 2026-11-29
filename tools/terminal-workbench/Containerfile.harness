@@ -13,7 +13,7 @@
 # readOnlyRootFilesystem: true compatible.
 # Both stages match the exact multi-arch digest pin in ../../deps.txt.
 
-FROM docker.io/library/python:3.14.10-alpine3.24@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67 AS harness-builder
+FROM docker.io/library/python:3.15.2-alpine3.24@sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd AS harness-builder
 
 ARG TARGETARCH
 ARG EXTRA_AGENT_TARBALL_URL=""
@@ -60,7 +60,7 @@ RUN set -eu \
         --sha256-arm64 "${EXTRA_AGENT_TARBALL_SHA256_ARM64}" \
     && rm -rf /tmp/.npm-cache /tmp/install_extra_agent.py /root/.npm
 
-FROM docker.io/library/python:3.14.10-alpine3.24@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67
+FROM docker.io/library/python:3.15.2-alpine3.24@sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd
 
 ARG SOURCE_DATE_EPOCH=0
 ARG DESKTOP_STATIC_DIR=desktop/static

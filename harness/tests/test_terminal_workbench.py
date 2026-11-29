@@ -56,7 +56,7 @@ from ws_protocol import (  # noqa: E402
 
 BUILT_WORKBENCH_IMAGE = (
     "registry.example.invalid/spiegel/nexus-workspaces/terminal-workbench:"
-    "3.14.10-alpine3.24@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+    "3.15.2-alpine3.24@sha256:1111111111111111111111111111111111111111111111111111111111111111"
 )
 XHR_HDR = {"X-Requested-With": "nexus-terminal-workbench"}
 

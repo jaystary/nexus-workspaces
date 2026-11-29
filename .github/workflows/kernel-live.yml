@@ -104,6 +104,10 @@ jobs:
           command -v cargo >/dev/null
           rustc --version
           python3 --version
+          if [ "${RUN_E2E_SANDBOX:-false}" = "true" ]; then
+            make python-deps-install
+            export PYTHONPATH="$PWD/.python-deps/site${PYTHONPATH:+:$PYTHONPATH}"
+          fi
           python3 -c '
           import hashlib, json, os, pathlib, re, sys
           pin = json.loads(pathlib.Path("fixtures/kernel-contract/kernel-pin.json").read_text(encoding="utf-8"))

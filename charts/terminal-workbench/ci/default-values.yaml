@@ -10,7 +10,7 @@ taskLabel: terminal
 
 image:
   repository: spiegel/nexus-workspaces/terminal-workbench
-  tag: 3.14.10-alpine3.24
+  tag: 3.15.2-alpine3.24
   digest: "sha256:1111111111111111111111111111111111111111111111111111111111111111"
 
 terminal:

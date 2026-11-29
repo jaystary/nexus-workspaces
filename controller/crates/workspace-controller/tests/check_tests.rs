@@ -1312,8 +1312,8 @@ fn w31_cross_installation_and_consistency_refusal_fixtures_and_determinism() {
     let pr_snap_tag = PrFixture::from_vocab("nordwerk");
     pr_snap_tag.replace_in_head(
         "installation.yaml",
-        "python:3.14.10-alpine3.24@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67",
-        "python:3.14.10-alpine3.24",
+        "python:3.15.2-alpine3.24@sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd",
+        "python:3.15.2-alpine3.24",
     );
     assert_refused(&pr_snap_tag.run(), "schema-invalid-format", "W40");
 

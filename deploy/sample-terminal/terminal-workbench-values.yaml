@@ -15,7 +15,7 @@
 #     --set image.tag=<commit-unique-tag-printed-by-push-terminal-artifacts.sh> \
 #     --set image.digest=sha256:<digest-printed-by-push-terminal-artifacts.sh>
 #
-# Full mirrored image form: `<registry>/spiegel/nexus-workspaces/terminal-workbench:3.14.10-alpine3.24-<git-sha12>@sha256:...`
+# Full mirrored image form: `<registry>/spiegel/nexus-workspaces/terminal-workbench:3.15.2-alpine3.24-<git-sha12>@sha256:...`
 
 registry: registry.example.invalid
 labelPrefix: workspace.example.invalid
@@ -29,7 +29,7 @@ devLogin: false
 
 image:
   repository: spiegel/nexus-workspaces/terminal-workbench
-  tag: 3.14.10-alpine3.24
+  tag: 3.15.2-alpine3.24
   # Intentionally empty so Helm fails closed until the operator supplies the real immutable `@sha256:...`
   # multi-arch digest printed by `deploy/sample-terminal/push-terminal-artifacts.sh`.
   digest: ""

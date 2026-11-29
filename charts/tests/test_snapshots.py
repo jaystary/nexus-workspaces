@@ -622,7 +622,7 @@ class AdminSnapshotTests(unittest.TestCase):
             self.assertIn(f"installation.rings[{ring_key}].images.snapshot is required", render_err(missing, nw_stream))
         with self.subTest(fault="tag-only images.snapshot"):
             tagged = copy.deepcopy(nw_inst)
-            tagged["installation"]["rings"][ring_key]["images"]["snapshot"] = "registry.nordwerk.example.org/custom/python:3.14"
+            tagged["installation"]["rings"][ring_key]["images"]["snapshot"] = "registry.nordwerk.example.org/custom/python:3.15"
             self.assertIn("must include an immutable @sha256", render_err(tagged, nw_stream))
         with self.subTest(fault="image without a registry host, or with text around it"):
             for bad in ("python@sha256:" + "a" * 64, "x registry.nordwerk.example.org/p@sha256:" + "a" * 64):
@@ -754,7 +754,7 @@ class AdminSnapshotTests(unittest.TestCase):
             ("bad_registry_scheme", lambda i, s: i["installation"]["registry"].__setitem__("url", "http://bad.example"), "https:// or oci://"),
             (
                 "unpinned_explicit_snapshot_image",
-                lambda i, s: i["installation"]["rings"]["0"]["images"].__setitem__("snapshot", "registry.nordwerk.example.org/mirror/library/python:3.14"),
+                lambda i, s: i["installation"]["rings"]["0"]["images"].__setitem__("snapshot", "registry.nordwerk.example.org/mirror/library/python:3.15"),
                 "immutable @sha256",
             ),
         ]
@@ -968,7 +968,7 @@ class AdminSnapshotTests(unittest.TestCase):
         with self.subTest(fault="unpinned container image digest"):
             mutated = copy.deepcopy(admin_docs)
             cj = next(d for d in mutated if d["kind"] == "CronJob")
-            cj["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]["image"] = "registry.nordwerk.example.org/mirror/library/python:3.14-alpine"
+            cj["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]["image"] = "registry.nordwerk.example.org/mirror/library/python:3.15-alpine"
             v = audit_snapshot_manifests(mutated, nw_inst, admin_stream, self.compliance)
             self.assertTrue(any("W32_SNAP_UNPINNED" in m for m in v), v)
 

@@ -88,7 +88,7 @@ from harness.probes.terminal.probe import (  # noqa: E402
 BUILT_DESKTOP_DIGEST = "sha256:4444444444444444444444444444444444444444444444444444444444444444"
 BUILT_DESKTOP_IMAGE = (
     f"registry.example.invalid/spiegel/nexus-workspaces/desktop-workbench:"
-    f"3.14.10-alpine3.24@{BUILT_DESKTOP_DIGEST}"
+    f"3.15.2-alpine3.24@{BUILT_DESKTOP_DIGEST}"
 )
 SPIFFE_HELPER_IMAGE = (
     "registry.example.invalid/spiegel/spiffe/spiffe-helper:"
@@ -179,7 +179,7 @@ def _sample_kernel_installation_dict() -> dict[str, Any]:
                         "vcluster": "registry.example.invalid/mirror/loft-sh/vcluster-oss:0.38.0@sha256:d8214360f7c1c62eabce0f15ca39d5a701b95bfb82b4a4bc0e9233f591e7f3d4",
                         "kubernetes": "registry.example.invalid/mirror/loft-sh/kubernetes:v1.36.6@sha256:967b956bd407adcacc5e6323bb20346c58e190d8a292cc63dea7cef60b5e9cbc",
                         "coredns": "registry.example.invalid/mirror/coredns/coredns:1.15.0@sha256:0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26",
-                        "snapshot": "registry.example.invalid/mirror/library/python:3.14.10-alpine3.24@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67",
+                        "snapshot": "registry.example.invalid/mirror/library/python:3.15.2-alpine3.24@sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd",
                     },
                 }
             },

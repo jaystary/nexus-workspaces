@@ -19,10 +19,23 @@ tool | cargo-deny | 0.20.2 | 2026-07-09 | 2505 | EmbarkStudios (org) | Apache-2.
 tool | helm | 3.22.1 | 2026-10-15 | 30468 | helm (org) | Apache-2.0 | pass | https://github.com/helm/helm/releases/tag/v3.22.1
 tool | kani-verifier | 0.68.0 | 2026-09-16 | 3772 | model-checking (org) | Apache-2.0 OR MIT | pass | https://github.com/model-checking/kani/releases/tag/kani-0.68.0
 tool | buildx | 0.39.0 | 2026-11-11 | 4552 | docker (org) | Apache-2.0 | pass | https://github.com/docker/buildx/releases/tag/v0.39.0
-# Guard Python libraries (Ubuntu 24.04 noble exact packages: python3-yaml=6.0.1-2build2,
-# python3-jsonschema=4.10.3-2ubuntu1) and pre-installed upstream rustup toolchain manager.
-tool | pyyaml | 6.0.1 | 2023-07-17 | 2985 | yaml (org) | MIT | pass | https://github.com/yaml/pyyaml/releases/tag/6.0.1
-tool | jsonschema | 4.10.3 | 2022-08-18 | 4998 | python-jsonschema (org) | MIT | pass | https://github.com/python-jsonschema/jsonschema/releases/tag/v4.10.3
+# Hash-pinned Python validation and offline test libraries (`tools/requirements.txt`; aligned with
+# nexus-enterprise/generator/requirements.txt with pyyaml bumped to 6.0.4 for CPython 3.15 binary
+# wheels, plus cryptography 50.0.2 for offline X.509/SPIFFE PKI tests). Owner decision 2026-11-29
+# records `exception:owner-2026-11-29` for `cffi` (295 stars, sole transitive CFFI dependency of
+# pyca/cryptography) and for `jsonschema-specifications` (2025-09-08) / `referencing` (2025-10-13),
+# both verified latest upstream releases of python-jsonschema (org) exceeding 12 months since last tag;
+# `rpds-py` and `typing-extensions` remain under `exception:O7-nexus-enterprise`.
+tool | pyyaml | 6.0.4 | 2026-11-20 | 2987 | yaml (org) | MIT | pass | https://github.com/yaml/pyyaml/releases/tag/6.0.4
+tool | jsonschema | 4.26.0 | 2026-01-07 | 5003 | python-jsonschema (org) | MIT | pass | https://github.com/python-jsonschema/jsonschema/releases/tag/v4.26.0
+tool | cryptography | 50.0.2 | 2026-09-30 | 7865 | pyca (org) | Apache-2.0 OR BSD-3-Clause | pass | https://github.com/pyca/cryptography/releases/tag/50.0.2
+tool | cffi | 2.1.1 | 2026-08-03 | 295 | python-cffi (org) | MIT-0 | exception:owner-2026-11-29 | https://github.com/python-cffi/cffi/releases/tag/v2.1.1
+tool | pycparser | 3.12 | 2026-10-22 | 3582 | eliben (+10 contributors) | BSD-3-Clause | pass | https://github.com/eliben/pycparser/releases/tag/release_v3.12
+tool | attrs | 26.1.0 | 2026-03-19 | 5886 | python-attrs (org) | MIT | pass | https://github.com/python-attrs/attrs/releases/tag/26.1.0
+tool | jsonschema-specifications | 2025.9.1 | 2025-09-08 | 15 | python-jsonschema (org) | MIT | exception:owner-2026-11-29 | https://github.com/python-jsonschema/jsonschema-specifications/releases/tag/v2025.9.1
+tool | referencing | 0.37.0 | 2025-10-13 | 56 | python-jsonschema (org) | MIT | exception:owner-2026-11-29 | https://github.com/python-jsonschema/referencing/releases/tag/v0.37.0
+tool | rpds-py | 2026.9.1 | 2026-10-04 | 70 | crate-py (org) | MIT | exception:O7-nexus-enterprise | https://github.com/crate-py/rpds/releases/tag/v2026.9.1
+tool | typing-extensions | 4.16.0 | 2026-07-02 | 599 | python (org) | PSF-2.0 | exception:O7-nexus-enterprise | https://github.com/python/typing_extensions/releases/tag/4.16.0
 tool | rustup | 1.29.3 | 2026-11-02 | 7143 | rust-lang (org) | Apache-2.0 OR MIT | pass | https://github.com/rust-lang/rustup/releases/tag/1.29.3
 # Feature: WS-ONT-1 — Hash-pinned pure-Python RDF 1.1 / SHACL 1.0 ontology validation tools
 # and bootstrap pip wheel (exact parity with nexus-enterprise/generator/requirements.txt for
@@ -65,8 +78,8 @@ image | docker.io/coredns/coredns | 1.15.0@sha256:0a9d8c8ddf34347eb59aad9a8784f0
 image | mirror.gcr.io/library/alpine | 3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf | 2026-11-05 | 1314 | alpinelinux (org) | MIT | pass | https://github.com/alpinelinux/docker-alpine/commit/0c9af76133a2dd9a31dedf3600e423087b29a879
 
 # Feature: WS9 — Pinned snapshot CronJob and Argo CD PreSync Job runner image (mirrored under installation.registry.url).
-# Official docker-library/python multi-arch OCI index (linux/amd64, linux/arm64; built 2026-11-05 on Alpine 3.24, CPython 3.14.10).
-image | docker.io/library/python | 3.14.10-alpine3.24@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67 | 2026-11-05 | 2799 | docker-library (org) | MIT | pass | https://github.com/docker-library/python/commit/01dcc3d31fcd879f9af36e097bd96328a457f4bd
+# Official docker-library/python multi-arch OCI index (linux/amd64, linux/arm64; built 2026-11-05 on Alpine 3.24, CPython 3.15.2).
+image | docker.io/library/python | 3.15.2-alpine3.24@sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd | 2026-11-05 | 2799 | docker-library (org) | MIT | pass | https://github.com/docker-library/python/commit/f4c67ece208dead594e43628d22e3c6027dd97ab
 
 # Feature: WS-INST-1 — Digest-pinned builder and distroless runtime base images for controller/Containerfile
 # (aligned with rust-toolchain.toml 1.99.1 and the kernel N52c base-image pins; both > 7 days old).

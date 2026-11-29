@@ -46,9 +46,6 @@ jobs:
               missing="$missing $tool"
             fi
           done
-          if ! python3 -c "import importlib.metadata, jsonschema, yaml; assert hasattr(jsonschema, 'Draft202012Validator')" >/dev/null 2>&1; then
-            missing="$missing python3-yaml/python3-jsonschema"
-          fi
           if [ -n "$missing" ]; then
             codename=""
             if [ -r /etc/os-release ]; then
@@ -66,13 +63,11 @@ jobs:
               echo "error: missing required tools ($missing) and neither root nor sudo is available" >&2
               exit 1
             fi
-            # Exact Ubuntu 24.04 (noble) package pins verified against apt-cache policy and runner logs.
+            # Exact Ubuntu 24.04 (noble) build-host package pins verified against apt-cache policy and runner logs.
             $apt_prefix apt-get update
             $apt_prefix apt-get install -y --no-install-recommends \
               build-essential=12.10ubuntu1 \
-              make=4.3-4.1build2 \
-              python3-jsonschema=4.10.3-2ubuntu1 \
-              python3-yaml=6.0.1-2build2
+              make=4.3-4.1build2
           fi
           for tool in cc curl make python3 rustup; do
             if ! command -v "$tool" >/dev/null 2>&1; then
@@ -80,8 +75,15 @@ jobs:
               exit 1
             fi
           done
-          python3 - <<'PY'
-          import importlib.metadata, pathlib, sys, yaml, jsonschema
+          python3 -VV
+          make python-deps-install
+          PYTHONPATH="$PWD/.python-deps/site" python3 - <<'PY'
+          import importlib.metadata, pathlib, sys, cryptography, yaml, jsonschema
+
+          site = pathlib.Path(".python-deps/site").resolve()
+          for mod in (cryptography, yaml, jsonschema):
+              if not mod.__file__ or not pathlib.Path(mod.__file__).resolve().is_relative_to(site):
+                  sys.exit(f"error: {mod.__name__} resolved outside pinned site {site}: {mod.__file__!r}")
 
           pins = {}
           for raw in pathlib.Path("deps.txt").read_text(encoding="utf-8").splitlines():
@@ -93,15 +95,20 @@ jobs:
                   pins[parts[1]] = parts[2]
 
           assert hasattr(jsonschema, "Draft202012Validator"), "jsonschema missing Draft202012Validator"
+          site_dists = {d.metadata["Name"].lower(): d.version for d in importlib.metadata.distributions(path=[str(site)])}
           got_yaml = yaml.__version__
-          got_js = importlib.metadata.version("jsonschema")
+          got_js = site_dists.get("jsonschema")
+          got_crypto = site_dists.get("cryptography")
           exp_yaml = pins.get("pyyaml")
           exp_js = pins.get("jsonschema")
+          exp_crypto = pins.get("cryptography")
           if got_yaml != exp_yaml:
               sys.exit(f"error: pyyaml {got_yaml!r} differs from deps.txt pin {exp_yaml!r}")
           if got_js != exp_js:
               sys.exit(f"error: jsonschema {got_js!r} differs from deps.txt pin {exp_js!r}")
-          print(f"verified pyyaml={got_yaml} jsonschema={got_js}")
+          if got_crypto != exp_crypto:
+              sys.exit(f"error: cryptography {got_crypto!r} differs from deps.txt pin {exp_crypto!r}")
+          print(f"verified python={sys.version.split()[0]} pyyaml={got_yaml} jsonschema={got_js} cryptography={got_crypto}")
           PY
           exp_rustup="$(awk -F'|' '$1 ~ /^[[:space:]]*tool[[:space:]]*$/ && $2 ~ /^[[:space:]]*rustup[[:space:]]*$/ { gsub(/^[[:space:]]+|[[:space:]]+$/, "", $3); print $3 }' deps.txt)"
           got_rustup="$(rustup --version | awk '{print $2}')"

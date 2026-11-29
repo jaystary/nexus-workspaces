@@ -79,7 +79,7 @@ installation:
         vcluster: registry.kiesel.example.org/mirror/loft-sh/vcluster-oss:0.37.7@sha256:3333333333333333333333333333333333333333333333333333333333333333
         kubernetes: registry.kiesel.example.org/mirror/loft-sh/kubernetes:1.35.10@sha256:4444444444444444444444444444444444444444444444444444444444444444
         coredns: registry.kiesel.example.org/mirror/coredns/coredns:1.15.0@sha256:5555555555555555555555555555555555555555555555555555555555555555
-        snapshot: registry.kiesel.example.org/mirror/library/python:3.14.10-alpine3.24@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67
+        snapshot: registry.kiesel.example.org/mirror/library/python:3.15.2-alpine3.24@sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd
   sizes:
     small:
       controlPlane:

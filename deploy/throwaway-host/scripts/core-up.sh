@@ -17,6 +17,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEPLOY_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 REPO_ROOT="$(cd "${DEPLOY_DIR}/../.." && pwd)"
+if [ -d "${REPO_ROOT}/.python-deps/site" ]; then
+  export PYTHONPATH="${REPO_ROOT}/.python-deps/site${PYTHONPATH:+:${PYTHONPATH}}"
+fi
 
 CORE_RELEASE="${THROWAWAY_CORE_RELEASE:-nexus-core}"
 NS_CORE="${THROWAWAY_CORE_NS:-ws-core}"
