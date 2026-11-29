@@ -2602,11 +2602,36 @@ class SchemaSuiteTest(unittest.TestCase):
                     "hostname": f"portal.{domain}",
                     "entryPort": 8443,
                     "identityGroupUrlTemplate": "https://idp.example.org/groups/{factory}/{stream}?role={role}#g={group}",
+                    "components": [
+                        {
+                            "id": "catalog",
+                            "label": "Rules & Standards Catalog",
+                            "url": "https://portal.example.org/catalog/",
+                            "description": "Browse signed installation policies and version timelines.",
+                            "category": "Governance",
+                        },
+                        {
+                            "id": "ledger",
+                            "label": "Ledger",
+                            "url": "https://ledger.example.org:8443/overview",
+                        },
+                    ],
                 }
                 if fixture_name == "nordwerk":
                     valid_full["installation"]["connect"]["rightsFile"] = "enterprise/nordwerk.yaml"
                 self.assertEqual(
                     list(self.validators["installation.schema.json"].iter_errors(valid_full)),
+                    [],
+                )
+
+            with self.subTest(fixture=fixture_name, case="empty-components"):
+                valid_empty_comp = copy.deepcopy(base_doc)
+                valid_empty_comp["installation"]["connect"] = {
+                    "clientId": "workspace-connect",
+                    "components": [],
+                }
+                self.assertEqual(
+                    list(self.validators["installation.schema.json"].iter_errors(valid_empty_comp)),
                     [],
                 )
 
@@ -2660,6 +2685,224 @@ class SchemaSuiteTest(unittest.TestCase):
                 {
                     "clientId": "workspace-connect",
                     "identityGroupUrlTemplate": "https://idp.example.org/groups/'{stream}'",
+                },
+            ),
+            (
+                "components-null",
+                {"clientId": "workspace-connect", "components": None},
+            ),
+            (
+                "components-object",
+                {"clientId": "workspace-connect", "components": {}},
+            ),
+            (
+                "components-over-max-16",
+                {
+                    "clientId": "workspace-connect",
+                    "components": [
+                        {
+                            "id": f"comp-{i}",
+                            "label": f"Component {i}",
+                            "url": f"https://comp-{i}.example.org/",
+                        }
+                        for i in range(17)
+                    ],
+                },
+            ),
+            (
+                "component-empty-item",
+                {"clientId": "workspace-connect", "components": [{}]},
+            ),
+            (
+                "component-missing-url",
+                {
+                    "clientId": "workspace-connect",
+                    "components": [{"id": "catalog", "label": "Catalog"}],
+                },
+            ),
+            (
+                "component-unknown-key",
+                {
+                    "clientId": "workspace-connect",
+                    "components": [
+                        {
+                            "id": "catalog",
+                            "label": "Catalog",
+                            "url": "https://catalog.example.org/",
+                            "extra": True,
+                        }
+                    ],
+                },
+            ),
+            (
+                "component-bad-id-uppercase",
+                {
+                    "clientId": "workspace-connect",
+                    "components": [
+                        {
+                            "id": "Catalog",
+                            "label": "Catalog",
+                            "url": "https://catalog.example.org/",
+                        }
+                    ],
+                },
+            ),
+            (
+                "component-bad-id-starts-digit",
+                {
+                    "clientId": "workspace-connect",
+                    "components": [
+                        {
+                            "id": "1catalog",
+                            "label": "Catalog",
+                            "url": "https://catalog.example.org/",
+                        }
+                    ],
+                },
+            ),
+            (
+                "component-label-leading-space",
+                {
+                    "clientId": "workspace-connect",
+                    "components": [
+                        {
+                            "id": "catalog",
+                            "label": " Catalog",
+                            "url": "https://catalog.example.org/",
+                        }
+                    ],
+                },
+            ),
+            (
+                "component-label-newline",
+                {
+                    "clientId": "workspace-connect",
+                    "components": [
+                        {
+                            "id": "catalog",
+                            "label": "Catalog\nLine2",
+                            "url": "https://catalog.example.org/",
+                        }
+                    ],
+                },
+            ),
+            (
+                "component-description-too-long",
+                {
+                    "clientId": "workspace-connect",
+                    "components": [
+                        {
+                            "id": "catalog",
+                            "label": "Catalog",
+                            "url": "https://catalog.example.org/",
+                            "description": "a" * 161,
+                        }
+                    ],
+                },
+            ),
+            (
+                "component-category-too-long",
+                {
+                    "clientId": "workspace-connect",
+                    "components": [
+                        {
+                            "id": "catalog",
+                            "label": "Catalog",
+                            "url": "https://catalog.example.org/",
+                            "category": "a" * 33,
+                        }
+                    ],
+                },
+            ),
+            (
+                "component-url-http",
+                {
+                    "clientId": "workspace-connect",
+                    "components": [
+                        {
+                            "id": "catalog",
+                            "label": "Catalog",
+                            "url": "http://catalog.example.org/",
+                        }
+                    ],
+                },
+            ),
+            (
+                "component-url-javascript",
+                {
+                    "clientId": "workspace-connect",
+                    "components": [
+                        {
+                            "id": "catalog",
+                            "label": "Catalog",
+                            "url": "javascript:alert(1)",
+                        }
+                    ],
+                },
+            ),
+            (
+                "component-url-single-label-localhost",
+                {
+                    "clientId": "workspace-connect",
+                    "components": [
+                        {
+                            "id": "catalog",
+                            "label": "Catalog",
+                            "url": "https://localhost/catalog",
+                        }
+                    ],
+                },
+            ),
+            (
+                "component-url-userinfo",
+                {
+                    "clientId": "workspace-connect",
+                    "components": [
+                        {
+                            "id": "catalog",
+                            "label": "Catalog",
+                            "url": "https://user:pass@catalog.example.org/",
+                        }
+                    ],
+                },
+            ),
+            (
+                "component-url-query",
+                {
+                    "clientId": "workspace-connect",
+                    "components": [
+                        {
+                            "id": "catalog",
+                            "label": "Catalog",
+                            "url": "https://catalog.example.org/?a=1",
+                        }
+                    ],
+                },
+            ),
+            (
+                "component-url-fragment",
+                {
+                    "clientId": "workspace-connect",
+                    "components": [
+                        {
+                            "id": "catalog",
+                            "label": "Catalog",
+                            "url": "https://catalog.example.org/#frag",
+                        }
+                    ],
+                },
+            ),
+            (
+                "component-url-single-quote",
+                {
+                    "clientId": "workspace-connect",
+                    "components": [
+                        {
+                            "id": "catalog",
+                            "label": "Catalog",
+                            "url": "https://catalog.example.org/'bad'",
+                        }
+                    ],
                 },
             ),
         ):

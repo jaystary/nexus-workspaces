@@ -24,10 +24,11 @@ use crate::enterprise::{
     match_group_subject_against_scheme, match_role_path_against_scheme, split_optional_unit_suffix,
 };
 use crate::quantities::{
-    CpuMillicores, ExactBytes, is_ipv4_literal_host, oci_chart_authority, oci_chart_repo_path,
-    oci_chart_version, pinned_image_authority, pinned_image_repo_path, pinned_image_tag,
-    repo_matches_registry_prefix, spiffe_path, spiffe_trust_domain, url_authority,
-    url_has_path_traversal, url_host, url_path_prefix,
+    CpuMillicores, ExactBytes, is_ipv4_literal_host, is_numeric_ipv4_host,
+    is_stream_cluster_service_url, oci_chart_authority, oci_chart_repo_path, oci_chart_version,
+    pinned_image_authority, pinned_image_repo_path, pinned_image_tag, repo_matches_registry_prefix,
+    spiffe_path, spiffe_trust_domain, url_authority, url_has_path_traversal, url_host,
+    url_path_prefix,
 };
 use crate::strict_yaml::{SpanMap, join_index, join_pointer};
 use crate::u18::U18Matrix;
@@ -2769,14 +2770,18 @@ fn check_installation_consistency_and_w31(
                 true,
             ));
         }
-        if let Some(ref connect) = inst.connect
-            && let Some(ref tpl) = connect.identity_group_url_template
-        {
-            list.push((
-                "/installation/connect/identityGroupUrlTemplate".to_owned(),
-                tpl.as_str(),
-                true,
-            ));
+        if let Some(ref connect) = inst.connect {
+            if let Some(ref tpl) = connect.identity_group_url_template {
+                list.push((
+                    "/installation/connect/identityGroupUrlTemplate".to_owned(),
+                    tpl.as_str(),
+                    true,
+                ));
+            }
+            for (idx, comp) in connect.components.iter().enumerate() {
+                let comp_ptr = join_index("/installation/connect/components", idx);
+                list.push((join_pointer(&comp_ptr, "url"), comp.url.as_str(), true));
+            }
         }
         list
     };
@@ -2923,6 +2928,49 @@ fn check_installation_consistency_and_w31(
                         );
                     }
                     Some(_) => {}
+                }
+            }
+        }
+        let mut seen_component_ids: BTreeSet<&str> = BTreeSet::new();
+        for (idx, comp) in connect.components.iter().enumerate() {
+            let comp_ptr = join_index("/installation/connect/components", idx);
+            if !seen_component_ids.insert(comp.id.as_str()) {
+                push_head(
+                    findings,
+                    head_inst,
+                    &join_pointer(&comp_ptr, "id"),
+                    "connect-component-duplicate-id",
+                    "W31",
+                    format!(
+                        "`installation.connect.components[{idx}].id` (`{}`) duplicates an earlier component (`SPEC.md` §5.8)",
+                        comp.id
+                    ),
+                );
+            }
+            if let Some(host) = url_host(&comp.url) {
+                let url_ptr = join_pointer(&comp_ptr, "url");
+                if host.ends_with(".localhost") {
+                    push_head(
+                        findings,
+                        head_inst,
+                        &url_ptr,
+                        "connect-component-url-invalid",
+                        "W31",
+                        format!(
+                            "`{url_ptr}` must not target a `.localhost` hostname (`SPEC.md` §5.8)"
+                        ),
+                    );
+                } else if !is_ipv4_literal_host(host) && is_numeric_ipv4_host(host) {
+                    push_head(
+                        findings,
+                        head_inst,
+                        &url_ptr,
+                        "ip-literal-url-forbidden",
+                        "W31",
+                        format!(
+                            "`{url_ptr}` must use a DNS hostname rather than a numeric IPv4 alias (`W31`)"
+                        ),
+                    );
                 }
             }
         }
@@ -5489,18 +5537,7 @@ fn namespace_prefix(namespaced: &str) -> &str {
 }
 
 fn targets_stream_cluster_service(raw_url: &str) -> bool {
-    let Some(host) = url_host(raw_url) else {
-        return false;
-    };
-    let labels: Vec<&str> = host.split('.').collect();
-    // Matches both `<svc>.stream-<name>` (in-cluster DNS search-path form) and
-    // `<svc>.stream-<name>.svc[.cluster.local]`.
-    if labels.len() == 2 && labels[1].starts_with(STREAM_NAMESPACE_PREFIX) {
-        return true;
-    }
-    labels
-        .windows(2)
-        .any(|w| w[0].starts_with(STREAM_NAMESPACE_PREFIX) && w[1] == "svc")
+    is_stream_cluster_service_url(raw_url)
 }
 
 #[cfg(test)]
@@ -6700,6 +6737,7 @@ installation:
                     entry_port: Some(p),
                     identity_group_url_template: None,
                     rights_file: None,
+                    components: Vec::new(),
                 });
             }
             let ka_base = make_set(&tombs, &[]);

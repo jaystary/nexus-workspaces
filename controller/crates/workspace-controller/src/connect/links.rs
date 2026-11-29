@@ -87,6 +87,34 @@ pub struct DesktopLaunchLink {
     pub work_volume_size: Option<String>,
 }
 
+/// Validated read-only launch link to an optional deployed installation-level component declared
+/// under `installation.connect.components[]` (`SPEC.md` §5.8, `#194`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectComponentLink {
+    /// Unique lowercase RFC 1035 component identifier (`1..=45` chars).
+    pub id: String,
+    /// Human-readable component display label (`1..=64` trimmed printable ASCII chars).
+    pub label: String,
+    /// Verified `https://` launch URL.
+    pub url: String,
+    /// Optional concise summary (`1..=160` trimmed printable ASCII chars).
+    pub description: Option<String>,
+    /// Optional short category badge (`1..=32` trimmed printable ASCII chars).
+    pub category: Option<String>,
+}
+
+/// Validates an optional installation component launch URL (`SPEC.md` §5.8, `#194`):
+/// strictly `https://` with multi-label DNS host (`<= 253` chars), optional port, clean path
+/// free of quotes, query, fragment, whitespace, control characters, userinfo, `.localhost`,
+/// numeric IPv4 aliases, in-cluster Stream services (`*.stream-*`), and path traversal.
+#[must_use]
+pub fn validate_connect_component_url(raw: &str) -> Option<String> {
+    if !workspace_model::quantities::is_safe_connect_component_url(raw) {
+        return None;
+    }
+    validate_safe_https_link(raw)
+}
+
 /// Validates `stream.applications[].path` against `SPEC.md` §5.9 rules:
 /// `/` or `/`-delimited URL-safe segments (`[A-Za-z0-9._~-]`), <= 256 bytes, no empty segments,
 /// no segment starting with `.`, and never under `/oauth2/`.
@@ -518,5 +546,38 @@ mod tests {
             ),
             "/oauth2/sign_out"
         );
+    }
+
+    #[test]
+    fn validates_connect_component_urls_fail_closed() {
+        assert_eq!(
+            validate_connect_component_url("https://portal.apps.kestrel.example.org/catalog/")
+                .as_deref(),
+            Some("https://portal.apps.kestrel.example.org/catalog/")
+        );
+        assert_eq!(
+            validate_connect_component_url("https://ledger.kestrel.example.org:8443/overview")
+                .as_deref(),
+            Some("https://ledger.kestrel.example.org:8443/overview")
+        );
+        for bad in [
+            "http://portal.apps.kestrel.example.org/catalog/",
+            "javascript:alert(1)",
+            "https://localhost/catalog",
+            "https://app.localhost/catalog",
+            "https://169.254.169.254/latest",
+            "https://127.1/catalog",
+            "https://svc.stream-alpha.svc/ui",
+            "https://portal.apps.kestrel.example.org/a/../b",
+            "https://portal.apps.kestrel.example.org/%2fadmin",
+            "https://portal.apps.kestrel.example.org/?q=1",
+            "https://portal.apps.kestrel.example.org/#frag",
+            "https://portal.apps.kestrel.example.org/'quote'",
+        ] {
+            assert!(
+                validate_connect_component_url(bad).is_none(),
+                "must reject unsafe component URL {bad:?}"
+            );
+        }
     }
 }

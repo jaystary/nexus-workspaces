@@ -44,8 +44,9 @@ use workspace_controller::check::{CheckStatus, run_check};
 use workspace_controller::cli::{CheckArgs, OutputFormat};
 use workspace_controller::connect::server::ConnectServer;
 use workspace_controller::connect::{
-    CONNECT_HTML_CSP, ConnectConfig, ConnectError, ConnectStreamRecord, ConnectStreamStore,
-    contains_forbidden_secret_marker, extract_public_ca_b64_from_access_secret,
+    CONNECT_HTML_CSP, ConnectComponentLink, ConnectConfig, ConnectError, ConnectStreamRecord,
+    ConnectStreamStore, MAX_CONNECT_COMPONENTS_JSON_BYTES, contains_forbidden_secret_marker,
+    extract_public_ca_b64_from_access_secret, parse_connect_components_json,
 };
 use workspace_controller::gate::client::encode_standard_base64;
 use workspace_controller::rbac::KUBECONFIG_SECRET_KEY;
@@ -1927,5 +1928,381 @@ async fn connect_server_ws_ux4a_workspace_first_portal_desktop_and_kubectl_drawe
             parsed_bad.terminal.is_none(),
             "tampered desktop terminal-json must fail closed: {bad_json}"
         );
+    }
+}
+
+#[tokio::test]
+async fn connect_components_env_http_and_declaration_check_end_to_end() {
+    // 1. Env loading (`WORKSPACE_CONTROLLER_CONNECT_COMPONENTS_JSON`) positive & fail-closed cases.
+    let ctrl = ControllerConfig::from_yaml_and_env(
+        Some(
+            "namespace: ws-ctrl-sys\n\
+             holderIdentity: pod-0\n\
+             installationName: meridian-eu\n\
+             webhookHmacSecret: synthetic-webhook-hmac-test-value\n",
+        ),
+        |_| None,
+    )
+    .unwrap();
+    let base_env: BTreeMap<&str, &str> = BTreeMap::from([
+        ("WORKSPACE_CONTROLLER_FACTORY_NAME", "meridian"),
+        ("WORKSPACE_CONTROLLER_LABEL_PREFIX", "ws.meridian.example"),
+        (
+            "WORKSPACE_CONTROLLER_GROUP_SCHEME",
+            "/{factory}/{stream}/{role}",
+        ),
+        (
+            "WORKSPACE_CONTROLLER_IDENTITY_ISSUER",
+            "https://id.meridian.example.org/realms/meridian",
+        ),
+        (
+            "WORKSPACE_CONTROLLER_ENTRY_DOMAIN",
+            "streams.meridian.example.org",
+        ),
+        (
+            "WORKSPACE_CONTROLLER_GIT_DECLARATION_REPO",
+            "https://git.meridian.example.org/meridian/declarations.git",
+        ),
+        ("WORKSPACE_CONTROLLER_GIT_PROVIDER", "forgejo"),
+    ]);
+
+    // Components env set without LISTEN_ADDR fails closed.
+    {
+        let mut partial = base_env.clone();
+        partial.insert(
+            "WORKSPACE_CONTROLLER_CONNECT_COMPONENTS_JSON",
+            r#"[{"id":"catalog","label":"Catalog","url":"https://catalog.meridian.example.org/"}]"#,
+        );
+        assert!(
+            ServeSubsystemsConfig::from_controller_config_and_env(&ctrl, |k| {
+                partial.get(k).map(|v| (*v).to_owned())
+            })
+            .is_err()
+        );
+    }
+
+    // Valid populated components JSON parses cleanly.
+    let valid_json = r#"[{"id":"catalog","label":"Rules & Standards","url":"https://portal.apps.meridian.example.org/catalog/","description":"Browse signed policies.","category":"Governance"},{"id":"ledger","label":"Ledger","url":"https://ledger.meridian.example.org:8443/overview"}]"#;
+    {
+        let mut env = base_env.clone();
+        env.insert("WORKSPACE_CONTROLLER_CONNECT_LISTEN_ADDR", "127.0.0.1:8082");
+        env.insert("WORKSPACE_CONTROLLER_CONNECT_COMPONENTS_JSON", valid_json);
+        let loaded = ServeSubsystemsConfig::from_controller_config_and_env(&ctrl, |k| {
+            env.get(k).map(|v| (*v).to_owned())
+        })
+        .unwrap()
+        .connect
+        .expect("connect config must load");
+        assert_eq!(loaded.components().len(), 2);
+        assert_eq!(loaded.components()[0].id, "catalog");
+        assert_eq!(loaded.components()[0].label, "Rules & Standards");
+        assert_eq!(
+            loaded.components()[0].description.as_deref(),
+            Some("Browse signed policies.")
+        );
+        assert_eq!(
+            loaded.components()[0].category.as_deref(),
+            Some("Governance")
+        );
+        assert_eq!(loaded.components()[1].id, "ledger");
+        assert!(loaded.components()[1].description.is_none());
+        assert!(loaded.components()[1].category.is_none());
+    }
+
+    // Empty JSON array `[]` yields zero components cleanly.
+    assert!(parse_connect_components_json("[]").unwrap().is_empty());
+
+    // Oversized JSON payload (>48 KiB) fails closed.
+    let oversized = format!(
+        r#"[{{"id":"catalog","label":"Catalog","url":"https://catalog.example.org/{}"}}]"#,
+        "a".repeat(MAX_CONNECT_COMPONENTS_JSON_BYTES)
+    );
+    assert!(parse_connect_components_json(&oversized).is_err());
+
+    // >16 components fails closed.
+    let seventeen = format!(
+        "[{}]",
+        (0..17)
+            .map(|i| format!(
+                r#"{{"id":"comp-{i}","label":"Comp {i}","url":"https://c{i}.example.org/"}}"#
+            ))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    assert!(parse_connect_components_json(&seventeen).is_err());
+
+    // Malformed / unsafe JSON entries fail closed.
+    for bad_json in [
+        "not-json",
+        "{}",
+        r#"[123]"#,
+        r#"[{"id":"catalog","label":"Catalog","url":"https://a.example.org/","extra":true}]"#,
+        r#"[{"id":"catalog","id":"other","label":"Catalog","url":"https://a.example.org/"}]"#,
+        r#"[{"id":"catalog","label":"A","url":"https://a.example.org/"},{"id":"catalog","label":"B","url":"https://b.example.org/"}]"#,
+        r#"[{"id":"Bad_Id","label":"Catalog","url":"https://a.example.org/"}]"#,
+        r#"[{"id":"client-key-data","label":"Catalog","url":"https://a.example.org/"}]"#,
+        r#"[{"id":"catalog","label":" Leading","url":"https://a.example.org/"}]"#,
+        r#"[{"id":"catalog","label":"Rotate API token: monthly","url":"https://a.example.org/"}]"#,
+        r#"[{"id":"catalog","label":"Catalog","url":"https://a.example.org/id_token/callback"}]"#,
+        r#"[{"id":"catalog","label":"Catalog","url":"https://a.example.org/","description":"eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.sig12345678"}]"#,
+        r#"[{"id":"catalog","label":"Catalog","url":"https://a.example.org/","category":"access_token"}]"#,
+        r#"[{"id":"catalog","label":"Catalog","url":"http://a.example.org/"}]"#,
+        r#"[{"id":"catalog","label":"Catalog","url":"https://localhost/"}]"#,
+        r#"[{"id":"catalog","label":"Catalog","url":"https://app.localhost/"}]"#,
+        r#"[{"id":"catalog","label":"Catalog","url":"https://169.254.169.254/"}]"#,
+        r#"[{"id":"catalog","label":"Catalog","url":"https://127.1/"}]"#,
+        r#"[{"id":"catalog","label":"Catalog","url":"https://a.0x/"}]"#,
+        r#"[{"id":"catalog","label":"Catalog","url":"https://svc.stream-alpha.svc/"}]"#,
+        r#"[{"id":"catalog","label":"Catalog","url":"https://a.example.org/x/../y"}]"#,
+        r#"[{"id":"catalog","label":"Catalog","url":"https://a.example.org/%2fadmin"}]"#,
+        r#"[{"id":"catalog","label":"Catalog","url":"https://a.example.org/?q=1"}]"#,
+        r#"[{"id":"catalog","label":"Catalog","url":"https://a.example.org/#frag"}]"#,
+        r#"[{"id":"catalog","label":"Catalog","url":"https://a.example.org/'q'"}]"#,
+        r#"[{"id":"catalog","label":"Catalog","url":"https://a.example.org/","description":null}]"#,
+        r#"[{"id":"catalog","label":"Catalog","url":"https://a.example.org/","category":null}]"#,
+    ] {
+        assert!(
+            parse_connect_components_json(bad_json).is_err(),
+            "expected fail-closed error for {bad_json}"
+        );
+    }
+
+    // 2. Live loopback HTTP ConnectServer renders components cleanly alongside Streams (and when
+    //    caller has zero Streams), while preserving strict CSP and zero dead links when empty.
+    let store = Arc::new(MockConnectStore {
+        streams: vec![sample_record(
+            "orchard",
+            Lifecycle::Active,
+            AccessMode::Gitops,
+            false,
+        )],
+        secrets: BTreeMap::new(),
+        fail_get: false,
+        get_stream_calls: AtomicU64::new(0),
+        get_ca_calls: AtomicU64::new(0),
+    });
+
+    // 2a. Without components -> zero component DOM.
+    let cfg_empty = loopback_config(None, None, 443);
+    let (stop_tx0, stop_rx0) = watch::channel(false);
+    let server0 = ConnectServer::start(cfg_empty, Arc::clone(&store), stop_rx0)
+        .await
+        .unwrap();
+    let resp_empty = send_raw_http(
+        server0.local_addr(),
+        "GET / HTTP/1.1\r\nHost: connect.streams.kestrel.example.org\r\nX-Forwarded-User: u0\r\nX-Forwarded-Groups: /kestrel/orchard/gitops\r\n\r\n",
+    )
+    .await;
+    assert_eq!(resp_empty.status, 200);
+    assert_eq!(
+        resp_empty
+            .headers
+            .get("content-security-policy")
+            .map(String::as_str),
+        Some(CONNECT_HTML_CSP)
+    );
+    let empty_body_after_style = resp_empty.body.split_once("</style>").unwrap().1;
+    assert!(!empty_body_after_style.contains("installation-components"));
+    assert!(!empty_body_after_style.contains("fx-nav-comp"));
+    let _ = stop_tx0.send(true);
+    server0.join(Duration::from_secs(2)).await;
+
+    // 2b. With components -> rendered strictly for callers holding at least one authorized Stream
+    //     group in this installation; omitted for zero-group and foreign-factory callers.
+    let cfg_comp = loopback_config(None, None, 443)
+        .with_components(vec![
+            ConnectComponentLink {
+                id: "catalog".to_owned(),
+                label: "Rules & Standards Catalog".to_owned(),
+                url: "https://portal.apps.kestrel.example.org/catalog/".to_owned(),
+                description: Some("Browse signed installation policies.".to_owned()),
+                category: Some("Governance".to_owned()),
+            },
+            ConnectComponentLink {
+                id: "ledger".to_owned(),
+                label: "Ledger".to_owned(),
+                url: "https://ledger.kestrel.example.org:8443/overview".to_owned(),
+                description: None,
+                category: None,
+            },
+        ])
+        .unwrap();
+    let (stop_tx1, stop_rx1) = watch::channel(false);
+    let server1 = ConnectServer::start(cfg_comp, Arc::clone(&store), stop_rx1)
+        .await
+        .unwrap();
+    let resp_with_stream = send_raw_http(
+        server1.local_addr(),
+        "GET / HTTP/1.1\r\nHost: connect.streams.kestrel.example.org\r\nX-Forwarded-User: u1\r\nX-Forwarded-Groups: /kestrel/orchard/gitops\r\n\r\n",
+    )
+    .await;
+    assert_eq!(resp_with_stream.status, 200);
+    assert_eq!(
+        resp_with_stream
+            .headers
+            .get("content-security-policy")
+            .map(String::as_str),
+        Some(CONNECT_HTML_CSP)
+    );
+    assert!(resp_with_stream.body.contains("data-stream=\"orchard\""));
+    assert!(
+        resp_with_stream
+            .body
+            .contains("id=\"installation-components\"")
+    );
+    assert!(resp_with_stream.body.contains("Components (2)"));
+    assert!(resp_with_stream.body.contains("data-component=\"catalog\""));
+    assert!(
+        resp_with_stream
+            .body
+            .contains("Rules &amp; Standards Catalog")
+    );
+    assert!(
+        resp_with_stream
+            .body
+            .contains("href=\"https://portal.apps.kestrel.example.org/catalog/\"")
+    );
+    assert!(resp_with_stream.body.contains("data-component=\"ledger\""));
+    assert!(!contains_forbidden_secret_marker(&resp_with_stream.body));
+
+    for (user, groups_hdr) in [
+        ("u2-empty", ""),
+        ("u3-foreign-factory", "/other-factory/orchard/gitops"),
+    ] {
+        let resp_no_streams = send_raw_http(
+            server1.local_addr(),
+            &format!(
+                "GET / HTTP/1.1\r\nHost: connect.streams.kestrel.example.org\r\nX-Forwarded-User: {user}\r\nX-Forwarded-Groups: {groups_hdr}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(resp_no_streams.status, 200);
+        let no_streams_body = resp_no_streams.body.split_once("</style>").unwrap().1;
+        assert!(no_streams_body.contains("No accessible Workspaces"));
+        assert!(
+            !no_streams_body.contains("installation-components"),
+            "{user} must not see installation components without an authorized factory Stream group"
+        );
+        assert!(!no_streams_body.contains("fx-nav-comp"));
+        assert!(!no_streams_body.contains("portal.apps.kestrel.example.org"));
+    }
+    let _ = stop_tx1.send(true);
+    server1.join(Duration::from_secs(2)).await;
+
+    // 3. `workspace-controller check` declaration validation for `installation.connect.components`.
+    let fixtures = repo_root().join("fixtures");
+    for (case, comp_yaml) in [
+        ("empty-list", "    components: []\n"),
+        (
+            "populated-list",
+            "    components:\n      - id: catalog\n        label: Rules & Standards Catalog\n        url: https://portal.apps.meridian.example.org/catalog/\n        description: Browse signed policies.\n        category: Governance\n      - id: ledger\n        label: Ledger\n        url: https://ledger.meridian.example.org:8443/overview\n",
+        ),
+    ] {
+        let root = temp_dir(&format!("ws-comp-ok-{case}"));
+        let base = root.join("base");
+        let head = root.join("head");
+        copy_declaration_tree(&fixtures.join("standalone"), &base);
+        copy_declaration_tree(&fixtures.join("standalone"), &head);
+        let orig = fs::read_to_string(head.join("installation.yaml")).unwrap();
+        fs::write(
+            head.join("installation.yaml"),
+            format!("{orig}\n  connect:\n    clientId: workspace-connect\n{comp_yaml}"),
+        )
+        .unwrap();
+        let report = run_check(&CheckArgs {
+            base,
+            head,
+            format: OutputFormat::Json,
+            u18_matrix: None,
+            host_k8s_minor: None,
+        })
+        .unwrap();
+        assert_eq!(report.status, CheckStatus::Ok, "case {case}: {report:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    for (case, comp_yaml, expected_code) in [
+        (
+            "duplicate-id",
+            "    components:\n      - id: catalog\n        label: A\n        url: https://a.example.org/\n      - id: catalog\n        label: B\n        url: https://b.example.org/\n",
+            "connect-component-duplicate-id",
+        ),
+        (
+            "dot-localhost",
+            "    components:\n      - id: catalog\n        label: A\n        url: https://app.localhost/\n",
+            "connect-component-url-invalid",
+        ),
+        (
+            "ipv4-literal",
+            "    components:\n      - id: catalog\n        label: A\n        url: https://169.254.169.254/\n",
+            "ip-literal-url-forbidden",
+        ),
+        (
+            "numeric-ipv4-alias",
+            "    components:\n      - id: catalog\n        label: A\n        url: https://127.1/\n",
+            "ip-literal-url-forbidden",
+        ),
+        (
+            "bare-0x-alias",
+            "    components:\n      - id: catalog\n        label: A\n        url: https://a.0x/\n",
+            "ip-literal-url-forbidden",
+        ),
+        (
+            "label-secret-marker",
+            "    components:\n      - id: catalog\n        label: \"Rotate API token: monthly\"\n        url: https://a.example.org/\n",
+            "schema-invalid-format",
+        ),
+        (
+            "url-secret-marker",
+            "    components:\n      - id: catalog\n        label: Catalog\n        url: https://a.example.org/id_token/callback\n",
+            "schema-invalid-format",
+        ),
+        (
+            "id-secret-marker",
+            "    components:\n      - id: client-key-data\n        label: Catalog\n        url: https://a.example.org/\n",
+            "schema-invalid-format",
+        ),
+        (
+            "stream-cluster-service",
+            "    components:\n      - id: catalog\n        label: A\n        url: https://svc.stream-alpha.svc/\n",
+            "cross-stream-url-forbidden",
+        ),
+        (
+            "url-traversal",
+            "    components:\n      - id: catalog\n        label: A\n        url: https://a.example.org/x/../y\n",
+            "url-path-traversal",
+        ),
+        (
+            "bad-scheme-http",
+            "    components:\n      - id: catalog\n        label: A\n        url: http://a.example.org/\n",
+            "schema-invalid-format",
+        ),
+    ] {
+        let root = temp_dir(&format!("ws-comp-bad-{case}"));
+        let base = root.join("base");
+        let head = root.join("head");
+        copy_declaration_tree(&fixtures.join("standalone"), &base);
+        copy_declaration_tree(&fixtures.join("standalone"), &head);
+        let orig = fs::read_to_string(head.join("installation.yaml")).unwrap();
+        fs::write(
+            head.join("installation.yaml"),
+            format!("{orig}\n  connect:\n    clientId: workspace-connect\n{comp_yaml}"),
+        )
+        .unwrap();
+        let report = run_check(&CheckArgs {
+            base,
+            head,
+            format: OutputFormat::Json,
+            u18_matrix: None,
+            host_k8s_minor: None,
+        })
+        .unwrap();
+        assert_eq!(report.status, CheckStatus::Failed, "case {case} must fail");
+        assert!(
+            report.findings.iter().any(|f| f.code == expected_code),
+            "case {case}: expected `{expected_code}`, got {:?}",
+            report.findings
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

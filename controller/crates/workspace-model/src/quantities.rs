@@ -912,6 +912,11 @@ fn is_disallowed_https_redirect_authority(authority: &str) -> bool {
 /// WHATWG URL standard "ends in a number" check: rejects bare/dotted decimal, octal, and `0x`
 /// hex IPv4 numeric hosts (`127.0.0.1`, `127.1`, `127.0.1`, `0177.0.0.1`, `2130706433`, `0.0.0.0`,
 /// `0`, `0x7f000001`, etc.) while preserving legitimate DNS names like `localhost.example.org`.
+#[must_use]
+pub fn is_numeric_ipv4_host(host: &str) -> bool {
+    host_ends_in_ipv4_number(host)
+}
+
 fn host_ends_in_ipv4_number(host: &str) -> bool {
     let Some(last) = host.rsplit('.').next() else {
         return true;
@@ -956,6 +961,143 @@ pub fn is_mcp_subject_dn(raw: &str) -> bool {
                     b'=' | b',' | b' ' | b'.' | b'_' | b':' | b'/' | b'@' | b'+' | b'-'
                 )
         })
+}
+
+/// Maximum number of optional installation components declared under `installation.connect.components` (`SPEC.md` §5.8, `#194`).
+pub const MAX_CONNECT_COMPONENTS: usize = 16;
+
+/// Maximum length of `installation.connect.components[].id` (RFC 1035 lowercase label).
+pub const MAX_CONNECT_COMPONENT_ID_LEN: usize = 45;
+
+/// Maximum length of `installation.connect.components[].label`.
+pub const MAX_CONNECT_COMPONENT_LABEL_LEN: usize = 64;
+
+/// Maximum length of `installation.connect.components[].description`.
+pub const MAX_CONNECT_COMPONENT_DESCRIPTION_LEN: usize = 160;
+
+/// Maximum length of `installation.connect.components[].category`.
+pub const MAX_CONNECT_COMPONENT_CATEGORY_LEN: usize = 32;
+
+/// Checks whether `text` contains any private-key, static-credential, or bearer-token marker
+/// forbidden in Connect Portal HTML and downloaded kubeconfig responses (`SPEC.md` §5.8).
+#[must_use]
+pub fn contains_forbidden_secret_marker(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let markers = [
+        "private key-----",
+        "client-key-data",
+        "client-certificate-data",
+        "client_secret",
+        "access_token",
+        "id_token",
+        "refresh_token",
+        "\ntoken:",
+        " token:",
+    ];
+    markers.iter().any(|m| lower.contains(m)) || contains_jwt_like_token(text)
+}
+
+/// Checks whether a standalone component field value (`id`, `label`, `url`, `description`, or
+/// `category`) would trip [`contains_forbidden_secret_marker`] either on its own or when
+/// interpolated after a space (for example in `aria-label="Open <label>"`).
+#[must_use]
+pub fn has_forbidden_connect_component_marker(raw: &str) -> bool {
+    contains_forbidden_secret_marker(raw) || raw.to_ascii_lowercase().starts_with("token:")
+}
+
+fn contains_jwt_like_token(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i + 3 < bytes.len() {
+        if &bytes[i..i + 3] == b"eyJ" {
+            let mut end = i + 3;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'-' | b'_' | b'.'))
+            {
+                end += 1;
+            }
+            let candidate = &text[i..end];
+            let mut segs = candidate.split('.');
+            if let (Some(h), Some(p), Some(s), None) =
+                (segs.next(), segs.next(), segs.next(), segs.next())
+                && h.len() >= 8
+                && p.len() >= 8
+                && s.len() >= 8
+                && p.starts_with("eyJ")
+            {
+                return true;
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// Validates `installation.connect.components[].id` (`^[a-z](?:[a-z0-9-]{0,43}[a-z0-9])?$`,
+/// `SPEC.md` §§4.2, 5.8, `#194`), refusing zero-secret guard markers.
+#[must_use]
+pub fn is_connect_component_id(raw: &str) -> bool {
+    !raw.contains('.')
+        && validate_rfc1035_label(raw, MAX_CONNECT_COMPONENT_ID_LEN).is_ok()
+        && !has_forbidden_connect_component_marker(raw)
+}
+
+/// Validates a trimmed printable ASCII text field on `installation.connect.components[]`
+/// (`label`, `description`, `category`; 1..=`max_len`, matching `^[!-~](?:[ -~]{0,N-2}[!-~])?$`),
+/// refusing zero-secret guard markers so declared copy can never trip Connect's output guard.
+#[must_use]
+pub fn is_connect_component_text(raw: &str, max_len: usize) -> bool {
+    let b = raw.as_bytes();
+    (1..=max_len).contains(&b.len())
+        && b.iter().all(|c| (b' '..=b'~').contains(c))
+        && b[0] != b' '
+        && b[b.len() - 1] != b' '
+        && !has_forbidden_connect_component_marker(raw)
+}
+
+/// Returns `true` if `raw`'s hostname targets an in-cluster Stream namespace Service
+/// (`<svc>.stream-<name>` or `<svc>.stream-<name>.svc[.cluster.local]`).
+#[must_use]
+pub fn is_stream_cluster_service_url(raw: &str) -> bool {
+    let Some(host) = url_host(raw) else {
+        return false;
+    };
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() == 2 && labels[1].starts_with(crate::STREAM_NAMESPACE_PREFIX) {
+        return true;
+    }
+    labels
+        .windows(2)
+        .any(|w| w[0].starts_with(crate::STREAM_NAMESPACE_PREFIX) && w[1] == "svc")
+}
+
+/// Validates the schema-level URL grammar for `installation.connect.components[].url`
+/// (`SPEC.md` §§4.2, 5.8, `#194`): strictly `https://` with a multi-label lowercase DNS host
+/// (`<= 253` chars), optional canonical port `1..=65535`, and optional clean path free of `'`, `?`,
+/// `#`, whitespace, control characters, userinfo, and zero-secret guard markers.
+#[must_use]
+pub fn is_connect_component_url_syntax(raw: &str) -> bool {
+    is_valid_url(raw, UrlSchemeKind::HttpsOnly)
+        && !raw.contains('\'')
+        && url_host(raw).is_some_and(|h| h.contains('.'))
+        && !has_forbidden_connect_component_marker(raw)
+}
+
+/// Full fail-closed runtime validator for `installation.connect.components[].url` (`SPEC.md` §5.8,
+/// `#194`): enforces [`is_connect_component_url_syntax`] plus rejects `.localhost`, numeric IPv4
+/// literals/aliases, in-cluster Stream services (`*.stream-*`), and `.`/`..`/`%2e`/`%2f`/`%5c`
+/// path traversal.
+#[must_use]
+pub fn is_safe_connect_component_url(raw: &str) -> bool {
+    if !is_connect_component_url_syntax(raw) || url_has_path_traversal(raw) {
+        return false;
+    }
+    if is_stream_cluster_service_url(raw) {
+        return false;
+    }
+    url_host(raw).is_some_and(|h| !h.ends_with(".localhost") && !is_numeric_ipv4_host(h))
 }
 
 /// Validates `installation.connect.rightsFile` (`^enterprise/[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?\.yaml$`,
@@ -2473,6 +2615,91 @@ AiBxrNxUCO3Glx6iPwD/3li9HoZ+R75Y24Ijm/G+HCBhoQ==
             assert!(
                 !is_desktop_work_volume_size(bad),
                 "expected invalid desktop workVolume.size: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn connect_component_validators_enforce_schema_and_runtime_guards() {
+        for good_id in ["a", "catalog", "rules-v2", &"a".repeat(45)] {
+            assert!(
+                is_connect_component_id(good_id),
+                "expected valid component id: {good_id}"
+            );
+        }
+        for bad_id in [
+            "",
+            "1abc",
+            "Catalog",
+            "bad_id",
+            "bad.id",
+            "-a",
+            "a-",
+            "client-key-data",
+            "client-certificate-data",
+            &"a".repeat(46),
+        ] {
+            assert!(
+                !is_connect_component_id(bad_id),
+                "expected invalid component id: {bad_id:?}"
+            );
+        }
+
+        assert!(is_connect_component_text("X", 64));
+        assert!(is_connect_component_text("Rules & Standards Catalog", 64));
+        assert!(!is_connect_component_text("", 64));
+        assert!(!is_connect_component_text(" leading", 64));
+        assert!(!is_connect_component_text("trailing ", 64));
+        assert!(!is_connect_component_text("line1\nline2", 64));
+        assert!(!is_connect_component_text("tab\there", 64));
+        assert!(!is_connect_component_text("Rotate API token: monthly", 64));
+        assert!(!is_connect_component_text("token: monthly", 64));
+        assert!(!is_connect_component_text("Uses access_token", 64));
+        assert!(!is_connect_component_text(
+            "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.sig12345678",
+            64
+        ));
+        assert!(!is_connect_component_text(&"a".repeat(65), 64));
+
+        for good_url in [
+            "https://catalog.example.org",
+            "https://catalog.example.org/",
+            "https://portal.apps.kestrel.example.org/catalog/",
+            "https://portal.apps.kestrel.example.org:8443/v1/catalog",
+        ] {
+            assert!(
+                is_safe_connect_component_url(good_url),
+                "expected valid component url: {good_url}"
+            );
+        }
+
+        for bad_url in [
+            "http://catalog.example.org/",
+            "javascript:alert(1)",
+            "https://localhost/catalog",
+            "https://app.localhost/catalog",
+            "https://169.254.169.254/latest",
+            "https://127.0.0.1/",
+            "https://127.1/",
+            "https://a.0x/",
+            "https://0177.0.0.1/",
+            "https://0x7f000001/",
+            "https://user:pass@catalog.example.org/",
+            "https://catalog.example.org/'quote'",
+            "https://catalog.example.org/?q=1",
+            "https://catalog.example.org/#frag",
+            "https://catalog.example.org/a/../b",
+            "https://catalog.example.org/%2e%2e/secret",
+            "https://catalog.example.org/%2fsecret",
+            "https://catalog.example.org/%5csecret",
+            "https://catalog.example.org/id_token/callback",
+            "https://catalog.example.org/eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.sig12345678",
+            "https://svc.stream-alpha.svc/ui",
+            "https://svc.stream-alpha/ui",
+        ] {
+            assert!(
+                !is_safe_connect_component_url(bad_url),
+                "expected invalid component url: {bad_url:?}"
             );
         }
     }

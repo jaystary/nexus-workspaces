@@ -17,6 +17,7 @@ pub mod server;
 pub mod store;
 
 use core::fmt;
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Read as _;
 use std::net::SocketAddr;
@@ -24,15 +25,18 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde::Deserialize;
 use tokio::sync::watch;
 use workspace_model::MAX_FACTORY_NAME_LEN;
 use workspace_model::config::ControllerConfig;
 use workspace_model::domain::DnsLabel;
 use workspace_model::error::ErrorClass;
 use workspace_model::quantities::{
-    MAX_CA_BUNDLE_BYTES, UrlSchemeKind, is_connect_rights_file, is_dns_label, is_entry_domain,
-    is_identity_group_url_template, is_provider_name, is_valid_url, parse_pem_ca_bundle_with_limit,
-    url_has_path_traversal,
+    MAX_CA_BUNDLE_BYTES, MAX_CONNECT_COMPONENT_CATEGORY_LEN, MAX_CONNECT_COMPONENT_DESCRIPTION_LEN,
+    MAX_CONNECT_COMPONENT_LABEL_LEN, MAX_CONNECT_COMPONENTS, UrlSchemeKind,
+    is_connect_component_id, is_connect_component_text, is_connect_rights_file, is_dns_label,
+    is_entry_domain, is_identity_group_url_template, is_provider_name, is_valid_url,
+    parse_pem_ca_bundle_with_limit, url_has_path_traversal,
 };
 
 use crate::connect::kubeconfig::DEFAULT_CONNECT_ENTRY_PORT;
@@ -58,10 +62,10 @@ pub use kubeconfig::{
     stream_entry_host, stream_kubeconfig_filename, stream_login_client_id, stream_server_url,
 };
 pub use links::{
-    AppLaunchLink, DesktopLaunchLink, RightsFileLink, TerminalLaunchLink,
+    AppLaunchLink, ConnectComponentLink, DesktopLaunchLink, RightsFileLink, TerminalLaunchLink,
     build_account_console_url, build_app_launch_url, build_desktop_launch_url,
     build_identity_group_url, build_rights_file_link, build_sign_out_url, is_safe_application_path,
-    validate_safe_https_link,
+    validate_connect_component_url, validate_safe_https_link,
 };
 pub use store::{
     ConnectStreamApplication, ConnectStreamDesktop, ConnectStreamRecord, ConnectStreamStore,
@@ -135,6 +139,9 @@ impl fmt::Display for ConnectError {
 
 impl core::error::Error for ConnectError {}
 
+/// Maximum permitted byte length of `WORKSPACE_CONTROLLER_CONNECT_COMPONENTS_JSON` (`48 KiB`).
+pub const MAX_CONNECT_COMPONENTS_JSON_BYTES: usize = 48 * 1024;
+
 /// Validated universal configuration for the read-only Stream connect page (`SPEC.md` §5.8, `W7`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectConfig {
@@ -154,6 +161,7 @@ pub struct ConnectConfig {
     rights_file: Option<String>,
     identity_group_url_template: Option<String>,
     identity_ca_b64: Option<String>,
+    components: Vec<ConnectComponentLink>,
 }
 
 impl ConnectConfig {
@@ -327,6 +335,7 @@ impl ConnectConfig {
             rights_file,
             identity_group_url_template,
             identity_ca_b64,
+            components: Vec::new(),
         })
     }
 
@@ -361,6 +370,7 @@ impl ConnectConfig {
                 "WORKSPACE_CONTROLLER_CONNECT_CLIENT_ID",
                 "WORKSPACE_CONTROLLER_CONNECT_RIGHTS_FILE",
                 "WORKSPACE_CONTROLLER_CONNECT_IDENTITY_GROUP_URL_TEMPLATE",
+                "WORKSPACE_CONTROLLER_CONNECT_COMPONENTS_JSON",
             ];
             if CONNECT_ONLY_ENVS.iter().any(|k| non_empty(k).is_some()) {
                 return Err(ConnectError::InvalidConfig {
@@ -460,6 +470,11 @@ impl ConnectConfig {
             None => non_empty("WORKSPACE_CONTROLLER_IDENTITY_CA_PEM"),
         };
 
+        let components = match non_empty("WORKSPACE_CONTROLLER_CONNECT_COMPONENTS_JSON") {
+            Some(raw_json) => parse_connect_components_json(&raw_json)?,
+            None => Vec::new(),
+        };
+
         let cfg = Self::new(
             listen_addr,
             installation_name,
@@ -477,7 +492,8 @@ impl ConnectConfig {
             identity_ca_pem.as_deref(),
         )?
         .with_connect_client_id(non_empty("WORKSPACE_CONTROLLER_CONNECT_CLIENT_ID"))?
-        .with_app_domain(non_empty("WORKSPACE_CONTROLLER_APP_DOMAIN"))?;
+        .with_app_domain(non_empty("WORKSPACE_CONTROLLER_APP_DOMAIN"))?
+        .with_components(components)?;
         Ok(Some(cfg))
     }
 
@@ -534,6 +550,22 @@ impl ConnectConfig {
             None => None,
         };
         Ok(self)
+    }
+
+    /// Configures optional installation-level components surfaced on the Connect Portal and its
+    /// left sidebar (`SPEC.md` §5.8, `#194`). Fails closed on duplicate IDs, >16 items, invalid
+    /// text, or unsafe URLs.
+    pub fn with_components(
+        mut self,
+        components: Vec<ConnectComponentLink>,
+    ) -> Result<Self, ConnectError> {
+        self.components = validate_connect_components_list(components)?;
+        Ok(self)
+    }
+
+    #[must_use]
+    pub fn components(&self) -> &[ConnectComponentLink] {
+        &self.components
     }
 
     #[must_use]
@@ -615,6 +647,110 @@ impl ConnectConfig {
     pub fn identity_ca_b64(&self) -> Option<&str> {
         self.identity_ca_b64.as_deref()
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConnectComponent {
+    id: String,
+    label: String,
+    url: String,
+    #[serde(default, deserialize_with = "deserialize_non_null_opt_string")]
+    description: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_non_null_opt_string")]
+    category: Option<String>,
+}
+
+fn deserialize_non_null_opt_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    String::deserialize(deserializer).map(Some)
+}
+
+/// Parses and strictly validates `WORKSPACE_CONTROLLER_CONNECT_COMPONENTS_JSON` (`SPEC.md` §5.8,
+/// `#194`): bounded JSON array (`<= 16` items, `<= 48 KiB`), closed object keys
+/// (`id`, `label`, `url`, optional `description`, optional `category`) refusing unknown keys,
+/// duplicate JSON keys, and explicit `null`, unique RFC 1035 `id`s, trimmed printable ASCII text,
+/// strictly validated multi-label DNS `https://` URLs, and zero-secret guard marker rejection.
+pub fn parse_connect_components_json(raw: &str) -> Result<Vec<ConnectComponentLink>, ConnectError> {
+    if raw.len() > MAX_CONNECT_COMPONENTS_JSON_BYTES {
+        return Err(ConnectError::InvalidConfig {
+            field: "connectComponents",
+            reason: "WORKSPACE_CONTROLLER_CONNECT_COMPONENTS_JSON exceeds 48 KiB limit",
+        });
+    }
+    let parsed: Vec<RawConnectComponent> =
+        serde_json::from_str(raw).map_err(|_| ConnectError::InvalidConfig {
+            field: "connectComponents",
+            reason: "WORKSPACE_CONTROLLER_CONNECT_COMPONENTS_JSON must be a valid JSON array of closed component objects without duplicate keys or null optional strings",
+        })?;
+    let out = parsed
+        .into_iter()
+        .map(|item| ConnectComponentLink {
+            id: item.id,
+            label: item.label,
+            url: item.url,
+            description: item.description,
+            category: item.category,
+        })
+        .collect();
+    validate_connect_components_list(out)
+}
+
+fn validate_connect_components_list(
+    components: Vec<ConnectComponentLink>,
+) -> Result<Vec<ConnectComponentLink>, ConnectError> {
+    if components.len() > MAX_CONNECT_COMPONENTS {
+        return Err(ConnectError::InvalidConfig {
+            field: "connectComponents",
+            reason: "installation.connect.components must contain at most 16 entries",
+        });
+    }
+    let mut seen_ids = BTreeSet::new();
+    for comp in &components {
+        if !is_connect_component_id(&comp.id) {
+            return Err(ConnectError::InvalidConfig {
+                field: "connectComponents",
+                reason: "component `id` must be a 1..=45 char lowercase RFC 1035 label",
+            });
+        }
+        if !seen_ids.insert(comp.id.as_str()) {
+            return Err(ConnectError::InvalidConfig {
+                field: "connectComponents",
+                reason: "component `id` values must be unique",
+            });
+        }
+        if !is_connect_component_text(&comp.label, MAX_CONNECT_COMPONENT_LABEL_LEN) {
+            return Err(ConnectError::InvalidConfig {
+                field: "connectComponents",
+                reason: "component `label` must be 1..=64 trimmed printable ASCII characters",
+            });
+        }
+        if validate_connect_component_url(&comp.url).is_none() {
+            return Err(ConnectError::InvalidConfig {
+                field: "connectComponents",
+                reason: "component `url` must be a strictly validated multi-label DNS https:// URL",
+            });
+        }
+        if let Some(ref desc) = comp.description
+            && !is_connect_component_text(desc, MAX_CONNECT_COMPONENT_DESCRIPTION_LEN)
+        {
+            return Err(ConnectError::InvalidConfig {
+                field: "connectComponents",
+                reason: "component `description` must be 1..=160 trimmed printable ASCII characters",
+            });
+        }
+        if let Some(ref cat) = comp.category
+            && !is_connect_component_text(cat, MAX_CONNECT_COMPONENT_CATEGORY_LEN)
+        {
+            return Err(ConnectError::InvalidConfig {
+                field: "connectComponents",
+                reason: "component `category` must be 1..=32 trimmed printable ASCII characters",
+            });
+        }
+    }
+    Ok(components)
 }
 
 fn read_bounded_ca_file(path: &Path) -> Result<String, ConnectError> {

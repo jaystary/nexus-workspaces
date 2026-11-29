@@ -1340,7 +1340,7 @@ false
     {{- fail "installation.connect must be omitted or a non-empty mapping" -}}
   {{- end -}}
   {{- range $k, $_ := $conn -}}
-    {{- if not (has $k (list "clientId" "hostname" "entryPort" "rightsFile" "identityGroupUrlTemplate")) -}}
+    {{- if not (has $k (list "clientId" "hostname" "entryPort" "rightsFile" "identityGroupUrlTemplate" "components")) -}}
       {{- fail (printf "unexpected key %q in installation.connect" $k) -}}
     {{- end -}}
   {{- end -}}
@@ -1403,8 +1403,126 @@ false
       {{- end -}}
     {{- end -}}
   {{- end -}}
+  {{- if hasKey $conn "components" -}}
+    {{- $comps := index $conn "components" -}}
+    {{- if or (not (kindIs "slice" $comps)) (gt (len $comps) 16) -}}
+      {{- fail "installation.connect.components must be a list of 0..=16 component objects" -}}
+    {{- end -}}
+    {{- $seenCompIds := dict -}}
+    {{- range $idx, $comp := $comps -}}
+      {{- if or (not (kindIs "map" $comp)) (empty $comp) -}}
+        {{- fail (printf "installation.connect.components[%d] must be a non-empty object" $idx) -}}
+      {{- end -}}
+      {{- range $ck, $_ := $comp -}}
+        {{- if not (has $ck (list "id" "label" "url" "description" "category")) -}}
+          {{- fail (printf "unexpected key %q in installation.connect.components[%d]" $ck $idx) -}}
+        {{- end -}}
+      {{- end -}}
+      {{- if not (hasKey $comp "id") -}}
+        {{- fail (printf "installation.connect.components[%d].id is required" $idx) -}}
+      {{- end -}}
+      {{- $cidVal := index $comp "id" -}}
+      {{- if or (not (kindIs "string" $cidVal)) (not (regexMatch "^[a-z](?:[a-z0-9-]{0,43}[a-z0-9])?$" $cidVal)) (eq (include "installation.hasForbiddenSecretMarker" $cidVal) "true") -}}
+        {{- fail (printf "installation.connect.components[%d].id must be a 1..=45 char lowercase RFC 1035 label free of secret markers, got %v" $idx $cidVal) -}}
+      {{- end -}}
+      {{- if hasKey $seenCompIds $cidVal -}}
+        {{- fail (printf "installation.connect.components[%d].id %q duplicates an earlier component" $idx $cidVal) -}}
+      {{- end -}}
+      {{- $_ := set $seenCompIds $cidVal true -}}
+      {{- if not (hasKey $comp "label") -}}
+        {{- fail (printf "installation.connect.components[%d].label is required" $idx) -}}
+      {{- end -}}
+      {{- $cLbl := index $comp "label" -}}
+      {{- if or (not (kindIs "string" $cLbl)) (lt (len $cLbl) 1) (gt (len $cLbl) 64) (not (regexMatch "^[!-~](?:[ -~]{0,62}[!-~])?$" $cLbl)) (eq (include "installation.hasForbiddenSecretMarker" $cLbl) "true") -}}
+        {{- fail (printf "installation.connect.components[%d].label must be 1..=64 trimmed printable ASCII chars free of secret markers, got %v" $idx $cLbl) -}}
+      {{- end -}}
+      {{- if not (hasKey $comp "url") -}}
+        {{- fail (printf "installation.connect.components[%d].url is required" $idx) -}}
+      {{- end -}}
+      {{- $cUrl := index $comp "url" -}}
+      {{- if or (not (kindIs "string" $cUrl)) (lt (len $cUrl) 9) (gt (len $cUrl) 2048) (not (regexMatch "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?:/[A-Za-z0-9._~:@!$&()*+,;=%/-]*)?$" $cUrl)) (eq (include "installation.hasForbiddenSecretMarker" $cUrl) "true") -}}
+        {{- fail (printf "installation.connect.components[%d].url must be a valid multi-label DNS https:// URL free of secret markers, got %v" $idx $cUrl) -}}
+      {{- end -}}
+      {{- $cRest := trimPrefix "https://" $cUrl -}}
+      {{- $cAuth := index (splitList "/" $cRest) 0 -}}
+      {{- $cHost := index (splitList ":" $cAuth) 0 -}}
+      {{- if gt (len $cHost) 253 -}}
+        {{- fail (printf "installation.connect.components[%d].url host exceeds 253 characters: %q" $idx $cHost) -}}
+      {{- end -}}
+      {{- if hasSuffix ".localhost" $cHost -}}
+        {{- fail (printf "installation.connect.components[%d].url must not target .localhost: %q" $idx $cHost) -}}
+      {{- end -}}
+      {{- $cLabels := splitList "." $cHost -}}
+      {{- $cLast := index $cLabels (sub (len $cLabels) 1) -}}
+      {{- if regexMatch "^(?:[0-9]+|0[xX][0-9a-fA-F]*)$" $cLast -}}
+        {{- fail (printf "installation.connect.components[%d].url must use a DNS hostname rather than a numeric IPv4 literal or alias: %q" $idx $cHost) -}}
+      {{- end -}}
+      {{- if and (eq (len $cLabels) 2) (hasPrefix "stream-" (index $cLabels 1)) -}}
+        {{- fail (printf "installation.connect.components[%d].url must not target a Stream namespace service: %q" $idx $cHost) -}}
+      {{- end -}}
+      {{- range $li, $lbl := $cLabels -}}
+        {{- if hasPrefix "stream-" $lbl -}}
+          {{- if lt (add $li 1) (len $cLabels) -}}
+            {{- if eq (index $cLabels (add $li 1)) "svc" -}}
+              {{- fail (printf "installation.connect.components[%d].url must not target a Stream namespace service: %q" $idx $cHost) -}}
+            {{- end -}}
+          {{- end -}}
+        {{- end -}}
+      {{- end -}}
+      {{- $cLower := lower $cUrl -}}
+      {{- if or (contains "%2f" $cLower) (contains "%5c" $cLower) (contains "\\" $cLower) -}}
+        {{- fail (printf "installation.connect.components[%d].url must not contain encoded slashes: %q" $idx $cUrl) -}}
+      {{- end -}}
+      {{- range $seg := (slice (splitList "/" $cRest) 1) -}}
+        {{- $normSeg := replace "%2e" "." (lower $seg) -}}
+        {{- if or (eq $normSeg ".") (eq $normSeg "..") -}}
+          {{- fail (printf "installation.connect.components[%d].url must not contain . or .. path traversal segments: %q" $idx $cUrl) -}}
+        {{- end -}}
+      {{- end -}}
+      {{- if hasKey $comp "description" -}}
+        {{- $cDesc := index $comp "description" -}}
+        {{- if or (not (kindIs "string" $cDesc)) (lt (len $cDesc) 1) (gt (len $cDesc) 160) (not (regexMatch "^[!-~](?:[ -~]{0,158}[!-~])?$" $cDesc)) (eq (include "installation.hasForbiddenSecretMarker" $cDesc) "true") -}}
+          {{- fail (printf "installation.connect.components[%d].description must be 1..=160 trimmed printable ASCII chars free of secret markers, got %v" $idx $cDesc) -}}
+        {{- end -}}
+      {{- end -}}
+      {{- if hasKey $comp "category" -}}
+        {{- $cCat := index $comp "category" -}}
+        {{- if or (not (kindIs "string" $cCat)) (lt (len $cCat) 1) (gt (len $cCat) 32) (not (regexMatch "^[!-~](?:[ -~]{0,30}[!-~])?$" $cCat)) (eq (include "installation.hasForbiddenSecretMarker" $cCat) "true") -}}
+          {{- fail (printf "installation.connect.components[%d].category must be 1..=32 trimmed printable ASCII chars free of secret markers, got %v" $idx $cCat) -}}
+        {{- end -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
 true
 {{- end -}}
+{{- end -}}
+
+{{- define "installation.hasForbiddenSecretMarker" -}}
+{{- if regexMatch "(?i)(?:private key-----|client-key-data|client-certificate-data|client_secret|access_token|id_token|refresh_token|(?:^|\\s)token:)" . -}}
+true
+{{- else if regexMatch "eyJ[A-Za-z0-9_-]{5,}\\.eyJ[A-Za-z0-9_-]{5,}\\.[A-Za-z0-9_-]{8,}" . -}}
+true
+{{- else -}}
+false
+{{- end -}}
+{{- end -}}
+
+{{- define "installation.connectComponentsJson" -}}
+{{- $inst := .Values.installation -}}
+{{- $conn := $inst.connect | default dict -}}
+{{- $comps := index $conn "components" | default list -}}
+{{- $out := list -}}
+{{- range $comp := $comps -}}
+  {{- $entry := dict "id" (index $comp "id") "label" (index $comp "label") "url" (index $comp "url") -}}
+  {{- if hasKey $comp "description" -}}
+    {{- $_ := set $entry "description" (index $comp "description") -}}
+  {{- end -}}
+  {{- if hasKey $comp "category" -}}
+    {{- $_ := set $entry "category" (index $comp "category") -}}
+  {{- end -}}
+  {{- $out = append $out $entry -}}
+{{- end -}}
+{{- toRawJson $out -}}
 {{- end -}}
 
 {{- define "installation.connectHostname" -}}

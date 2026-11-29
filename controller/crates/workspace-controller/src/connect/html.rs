@@ -22,13 +22,19 @@
 //! Lists zero members and joins nothing. Styled strictly with dark v3 design tokens, chip forms,
 //! and button forms.
 
+use std::collections::BTreeSet;
+
 use workspace_model::budgets::BudgetState;
 use workspace_model::declarations::{DesktopStorageMode, DesktopWorkVolumeMode};
 use workspace_model::domain::{AccessMode, Lifecycle, RuntimeKind};
+use workspace_model::quantities::{
+    has_forbidden_connect_component_marker, is_connect_component_id,
+};
 
 use crate::budget::StreamBudgetCard;
 use crate::connect::links::{
-    AppLaunchLink, DesktopLaunchLink, RightsFileLink, TerminalLaunchLink, validate_safe_https_link,
+    AppLaunchLink, ConnectComponentLink, DesktopLaunchLink, RightsFileLink, TerminalLaunchLink,
+    validate_connect_component_url, validate_safe_https_link,
 };
 
 /// View model for one authorized Stream row rendered on the connect page.
@@ -70,6 +76,7 @@ pub struct ConnectPageView {
     pub sign_out_url: String,
     pub has_custom_identity_ca: bool,
     pub streams: Vec<StreamConnectCard>,
+    pub components: Vec<ConnectComponentLink>,
 }
 
 /// Strict Content-Security-Policy blocking scripts, external assets, frames, forms, and base overrides.
@@ -113,13 +120,43 @@ pub fn render_connect_page_html(view: &ConnectPageView) -> String {
         .as_deref()
         .and_then(validate_safe_https_link);
     let count = view.streams.len();
+    let mut seen_component_ids: BTreeSet<&str> = BTreeSet::new();
+    let safe_components: Vec<(&ConnectComponentLink, String)> = if view.caller_groups.is_empty() {
+        Vec::new()
+    } else {
+        view.components
+            .iter()
+            .filter_map(|comp| {
+                if comp.label.trim().is_empty()
+                    || has_forbidden_connect_component_marker(&comp.id)
+                    || has_forbidden_connect_component_marker(&comp.label)
+                    || comp
+                        .description
+                        .as_deref()
+                        .is_some_and(has_forbidden_connect_component_marker)
+                    || comp
+                        .category
+                        .as_deref()
+                        .is_some_and(has_forbidden_connect_component_marker)
+                {
+                    return None;
+                }
+                let safe_url = validate_connect_component_url(&comp.url)?;
+                if !seen_component_ids.insert(comp.id.as_str()) {
+                    return None;
+                }
+                Some((comp, safe_url))
+            })
+            .collect()
+    };
+    let comp_count = safe_components.len();
     let any_kubectl = view.streams.iter().any(|c| c.has_kubectl_access);
     let any_interactive = view
         .streams
         .iter()
         .any(|c| c.desktop.is_some() || c.terminal.is_some() || !c.applications.is_empty());
 
-    let mut html = String::with_capacity(10240 + count * 2048);
+    let mut html = String::with_capacity(10240 + count * 2048 + comp_count * 512);
     html.push_str(
         "<!DOCTYPE html>\n<html lang=\"en\" data-theme=\"dark\">\n<head>\n<meta charset=\"utf-8\">\n",
     );
@@ -169,7 +206,17 @@ pub fn render_connect_page_html(view: &ConnectPageView) -> String {
             render_sidebar_stream_entry(&mut html, card);
         }
     }
-    html.push_str("</div>\n</div>\n");
+    html.push_str("</div>\n");
+    if !safe_components.is_empty() {
+        html.push_str("<div class=\"fx-nav-group\" aria-label=\"Installation Components\">\n<div class=\"fx-navh\">Components (");
+        html.push_str(&comp_count.to_string());
+        html.push_str(")</div>\n");
+        for (comp, safe_url) in &safe_components {
+            render_sidebar_component_entry(&mut html, comp, safe_url);
+        }
+        html.push_str("</div>\n");
+    }
+    html.push_str("</div>\n");
 
     if let Some(ref account_url) = safe_account_url {
         html.push_str("<div class=\"fx-side-portal\">\n");
@@ -323,6 +370,22 @@ pub fn render_connect_page_html(view: &ConnectPageView) -> String {
         html.push_str("</div>\n");
     }
 
+    if !safe_components.is_empty() {
+        html.push_str("<section class=\"components-section\" id=\"installation-components\" aria-label=\"Installation Components\">\n");
+        html.push_str("<div class=\"section-head\">\n<h2>Installation Components</h2>\n<span class=\"fx-chip fx-num\">");
+        html.push_str(&comp_count.to_string());
+        if comp_count == 1 {
+            html.push_str(" Component");
+        } else {
+            html.push_str(" Components");
+        }
+        html.push_str("</span>\n</div>\n<div class=\"component-grid\">\n");
+        for (comp, safe_url) in &safe_components {
+            render_component_card(&mut html, comp, safe_url);
+        }
+        html.push_str("</div>\n</section>\n");
+    }
+
     html.push_str("</main>\n");
     html.push_str("<footer class=\"wrap footer\">\n");
     html.push_str("Read-only connect endpoint &middot; Shows only workspaces granted by your verified groups &middot; Lists no members and serves no tokens or private keys.\n");
@@ -403,6 +466,69 @@ fn render_sidebar_stream_entry(html: &mut String, card: &StreamConnectCard) {
         html.push_str("</div>\n");
     }
     html.push_str("</div>\n");
+}
+
+fn render_sidebar_component_entry(html: &mut String, comp: &ConnectComponentLink, safe_url: &str) {
+    let label = escape_html(&comp.label);
+    let initial = comp
+        .label
+        .chars()
+        .chain(comp.id.chars())
+        .find(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .unwrap_or('C');
+    html.push_str("<a class=\"fx-nav fx-nav-comp\" href=\"");
+    html.push_str(&escape_html(safe_url));
+    html.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\" title=\"");
+    html.push_str(&label);
+    html.push_str("\">\n<span class=\"fx-ws-badge fx-comp-badge\" aria-hidden=\"true\">");
+    html.push(initial);
+    html.push_str("</span>\n<span class=\"fx-clip\">");
+    html.push_str(&label);
+    html.push_str("</span>\n<span class=\"fx-ext\" aria-hidden=\"true\">&nearr;</span>\n</a>\n");
+}
+
+fn render_component_card(html: &mut String, comp: &ConnectComponentLink, safe_url: &str) {
+    let id = escape_html(&comp.id);
+    let label = escape_html(&comp.label);
+    let display_url = escape_html(safe_url.strip_prefix("https://").unwrap_or(safe_url));
+
+    html.push_str("<article class=\"mb-karte component-card\"");
+    if is_connect_component_id(&comp.id) {
+        html.push_str(" id=\"component-");
+        html.push_str(&id);
+        html.push('"');
+    }
+    html.push_str(" data-component=\"");
+    html.push_str(&id);
+    html.push_str(
+        "\">\n<div class=\"component-card-head\">\n<div class=\"component-title-row\">\n",
+    );
+    html.push_str("<h3 class=\"component-name\">");
+    html.push_str(&label);
+    html.push_str("</h3>\n");
+    if let Some(ref category) = comp.category
+        && !category.trim().is_empty()
+    {
+        html.push_str("<span class=\"fx-chip\">");
+        html.push_str(&escape_html(category));
+        html.push_str("</span>\n");
+    }
+    html.push_str("</div>\n<a class=\"fx-btn component-launch\" href=\"");
+    html.push_str(&escape_html(safe_url));
+    html.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\" aria-label=\"Open ");
+    html.push_str(&label);
+    html.push_str("\">Open &nearr;</a>\n</div>\n");
+    if let Some(ref desc) = comp.description
+        && !desc.trim().is_empty()
+    {
+        html.push_str("<p class=\"component-desc\">");
+        html.push_str(&escape_html(desc));
+        html.push_str("</p>\n");
+    }
+    html.push_str("<div class=\"component-meta\"><code class=\"fx-code\">");
+    html.push_str(&display_url);
+    html.push_str("</code></div>\n</article>\n");
 }
 
 const NEXUS_LOGO_SVG: &str = r#"<svg viewBox="0 0 422 100" preserveAspectRatio="xMinYMid slice" role="img" aria-label="Nexus"><g><rect x="0" y="0" width="20" height="14" rx="2" fill="var(--fx-brand-ink)"/><rect x="24" y="0" width="24" height="14" rx="2" fill="var(--fx-brand-red)"/><rect x="80" y="0" width="20" height="14" rx="2" fill="var(--fx-brand-ink)"/></g><g><rect x="0" y="21.5" width="20" height="14" rx="2" fill="var(--fx-brand-ink)"/><rect x="31" y="21.5" width="24" height="14" rx="2" fill="var(--fx-brand-red)"/><rect x="80" y="21.5" width="20" height="14" rx="2" fill="var(--fx-brand-ink)"/></g><g><rect x="0" y="43" width="20" height="14" rx="2" fill="var(--fx-brand-ink)"/><rect x="38" y="43" width="24" height="14" rx="2" fill="var(--fx-brand-red)"/><rect x="80" y="43" width="20" height="14" rx="2" fill="var(--fx-brand-ink)"/></g><g><rect x="0" y="64.5" width="20" height="14" rx="2" fill="var(--fx-brand-ink)"/><rect x="45" y="64.5" width="24" height="14" rx="2" fill="var(--fx-brand-red)"/><rect x="80" y="64.5" width="20" height="14" rx="2" fill="var(--fx-brand-ink)"/></g><g><rect x="0" y="86" width="20" height="14" rx="2" fill="var(--fx-brand-ink)"/><rect x="52" y="86" width="24" height="14" rx="2" fill="var(--fx-brand-red)"/><rect x="80" y="86" width="20" height="14" rx="2" fill="var(--fx-brand-ink)"/></g><g transform="translate(138.25 23.38) scale(0.619)"><clipPath id="nx-logo-clip"><rect x="-20" y="-7" width="104" height="100"/></clipPath><path fill="none" stroke="var(--fx-brand-ink)" stroke-width="14" stroke-linejoin="round" d="M0,93V-7M0,32A32,32 0 0 1 64,32V93"/><path fill="none" stroke="var(--fx-brand-ink)" stroke-width="14" stroke-linejoin="round" transform="translate(94 0)" d="M0,43H93M86,43A43,43 0 1 0 76,70.6"/><g transform="translate(207 0)" clip-path="url(#nx-logo-clip)"><path fill="none" stroke="var(--fx-brand-ink)" stroke-width="14" stroke-linejoin="round" d="M-6.4,-17L70.4,103M70.4,-17L-6.4,103"/></g><path fill="none" stroke="var(--fx-brand-ink)" stroke-width="14" stroke-linejoin="round" transform="translate(300 0)" d="M0,-7V54A32,32 0 0 0 64,54M64,-7V93"/><path fill="none" stroke="var(--fx-brand-ink)" stroke-width="14" stroke-linejoin="round" transform="translate(396 0)" d="M51.5,12.4A27,21.5 0 1 0 27,43A27,21.5 0 1 1 2.5,73.6"/></g></svg>"#;
@@ -937,6 +1063,16 @@ code, pre, .fx-code { font-family: var(--fx-mono); font-size: 13.5px; }
     padding: 0;
     justify-content: center;
   }
+  #sidebar-toggle:checked ~ .fx-side a.fx-nav.fx-nav-comp > span.fx-ext {
+    display: inline;
+    position: absolute;
+    top: 4px;
+    right: 5px;
+    margin: 0;
+    font-size: 10px;
+    line-height: 1;
+    color: var(--fx-link);
+  }
   #sidebar-toggle:checked ~ .fx-side .fx-nav-links > .fx-nav-group + .fx-nav-group {
     border-top: 1px solid var(--db-adaptive-on-bg-basic-emphasis-50-default);
     padding-top: 10px;
@@ -1099,6 +1235,19 @@ code, pre, .fx-code { font-family: var(--fx-mono); font-size: 13.5px; }
   font-size: 12px;
   color: var(--db-adaptive-on-bg-basic-emphasis-70-default);
   flex: none;
+}
+.fx-nav-comp { position: relative; }
+.fx-nav-comp .fx-ext { margin-left: auto; }
+.fx-comp-badge {
+  border-radius: 999px;
+  border-color: var(--db-adaptive-on-bg-basic-emphasis-60-default);
+  color: var(--fx-link);
+  background: var(--db-adaptive-bg-basic-level-2-default);
+}
+.fx-nav-comp:hover .fx-comp-badge {
+  border-color: var(--fx-accent);
+  color: var(--fx-accent);
+  background: var(--fx-accent-soft);
 }
 .fx-side-portal {
   margin-top: auto;
@@ -1407,6 +1556,65 @@ main.wrap { padding-top: 22px; padding-bottom: 32px; }
   flex-direction: column;
   gap: 16px;
 }
+.components-section {
+  margin-top: 28px;
+  scroll-margin-top: 96px;
+}
+.component-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));
+  gap: 16px;
+}
+.component-card {
+  min-width: 0;
+  gap: 10px;
+  scroll-margin-top: 96px;
+}
+.component-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.component-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+  flex: 1 1 180px;
+}
+.component-name {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  overflow-wrap: anywhere;
+}
+.component-launch {
+  height: 36px;
+  padding: 0 14px;
+  font-size: 14px;
+  flex: none;
+}
+.component-desc {
+  margin: 0;
+  font-size: 14.5px;
+  color: var(--db-adaptive-on-bg-basic-emphasis-80-default);
+  overflow-wrap: anywhere;
+}
+.component-meta {
+  margin-top: auto;
+  padding-top: 8px;
+  border-top: 1px solid var(--db-adaptive-on-bg-basic-emphasis-40-default);
+  min-width: 0;
+}
+.component-meta code {
+  font-size: 12.5px;
+  color: var(--db-adaptive-on-bg-basic-emphasis-70-default);
+  overflow-wrap: anywhere;
+}
 .card-head {
   display: flex;
   justify-content: space-between;
@@ -1694,6 +1902,7 @@ mod tests {
             account_console_url: Some("https://id.kestrel.example.org/realms/kestrel/account".to_owned()),
             sign_out_url: "/oauth2/sign_out?rd=https%3A%2F%2Fid.kestrel.example.org%2Frealms%2Fkestrel%2Fprotocol%2Fopenid-connect%2Flogout".to_owned(),
             has_custom_identity_ca: false,
+            components: Vec::new(),
             streams: vec![StreamConnectCard {
                 name: "orchard".to_owned(),
                 lifecycle: Lifecycle::Active,
@@ -1806,6 +2015,7 @@ mod tests {
             ),
             sign_out_url: "/oauth2/sign_out".to_owned(),
             has_custom_identity_ca: false,
+            components: Vec::new(),
             streams: vec![
                 make_card(
                     "warn-stream",
@@ -1886,6 +2096,7 @@ mod tests {
             ),
             sign_out_url: "/oauth2/sign_out".to_owned(),
             has_custom_identity_ca: true,
+            components: Vec::new(),
             streams: vec![StreamConnectCard {
                 name: "meadow".to_owned(),
                 lifecycle,
@@ -1987,5 +2198,151 @@ mod tests {
         assert!(!sleep_html.contains("Open Terminal"));
         assert!(!sleep_html.contains("Open docs-ui"));
         assert!(sleep_html.contains("paused (sleeping)"));
+    }
+
+    #[test]
+    fn renders_optional_installation_components_and_omits_when_empty_or_unsafe() {
+        let base_view =
+            |caller_groups: Vec<String>, components: Vec<ConnectComponentLink>| ConnectPageView {
+                installation_name: "kestrel-eu".to_owned(),
+                factory_name: "kestrel".to_owned(),
+                connect_hostname: "connect.streams.kestrel.example.org".to_owned(),
+                identity_issuer: "https://id.kestrel.example.org/realms/kestrel".to_owned(),
+                caller_display_name: "Portal User".to_owned(),
+                caller_user: "uid-portal".to_owned(),
+                caller_groups,
+                account_console_url: Some(
+                    "https://id.kestrel.example.org/realms/kestrel/account".to_owned(),
+                ),
+                sign_out_url: "/oauth2/sign_out".to_owned(),
+                has_custom_identity_ca: false,
+                streams: Vec::new(),
+                components,
+            };
+        let member_groups = vec!["/kestrel/meadow/dev".to_owned()];
+
+        // 1. Omitted / empty components renders zero component DOM or sidebar group.
+        let empty_html = render_connect_page_html(&base_view(member_groups.clone(), Vec::new()));
+        let empty_body = empty_html.split_once("</style>").unwrap().1;
+        assert!(!empty_body.contains("installation-components"));
+        assert!(!empty_body.contains("Installation Components"));
+        assert!(!empty_body.contains("fx-nav-comp"));
+
+        // 2. Caller with zero installation-scoped groups sees ZERO components (prevents
+        //    cross-factory enumeration under `--email-domain=*`).
+        let no_groups_html = render_connect_page_html(&base_view(
+            Vec::new(),
+            vec![ConnectComponentLink {
+                id: "catalog".to_owned(),
+                label: "Catalog".to_owned(),
+                url: "https://portal.apps.kestrel.example.org/catalog/".to_owned(),
+                description: Some("Signed installation policies.".to_owned()),
+                category: Some("Governance".to_owned()),
+            }],
+        ));
+        let no_groups_body = no_groups_html.split_once("</style>").unwrap().1;
+        assert!(!no_groups_body.contains("installation-components"));
+        assert!(!no_groups_body.contains("fx-nav-comp"));
+        assert!(!no_groups_body.contains("portal.apps.kestrel.example.org"));
+
+        // 3. Only unsafe component URLs or zero-secret guard markers -> dropped structurally with
+        //    zero empty section / dead links.
+        let unsafe_only_html = render_connect_page_html(&base_view(
+            member_groups.clone(),
+            vec![
+                ConnectComponentLink {
+                    id: "bad-js".to_owned(),
+                    label: "Bad JS".to_owned(),
+                    url: "javascript:alert(1)".to_owned(),
+                    description: None,
+                    category: None,
+                },
+                ConnectComponentLink {
+                    id: "bad-http".to_owned(),
+                    label: "Bad HTTP".to_owned(),
+                    url: "http://catalog.example.org/".to_owned(),
+                    description: None,
+                    category: None,
+                },
+                ConnectComponentLink {
+                    id: "bad-svc".to_owned(),
+                    label: "Bad Svc".to_owned(),
+                    url: "https://svc.stream-alpha.svc/".to_owned(),
+                    description: None,
+                    category: None,
+                },
+                ConnectComponentLink {
+                    id: "bad-marker".to_owned(),
+                    label: "Rotate API token: monthly".to_owned(),
+                    url: "https://catalog.example.org/".to_owned(),
+                    description: None,
+                    category: None,
+                },
+            ],
+        ));
+        let unsafe_only_body = unsafe_only_html.split_once("</style>").unwrap().1;
+        assert!(!unsafe_only_body.contains("installation-components"));
+        assert!(!unsafe_only_body.contains("javascript:"));
+        assert!(!unsafe_only_body.contains("Bad JS"));
+        assert!(!unsafe_only_body.contains("bad-marker"));
+
+        // 4. Valid components for authorized factory caller render in sidebar + main section with
+        //    strict HTML escaping, deduplicated IDs, WCAG non-color rail badge distinction, zero
+        //    JS, and zero unsafe links.
+        let full_html = render_connect_page_html(&base_view(
+            member_groups,
+            vec![
+                ConnectComponentLink {
+                    id: "catalog".to_owned(),
+                    label: "Rules & <Catalog>".to_owned(),
+                    url: "https://portal.apps.kestrel.example.org/catalog/".to_owned(),
+                    description: Some("Browse \"signed\" policies & timelines <ok>.".to_owned()),
+                    category: Some("Governance & <Audit>".to_owned()),
+                },
+                // Duplicate id dropped cleanly even if constructed directly.
+                ConnectComponentLink {
+                    id: "catalog".to_owned(),
+                    label: "Duplicate Catalog".to_owned(),
+                    url: "https://dup.example.org/".to_owned(),
+                    description: None,
+                    category: None,
+                },
+                ConnectComponentLink {
+                    id: "ledger".to_owned(),
+                    label: "Ledger".to_owned(),
+                    url: "https://ledger.kestrel.example.org:8443/overview".to_owned(),
+                    description: None,
+                    category: None,
+                },
+            ],
+        ));
+        let full_body = full_html.split_once("</style>").unwrap().1;
+        assert!(!full_html.contains("<script"));
+        assert!(!full_html.contains("@font-face"));
+        assert!(!full_html.contains("@keyframes"));
+        assert!(!full_html.contains("transition:"));
+        assert!(!full_html.contains("animation:"));
+        assert!(
+            full_html
+                .contains("#sidebar-toggle:checked ~ .fx-side a.fx-nav.fx-nav-comp > span.fx-ext")
+        );
+        assert!(full_html.contains("border-radius: 999px;"));
+        assert!(full_body.contains("id=\"installation-components\""));
+        assert!(full_body.contains("<h2>Installation Components</h2>"));
+        assert!(full_body.contains("2 Components"));
+        assert!(full_body.contains("Components (2)"));
+        assert!(full_body.contains("id=\"component-catalog\" data-component=\"catalog\""));
+        assert!(full_body.contains("id=\"component-ledger\" data-component=\"ledger\""));
+        assert!(full_body.contains("Rules &amp; &lt;Catalog&gt;"));
+        assert!(
+            full_body.contains("Browse &quot;signed&quot; policies &amp; timelines &lt;ok&gt;.")
+        );
+        assert!(full_body.contains("Governance &amp; &lt;Audit&gt;"));
+        assert!(full_body.contains(
+            "href=\"https://portal.apps.kestrel.example.org/catalog/\" target=\"_blank\" rel=\"noopener noreferrer\""
+        ));
+        assert!(full_body.contains("portal.apps.kestrel.example.org/catalog/"));
+        assert!(full_body.contains("ledger.kestrel.example.org:8443/overview"));
+        assert!(!full_body.contains("Duplicate Catalog"));
     }
 }

@@ -831,6 +831,14 @@
             "identityGroupUrlTemplate": {
               "$ref": "#/$defs/identityGroupUrlTemplate",
               "description": "Optional https:// URL template (placeholders {factory}, {stream}, {role}, {group}) overriding the per-Stream identity-service group link for non-Keycloak IdPs (W18)."
+            },
+            "components": {
+              "type": "array",
+              "maxItems": 16,
+              "description": "Optional deployed installation-level platform components surfaced alongside Accessible Workspaces on the Connect Portal and its left sidebar (SPEC.md section 5.8, #194). Omitted or empty by default with zero dead links and zero render drift.",
+              "items": {
+                "$ref": "#/$defs/connectComponent"
+              }
             }
           }
         },
@@ -1300,6 +1308,59 @@
       "minLength": 9,
       "maxLength": 2048,
       "pattern": "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?:/(?:[A-Za-z0-9._~:@!$&()*+,;=%/-]|\\{(?:factory|stream|role|group)\\})*)?(?:\\?(?:[A-Za-z0-9._~:@!$&()*+,;=%/?-]|\\{(?:factory|stream|role|group)\\})*)?(?:#(?:[A-Za-z0-9._~:@!$&()*+,;=%/?-]|\\{(?:factory|stream|role|group)\\})*)?$"
+    },
+    "connectComponentId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 45,
+      "pattern": "^[a-z](?:[a-z0-9-]{0,43}[a-z0-9])?$"
+    },
+    "connectComponentUrl": {
+      "type": "string",
+      "minLength": 9,
+      "maxLength": 2048,
+      "pattern": "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?:/[A-Za-z0-9._~:@!$&()*+,;=%/-]*)?$",
+      "description": "Multi-label DNS https:// URL (hostname <= 253 chars; check, Helm, and controller additionally enforce DNS hostname length <= 253, no .localhost/numeric IPv4/Stream cluster service hosts, no path traversal, and no secret markers)."
+    },
+    "connectComponent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "label",
+        "url"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/connectComponentId",
+          "description": "Unique lowercase RFC 1035 component identifier (1..=45 chars, unique within installation.connect.components; must not contain zero-secret guard markers)."
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[!-~](?:[ -~]{0,62}[!-~])?$",
+          "description": "Human-readable component display label (1..=64 printable ASCII characters without leading or trailing space; must not contain zero-secret guard markers)."
+        },
+        "url": {
+          "$ref": "#/$defs/connectComponentUrl",
+          "description": "Strictly validated multi-label DNS https:// launch URL (hostname <= 253 chars; no quotes, query, fragment, userinfo, .localhost, numeric IPv4 aliases, Stream cluster services, path traversal, or zero-secret guard markers)."
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160,
+          "pattern": "^[!-~](?:[ -~]{0,158}[!-~])?$",
+          "description": "Optional concise summary rendered on the component card (1..=160 printable ASCII characters without leading or trailing space; must not contain zero-secret guard markers)."
+        },
+        "category": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "pattern": "^[!-~](?:[ -~]{0,30}[!-~])?$",
+          "description": "Optional short category badge rendered beside the component label (1..=32 printable ASCII characters without leading or trailing space; must not contain zero-secret guard markers)."
+        }
+      }
     },
     "urlPath": {
       "type": "string",

@@ -123,7 +123,7 @@ In `installation.yaml`:
 | `identity.workloadSubject` | the one service account per Stream that may exchange |
 | `identity.certificateAuthority` | optional inline PEM X.509 CA bundle trusted by Stream virtual API servers and `workspace-controller` for private-CA issuers |
 | `identity.loginRedirectUris` | optional OAuth 2.0 redirect URIs (`https://` or loopback `http://`) for each Stream's `stream-<stream>-login` PKCE client |
-| `connect` | optional self-service Stream connect page behind `oauth2-proxy` (`clientId`, optional `hostname`, `entryPort`, `rightsFile`, `identityGroupUrlTemplate`; `SPEC.md` §5.8) |
+| `connect` | optional self-service Stream connect page behind `oauth2-proxy` (`clientId`, optional `hostname`, `entryPort`, `rightsFile`, `identityGroupUrlTemplate`, `components`; `SPEC.md` §5.8) |
 | `controller.identityClientId` | the controller's own client at the identity service |
 | `core.kernelAudience`, `core.trustDomain` | the kernel's token audience and the SPIFFE trust domain |
 
