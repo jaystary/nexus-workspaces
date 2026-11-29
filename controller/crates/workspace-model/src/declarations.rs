@@ -3265,7 +3265,7 @@ fn validate_connect_components(
             "id",
             is_connect_component_id,
             "schema",
-            "must be a lowercase RFC 1035 label (1..=45 characters)",
+            "must be a lowercase RFC 1035 label (1..=45 characters) free of secret markers",
         );
         let label = ctx.require_formatted_string(
             item_obj,
@@ -3273,7 +3273,7 @@ fn validate_connect_components(
             "label",
             |s| is_connect_component_text(s, MAX_CONNECT_COMPONENT_LABEL_LEN),
             "schema",
-            "must be 1..=64 printable ASCII characters without leading or trailing space",
+            "must be 1..=64 printable ASCII characters without leading or trailing space or secret markers",
         );
         let url = ctx.require_formatted_string(
             item_obj,
@@ -3281,7 +3281,7 @@ fn validate_connect_components(
             "url",
             is_connect_component_url_syntax,
             "schema",
-            "must be a valid multi-label DNS https:// URL without quotes, query, fragment, whitespace, or userinfo",
+            "must be a valid multi-label DNS https:// URL (host <= 253 chars) without quotes, query, fragment, whitespace, userinfo, or secret markers",
         );
         let description = match item_obj.get("description") {
             Some(dv) => {
@@ -3298,7 +3298,7 @@ fn validate_connect_components(
                             "schema-invalid-format",
                             "schema",
                             format!(
-                                "`{dptr}` must be 1..={MAX_CONNECT_COMPONENT_DESCRIPTION_LEN} printable ASCII characters without leading or trailing space"
+                                "`{dptr}` must be 1..={MAX_CONNECT_COMPONENT_DESCRIPTION_LEN} printable ASCII characters without leading or trailing space or secret markers"
                             ),
                         );
                         None
@@ -3329,7 +3329,7 @@ fn validate_connect_components(
                             "schema-invalid-format",
                             "schema",
                             format!(
-                                "`{cptr}` must be 1..={MAX_CONNECT_COMPONENT_CATEGORY_LEN} printable ASCII characters without leading or trailing space"
+                                "`{cptr}` must be 1..={MAX_CONNECT_COMPONENT_CATEGORY_LEN} printable ASCII characters without leading or trailing space or secret markers"
                             ),
                         );
                         None

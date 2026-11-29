@@ -25,6 +25,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde::Deserialize;
 use tokio::sync::watch;
 use workspace_model::MAX_FACTORY_NAME_LEN;
 use workspace_model::config::ControllerConfig;
@@ -648,10 +649,30 @@ impl ConnectConfig {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConnectComponent {
+    id: String,
+    label: String,
+    url: String,
+    #[serde(default, deserialize_with = "deserialize_non_null_opt_string")]
+    description: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_non_null_opt_string")]
+    category: Option<String>,
+}
+
+fn deserialize_non_null_opt_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    String::deserialize(deserializer).map(Some)
+}
+
 /// Parses and strictly validates `WORKSPACE_CONTROLLER_CONNECT_COMPONENTS_JSON` (`SPEC.md` §5.8,
 /// `#194`): bounded JSON array (`<= 16` items, `<= 48 KiB`), closed object keys
-/// (`id`, `label`, `url`, optional `description`, optional `category`), unique RFC 1035 `id`s,
-/// trimmed printable ASCII text, and strictly validated multi-label DNS `https://` URLs.
+/// (`id`, `label`, `url`, optional `description`, optional `category`) refusing unknown keys,
+/// duplicate JSON keys, and explicit `null`, unique RFC 1035 `id`s, trimmed printable ASCII text,
+/// strictly validated multi-label DNS `https://` URLs, and zero-secret guard marker rejection.
 pub fn parse_connect_components_json(raw: &str) -> Result<Vec<ConnectComponentLink>, ConnectError> {
     if raw.len() > MAX_CONNECT_COMPONENTS_JSON_BYTES {
         return Err(ConnectError::InvalidConfig {
@@ -659,93 +680,21 @@ pub fn parse_connect_components_json(raw: &str) -> Result<Vec<ConnectComponentLi
             reason: "WORKSPACE_CONTROLLER_CONNECT_COMPONENTS_JSON exceeds 48 KiB limit",
         });
     }
-    let parsed: serde_json::Value =
+    let parsed: Vec<RawConnectComponent> =
         serde_json::from_str(raw).map_err(|_| ConnectError::InvalidConfig {
             field: "connectComponents",
-            reason: "WORKSPACE_CONTROLLER_CONNECT_COMPONENTS_JSON must be valid JSON",
+            reason: "WORKSPACE_CONTROLLER_CONNECT_COMPONENTS_JSON must be a valid JSON array of closed component objects without duplicate keys or null optional strings",
         })?;
-    let Some(arr) = parsed.as_array() else {
-        return Err(ConnectError::InvalidConfig {
-            field: "connectComponents",
-            reason: "WORKSPACE_CONTROLLER_CONNECT_COMPONENTS_JSON must be a JSON array",
-        });
-    };
-    if arr.len() > MAX_CONNECT_COMPONENTS {
-        return Err(ConnectError::InvalidConfig {
-            field: "connectComponents",
-            reason: "installation.connect.components must contain at most 16 entries",
-        });
-    }
-
-    let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
-        let Some(obj) = item.as_object() else {
-            return Err(ConnectError::InvalidConfig {
-                field: "connectComponents",
-                reason: "every component entry must be a JSON object",
-            });
-        };
-        if obj.keys().any(|k| {
-            !matches!(
-                k.as_str(),
-                "id" | "label" | "url" | "description" | "category"
-            )
-        }) {
-            return Err(ConnectError::InvalidConfig {
-                field: "connectComponents",
-                reason: "component entry contains an unexpected key",
-            });
-        }
-        let Some(id) = obj.get("id").and_then(serde_json::Value::as_str) else {
-            return Err(ConnectError::InvalidConfig {
-                field: "connectComponents",
-                reason: "component entry requires string field `id`",
-            });
-        };
-        let Some(label) = obj.get("label").and_then(serde_json::Value::as_str) else {
-            return Err(ConnectError::InvalidConfig {
-                field: "connectComponents",
-                reason: "component entry requires string field `label`",
-            });
-        };
-        let Some(url) = obj.get("url").and_then(serde_json::Value::as_str) else {
-            return Err(ConnectError::InvalidConfig {
-                field: "connectComponents",
-                reason: "component entry requires string field `url`",
-            });
-        };
-        let description = match obj.get("description") {
-            Some(v) => {
-                let Some(s) = v.as_str() else {
-                    return Err(ConnectError::InvalidConfig {
-                        field: "connectComponents",
-                        reason: "component field `description` must be a string when present",
-                    });
-                };
-                Some(s.to_owned())
-            }
-            None => None,
-        };
-        let category = match obj.get("category") {
-            Some(v) => {
-                let Some(s) = v.as_str() else {
-                    return Err(ConnectError::InvalidConfig {
-                        field: "connectComponents",
-                        reason: "component field `category` must be a string when present",
-                    });
-                };
-                Some(s.to_owned())
-            }
-            None => None,
-        };
-        out.push(ConnectComponentLink {
-            id: id.to_owned(),
-            label: label.to_owned(),
-            url: url.to_owned(),
-            description,
-            category,
-        });
-    }
+    let out = parsed
+        .into_iter()
+        .map(|item| ConnectComponentLink {
+            id: item.id,
+            label: item.label,
+            url: item.url,
+            description: item.description,
+            category: item.category,
+        })
+        .collect();
     validate_connect_components_list(out)
 }
 

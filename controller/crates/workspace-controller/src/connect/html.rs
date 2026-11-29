@@ -27,7 +27,9 @@ use std::collections::BTreeSet;
 use workspace_model::budgets::BudgetState;
 use workspace_model::declarations::{DesktopStorageMode, DesktopWorkVolumeMode};
 use workspace_model::domain::{AccessMode, Lifecycle, RuntimeKind};
-use workspace_model::quantities::is_connect_component_id;
+use workspace_model::quantities::{
+    has_forbidden_connect_component_marker, is_connect_component_id,
+};
 
 use crate::budget::StreamBudgetCard;
 use crate::connect::links::{
@@ -119,20 +121,34 @@ pub fn render_connect_page_html(view: &ConnectPageView) -> String {
         .and_then(validate_safe_https_link);
     let count = view.streams.len();
     let mut seen_component_ids: BTreeSet<&str> = BTreeSet::new();
-    let safe_components: Vec<(&ConnectComponentLink, String)> = view
-        .components
-        .iter()
-        .filter_map(|comp| {
-            if comp.label.trim().is_empty() {
-                return None;
-            }
-            let safe_url = validate_connect_component_url(&comp.url)?;
-            if !seen_component_ids.insert(comp.id.as_str()) {
-                return None;
-            }
-            Some((comp, safe_url))
-        })
-        .collect();
+    let safe_components: Vec<(&ConnectComponentLink, String)> = if view.caller_groups.is_empty() {
+        Vec::new()
+    } else {
+        view.components
+            .iter()
+            .filter_map(|comp| {
+                if comp.label.trim().is_empty()
+                    || has_forbidden_connect_component_marker(&comp.id)
+                    || has_forbidden_connect_component_marker(&comp.label)
+                    || comp
+                        .description
+                        .as_deref()
+                        .is_some_and(has_forbidden_connect_component_marker)
+                    || comp
+                        .category
+                        .as_deref()
+                        .is_some_and(has_forbidden_connect_component_marker)
+                {
+                    return None;
+                }
+                let safe_url = validate_connect_component_url(&comp.url)?;
+                if !seen_component_ids.insert(comp.id.as_str()) {
+                    return None;
+                }
+                Some((comp, safe_url))
+            })
+            .collect()
+    };
     let comp_count = safe_components.len();
     let any_kubectl = view.streams.iter().any(|c| c.has_kubectl_access);
     let any_interactive = view
@@ -313,11 +329,7 @@ pub fn render_connect_page_html(view: &ConnectPageView) -> String {
             html.push_str("</ol>\n");
         }
         (false, false) => {
-            if safe_components.is_empty() {
-                html.push_str("<p class=\"qs-empty\">Your signed-in identity currently has no active workspace assignments in this factory.</p>\n");
-            } else {
-                html.push_str("<p class=\"qs-empty\">Your signed-in identity currently has no active workspace assignments in this factory. Deployed installation components are available below.</p>\n");
-            }
+            html.push_str("<p class=\"qs-empty\">Your signed-in identity currently has no active workspace assignments in this factory.</p>\n");
         }
     }
     html.push_str("<div class=\"qs-meta\">");
@@ -1051,6 +1063,16 @@ code, pre, .fx-code { font-family: var(--fx-mono); font-size: 13.5px; }
     padding: 0;
     justify-content: center;
   }
+  #sidebar-toggle:checked ~ .fx-side a.fx-nav.fx-nav-comp > span.fx-ext {
+    display: inline;
+    position: absolute;
+    top: 4px;
+    right: 5px;
+    margin: 0;
+    font-size: 10px;
+    line-height: 1;
+    color: var(--fx-link);
+  }
   #sidebar-toggle:checked ~ .fx-side .fx-nav-links > .fx-nav-group + .fx-nav-group {
     border-top: 1px solid var(--db-adaptive-on-bg-basic-emphasis-50-default);
     padding-top: 10px;
@@ -1214,8 +1236,10 @@ code, pre, .fx-code { font-family: var(--fx-mono); font-size: 13.5px; }
   color: var(--db-adaptive-on-bg-basic-emphasis-70-default);
   flex: none;
 }
+.fx-nav-comp { position: relative; }
 .fx-nav-comp .fx-ext { margin-left: auto; }
 .fx-comp-badge {
+  border-radius: 999px;
   border-color: var(--db-adaptive-on-bg-basic-emphasis-60-default);
   color: var(--fx-link);
   background: var(--db-adaptive-bg-basic-level-2-default);
@@ -2178,91 +2202,131 @@ mod tests {
 
     #[test]
     fn renders_optional_installation_components_and_omits_when_empty_or_unsafe() {
-        let base_view = |components: Vec<ConnectComponentLink>| ConnectPageView {
-            installation_name: "kestrel-eu".to_owned(),
-            factory_name: "kestrel".to_owned(),
-            connect_hostname: "connect.streams.kestrel.example.org".to_owned(),
-            identity_issuer: "https://id.kestrel.example.org/realms/kestrel".to_owned(),
-            caller_display_name: "Portal User".to_owned(),
-            caller_user: "uid-portal".to_owned(),
-            caller_groups: Vec::new(),
-            account_console_url: Some(
-                "https://id.kestrel.example.org/realms/kestrel/account".to_owned(),
-            ),
-            sign_out_url: "/oauth2/sign_out".to_owned(),
-            has_custom_identity_ca: false,
-            streams: Vec::new(),
-            components,
-        };
+        let base_view =
+            |caller_groups: Vec<String>, components: Vec<ConnectComponentLink>| ConnectPageView {
+                installation_name: "kestrel-eu".to_owned(),
+                factory_name: "kestrel".to_owned(),
+                connect_hostname: "connect.streams.kestrel.example.org".to_owned(),
+                identity_issuer: "https://id.kestrel.example.org/realms/kestrel".to_owned(),
+                caller_display_name: "Portal User".to_owned(),
+                caller_user: "uid-portal".to_owned(),
+                caller_groups,
+                account_console_url: Some(
+                    "https://id.kestrel.example.org/realms/kestrel/account".to_owned(),
+                ),
+                sign_out_url: "/oauth2/sign_out".to_owned(),
+                has_custom_identity_ca: false,
+                streams: Vec::new(),
+                components,
+            };
+        let member_groups = vec!["/kestrel/meadow/dev".to_owned()];
 
         // 1. Omitted / empty components renders zero component DOM or sidebar group.
-        let empty_html = render_connect_page_html(&base_view(Vec::new()));
+        let empty_html = render_connect_page_html(&base_view(member_groups.clone(), Vec::new()));
         let empty_body = empty_html.split_once("</style>").unwrap().1;
         assert!(!empty_body.contains("installation-components"));
         assert!(!empty_body.contains("Installation Components"));
         assert!(!empty_body.contains("fx-nav-comp"));
 
-        // 2. Only unsafe component URLs -> dropped structurally with zero empty section / dead links.
-        let unsafe_only_html = render_connect_page_html(&base_view(vec![
-            ConnectComponentLink {
-                id: "bad-js".to_owned(),
-                label: "Bad JS".to_owned(),
-                url: "javascript:alert(1)".to_owned(),
-                description: None,
-                category: None,
-            },
-            ConnectComponentLink {
-                id: "bad-http".to_owned(),
-                label: "Bad HTTP".to_owned(),
-                url: "http://catalog.example.org/".to_owned(),
-                description: None,
-                category: None,
-            },
-            ConnectComponentLink {
-                id: "bad-svc".to_owned(),
-                label: "Bad Svc".to_owned(),
-                url: "https://svc.stream-alpha.svc/".to_owned(),
-                description: None,
-                category: None,
-            },
-        ]));
+        // 2. Caller with zero installation-scoped groups sees ZERO components (prevents
+        //    cross-factory enumeration under `--email-domain=*`).
+        let no_groups_html = render_connect_page_html(&base_view(
+            Vec::new(),
+            vec![ConnectComponentLink {
+                id: "catalog".to_owned(),
+                label: "Catalog".to_owned(),
+                url: "https://portal.apps.kestrel.example.org/catalog/".to_owned(),
+                description: Some("Signed installation policies.".to_owned()),
+                category: Some("Governance".to_owned()),
+            }],
+        ));
+        let no_groups_body = no_groups_html.split_once("</style>").unwrap().1;
+        assert!(!no_groups_body.contains("installation-components"));
+        assert!(!no_groups_body.contains("fx-nav-comp"));
+        assert!(!no_groups_body.contains("portal.apps.kestrel.example.org"));
+
+        // 3. Only unsafe component URLs or zero-secret guard markers -> dropped structurally with
+        //    zero empty section / dead links.
+        let unsafe_only_html = render_connect_page_html(&base_view(
+            member_groups.clone(),
+            vec![
+                ConnectComponentLink {
+                    id: "bad-js".to_owned(),
+                    label: "Bad JS".to_owned(),
+                    url: "javascript:alert(1)".to_owned(),
+                    description: None,
+                    category: None,
+                },
+                ConnectComponentLink {
+                    id: "bad-http".to_owned(),
+                    label: "Bad HTTP".to_owned(),
+                    url: "http://catalog.example.org/".to_owned(),
+                    description: None,
+                    category: None,
+                },
+                ConnectComponentLink {
+                    id: "bad-svc".to_owned(),
+                    label: "Bad Svc".to_owned(),
+                    url: "https://svc.stream-alpha.svc/".to_owned(),
+                    description: None,
+                    category: None,
+                },
+                ConnectComponentLink {
+                    id: "bad-marker".to_owned(),
+                    label: "Rotate API token: monthly".to_owned(),
+                    url: "https://catalog.example.org/".to_owned(),
+                    description: None,
+                    category: None,
+                },
+            ],
+        ));
         let unsafe_only_body = unsafe_only_html.split_once("</style>").unwrap().1;
         assert!(!unsafe_only_body.contains("installation-components"));
         assert!(!unsafe_only_body.contains("javascript:"));
         assert!(!unsafe_only_body.contains("Bad JS"));
+        assert!(!unsafe_only_body.contains("bad-marker"));
 
-        // 3. Valid components render in sidebar + main section with strict HTML escaping,
-        //    deduplicated IDs, zero JS, and zero unsafe links.
-        let full_html = render_connect_page_html(&base_view(vec![
-            ConnectComponentLink {
-                id: "catalog".to_owned(),
-                label: "Rules & <Catalog>".to_owned(),
-                url: "https://portal.apps.kestrel.example.org/catalog/".to_owned(),
-                description: Some("Browse \"signed\" policies & timelines <ok>.".to_owned()),
-                category: Some("Governance & <Audit>".to_owned()),
-            },
-            // Duplicate id dropped cleanly even if constructed directly.
-            ConnectComponentLink {
-                id: "catalog".to_owned(),
-                label: "Duplicate Catalog".to_owned(),
-                url: "https://dup.example.org/".to_owned(),
-                description: None,
-                category: None,
-            },
-            ConnectComponentLink {
-                id: "ledger".to_owned(),
-                label: "Ledger".to_owned(),
-                url: "https://ledger.kestrel.example.org:8443/overview".to_owned(),
-                description: None,
-                category: None,
-            },
-        ]));
+        // 4. Valid components for authorized factory caller render in sidebar + main section with
+        //    strict HTML escaping, deduplicated IDs, WCAG non-color rail badge distinction, zero
+        //    JS, and zero unsafe links.
+        let full_html = render_connect_page_html(&base_view(
+            member_groups,
+            vec![
+                ConnectComponentLink {
+                    id: "catalog".to_owned(),
+                    label: "Rules & <Catalog>".to_owned(),
+                    url: "https://portal.apps.kestrel.example.org/catalog/".to_owned(),
+                    description: Some("Browse \"signed\" policies & timelines <ok>.".to_owned()),
+                    category: Some("Governance & <Audit>".to_owned()),
+                },
+                // Duplicate id dropped cleanly even if constructed directly.
+                ConnectComponentLink {
+                    id: "catalog".to_owned(),
+                    label: "Duplicate Catalog".to_owned(),
+                    url: "https://dup.example.org/".to_owned(),
+                    description: None,
+                    category: None,
+                },
+                ConnectComponentLink {
+                    id: "ledger".to_owned(),
+                    label: "Ledger".to_owned(),
+                    url: "https://ledger.kestrel.example.org:8443/overview".to_owned(),
+                    description: None,
+                    category: None,
+                },
+            ],
+        ));
         let full_body = full_html.split_once("</style>").unwrap().1;
         assert!(!full_html.contains("<script"));
         assert!(!full_html.contains("@font-face"));
         assert!(!full_html.contains("@keyframes"));
         assert!(!full_html.contains("transition:"));
         assert!(!full_html.contains("animation:"));
+        assert!(
+            full_html
+                .contains("#sidebar-toggle:checked ~ .fx-side a.fx-nav.fx-nav-comp > span.fx-ext")
+        );
+        assert!(full_html.contains("border-radius: 999px;"));
         assert!(full_body.contains("id=\"installation-components\""));
         assert!(full_body.contains("<h2>Installation Components</h2>"));
         assert!(full_body.contains("2 Components"));
@@ -2280,6 +2344,5 @@ mod tests {
         assert!(full_body.contains("portal.apps.kestrel.example.org/catalog/"));
         assert!(full_body.contains("ledger.kestrel.example.org:8443/overview"));
         assert!(!full_body.contains("Duplicate Catalog"));
-        assert!(full_body.contains("Deployed installation components are available below."));
     }
 }

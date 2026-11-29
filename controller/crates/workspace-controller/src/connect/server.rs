@@ -571,6 +571,12 @@ async fn handle_index<S: ConnectStreamStore>(
         });
     }
 
+    let components = if caller_groups.is_empty() {
+        Vec::new()
+    } else {
+        config.components().to_vec()
+    };
+
     let view = ConnectPageView {
         installation_name: config.installation_name().as_str().to_owned(),
         factory_name: config.factory_name().as_str().to_owned(),
@@ -588,7 +594,7 @@ async fn handle_index<S: ConnectStreamStore>(
         ),
         has_custom_identity_ca: config.identity_ca_b64().is_some(),
         streams: cards,
-        components: config.components().to_vec(),
+        components,
     };
     let html = render_connect_page_html(&view);
     if contains_forbidden_secret_marker(&html) {

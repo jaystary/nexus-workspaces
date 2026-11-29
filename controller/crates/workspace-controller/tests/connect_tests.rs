@@ -2037,14 +2037,21 @@ async fn connect_components_env_http_and_declaration_check_end_to_end() {
         "{}",
         r#"[123]"#,
         r#"[{"id":"catalog","label":"Catalog","url":"https://a.example.org/","extra":true}]"#,
+        r#"[{"id":"catalog","id":"other","label":"Catalog","url":"https://a.example.org/"}]"#,
         r#"[{"id":"catalog","label":"A","url":"https://a.example.org/"},{"id":"catalog","label":"B","url":"https://b.example.org/"}]"#,
         r#"[{"id":"Bad_Id","label":"Catalog","url":"https://a.example.org/"}]"#,
+        r#"[{"id":"client-key-data","label":"Catalog","url":"https://a.example.org/"}]"#,
         r#"[{"id":"catalog","label":" Leading","url":"https://a.example.org/"}]"#,
+        r#"[{"id":"catalog","label":"Rotate API token: monthly","url":"https://a.example.org/"}]"#,
+        r#"[{"id":"catalog","label":"Catalog","url":"https://a.example.org/id_token/callback"}]"#,
+        r#"[{"id":"catalog","label":"Catalog","url":"https://a.example.org/","description":"eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.sig12345678"}]"#,
+        r#"[{"id":"catalog","label":"Catalog","url":"https://a.example.org/","category":"access_token"}]"#,
         r#"[{"id":"catalog","label":"Catalog","url":"http://a.example.org/"}]"#,
         r#"[{"id":"catalog","label":"Catalog","url":"https://localhost/"}]"#,
         r#"[{"id":"catalog","label":"Catalog","url":"https://app.localhost/"}]"#,
         r#"[{"id":"catalog","label":"Catalog","url":"https://169.254.169.254/"}]"#,
         r#"[{"id":"catalog","label":"Catalog","url":"https://127.1/"}]"#,
+        r#"[{"id":"catalog","label":"Catalog","url":"https://a.0x/"}]"#,
         r#"[{"id":"catalog","label":"Catalog","url":"https://svc.stream-alpha.svc/"}]"#,
         r#"[{"id":"catalog","label":"Catalog","url":"https://a.example.org/x/../y"}]"#,
         r#"[{"id":"catalog","label":"Catalog","url":"https://a.example.org/%2fadmin"}]"#,
@@ -2100,7 +2107,8 @@ async fn connect_components_env_http_and_declaration_check_end_to_end() {
     let _ = stop_tx0.send(true);
     server0.join(Duration::from_secs(2)).await;
 
-    // 2b. With components -> rendered alongside Streams AND for zero-Stream authenticated users.
+    // 2b. With components -> rendered strictly for callers holding at least one authorized Stream
+    //     group in this installation; omitted for zero-group and foreign-factory callers.
     let cfg_comp = loopback_config(None, None, 443)
         .with_components(vec![
             ConnectComponentLink {
@@ -2157,23 +2165,27 @@ async fn connect_components_env_http_and_declaration_check_end_to_end() {
     assert!(resp_with_stream.body.contains("data-component=\"ledger\""));
     assert!(!contains_forbidden_secret_marker(&resp_with_stream.body));
 
-    let resp_no_streams = send_raw_http(
-        server1.local_addr(),
-        "GET / HTTP/1.1\r\nHost: connect.streams.kestrel.example.org\r\nX-Forwarded-User: u2\r\nX-Forwarded-Groups: \r\n\r\n",
-    )
-    .await;
-    assert_eq!(resp_no_streams.status, 200);
-    assert!(resp_no_streams.body.contains("No accessible Workspaces"));
-    assert!(
-        resp_no_streams
-            .body
-            .contains("id=\"installation-components\"")
-    );
-    assert!(
-        resp_no_streams
-            .body
-            .contains("Deployed installation components are available below.")
-    );
+    for (user, groups_hdr) in [
+        ("u2-empty", ""),
+        ("u3-foreign-factory", "/other-factory/orchard/gitops"),
+    ] {
+        let resp_no_streams = send_raw_http(
+            server1.local_addr(),
+            &format!(
+                "GET / HTTP/1.1\r\nHost: connect.streams.kestrel.example.org\r\nX-Forwarded-User: {user}\r\nX-Forwarded-Groups: {groups_hdr}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(resp_no_streams.status, 200);
+        let no_streams_body = resp_no_streams.body.split_once("</style>").unwrap().1;
+        assert!(no_streams_body.contains("No accessible Workspaces"));
+        assert!(
+            !no_streams_body.contains("installation-components"),
+            "{user} must not see installation components without an authorized factory Stream group"
+        );
+        assert!(!no_streams_body.contains("fx-nav-comp"));
+        assert!(!no_streams_body.contains("portal.apps.kestrel.example.org"));
+    }
     let _ = stop_tx1.send(true);
     server1.join(Duration::from_secs(2)).await;
 
@@ -2229,6 +2241,26 @@ async fn connect_components_env_http_and_declaration_check_end_to_end() {
             "numeric-ipv4-alias",
             "    components:\n      - id: catalog\n        label: A\n        url: https://127.1/\n",
             "ip-literal-url-forbidden",
+        ),
+        (
+            "bare-0x-alias",
+            "    components:\n      - id: catalog\n        label: A\n        url: https://a.0x/\n",
+            "ip-literal-url-forbidden",
+        ),
+        (
+            "label-secret-marker",
+            "    components:\n      - id: catalog\n        label: \"Rotate API token: monthly\"\n        url: https://a.example.org/\n",
+            "schema-invalid-format",
+        ),
+        (
+            "url-secret-marker",
+            "    components:\n      - id: catalog\n        label: Catalog\n        url: https://a.example.org/id_token/callback\n",
+            "schema-invalid-format",
+        ),
+        (
+            "id-secret-marker",
+            "    components:\n      - id: client-key-data\n        label: Catalog\n        url: https://a.example.org/\n",
+            "schema-invalid-format",
         ),
         (
             "stream-cluster-service",

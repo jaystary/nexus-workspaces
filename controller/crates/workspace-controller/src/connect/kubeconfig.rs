@@ -189,49 +189,7 @@ pub fn render_stream_kubeconfig_yaml(
 /// forbidden in connect page HTML and kubeconfig responses (`SPEC.md` §5.8).
 #[must_use]
 pub fn contains_forbidden_secret_marker(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    let markers = [
-        "private key-----",
-        "client-key-data",
-        "client-certificate-data",
-        "client_secret",
-        "access_token",
-        "id_token",
-        "refresh_token",
-        "\ntoken:",
-        " token:",
-    ];
-    markers.iter().any(|m| lower.contains(m)) || contains_jwt_like_token(text)
-}
-
-fn contains_jwt_like_token(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    while i + 3 < bytes.len() {
-        if &bytes[i..i + 3] == b"eyJ" {
-            let mut end = i + 3;
-            while end < bytes.len()
-                && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'-' | b'_' | b'.'))
-            {
-                end += 1;
-            }
-            let candidate = &text[i..end];
-            let mut segs = candidate.split('.');
-            if let (Some(h), Some(p), Some(s), None) =
-                (segs.next(), segs.next(), segs.next(), segs.next())
-                && h.len() >= 8
-                && p.len() >= 8
-                && s.len() >= 8
-                && p.starts_with("eyJ")
-            {
-                return true;
-            }
-            i = end;
-        } else {
-            i += 1;
-        }
-    }
-    false
+    workspace_model::quantities::contains_forbidden_secret_marker(text)
 }
 
 fn is_canonical_single_line_base64(s: &str) -> bool {

@@ -2159,6 +2159,25 @@ class InstallationControllerChartTests(unittest.TestCase):
                 False,
                 True,
             ),
+            (
+                "standalone-16-max-components-ampersand-raw-json",
+                self.standalone_doc,
+                {
+                    "clientId": "workspace-connect-max",
+                    "components": [
+                        {
+                            "id": f"comp-{i:02d}",
+                            "label": "A&B " * 15 + "End",
+                            "url": f"https://c{i:02d}.example.org/" + ("a&b/" * 500),
+                            "description": "D&E " * 39 + "End",
+                            "category": "C&G " * 7 + "End",
+                        }
+                        for i in range(16)
+                    ],
+                },
+                False,
+                False,
+            ),
         )
 
         for label, base_doc, connect_cfg, has_inline_ca, has_core in cases:
@@ -2208,8 +2227,11 @@ class InstallationControllerChartTests(unittest.TestCase):
                     self.assertNotIn("WORKSPACE_CONTROLLER_CONNECT_RIGHTS_FILE", ctrl_envs)
                 if connect_cfg.get("components"):
                     self.assertIn("WORKSPACE_CONTROLLER_CONNECT_COMPONENTS_JSON", ctrl_envs)
+                    raw_comp_json = ctrl_envs["WORKSPACE_CONTROLLER_CONNECT_COMPONENTS_JSON"]["value"]
+                    self.assertNotIn("\\u0026", raw_comp_json)
+                    self.assertLessEqual(len(raw_comp_json.encode("utf-8")), 48 * 1024)
                     self.assertEqual(
-                        json.loads(ctrl_envs["WORKSPACE_CONTROLLER_CONNECT_COMPONENTS_JSON"]["value"]),
+                        json.loads(raw_comp_json),
                         connect_cfg["components"],
                     )
                 else:
@@ -2552,6 +2574,82 @@ class InstallationControllerChartTests(unittest.TestCase):
                 {
                     "clientId": "workspace-connect",
                     "components": [{"id": "catalog", "label": "Catalog", "url": "https://127.1/"}],
+                },
+            ),
+            (
+                "component-url-bare-0x-alias",
+                self.standalone_doc,
+                {
+                    "clientId": "workspace-connect",
+                    "components": [{"id": "catalog", "label": "Catalog", "url": "https://a.0x/"}],
+                },
+            ),
+            (
+                "component-id-secret-marker",
+                self.standalone_doc,
+                {
+                    "clientId": "workspace-connect",
+                    "components": [
+                        {"id": "client-key-data", "label": "Catalog", "url": "https://a.example.org/"}
+                    ],
+                },
+            ),
+            (
+                "component-label-secret-marker",
+                self.standalone_doc,
+                {
+                    "clientId": "workspace-connect",
+                    "components": [
+                        {
+                            "id": "catalog",
+                            "label": "Rotate API token: monthly",
+                            "url": "https://a.example.org/",
+                        }
+                    ],
+                },
+            ),
+            (
+                "component-url-secret-marker",
+                self.standalone_doc,
+                {
+                    "clientId": "workspace-connect",
+                    "components": [
+                        {
+                            "id": "catalog",
+                            "label": "Catalog",
+                            "url": "https://a.example.org/id_token/callback",
+                        }
+                    ],
+                },
+            ),
+            (
+                "component-description-jwt-marker",
+                self.standalone_doc,
+                {
+                    "clientId": "workspace-connect",
+                    "components": [
+                        {
+                            "id": "catalog",
+                            "label": "Catalog",
+                            "url": "https://a.example.org/",
+                            "description": "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.sig12345678",
+                        }
+                    ],
+                },
+            ),
+            (
+                "component-category-secret-marker",
+                self.standalone_doc,
+                {
+                    "clientId": "workspace-connect",
+                    "components": [
+                        {
+                            "id": "catalog",
+                            "label": "Catalog",
+                            "url": "https://a.example.org/",
+                            "category": "access_token",
+                        }
+                    ],
                 },
             ),
             (
