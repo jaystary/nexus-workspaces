@@ -659,13 +659,16 @@ mod tests {
             );
         }
 
-        // Universal first-party channel provenance gate: rejects MCP channel and untagged tokens
+        // Universal first-party channel provenance gate: rejects MCP channel (including tokens
+        // carrying Stream-scoped `roles` emitted by `mcp-kernel-scoped-roles`) and untagged tokens
         // on protected write paths, accepts `nexus_channel == "first-party"`.
         let mcp_exchanged = DecodedJwtClaims::from_json_value(&json!({
             "aud": "nexus-kernel",
             "sub": "alice",
             "human": true,
             "nexus_channel": "mcp",
+            "applicationRoles": ["admin"],
+            "roles": ["/werkhof/alpha/admin"],
         }))
         .unwrap();
         let untagged = DecodedJwtClaims::from_json_value(&json!({

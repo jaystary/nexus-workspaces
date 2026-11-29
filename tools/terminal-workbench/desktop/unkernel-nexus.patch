@@ -749,7 +749,7 @@ new file mode 100644
 index 0000000..52a9650
 --- /dev/null
 +++ b/web/src/apps/nexus/shell.ts
-@@ -0,0 +1,288 @@
+@@ -0,0 +1,286 @@
 +// SPDX-License-Identifier: MIT
 +// Nexus Pod Shell: mounts the isolated Kata pod's /work over locked Wisp 9p2000.L (pod:5640),
 +// installs injection-safe PATH shims ($HOME/.nexus-route-bin) so bare heavy dev & coding-harness
@@ -788,13 +788,6 @@ index 0000000..52a9650
 +	exit 1
 +fi
 +mkdir -p "$SHIM_DIR"
-+for _old in "$SHIM_DIR"/* "$SHIM_DIR"/.*; do
-+	case "$_old" in
-+		"$SHIM_DIR/."|"$SHIM_DIR/..") continue ;;
-+	esac
-+	[ -L "$_old" ] && rm -f -- "$_old"
-+done
-+set -f
 +
 +cat <<'DISPATCH' > "$SHIM_DIR/.nexus-route-exec"
 +#!/bin/sh
@@ -833,13 +826,23 @@ index 0000000..52a9650
 +	ln -sf ".nexus-route-exec" "$SHIM_DIR/$_name"
 +}
 +
++# Dynamically discover pod-baked CLI binaries in /usr/local/bin (e.g. coding-harness images)
++# so bare invocations auto-route to the Kata pod without bloating the Alpine browser rootfs.
++# Prune stale symlinks only when discovery returned a non-empty list so transient timeouts
++# preserve previously installed dynamic shims (R2-L4).
++_DISCOVERED="$(timeout 4 "\${NEXUS_EXEC_BIN:-nexus-exec}" --cwd /work -- /bin/sh -c 'for p in /usr/local/bin/*; do [ -f "$p" ] && [ -x "$p" ] && basename -- "$p"; done' 2>/dev/null || true)"
++if [ -n "$_DISCOVERED" ]; then
++	for _old in "$SHIM_DIR"/* "$SHIM_DIR"/.*; do
++		case "$_old" in
++			"$SHIM_DIR/."|"$SHIM_DIR/..") continue ;;
++		esac
++		[ -L "$_old" ] && rm -f -- "$_old"
++	done
++fi
++set -f
 +for _c in $_STATIC_CMDS; do
 +	_install_shim "$_c"
 +done
-+
-+# Dynamically discover pod-baked CLI binaries in /usr/local/bin (e.g. coding-harness images)
-+# so bare invocations auto-route to the Kata pod without bloating the Alpine browser rootfs.
-+_DISCOVERED="$(timeout 4 "\${NEXUS_EXEC_BIN:-nexus-exec}" --cwd /work -- /bin/sh -c 'for p in /usr/local/bin/*; do [ -f "$p" ] && [ -x "$p" ] && basename -- "$p"; done' 2>/dev/null || true)"
 +printf '%s\\n' "$_DISCOVERED" | while IFS= read -r _c; do
 +	[ -n "$_c" ] || continue
 +	_install_shim "$_c"
@@ -972,11 +975,8 @@ index 0000000..52a9650
 +		printf 'usage: tab <command> [args...]\\n' >&2
 +		return 2
 +	fi
-+	local _old_path="\$PATH" _rc=0
-+	PATH="\$NEXUS_BASE_PATH"
-+	"\$@" || _rc=\$?
-+	PATH="\$_old_path"
-+	return "\$_rc"
++	local PATH="\$NEXUS_BASE_PATH"
++	"\$@"
 +}
 +
 +r() {
@@ -984,7 +984,7 @@ index 0000000..52a9650
 +		printf 'usage: r <command> [args...]\\n' >&2
 +		return 2
 +	fi
-+	local _base _target _t0 _t1 _elapsed _rc=0 _old_path="\$PATH"
++	local _base _target _t0 _t1 _elapsed _rc=0
 +	_base="\$(basename -- "\$1" 2>/dev/null || printf '%s' "\$1")"
 +	_target="\$(nexus_route_decide "\$_base")"
 +	if [ "\$_target" = "pod" ]; then
@@ -992,9 +992,7 @@ index 0000000..52a9650
 +		return \$?
 +	fi
 +	_t0="\$(_nexus_now_ms)"
-+	PATH="\$NEXUS_BASE_PATH"
-+	"\$@" || _rc=\$?
-+	PATH="\$_old_path"
++	tab "\$@" || _rc=\$?
 +	_t1="\$(_nexus_now_ms)"
 +	_elapsed=\$((_t1 - _t0))
 +	nexus_route_record_timing "\$_base" "\$_elapsed"

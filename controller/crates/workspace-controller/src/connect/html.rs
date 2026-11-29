@@ -1386,6 +1386,7 @@ main.wrap { padding-top: 22px; padding-bottom: 32px; }
   font-size: 13.5px;
   color: var(--db-adaptive-on-bg-basic-emphasis-80-default);
 }
+.qs-meta > span { min-width: 0; max-width: 100%; }
 .qs-meta strong { font-weight: 500; color: var(--db-adaptive-on-bg-basic-emphasis-70-default); }
 .qs-meta code { color: var(--db-adaptive-on-bg-basic-emphasis-100-default); overflow-wrap: anywhere; }
 .section-head {
@@ -1507,7 +1508,7 @@ main.wrap { padding-top: 22px; padding-bottom: 32px; }
 }
 .meta-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(340px, 100%), 1fr));
   gap: 12px 24px;
   margin: 0;
   padding: 12px 16px;

@@ -175,4 +175,6 @@ image | quay.io/cilium/cilium-envoy | v1.39.6-1794557904-dee711ff0e84b106edd0abc
 
 # Feature: WS-UX-3 — Air-gapped coding-harness CLI (`Containerfile.harness`, `harness-package-lock.json`;
 # exact version + SHA-512 SRI lockfile, released 2026-11-20 >= 7 days old, MIT, earendil-works/pi).
+# Lockfile regenerated with 7-day release-age cutoff across all transitive packages:
+#   npm install --package-lock-only --ignore-scripts --omit=optional --before=2026-11-22 --no-audit --no-fund
 tool | @earendil-works/pi-coding-agent | 1.6.0 | 2026-11-20 | 124669 | earendil-works (org) | MIT | pass | https://github.com/earendil-works/pi/releases/tag/v1.6.0

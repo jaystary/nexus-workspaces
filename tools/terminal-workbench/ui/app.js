@@ -185,15 +185,14 @@
     const clean = (raw || "").trim();
     if (!clean || clean.length > 512) return false;
     if (/[\u0000-\u0020\u007f"'<>\\?#]/.test(clean)) return false;
+    if (clean.split("/").includes("..")) return false;
     if (clean.startsWith("/")) {
       if (clean.startsWith("//")) return false;
-      if (clean.split("/").includes("..")) return false;
       return true;
     }
     try {
       const parsed = new URL(clean);
       if (parsed.username || parsed.password || !parsed.hostname || parsed.search || parsed.hash) return false;
-      if (parsed.pathname.split("/").includes("..")) return false;
       const host = parsed.hostname;
       const isRfc1123 =
         host.length <= 253 &&

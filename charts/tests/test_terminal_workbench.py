@@ -796,6 +796,7 @@ class TestTerminalWorkbenchChart(unittest.TestCase):
         )
         self.assertIn("USER 65532:65532", final_stage_code)
         self.assertIn("sha256sums.json", final_stage_code)
+        self.assertIn('command -v "$bname"', final_stage_code)
         for forbidden_runtime in ("curl", "npm ", "npm=", "pnpm", "sshd", "OPENAI_API_KEY"):
             self.assertNotIn(
                 forbidden_runtime,
@@ -927,6 +928,17 @@ class TestTerminalWorkbenchChart(unittest.TestCase):
                 extra_mod.install_from_archive(
                     txt_tar, bin_name="plain-tool", expected_sha256=txt_sha, dest_dir=out_dir, existing_bin_dir=existing_dir
                 )
+
+            # Refuse shadowing standard runtime /usr/bin tools via RESERVED_BIN_NAMES (R2-L5).
+            for shadow_name in ("git", "node", "sh", "zsh", "tmux", "rg"):
+                with self.assertRaises(FileExistsError):
+                    extra_mod.install_from_archive(
+                        elf_tar,
+                        bin_name=shadow_name,
+                        expected_sha256=elf_sha,
+                        dest_dir=out_dir,
+                        existing_bin_dir=existing_dir,
+                    )
 
             # Refuse oversized binary exceeding max_bytes cap.
             big_tar, big_sha = _make_tar(td_path, "big.tar.gz", [("big-tool", b"\x7fELF" + b"A" * 2048, 0o755, "file")])

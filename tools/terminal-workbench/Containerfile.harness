@@ -113,8 +113,8 @@ RUN set -eu \
     && for extra in /opt/nexus-extra-bin/*; do \
         [ -f "$extra" ] || continue; \
         bname="$(basename -- "$extra")"; \
-        if [ -e "/usr/local/bin/$bname" ] || [ -L "/usr/local/bin/$bname" ]; then \
-            printf 'error: refusing to overwrite existing /usr/local/bin/%s\n' "$bname" >&2; \
+        if [ -e "/usr/local/bin/$bname" ] || [ -L "/usr/local/bin/$bname" ] || command -v "$bname" >/dev/null 2>&1; then \
+            printf 'error: refusing to overwrite or shadow existing command %s\n' "$bname" >&2; \
             exit 1; \
         fi; \
         ln -s "$extra" "/usr/local/bin/$bname"; \

@@ -2808,7 +2808,7 @@ for (const fp of process.argv.slice(1)) {
   const fn = new Function(m[0] + "\nreturn isSafeConnectUrl;")();
   assert.strictEqual(fn("/connect/"), true, fp + " /connect/");
   assert.strictEqual(fn("https://connect.example.invalid/"), true, fp + " https");
-  for (const bad of ["//evil.com", "/\t/x", "/a/../b", "https://-/", "https://../", "https://connect.example.invalid/?q=1", "https://connect.example.invalid/#f", "javascript:alert(1)"]) {
+  for (const bad of ["//evil.com", "/\t/x", "/a/../b", "https://connect.example.invalid/a/../b", "https://-/", "https://../", "https://connect.example.invalid/?q=1", "https://connect.example.invalid/#f", "javascript:alert(1)"]) {
     assert.strictEqual(fn(bad), false, fp + " admitted " + JSON.stringify(bad));
   }
 }

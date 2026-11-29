@@ -18,7 +18,26 @@ MAX_EXTRA_AGENT_BYTES = 128 * 1024 * 1024  # 128 MiB hard extraction cap
 MAX_EXTRA_ARCHIVE_BYTES = 256 * 1024 * 1024  # 256 MiB hard download cap
 BIN_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
-RESERVED_BIN_NAMES = frozenset({"pi", "nexus-exec", "git-credential-nexus", "nexus-gateway-token"})
+RESERVED_BIN_NAMES = frozenset(
+    {
+        "pi",
+        "nexus-exec",
+        "git-credential-nexus",
+        "nexus-gateway-token",
+        "sh",
+        "ash",
+        "bash",
+        "zsh",
+        "env",
+        "git",
+        "node",
+        "nodejs",
+        "rg",
+        "tmux",
+        "python",
+        "python3",
+    }
+)
 
 
 def _select_arch_value(arch: str, generic: str, amd64: str, arm64: str) -> str:

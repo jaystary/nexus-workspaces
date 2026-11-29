@@ -22,7 +22,7 @@ use workspace_model::declarations::{InstallationSpec, McpManagedClientSpec};
 use workspace_model::domain::StreamName;
 use workspace_model::error::Redacted;
 use workspace_model::quantities::{
-    MAX_LOGIN_REDIRECT_URIS, is_dns_label, is_group_claim, is_https_redirect_uri,
+    MAX_LOGIN_REDIRECT_URIS, is_dns_label, is_factory_name, is_group_claim, is_https_redirect_uri,
     is_kernel_audience, is_login_redirect_uri, is_mcp_scope, is_mcp_subject_dn, is_mcp_vendor_name,
     parse_pem_ca_bundle_with_limit,
 };
@@ -548,11 +548,11 @@ impl KeycloakAdapterConfig {
         validate_data_class_label(&self.hosted_model_clearance, "hostedModelClearance")?;
         validate_group_claim(&self.group_claim)?;
         if let Some(ref factory) = self.factory_name
-            && (factory.is_empty() || factory.len() > 40 || !is_dns_label(factory))
+            && !is_factory_name(factory)
         {
             return Err(IdentityError::InvalidConfig {
                 field: "factoryName",
-                reason: "must be a valid RFC 1123 DNS label of at most 40 characters",
+                reason: "must be a valid RFC 1123 DNS label of at most 30 characters without dots",
             });
         }
         validate_group_scheme(&self.group_scheme).map_err(|reason| {
@@ -721,11 +721,11 @@ impl KeycloakIdentityAdapter {
         validate_data_class_label(&config.hosted_model_clearance, "hostedModelClearance")?;
         validate_group_claim(&config.group_claim)?;
         if let Some(ref factory) = config.factory_name
-            && (factory.is_empty() || factory.len() > 40 || !is_dns_label(factory))
+            && !is_factory_name(factory)
         {
             return Err(IdentityError::InvalidConfig {
                 field: "factoryName",
-                reason: "must be a valid RFC 1123 DNS label of at most 40 characters",
+                reason: "must be a valid RFC 1123 DNS label of at most 30 characters without dots",
             });
         }
         validate_group_scheme(&config.group_scheme).map_err(|reason| {
@@ -840,10 +840,25 @@ impl KeycloakIdentityAdapter {
 
     /// Renders the Stream-scoped `rolePrefix` (e.g. `"/<factory>/<stream>/"`) for
     /// `MAPPER_MCP_KERNEL_ROLES` from `factory_name` and `group_scheme` when `factory_name` is
-    /// configured and `group_scheme` ends with `{role}`.
+    /// configured and `group_scheme` ends with a single `{role}` placeholder.
     fn mcp_kernel_role_prefix(&self, stream: &StreamName) -> Option<String> {
         let factory = self.factory_name.as_deref()?;
-        let prefix_tpl = self.group_scheme.strip_suffix("{role}")?;
+        let Some(prefix_tpl) = self.group_scheme.strip_suffix("{role}") else {
+            tracing::warn!(
+                stream = %stream.as_str(),
+                group_scheme = %self.group_scheme,
+                "omitting mcp-kernel-scoped-roles mapper: groupScheme must end with a single {{role}} placeholder"
+            );
+            return None;
+        };
+        if prefix_tpl.contains("{role}") {
+            tracing::warn!(
+                stream = %stream.as_str(),
+                group_scheme = %self.group_scheme,
+                "omitting mcp-kernel-scoped-roles mapper: groupScheme contains repeated {{role}} placeholder"
+            );
+            return None;
+        }
         Some(
             prefix_tpl
                 .replace("{factory}", factory)
@@ -5422,6 +5437,41 @@ AiBxrNxUCO3Glx6iPwD/3li9HoZ+R75Y24Ijm/G+HCBhoQ==
         colliding.kernel_exchange_subject = colliding.workload_subject.clone();
         assert!(colliding.validate().is_err());
         assert!(KeycloakIdentityAdapter::new(colliding).is_err());
+    }
+
+    #[tokio::test]
+    async fn mcp_kernel_role_prefix_requires_single_trailing_role_and_enforces_30_char_factory() {
+        let mut cfg = KeycloakAdapterConfig::from_installation(
+            "https://id.example.org/admin/realms/kestrel",
+            "https://id.example.org/realms/kestrel",
+            "workspace-controller",
+        );
+        cfg.factory_name = Some("kestrel".to_owned());
+        cfg.group_scheme = "/{factory}/{stream}/{role}".to_owned();
+        let stream = StreamName::parse("orchard").unwrap();
+
+        // Standard trailing `{role}` derives exact Stream-scoped prefix.
+        let adapter = KeycloakIdentityAdapter::new(cfg.clone()).unwrap();
+        assert_eq!(
+            adapter.mcp_kernel_role_prefix(&stream).as_deref(),
+            Some("/kestrel/orchard/")
+        );
+
+        // Non-trailing `{role}` fails closed (returns None).
+        cfg.group_scheme = "{role}.{stream}.{factory}".to_owned();
+        let non_trailing = KeycloakIdentityAdapter::new(cfg.clone()).unwrap();
+        assert_eq!(non_trailing.mcp_kernel_role_prefix(&stream), None);
+
+        // Repeated `{role}` fails closed (returns None).
+        cfg.group_scheme = "/{factory}/{role}/{stream}/{role}".to_owned();
+        let repeated = KeycloakIdentityAdapter::new(cfg.clone()).unwrap();
+        assert_eq!(repeated.mcp_kernel_role_prefix(&stream), None);
+
+        // Factory length > 30 (model MAX_FACTORY_NAME_LEN) is rejected fail-closed.
+        cfg.group_scheme = "/{factory}/{stream}/{role}".to_owned();
+        cfg.factory_name = Some("a".repeat(31));
+        assert!(cfg.validate().is_err());
+        assert!(KeycloakIdentityAdapter::new(cfg).is_err());
     }
 
     #[test]

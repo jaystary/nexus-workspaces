@@ -3534,6 +3534,30 @@ process.stdout.write(JSON.stringify(mod.exports));
                 f"forbidden shim created: {forbidden_shim!r}",
             )
 
+        # Verify R2-M1: `tab`/`r` use `local PATH` (never manual `PATH="$_old_path"` that SIGINT skips).
+        self.assertNotIn('PATH="$_old_path"', patch_text)
+        self.assertIn('local PATH="\\$NEXUS_BASE_PATH"', patch_text)
+
+        # Verify R2-L4: transient discovery failure (empty output) preserves existing dynamic shims.
+        fail_exec = mock_bin / "nexus-exec-fail"
+        fail_exec.write_text("#!/bin/sh\nexit 124\n", encoding="utf-8")
+        os.chmod(fail_exec, 0o755)
+        timeout_env = dict(run_env)
+        timeout_env["NEXUS_EXEC_BIN"] = str(fail_exec)
+        timeout_res = subprocess.run(
+            ["sh", str(app_dir / "setup-route-shims.sh")],
+            cwd=str(glob_cwd),
+            env=timeout_env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(timeout_res.returncode, 0, timeout_res.stderr)
+        self.assertTrue(
+            (shim_dir / "custom-agent-cli").is_symlink(),
+            "transient discovery failure must not wipe previously discovered dynamic shims (R2-L4)",
+        )
+
         # Execute bare shims AND explicit `tab`/`pod`/`r` overrides under routing-sh (including special builtins — M4)!
         probe_sh = (
             f'NEXUS_BASE_PATH="$PATH"\n'

@@ -9638,8 +9638,13 @@ async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isola
     let managed_ex_json =
         decode_jwt_part(managed_exchanged["access_token"].as_str().unwrap(), 1).unwrap();
     assert!(
-        managed_ex_json.get("roles").is_none() && managed_ex_json.get("groups").is_none(),
-        "managed MCP kernel exchange must never leak realm roles/groups: {managed_ex_json}"
+        managed_ex_json.get("groups").is_none(),
+        "managed MCP kernel exchange must never leak realm groups: {managed_ex_json}"
+    );
+    assert_eq!(
+        managed_ex_json.get("roles"),
+        Some(&json!(["/werkhof/alpha/admin"])),
+        "managed MCP kernel exchange must carry strictly Stream-scoped roles with zero foreign-Stream leak: {managed_ex_json}"
     );
     let managed_ex_claims = DecodedJwtClaims::from_json_value(&managed_ex_json).unwrap();
     assert!(managed_ex_claims.aud.iter().any(|a| a == kernel_audience));

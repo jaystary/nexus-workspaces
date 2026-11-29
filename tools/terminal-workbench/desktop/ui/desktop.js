@@ -824,15 +824,14 @@
     const clean = (raw || "").trim();
     if (!clean || clean.length > 512) return false;
     if (/[\u0000-\u0020\u007f"'<>\\?#]/.test(clean)) return false;
+    if (clean.split("/").includes("..")) return false;
     if (clean.startsWith("/")) {
       if (clean.startsWith("//")) return false;
-      if (clean.split("/").includes("..")) return false;
       return true;
     }
     try {
       const parsed = new URL(clean);
       if (parsed.username || parsed.password || !parsed.hostname || parsed.search || parsed.hash) return false;
-      if (parsed.pathname.split("/").includes("..")) return false;
       const host = parsed.hostname;
       const isRfc1123 =
         host.length <= 253 &&
@@ -873,16 +872,8 @@
       });
     }
     if (els.btnMobileNavToggle && els.sidebar) {
-      const setMobileOpen = (open) => {
-        if (open) {
-          els.sidebar.setAttribute("data-mobile-open", "true");
-        } else {
-          els.sidebar.removeAttribute("data-mobile-open");
-        }
-        els.btnMobileNavToggle.setAttribute("aria-expanded", String(Boolean(open)));
-      };
       els.btnMobileNavToggle.addEventListener("click", () => {
-        setMobileOpen(els.sidebar.getAttribute("data-mobile-open") !== "true");
+        setMobileNavOpen(els.sidebar.getAttribute("data-mobile-open") !== "true");
       });
       document.addEventListener("click", (ev) => {
         if (
@@ -890,19 +881,19 @@
           ev.target instanceof Node &&
           !els.sidebar.contains(ev.target)
         ) {
-          setMobileOpen(false);
+          setMobileNavOpen(false);
         }
       });
       document.addEventListener("keydown", (ev) => {
         if (ev.key === "Escape" && els.sidebar.getAttribute("data-mobile-open") === "true") {
-          setMobileOpen(false);
+          setMobileNavOpen(false);
           els.btnMobileNavToggle.focus();
         }
       });
       if (typeof window.matchMedia === "function") {
         const wideMq = window.matchMedia("(min-width: 901px)");
         const onMedia = () => {
-          if (wideMq.matches) setMobileOpen(false);
+          if (wideMq.matches) setMobileNavOpen(false);
         };
         if (wideMq.addEventListener) wideMq.addEventListener("change", onMedia);
       }
@@ -912,7 +903,18 @@
     window.addEventListener("blur", dismissConnectionDrawer);
   }
 
+  function setMobileNavOpen(open) {
+    if (!els.sidebar || !els.btnMobileNavToggle) return;
+    if (open) {
+      els.sidebar.setAttribute("data-mobile-open", "true");
+    } else {
+      els.sidebar.removeAttribute("data-mobile-open");
+    }
+    els.btnMobileNavToggle.setAttribute("aria-expanded", String(Boolean(open)));
+  }
+
   function dismissConnectionDrawer() {
+    setMobileNavOpen(false);
     const drawer = els.connectionDrawer || document.getElementById("connection-drawer");
     if (drawer && typeof drawer.hidePopover === "function") {
       try {
