@@ -24,11 +24,11 @@ use crate::enterprise::{
     match_group_subject_against_scheme, match_role_path_against_scheme, split_optional_unit_suffix,
 };
 use crate::quantities::{
-    CpuMillicores, ExactBytes, is_ipv4_literal_host, is_numeric_ipv4_host,
-    is_stream_cluster_service_url, oci_chart_authority, oci_chart_repo_path, oci_chart_version,
-    pinned_image_authority, pinned_image_repo_path, pinned_image_tag, repo_matches_registry_prefix,
-    spiffe_path, spiffe_trust_domain, url_authority, url_has_path_traversal, url_host,
-    url_path_prefix,
+    CpuMillicores, ExactBytes, is_derived_mcp_resource_uri_for_app_domain, is_ipv4_literal_host,
+    is_numeric_ipv4_host, is_reserved_host_service_namespace, is_stream_cluster_service_url,
+    oci_chart_authority, oci_chart_repo_path, oci_chart_version, pinned_image_authority,
+    pinned_image_repo_path, pinned_image_tag, repo_matches_registry_prefix, spiffe_path,
+    spiffe_trust_domain, url_authority, url_has_path_traversal, url_host, url_path_prefix,
 };
 use crate::strict_yaml::{SpanMap, join_index, join_pointer};
 use crate::u18::U18Matrix;
@@ -1098,26 +1098,53 @@ fn check_names_and_tombstones(head: &DeclarationSet, findings: &mut Vec<Validati
         })
         .map(|entry| entry.loaded.doc.stream.name.as_str())
         .collect();
-    // UX-1a / SPEC.md §§5.7, 5.9: Full cross-Stream derived OIDC client-ID collision check across
-    // ALL active Streams and tombstones (`<name>`, `<name>-login`, `<name>-apps`, `<name>-kernel`,
-    // `<name>-mcp`, `<name>-mcp-managed`, `<name>-mcp-kernel`, `<name>-mcp-cloud-<vendor>`).
-    let mut derived_clients: BTreeMap<String, Vec<(&StreamEntry, String, bool)>> = BTreeMap::new();
+    // UX-1a / D19 / SPEC.md §§5.7, 5.9: Full cross-Stream derived OIDC client-ID collision check
+    // across ALL active Streams and tombstones (`<name>`, `<name>-login`, `<name>-apps`,
+    // `<name>-kernel`, `<name>-host-<alias>`, `<name>-mcp`, `<name>-mcp-managed`,
+    // `<name>-mcp-kernel`, `<name>-mcp-cloud-<vendor>`).
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum DerivedClientKind {
+        Core,
+        Mcp,
+        HostService,
+    }
+    let mut derived_clients: BTreeMap<String, Vec<(&StreamEntry, String, DerivedClientKind)>> =
+        BTreeMap::new();
+    let head_host_services: &[crate::declarations::CoreHostServiceSpec] = head
+        .installation
+        .as_ref()
+        .and_then(|inst| inst.doc.installation.core.as_ref())
+        .map_or(&[], |core| core.host_services.as_slice());
     for entry in &head.streams {
         let s = &entry.loaded.doc.stream;
         let name = s.name.as_str();
         derived_clients
             .entry(format!("stream-{name}"))
             .or_default()
-            .push((entry, "/stream/name".to_owned(), false));
+            .push((entry, "/stream/name".to_owned(), DerivedClientKind::Core));
         derived_clients
             .entry(format!("stream-{name}-login"))
             .or_default()
-            .push((entry, "/stream/name".to_owned(), false));
+            .push((entry, "/stream/name".to_owned(), DerivedClientKind::Core));
         if has_core && s.uses_kernel {
             derived_clients
                 .entry(format!("stream-{name}-kernel"))
                 .or_default()
-                .push((entry, "/stream/name".to_owned(), false));
+                .push((entry, "/stream/name".to_owned(), DerivedClientKind::Core));
+            if s.push_broker.is_none() {
+                for (hs_idx, hs) in head_host_services.iter().enumerate() {
+                    if hs.audience.is_some() && hs.applies_to_stream(name) {
+                        derived_clients
+                            .entry(format!("stream-{name}-host-{}", hs.alias))
+                            .or_default()
+                            .push((
+                                entry,
+                                format!("/installation/core/hostServices/{hs_idx}/alias"),
+                                DerivedClientKind::HostService,
+                            ));
+                    }
+                }
+            }
         }
         if !s.applications.is_empty() || s.terminal.is_some() {
             let ptr = if !s.applications.is_empty() {
@@ -1128,30 +1155,38 @@ fn check_names_and_tombstones(head: &DeclarationSet, findings: &mut Vec<Validati
             derived_clients
                 .entry(format!("stream-{name}-apps"))
                 .or_default()
-                .push((entry, ptr.to_owned(), false));
+                .push((entry, ptr.to_owned(), DerivedClientKind::Core));
         }
         if let Some(ref mcp) = s.mcp {
             derived_clients
                 .entry(format!("stream-{name}-mcp"))
                 .or_default()
-                .push((entry, "/stream/mcp".to_owned(), true));
+                .push((entry, "/stream/mcp".to_owned(), DerivedClientKind::Mcp));
             if mcp.managed_client.is_some() {
                 derived_clients
                     .entry(format!("stream-{name}-mcp-managed"))
                     .or_default()
-                    .push((entry, "/stream/mcp/managedClient".to_owned(), true));
+                    .push((
+                        entry,
+                        "/stream/mcp/managedClient".to_owned(),
+                        DerivedClientKind::Mcp,
+                    ));
             }
             if has_core && s.uses_kernel {
                 derived_clients
                     .entry(format!("stream-{name}-mcp-kernel"))
                     .or_default()
-                    .push((entry, "/stream/mcp".to_owned(), true));
+                    .push((entry, "/stream/mcp".to_owned(), DerivedClientKind::Mcp));
             }
             for (idx, cc) in mcp.cloud_connectors.iter().enumerate() {
                 derived_clients
                     .entry(format!("stream-{name}-mcp-cloud-{}", cc.vendor))
                     .or_default()
-                    .push((entry, join_index("/stream/mcp/cloudConnectors", idx), true));
+                    .push((
+                        entry,
+                        join_index("/stream/mcp/cloudConnectors", idx),
+                        DerivedClientKind::Mcp,
+                    ));
             }
         }
     }
@@ -1174,33 +1209,52 @@ fn check_names_and_tombstones(head: &DeclarationSet, findings: &mut Vec<Validati
             .iter()
             .map(|(e, _, _)| e.loaded.doc.stream.name.as_str())
             .collect();
-        if distinct_streams.len() > 1 && owners.iter().any(|(_, _, is_mcp)| *is_mcp) {
-            for (owner_entry, ptr, is_mcp) in owners {
-                if *is_mcp {
-                    let others: Vec<&str> = distinct_streams
-                        .iter()
-                        .copied()
-                        .filter(|&n| n != owner_entry.loaded.doc.stream.name.as_str())
-                        .collect();
-                    push_head(
-                        findings,
-                        &owner_entry.loaded,
-                        ptr,
-                        "stream-mcp-client-id-collision",
-                        "W15",
-                        format!(
-                            "Stream `{}` derived client ID `{client_id}` collides with sibling Stream(s) `{}` (`SPEC.md` §5.7)",
-                            owner_entry.loaded.doc.stream.name,
-                            others.join(", ")
-                        ),
-                    );
+        if distinct_streams.len() > 1 {
+            for (owner_entry, ptr, kind) in owners {
+                let others: Vec<&str> = distinct_streams
+                    .iter()
+                    .copied()
+                    .filter(|&n| n != owner_entry.loaded.doc.stream.name.as_str())
+                    .collect();
+                match kind {
+                    DerivedClientKind::Mcp => {
+                        push_head(
+                            findings,
+                            &owner_entry.loaded,
+                            ptr,
+                            "stream-mcp-client-id-collision",
+                            "W15",
+                            format!(
+                                "Stream `{}` derived client ID `{client_id}` collides with sibling Stream(s) `{}` (`SPEC.md` §5.7)",
+                                owner_entry.loaded.doc.stream.name,
+                                others.join(", ")
+                            ),
+                        );
+                    }
+                    DerivedClientKind::HostService => {
+                        if let Some(head_inst) = head.installation.as_ref() {
+                            push_head(
+                                findings,
+                                head_inst,
+                                ptr,
+                                "host-service-client-id-collision",
+                                "W15",
+                                format!(
+                                    "Stream `{}` derived host-service exchange client ID `{client_id}` collides with sibling Stream(s) `{}` (`W15`, `SPEC.md` §5.7)",
+                                    owner_entry.loaded.doc.stream.name,
+                                    others.join(", ")
+                                ),
+                            );
+                        }
+                    }
+                    DerivedClientKind::Core => {}
                 }
             }
         }
         let Some(bare_derived) = client_id.strip_prefix("stream-") else {
             continue;
         };
-        for (owner_entry, ptr, is_mcp) in owners {
+        for (owner_entry, ptr, kind) in owners {
             let owner_name = owner_entry.loaded.doc.stream.name.as_str();
             let tomb_cloud_match = head_tombstones.iter().copied().find(|&tomb| {
                 tomb != owner_name
@@ -1208,78 +1262,130 @@ fn check_names_and_tombstones(head: &DeclarationSet, findings: &mut Vec<Validati
                         .strip_prefix(&format!("{tomb}-mcp-cloud-"))
                         .is_some_and(crate::quantities::is_mcp_vendor_name)
             });
-            if *is_mcp {
-                if let Some(&tomb) = tombstone_reserved_clients
-                    .get(client_id.as_str())
-                    .filter(|&&t| t != owner_name)
-                {
-                    push_head(
-                        findings,
-                        &owner_entry.loaded,
-                        ptr,
-                        "stream-mcp-tombstone-collision",
-                        "W2",
-                        format!(
-                            "Stream `{owner_name}` derived MCP client ID `{client_id}` collides with tombstoned Stream `{tomb}` (`W2`, `SPEC.md` §§4.6, 5.9)"
-                        ),
-                    );
-                } else if let Some(base_tomb) = tomb_cloud_match {
-                    push_head(
-                        findings,
-                        &owner_entry.loaded,
-                        ptr,
-                        "stream-mcp-tombstone-collision",
-                        "W2",
-                        format!(
-                            "Stream `{owner_name}` derived MCP client ID `{client_id}` collides with tombstoned Stream `{base_tomb}` (`W2`, `SPEC.md` §§4.6, 5.9)"
-                        ),
-                    );
+            let tomb_host_match = head_tombstones.iter().copied().find(|&tomb| {
+                tomb != owner_name
+                    && bare_derived
+                        .strip_prefix(&format!("{tomb}-host-"))
+                        .is_some_and(crate::quantities::is_host_service_alias)
+            });
+            match kind {
+                DerivedClientKind::Mcp => {
+                    if let Some(&tomb) = tombstone_reserved_clients
+                        .get(client_id.as_str())
+                        .filter(|&&t| t != owner_name)
+                    {
+                        push_head(
+                            findings,
+                            &owner_entry.loaded,
+                            ptr,
+                            "stream-mcp-tombstone-collision",
+                            "W2",
+                            format!(
+                                "Stream `{owner_name}` derived MCP client ID `{client_id}` collides with tombstoned Stream `{tomb}` (`W2`, `SPEC.md` §§4.6, 5.9)"
+                            ),
+                        );
+                    } else if let Some(base_tomb) = tomb_cloud_match.or(tomb_host_match) {
+                        push_head(
+                            findings,
+                            &owner_entry.loaded,
+                            ptr,
+                            "stream-mcp-tombstone-collision",
+                            "W2",
+                            format!(
+                                "Stream `{owner_name}` derived MCP client ID `{client_id}` collides with tombstoned Stream `{base_tomb}` (`W2`, `SPEC.md` §§4.6, 5.9)"
+                            ),
+                        );
+                    }
                 }
-            } else if let Some(&tomb) = tombstone_reserved_clients
-                .get(client_id.as_str())
-                .filter(|&&t| t != owner_name)
-            {
-                let is_tomb_mcp_suffix = bare_derived == format!("{tomb}-mcp")
-                    || bare_derived == format!("{tomb}-mcp-managed")
-                    || bare_derived == format!("{tomb}-mcp-kernel");
-                let already_reported_reverse = client_id == &format!("stream-{owner_name}")
-                    && (bare_derived == format!("{tomb}-login")
-                        || bare_derived == format!("{tomb}-apps")
-                        || (has_core && bare_derived == format!("{tomb}-kernel")));
-                if is_tomb_mcp_suffix {
-                    push_head(
-                        findings,
-                        &owner_entry.loaded,
-                        ptr,
-                        "stream-mcp-client-id-collision",
-                        "W15",
-                        format!(
-                            "Stream `{owner_name}` derived client ID `{client_id}` collides with reserved MCP client ID space of tombstoned Stream `{tomb}` (`SPEC.md` §5.7)"
-                        ),
-                    );
-                } else if !already_reported_reverse {
-                    push_head(
-                        findings,
-                        &owner_entry.loaded,
-                        ptr,
-                        "stream-tombstone-client-id-collision",
-                        "W2",
-                        format!(
-                            "Stream `{owner_name}` derived client ID `{client_id}` collides with tombstoned Stream `{tomb}` (`W2`, `SPEC.md` §§4.6, 5.7)"
-                        ),
-                    );
+                DerivedClientKind::HostService => {
+                    if let Some(head_inst) = head.installation.as_ref() {
+                        if let Some(&tomb) = tombstone_reserved_clients
+                            .get(client_id.as_str())
+                            .filter(|&&t| t != owner_name)
+                        {
+                            push_head(
+                                findings,
+                                head_inst,
+                                ptr,
+                                "host-service-client-id-collision",
+                                "W15",
+                                format!(
+                                    "Stream `{owner_name}` derived host-service exchange client ID `{client_id}` collides with tombstoned Stream `{tomb}` (`W15`, `SPEC.md` §§4.6, 5.7)"
+                                ),
+                            );
+                        } else if let Some(base_tomb) = tomb_cloud_match.or(tomb_host_match) {
+                            push_head(
+                                findings,
+                                head_inst,
+                                ptr,
+                                "host-service-client-id-collision",
+                                "W15",
+                                format!(
+                                    "Stream `{owner_name}` derived host-service exchange client ID `{client_id}` collides with reserved client ID space of tombstoned Stream `{base_tomb}` (`W15`, `SPEC.md` §§4.6, 5.7)"
+                                ),
+                            );
+                        }
+                    }
                 }
-            } else if let Some(base_tomb) = tomb_cloud_match {
-                push_head(
-                    findings,
-                    &owner_entry.loaded,
-                    ptr,
-                    "stream-mcp-client-id-collision",
-                    "W15",
-                    format!(
-                        "Stream `{owner_name}` derived client ID `{client_id}` collides with reserved MCP client ID space of tombstoned Stream `{base_tomb}` (`SPEC.md` §5.7)"
-                    ),
-                );
+                DerivedClientKind::Core => {
+                    if let Some(&tomb) = tombstone_reserved_clients
+                        .get(client_id.as_str())
+                        .filter(|&&t| t != owner_name)
+                    {
+                        let is_tomb_mcp_suffix = bare_derived == format!("{tomb}-mcp")
+                            || bare_derived == format!("{tomb}-mcp-managed")
+                            || bare_derived == format!("{tomb}-mcp-kernel");
+                        let already_reported_reverse = client_id == &format!("stream-{owner_name}")
+                            && (bare_derived == format!("{tomb}-login")
+                                || bare_derived == format!("{tomb}-apps")
+                                || (has_core && bare_derived == format!("{tomb}-kernel")));
+                        if is_tomb_mcp_suffix {
+                            push_head(
+                                findings,
+                                &owner_entry.loaded,
+                                ptr,
+                                "stream-mcp-client-id-collision",
+                                "W15",
+                                format!(
+                                    "Stream `{owner_name}` derived client ID `{client_id}` collides with reserved MCP client ID space of tombstoned Stream `{tomb}` (`SPEC.md` §5.7)"
+                                ),
+                            );
+                        } else if !already_reported_reverse {
+                            push_head(
+                                findings,
+                                &owner_entry.loaded,
+                                ptr,
+                                "stream-tombstone-client-id-collision",
+                                "W2",
+                                format!(
+                                    "Stream `{owner_name}` derived client ID `{client_id}` collides with tombstoned Stream `{tomb}` (`W2`, `SPEC.md` §§4.6, 5.7)"
+                                ),
+                            );
+                        }
+                    } else if let Some(base_tomb) = tomb_cloud_match {
+                        push_head(
+                            findings,
+                            &owner_entry.loaded,
+                            ptr,
+                            "stream-mcp-client-id-collision",
+                            "W15",
+                            format!(
+                                "Stream `{owner_name}` derived client ID `{client_id}` collides with reserved MCP client ID space of tombstoned Stream `{base_tomb}` (`SPEC.md` §5.7)"
+                            ),
+                        );
+                    } else if let Some(base_tomb) = tomb_host_match {
+                        push_head(
+                            findings,
+                            &owner_entry.loaded,
+                            ptr,
+                            "host-service-client-id-collision",
+                            "W15",
+                            format!(
+                                "Stream `{owner_name}` derived client ID `{client_id}` collides with reserved host-service exchange client ID space of tombstoned Stream `{base_tomb}` (`W15`, `SPEC.md` §§4.6, 5.7)"
+                            ),
+                        );
+                    }
+                }
             }
         }
     }
@@ -1430,6 +1536,18 @@ fn check_names_and_tombstones(head: &DeclarationSet, findings: &mut Vec<Validati
                     .collect()
             })
             .unwrap_or_default();
+        let host_service_ids: Vec<String> = if has_core
+            && entry.loaded.doc.stream.uses_kernel
+            && entry.loaded.doc.stream.push_broker.is_none()
+        {
+            head_host_services
+                .iter()
+                .filter(|hs| hs.audience.is_some() && hs.applies_to_stream(name))
+                .map(|hs| format!("stream-{name}-host-{}", hs.alias))
+                .collect()
+        } else {
+            Vec::new()
+        };
         if let Some(ctrl_id) = controller_client_id
             && (ctrl_id == workload_id
                 || ctrl_id == login_id
@@ -1441,7 +1559,11 @@ fn check_names_and_tombstones(head: &DeclarationSet, findings: &mut Vec<Validati
                 || mcp_cloud_ids.iter().any(|cid| cid == ctrl_id)
                 || ctrl_id
                     .strip_prefix(&format!("stream-{name}-mcp-cloud-"))
-                    .is_some_and(crate::quantities::is_mcp_vendor_name))
+                    .is_some_and(crate::quantities::is_mcp_vendor_name)
+                || host_service_ids.iter().any(|cid| cid == ctrl_id)
+                || ctrl_id
+                    .strip_prefix(&format!("stream-{name}-host-"))
+                    .is_some_and(crate::quantities::is_host_service_alias))
         {
             push_head(
                 findings,
@@ -1465,7 +1587,11 @@ fn check_names_and_tombstones(head: &DeclarationSet, findings: &mut Vec<Validati
                 || mcp_cloud_ids.iter().any(|cid| cid == conn_id)
                 || conn_id
                     .strip_prefix(&format!("stream-{name}-mcp-cloud-"))
-                    .is_some_and(crate::quantities::is_mcp_vendor_name))
+                    .is_some_and(crate::quantities::is_mcp_vendor_name)
+                || host_service_ids.iter().any(|cid| cid == conn_id)
+                || conn_id
+                    .strip_prefix(&format!("stream-{name}-host-"))
+                    .is_some_and(crate::quantities::is_host_service_alias))
         {
             push_head(
                 findings,
@@ -1490,15 +1616,32 @@ fn check_names_and_tombstones(head: &DeclarationSet, findings: &mut Vec<Validati
             .as_ref()
             .and_then(|c| c.entry_port)
             .unwrap_or(443);
-        let matches_mcp_uri = |stream_name: &str| {
+        let matches_mcp_uri = |candidate: &str, stream_name: &str| {
             let portless = format!("https://{stream_name}-mcp.{app_domain}/mcp");
             let with_port = format!("https://{stream_name}-mcp.{app_domain}:{entry_port}/mcp");
-            core.kernel_audience == portless
-                || (entry_port != 443 && core.kernel_audience == with_port)
+            candidate == portless || (entry_port != 443 && candidate == with_port)
         };
+        let app_entry_port = Some(entry_port);
+        for (idx, hs) in core.host_services.iter().enumerate() {
+            if let Some(ref aud) = hs.audience
+                && is_derived_mcp_resource_uri_for_app_domain(aud, app_domain, app_entry_port)
+            {
+                let ptr = format!("/installation/core/hostServices/{idx}/audience");
+                push_head(
+                    findings,
+                    head_inst,
+                    &ptr,
+                    "host-service-audience-mcp-resource-collision",
+                    "D19",
+                    format!(
+                        "`installation.core.hostServices[{idx}].audience` (`{aud}`) must not match a derived Stream MCP resource URI under `entry.appDomain` `{app_domain}` (`D19`, `SPEC.md` §5.7)"
+                    ),
+                );
+            }
+        }
         for entry in &head.streams {
             let name = entry.loaded.doc.stream.name.as_str();
-            if matches_mcp_uri(name) {
+            if matches_mcp_uri(&core.kernel_audience, name) {
                 push_head(
                     findings,
                     head_inst,
@@ -1513,7 +1656,7 @@ fn check_names_and_tombstones(head: &DeclarationSet, findings: &mut Vec<Validati
             }
         }
         for &tomb in &head_tombstones {
-            if matches_mcp_uri(tomb) {
+            if matches_mcp_uri(&core.kernel_audience, tomb) {
                 push_head(
                     findings,
                     head_inst,
@@ -2596,6 +2739,193 @@ fn check_installation_consistency_and_w31(
                 );
             }
         }
+
+        // Cross-field checks for optional `installation.core.hostServices[]` (`SPEC.md` §§4.2, 5.2, 5.7, D19, W9, U9).
+        let mut forbidden_host_ns: BTreeSet<&str> = BTreeSet::new();
+        forbidden_host_ns.insert("default");
+        forbidden_host_ns.insert(inst.controller.namespace.as_str());
+        forbidden_host_ns.insert(inst.delivery.namespace.as_str());
+        forbidden_host_ns.insert(inst.entry.data_plane_namespace.as_str());
+        if let Some((ns, _)) = inst.entry.gateway.split_once('/') {
+            forbidden_host_ns.insert(ns);
+        }
+        forbidden_host_ns.insert(inst.host.dns.namespace.as_str());
+        if let IdentityTarget::InCluster { ref service, .. } = inst.identity.target
+            && let Some((ns, _)) = service.split_once('/')
+        {
+            forbidden_host_ns.insert(ns);
+        }
+        for svc_ref in [
+            core.kernel.service.as_str(),
+            core.gateway.service.as_str(),
+            core.telemetry.service.as_str(),
+            core.spiffe_trust_bundle_config_map.as_str(),
+        ] {
+            if let Some((ns, _)) = svc_ref.split_once('/') {
+                forbidden_host_ns.insert(ns);
+            }
+        }
+        if let Some(cgw) = core
+            .adapters
+            .as_ref()
+            .and_then(|a| a.credential_gateway.as_ref())
+            && let Some((ns, _)) = cgw.service.split_once('/')
+        {
+            forbidden_host_ns.insert(ns);
+        }
+
+        let head_streams_by_name: BTreeMap<&str, &crate::declarations::StreamSpec> = head
+            .streams
+            .iter()
+            .map(|e| (e.loaded.doc.stream.name.as_str(), &e.loaded.doc.stream))
+            .collect();
+
+        for (idx, hs) in core.host_services.iter().enumerate() {
+            let hs_ptr = join_index("/installation/core/hostServices", idx);
+            if let Some((svc_ns, _)) = hs.service.split_once('/')
+                && (is_reserved_host_service_namespace(svc_ns)
+                    || forbidden_host_ns.contains(svc_ns))
+            {
+                push_head(
+                    findings,
+                    head_inst,
+                    &join_pointer(&hs_ptr, "service"),
+                    "host-service-reserved-namespace",
+                    "W9",
+                    format!(
+                        "`installation.core.hostServices[{idx}].service` (`{}`) targets reserved or installation-protected host namespace `{svc_ns}` (`SPEC.md` §5.2, `W9`)",
+                        hs.service
+                    ),
+                );
+            }
+            if let Some(ref aud) = hs.audience {
+                let aud_ptr = join_pointer(&hs_ptr, "audience");
+                if aud == &inst.controller.identity_client_id {
+                    push_head(
+                        findings,
+                        head_inst,
+                        &aud_ptr,
+                        "host-service-audience-collision",
+                        "D19",
+                        format!(
+                            "`installation.core.hostServices[{idx}].audience` (`{aud}`) must be distinct from `installation.controller.identityClientId` (`D19`)"
+                        ),
+                    );
+                }
+                if inst
+                    .connect
+                    .as_ref()
+                    .is_some_and(|connect| connect.client_id == *aud)
+                {
+                    push_head(
+                        findings,
+                        head_inst,
+                        &aud_ptr,
+                        "host-service-audience-collision",
+                        "D19",
+                        format!(
+                            "`installation.core.hostServices[{idx}].audience` (`{aud}`) must be distinct from `installation.connect.clientId` (`D19`)"
+                        ),
+                    );
+                }
+                let eff_workload_sub = inst
+                    .identity
+                    .workload_subject
+                    .as_deref()
+                    .unwrap_or(crate::quantities::DEFAULT_WORKLOAD_SUBJECT);
+                let eff_ke_sub = inst
+                    .identity
+                    .kernel_exchange_subject
+                    .as_deref()
+                    .unwrap_or(crate::quantities::DEFAULT_KERNEL_EXCHANGE_SUBJECT);
+                let eff_mcp_sub = inst
+                    .identity
+                    .mcp_exchange_subject
+                    .as_deref()
+                    .unwrap_or(crate::quantities::DEFAULT_MCP_EXCHANGE_SUBJECT);
+                let eff_hs_ns = hs.workload_namespace.as_deref().unwrap_or_else(|| {
+                    eff_ke_sub
+                        .strip_prefix("system:serviceaccount:")
+                        .and_then(|rest| rest.split_once(':'))
+                        .map_or("default", |(ns, _)| ns)
+                });
+                let derived_hs_sub = format!(
+                    "system:serviceaccount:{eff_hs_ns}:host-exchange-{}",
+                    hs.alias
+                );
+                if derived_hs_sub == eff_workload_sub
+                    || derived_hs_sub == eff_ke_sub
+                    || derived_hs_sub == eff_mcp_sub
+                {
+                    push_head(
+                        findings,
+                        head_inst,
+                        &join_pointer(&hs_ptr, "alias"),
+                        "host-service-subject-collision",
+                        "D19",
+                        format!(
+                            "derived host-service exchange subject `{derived_hs_sub}` for `installation.core.hostServices[{idx}]` collides with an existing Stream ServiceAccount subject (`D19`)"
+                        ),
+                    );
+                }
+            }
+            if let Some(ref listed_streams) = hs.streams {
+                let streams_ptr = join_pointer(&hs_ptr, "streams");
+                for (sidx, target_stream) in listed_streams.iter().enumerate() {
+                    let sptr = join_index(&streams_ptr, sidx);
+                    match head_streams_by_name.get(target_stream.as_str()) {
+                        None => push_head(
+                            findings,
+                            head_inst,
+                            &sptr,
+                            "host-service-unknown-stream",
+                            "W9",
+                            format!(
+                                "`installation.core.hostServices[{idx}].streams[{sidx}]` (`{target_stream}`) must name a declared head Stream (no standing grants for undeclared or tombstoned Streams)"
+                            ),
+                        ),
+                        Some(stream) if !stream.uses_kernel || stream.push_broker.is_some() => {
+                            push_head(
+                                findings,
+                                head_inst,
+                                &sptr,
+                                "host-service-stream-ineligible",
+                                "W9",
+                                format!(
+                                    "`installation.core.hostServices[{idx}].streams[{sidx}]` (`{target_stream}`) must name a Stream with `usesKernel: true` and no `pushBroker`"
+                                ),
+                            );
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+            for entry in &head.streams {
+                let stream = &entry.loaded.doc.stream;
+                if stream.uses_kernel
+                    && stream.push_broker.is_none()
+                    && hs.applies_to_stream(stream.name.as_str())
+                {
+                    for (ridx, reach) in stream.reaches.iter().enumerate() {
+                        let reach_alias = format!("{}-{}", reach.stream, reach.service);
+                        if reach_alias == hs.alias {
+                            let rptr = join_index("/stream/reaches", ridx);
+                            push_head(
+                                findings,
+                                &entry.loaded,
+                                &rptr,
+                                "host-service-alias-reach-collision",
+                                "U9",
+                                format!(
+                                    "Stream `{}` reach `{reach_alias}` collides with `installation.core.hostServices[{idx}].alias` (`{}`) in virtual namespace `workspace` (`U9`)",
+                                    stream.name, hs.alias
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
     } else {
         for entry in &head.streams {
             if entry.loaded.doc.stream.uses_kernel {
@@ -2820,6 +3150,7 @@ fn check_installation_consistency_and_w31(
                 let mcp_managed_id = format!("stream-{tomb_name}-mcp-managed");
                 let mcp_kernel_id = format!("stream-{tomb_name}-mcp-kernel");
                 let mcp_cloud_prefix = format!("stream-{tomb_name}-mcp-cloud-");
+                let host_service_prefix = format!("stream-{tomb_name}-host-");
                 if connect.client_id == workload_id
                     || connect.client_id == login_id
                     || connect.client_id == kernel_id
@@ -2831,6 +3162,10 @@ fn check_installation_consistency_and_w31(
                         .client_id
                         .strip_prefix(&mcp_cloud_prefix)
                         .is_some_and(crate::quantities::is_mcp_vendor_name)
+                    || connect
+                        .client_id
+                        .strip_prefix(&host_service_prefix)
+                        .is_some_and(crate::quantities::is_host_service_alias)
                 {
                     push_head(
                         findings,
@@ -7660,6 +7995,626 @@ stream:
                 f.code == "terminal-desktop-routing-judge-requires-core" && f.rule_ref == "W20"
             }),
             "expected W20 terminal-desktop-routing-judge-requires-core, got {judge_f:?}"
+        );
+    }
+
+    #[test]
+    fn core_host_services_validation_and_d19_cross_checks() {
+        use crate::declarations::{CoreHostServiceSpec, OfferSpec, ReachSpec};
+
+        let parse_inst = |yaml: &str| {
+            let (val, spans) = parse_strict_yaml_with_spans(yaml).unwrap();
+            validate_installation_value(&val, &spans, "installation.yaml", TreeSide::Head)
+        };
+
+        // 1. Valid YAML parsing with omitted, empty, and full `core.hostServices[]`.
+        let (omitted_doc, omitted_f) = parse_inst(sample_installation_yaml());
+        assert!(
+            omitted_f.is_empty(),
+            "omitted hostServices findings: {omitted_f:?}"
+        );
+        assert!(
+            omitted_doc
+                .unwrap()
+                .installation
+                .core
+                .unwrap()
+                .host_services
+                .is_empty()
+        );
+
+        let empty_yaml = sample_installation_yaml().replace(
+            "    kernelAudience: sample-kernel\n",
+            "    kernelAudience: sample-kernel\n    hostServices: []\n",
+        );
+        let (empty_doc, empty_f) = parse_inst(&empty_yaml);
+        assert!(
+            empty_f.is_empty(),
+            "empty hostServices findings: {empty_f:?}"
+        );
+        assert!(
+            empty_doc
+                .unwrap()
+                .installation
+                .core
+                .unwrap()
+                .host_services
+                .is_empty()
+        );
+
+        let with_host_services = sample_installation_yaml().replace(
+            "    kernelAudience: sample-kernel\n",
+            "    kernelAudience: sample-kernel\n    hostServices:\n      - alias: catalog-api\n        service: platform-mod/catalog-svc\n        port: 8443\n        podLabels:\n          app: catalog-svc\n        streams:\n          - alpha\n        workloadNamespace: apps\n        audience: mod-catalog-api\n",
+        );
+        let (parsed_doc, parsed_f) = parse_inst(&with_host_services);
+        assert!(
+            parsed_f.is_empty(),
+            "valid hostServices findings: {parsed_f:?}"
+        );
+        let parsed = parsed_doc.unwrap();
+        let host_services = &parsed.installation.core.as_ref().unwrap().host_services;
+        assert_eq!(host_services.len(), 1);
+        let hs = &host_services[0];
+        assert_eq!(hs.alias, "catalog-api");
+        assert_eq!(hs.service, "platform-mod/catalog-svc");
+        assert_eq!(hs.port, 8443);
+        assert_eq!(hs.workload_namespace.as_deref(), Some("apps"));
+        assert_eq!(hs.audience.as_deref(), Some("mod-catalog-api"));
+        assert!(hs.applies_to_stream("alpha"));
+        assert!(!hs.applies_to_stream("beta"));
+
+        // 2. Schema-level failures in `validate_installation_value`.
+        for (label, snippet) in [
+            (
+                "reserved-alias-kernel",
+                "      - alias: kernel\n        service: platform-mod/svc\n        port: 8443\n        podLabels:\n          app: svc\n",
+            ),
+            (
+                "reserved-alias-gateway",
+                "      - alias: gateway\n        service: platform-mod/svc\n        port: 8443\n        podLabels:\n          app: svc\n",
+            ),
+            (
+                "reserved-alias-telemetry",
+                "      - alias: telemetry\n        service: platform-mod/svc\n        port: 8443\n        podLabels:\n          app: svc\n",
+            ),
+            (
+                "duplicate-alias",
+                "      - alias: mod-a\n        service: platform-mod/svc-a\n        port: 8443\n        podLabels:\n          app: a\n      - alias: mod-a\n        service: platform-mod/svc-b\n        port: 8444\n        podLabels:\n          app: b\n",
+            ),
+            (
+                "reserved-ns-default",
+                "      - alias: mod-a\n        service: default/kubernetes\n        port: 443\n        podLabels:\n          app: kube\n",
+            ),
+            (
+                "reserved-ns-kube-system",
+                "      - alias: mod-a\n        service: kube-system/kube-dns\n        port: 53\n        podLabels:\n          app: dns\n",
+            ),
+            (
+                "reserved-ns-kube-public",
+                "      - alias: mod-a\n        service: kube-public/svc\n        port: 8443\n        podLabels:\n          app: svc\n",
+            ),
+            (
+                "reserved-ns-stream",
+                "      - alias: mod-a\n        service: stream-alpha/app\n        port: 8443\n        podLabels:\n          app: app\n",
+            ),
+            (
+                "reserved-ns-adapter",
+                "      - alias: mod-a\n        service: adapter-erp/proxy\n        port: 8443\n        podLabels:\n          app: proxy\n",
+            ),
+            (
+                "reserved-ns-scheduler",
+                "      - alias: mod-a\n        service: scheduler-main/worker\n        port: 8443\n        podLabels:\n          app: worker\n",
+            ),
+            (
+                "service-leading-digit-name",
+                "      - alias: mod-a\n        service: platform-mod/1catalog\n        port: 8443\n        podLabels:\n          app: svc\n",
+            ),
+            (
+                "audience-stream-prefix",
+                "      - alias: mod-a\n        service: platform-mod/svc\n        port: 8443\n        podLabels:\n          app: svc\n        audience: stream-alpha\n",
+            ),
+            (
+                "audience-forgejo",
+                "      - alias: mod-a\n        service: platform-mod/svc\n        port: 8443\n        podLabels:\n          app: svc\n        audience: forgejo\n",
+            ),
+            (
+                "audience-kc-realm-management",
+                "      - alias: mod-a\n        service: platform-mod/svc\n        port: 8443\n        podLabels:\n          app: svc\n        audience: realm-management\n",
+            ),
+            (
+                "audience-kc-account",
+                "      - alias: mod-a\n        service: platform-mod/svc\n        port: 8443\n        podLabels:\n          app: svc\n        audience: account\n",
+            ),
+            (
+                "audience-equals-kernel",
+                "      - alias: mod-a\n        service: platform-mod/svc\n        port: 8443\n        podLabels:\n          app: svc\n        audience: sample-kernel\n",
+            ),
+            (
+                "duplicate-audience",
+                "      - alias: mod-a\n        service: platform-mod/svc-a\n        port: 8443\n        podLabels:\n          app: a\n        audience: shared-aud\n      - alias: mod-b\n        service: platform-mod/svc-b\n        port: 8444\n        podLabels:\n          app: b\n        audience: shared-aud\n",
+            ),
+        ] {
+            let bad_yaml = sample_installation_yaml().replace(
+                "    kernelAudience: sample-kernel\n",
+                &format!("    kernelAudience: sample-kernel\n    hostServices:\n{snippet}"),
+            );
+            let (doc, f) = parse_inst(&bad_yaml);
+            assert!(
+                doc.is_none() || !f.is_empty(),
+                "expected validation failure for {label}"
+            );
+            if label == "audience-equals-kernel" {
+                assert_eq!(
+                    f.iter()
+                        .filter(|x| x.code == "host-service-audience-collision")
+                        .count(),
+                    1,
+                    "kernelAudience collision must be reported exactly once: {f:?}"
+                );
+            }
+        }
+
+        // 3. Cross-field validation checks in `validate_declaration_pr`.
+        let base_set = make_set(
+            &["retired-stream", "alpha-host-colliding"],
+            &[
+                (
+                    "alpha",
+                    Lifecycle::Active,
+                    AccessMode::Gitops,
+                    true,
+                    "small",
+                    1,
+                ),
+                (
+                    "beta",
+                    Lifecycle::Active,
+                    AccessMode::Gitops,
+                    true,
+                    "small",
+                    1,
+                ),
+                (
+                    "gamma",
+                    Lifecycle::Detached,
+                    AccessMode::Gitops,
+                    false,
+                    "small",
+                    1,
+                ),
+            ],
+        );
+        let opts = ValidationOptions::default();
+        let base_findings = validate_declaration_pr(&base_set, &base_set, &opts);
+        assert!(base_findings.is_empty(), "base findings: {base_findings:?}");
+
+        let make_hs = |alias: &str, service: &str, audience: Option<&str>| CoreHostServiceSpec {
+            alias: alias.to_owned(),
+            service: service.to_owned(),
+            port: 8443,
+            pod_labels: BTreeMap::from([("app".to_owned(), "mod".to_owned())]),
+            streams: None,
+            workload_namespace: Some("apps".to_owned()),
+            audience: audience.map(str::to_owned),
+        };
+
+        // 3a. Valid entry passes cleanly.
+        let mut head = base_set.clone();
+        head.installation
+            .as_mut()
+            .unwrap()
+            .doc
+            .installation
+            .core
+            .as_mut()
+            .unwrap()
+            .host_services = vec![make_hs(
+            "catalog-api",
+            "platform-mod/catalog",
+            Some("mod-catalog-api"),
+        )];
+        assert!(
+            validate_declaration_pr(&base_set, &head, &opts).is_empty(),
+            "valid hostService must pass PR validation"
+        );
+
+        // 3b. Audience colliding with controller.identityClientId -> D19 refusal.
+        let mut bad_ctrl_aud = head.clone();
+        bad_ctrl_aud
+            .installation
+            .as_mut()
+            .unwrap()
+            .doc
+            .installation
+            .core
+            .as_mut()
+            .unwrap()
+            .host_services = vec![make_hs(
+            "catalog-api",
+            "platform-mod/catalog",
+            Some("ctrl-client"),
+        )];
+        let f_ctrl = validate_declaration_pr(&base_set, &bad_ctrl_aud, &opts);
+        assert!(
+            f_ctrl
+                .iter()
+                .any(|f| f.code == "host-service-audience-collision" && f.rule_ref == "D19"),
+            "expected D19 host-service-audience-collision for controller client ID, got {f_ctrl:?}"
+        );
+
+        // 3c. Service targeting ANY dynamically derived installation system/core/identity/entry/trust namespace
+        //     or reserved prefix -> W9 refusal (C1 + L3).
+        for bad_svc in [
+            "ctrl-sys/webhook",
+            "delivery-sys/repo-server",
+            "kern-sys/kernel-api",
+            "gw-sys/other-svc",
+            "obs-sys/otel",
+            "trust-sys/spire-server",
+            "entry-sys/entry-gw",
+            "id-sys/idp-http",
+            "kube-system/kube-dns",
+            "default/kubernetes",
+            "adapter-erp/proxy",
+            "scheduler-main/worker",
+            "stream-alpha/app",
+        ] {
+            let mut bad_ns = head.clone();
+            bad_ns
+                .installation
+                .as_mut()
+                .unwrap()
+                .doc
+                .installation
+                .identity
+                .target = IdentityTarget::InCluster {
+                service: "id-sys/idp-http".to_owned(),
+                pod_selector: BTreeMap::from([("app".to_owned(), "idp".to_owned())]),
+            };
+            bad_ns
+                .installation
+                .as_mut()
+                .unwrap()
+                .doc
+                .installation
+                .core
+                .as_mut()
+                .unwrap()
+                .host_services = vec![make_hs("catalog-api", bad_svc, None)];
+            let f_ns = validate_declaration_pr(&base_set, &bad_ns, &opts);
+            assert!(
+                f_ns.iter()
+                    .any(|f| f.code == "host-service-reserved-namespace" && f.rule_ref == "W9"),
+                "expected W9 host-service-reserved-namespace for {bad_svc}, got {f_ns:?}"
+            );
+        }
+
+        // 3d. Audience colliding with connect.clientId -> D19 refusal.
+        let mut bad_connect = head.clone();
+        bad_connect
+            .installation
+            .as_mut()
+            .unwrap()
+            .doc
+            .installation
+            .connect = Some(crate::declarations::ConnectSpec {
+            client_id: "portal-connect".to_owned(),
+            hostname: None,
+            entry_port: None,
+            rights_file: None,
+            identity_group_url_template: None,
+            components: Vec::new(),
+        });
+        bad_connect
+            .installation
+            .as_mut()
+            .unwrap()
+            .doc
+            .installation
+            .core
+            .as_mut()
+            .unwrap()
+            .host_services = vec![make_hs(
+            "catalog-api",
+            "platform-mod/catalog",
+            Some("portal-connect"),
+        )];
+        let f_conn = validate_declaration_pr(&base_set, &bad_connect, &opts);
+        assert!(
+            f_conn
+                .iter()
+                .any(|f| f.code == "host-service-audience-collision" && f.rule_ref == "D19"),
+            "expected D19 host-service-audience-collision for connect.clientId, got {f_conn:?}"
+        );
+
+        // 3e. Audience matching ANY syntactically valid derived MCP resource URI (active, tombstoned,
+        //     OR undeclared Stream like `ledger`, H1 parity with controller) -> D19 refusal.
+        for bad_mcp_aud in [
+            "https://alpha-mcp.apps.sample.example.org/mcp",
+            "https://retired-stream-mcp.apps.sample.example.org/mcp",
+            "https://ledger-mcp.apps.sample.example.org/mcp",
+        ] {
+            let mut bad_mcp = head.clone();
+            bad_mcp
+                .installation
+                .as_mut()
+                .unwrap()
+                .doc
+                .installation
+                .entry
+                .app_domain = Some("apps.sample.example.org".to_owned());
+            bad_mcp
+                .installation
+                .as_mut()
+                .unwrap()
+                .doc
+                .installation
+                .core
+                .as_mut()
+                .unwrap()
+                .host_services = vec![make_hs(
+                "catalog-api",
+                "platform-mod/catalog",
+                Some(bad_mcp_aud),
+            )];
+            let f_mcp = validate_declaration_pr(&base_set, &bad_mcp, &opts);
+            assert!(
+                f_mcp.iter().any(|f| {
+                    f.code == "host-service-audience-mcp-resource-collision" && f.rule_ref == "D19"
+                }),
+                "expected D19 host-service-audience-mcp-resource-collision for {bad_mcp_aud}, got {f_mcp:?}"
+            );
+        }
+
+        // 3f. Alias colliding with a matching Stream's reaches[] `<stream>-<service>` -> U9 refusal (L3).
+        let mut bad_reach = head.clone();
+        bad_reach.streams[1]
+            .loaded
+            .doc
+            .stream
+            .offers
+            .push(OfferSpec {
+                service: "svc".to_owned(),
+                namespace: "apps".to_owned(),
+                port: 8080,
+                output_data_class: Some("normal".to_owned()),
+            });
+        bad_reach.streams[0]
+            .loaded
+            .doc
+            .stream
+            .reaches
+            .push(ReachSpec {
+                stream: "beta".to_owned(),
+                service: "svc".to_owned(),
+                port: 8080,
+            });
+        bad_reach
+            .installation
+            .as_mut()
+            .unwrap()
+            .doc
+            .installation
+            .core
+            .as_mut()
+            .unwrap()
+            .host_services = vec![make_hs("beta-svc", "platform-mod/catalog", None)];
+        let f_reach = validate_declaration_pr(&base_set, &bad_reach, &opts);
+        assert!(
+            f_reach
+                .iter()
+                .any(|f| f.code == "host-service-alias-reach-collision" && f.rule_ref == "U9"),
+            "expected U9 host-service-alias-reach-collision, got {f_reach:?}"
+        );
+
+        // 3g. M1: `streams[]` must name declared head Streams with `usesKernel: true` and no `pushBroker`.
+        for (target_stream, expected_code) in [
+            ("unknown-stream", "host-service-unknown-stream"),
+            ("retired-stream", "host-service-unknown-stream"),
+            ("gamma", "host-service-stream-ineligible"),
+        ] {
+            let mut bad_streams = head.clone();
+            let mut hs = make_hs("catalog-api", "platform-mod/catalog", None);
+            hs.streams = Some(vec![target_stream.to_owned()]);
+            bad_streams
+                .installation
+                .as_mut()
+                .unwrap()
+                .doc
+                .installation
+                .core
+                .as_mut()
+                .unwrap()
+                .host_services = vec![hs];
+            let f_st = validate_declaration_pr(&base_set, &bad_streams, &opts);
+            assert!(
+                f_st.iter()
+                    .any(|f| f.code == expected_code && f.rule_ref == "W9"),
+                "expected W9 {expected_code} for streams=[{target_stream}], got {f_st:?}"
+            );
+        }
+
+        // 3h. Option A derived client-ID collisions (full check/serve parity):
+        //     - tombstoned Stream `alpha-host-colliding` collides with `alpha` + alias `colliding`
+        //     - sibling Stream's derived `-login` (`alpha` + alias `x-login` vs `alpha-host-x`)
+        //     - two host clients (`a` + alias `b-host-c` vs `a-host-b` + alias `c`)
+        //     - `connect.clientId` in reserved `stream-<name>-host-<alias>` space (even with no hostServices)
+        //     - `controller.identityClientId` in reserved `stream-<name>-host-<alias>` space (even with no hostServices)
+        //     - tombstoned Stream `t` reserves `stream-t-host-*` against new Stream `t-host-portal`
+        //       and `connect.clientId = stream-t-host-portal`
+        let mut bad_cid = head.clone();
+        bad_cid
+            .installation
+            .as_mut()
+            .unwrap()
+            .doc
+            .installation
+            .core
+            .as_mut()
+            .unwrap()
+            .host_services = vec![make_hs(
+            "colliding",
+            "platform-mod/catalog",
+            Some("mod-colliding-api"),
+        )];
+        let f_cid = validate_declaration_pr(&base_set, &bad_cid, &opts);
+        assert!(
+            f_cid
+                .iter()
+                .any(|f| f.code == "host-service-client-id-collision" && f.rule_ref == "W15"),
+            "expected W15 host-service-client-id-collision, got {f_cid:?}"
+        );
+
+        // Sibling derived `-login` collision: `alpha` + alias `x-login` vs Stream `alpha-host-x`.
+        let sib_set = make_set(
+            &[],
+            &[
+                (
+                    "alpha",
+                    Lifecycle::Active,
+                    AccessMode::Gitops,
+                    true,
+                    "small",
+                    1,
+                ),
+                (
+                    "alpha-host-x",
+                    Lifecycle::Active,
+                    AccessMode::Gitops,
+                    true,
+                    "small",
+                    1,
+                ),
+            ],
+        );
+        let mut sib_login_head = sib_set.clone();
+        sib_login_head
+            .installation
+            .as_mut()
+            .unwrap()
+            .doc
+            .installation
+            .core
+            .as_mut()
+            .unwrap()
+            .host_services = vec![make_hs(
+            "x-login",
+            "platform-mod/catalog",
+            Some("mod-x-login"),
+        )];
+        let f_sib_login = validate_declaration_pr(&sib_set, &sib_login_head, &opts);
+        assert!(
+            f_sib_login
+                .iter()
+                .any(|f| f.code == "host-service-client-id-collision" && f.rule_ref == "W15"),
+            "expected W15 host-service-client-id-collision vs sibling `-login`, got {f_sib_login:?}"
+        );
+
+        // Two host clients colliding: `a` + alias `b-host-c` and `a-host-b` + alias `c`.
+        let two_hs_set = make_set(
+            &[],
+            &[
+                ("a", Lifecycle::Active, AccessMode::Gitops, true, "small", 1),
+                (
+                    "a-host-b",
+                    Lifecycle::Active,
+                    AccessMode::Gitops,
+                    true,
+                    "small",
+                    1,
+                ),
+            ],
+        );
+        let mut two_hs_head = two_hs_set.clone();
+        let mut hs1 = make_hs("b-host-c", "platform-mod/one", Some("mod-one"));
+        hs1.streams = Some(vec!["a".to_owned()]);
+        let mut hs2 = make_hs("c", "platform-mod/two", Some("mod-two"));
+        hs2.streams = Some(vec!["a-host-b".to_owned()]);
+        two_hs_head
+            .installation
+            .as_mut()
+            .unwrap()
+            .doc
+            .installation
+            .core
+            .as_mut()
+            .unwrap()
+            .host_services = vec![hs1, hs2];
+        let f_two_hs = validate_declaration_pr(&two_hs_set, &two_hs_head, &opts);
+        assert!(
+            f_two_hs
+                .iter()
+                .any(|f| f.code == "host-service-client-id-collision" && f.rule_ref == "W15"),
+            "expected W15 host-service-client-id-collision for two colliding host clients, got {f_two_hs:?}"
+        );
+
+        // `controller.identityClientId` = `stream-alpha-host-agent` refused even with empty hostServices.
+        let mut bad_ctrl = base_set.clone();
+        bad_ctrl
+            .installation
+            .as_mut()
+            .unwrap()
+            .doc
+            .installation
+            .controller
+            .identity_client_id = "stream-alpha-host-agent".to_owned();
+        let f_ctrl = validate_declaration_pr(&base_set, &bad_ctrl, &opts);
+        assert!(
+            f_ctrl
+                .iter()
+                .any(|f| f.code == "controller-client-id-collision" && f.rule_ref == "W15"),
+            "expected W15 controller-client-id-collision for stream-alpha-host-agent, got {f_ctrl:?}"
+        );
+
+        // `connect.clientId` = `stream-alpha-host-portal` (live Stream) and
+        // `stream-retired-stream-host-portal` (tombstoned Stream) refused even with empty hostServices.
+        for bad_connect_id in [
+            "stream-alpha-host-portal",
+            "stream-retired-stream-host-portal",
+        ] {
+            let mut bad_conn = base_set.clone();
+            bad_conn
+                .installation
+                .as_mut()
+                .unwrap()
+                .doc
+                .installation
+                .connect = Some(crate::declarations::ConnectSpec {
+                client_id: bad_connect_id.to_owned(),
+                hostname: None,
+                entry_port: None,
+                rights_file: None,
+                identity_group_url_template: None,
+                components: Vec::new(),
+            });
+            let f_conn = validate_declaration_pr(&base_set, &bad_conn, &opts);
+            assert!(
+                f_conn
+                    .iter()
+                    .any(|f| f.code == "connect-client-id-collision" && f.rule_ref == "W15"),
+                "expected W15 connect-client-id-collision for {bad_connect_id}, got {f_conn:?}"
+            );
+        }
+
+        // Tombstoned Stream `t` reserves `stream-t-host-*` against a new Stream `t-host-portal`.
+        let tomb_host_base = make_set(&["t"], &[]);
+        let tomb_host_head = make_set(
+            &["t"],
+            &[(
+                "t-host-portal",
+                Lifecycle::Active,
+                AccessMode::Gitops,
+                true,
+                "small",
+                1,
+            )],
+        );
+        let f_tomb_host = validate_declaration_pr(&tomb_host_base, &tomb_host_head, &opts);
+        assert!(
+            f_tomb_host
+                .iter()
+                .any(|f| f.code == "host-service-client-id-collision" && f.rule_ref == "W15"),
+            "expected W15 host-service-client-id-collision against tombstoned `t`, got {f_tomb_host:?}"
         );
     }
 }

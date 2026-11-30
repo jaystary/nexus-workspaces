@@ -47,7 +47,7 @@ use crate::identity::adapter::{
 };
 use crate::identity::jwks::{KubeVirtualJwksFetcher, VirtualJwksFetcher};
 use crate::identity::keycloak::{
-    DEFAULT_SA_TOKEN_PATH, KeycloakAdapterConfig, KeycloakIdentityAdapter,
+    DEFAULT_SA_TOKEN_PATH, HostServiceAudienceRule, KeycloakAdapterConfig, KeycloakIdentityAdapter,
 };
 use crate::identity::{IdentityError, StreamSaIssuer, validate_entry_domain};
 use crate::lifecycle::{IdentityPruneCheckFn, LifecycleError, ObjectRef};
@@ -1660,6 +1660,25 @@ impl IdentityRuntimeConfig {
                 field: "mcpExchangeSubject",
                 reason: "WORKSPACE_CONTROLLER_IDENTITY_MCP_EXCHANGE_SUBJECT requires WORKSPACE_CONTROLLER_KERNEL_AUDIENCE",
             });
+        }
+
+        if let Some(raw_host_service_audiences) =
+            non_empty("WORKSPACE_CONTROLLER_HOST_SERVICE_AUDIENCES_JSON")
+        {
+            let parsed: Vec<HostServiceAudienceRule> =
+                serde_json::from_str(&raw_host_service_audiences).map_err(|_| {
+                    IdentityError::InvalidConfig {
+                        field: "hostServiceAudiences",
+                        reason: "WORKSPACE_CONTROLLER_HOST_SERVICE_AUDIENCES_JSON must be a JSON array of {alias, audience, streams?, workloadNamespace?} objects",
+                    }
+                })?;
+            if keycloak.kernel_audience.is_none() && !parsed.is_empty() {
+                return Err(IdentityError::InvalidConfig {
+                    field: "hostServiceAudiences",
+                    reason: "WORKSPACE_CONTROLLER_HOST_SERVICE_AUDIENCES_JSON requires WORKSPACE_CONTROLLER_KERNEL_AUDIENCE",
+                });
+            }
+            keycloak.host_service_audiences = parsed;
         }
 
         if let Some(ca_path) = non_empty("WORKSPACE_CONTROLLER_IDENTITY_CA_BUNDLE_FILE") {

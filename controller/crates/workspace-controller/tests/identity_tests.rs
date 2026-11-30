@@ -56,23 +56,25 @@ use workspace_controller::identity::{
     ATTR_TLS_CLIENT_CERT_BOUND_ACCESS_TOKENS, ATTR_USE_LIGHTWEIGHT_ACCESS_TOKEN,
     ATTR_USE_REFRESH_TOKENS, ATTR_WORKSPACE_CLIENT_ROLE, ATTR_X509_ALLOW_REGEX,
     ATTR_X509_SUBJECTDN, CHANNEL_FIRST_PARTY, CHANNEL_MCP, CHANNEL_MCP_CLOUD, CHANNEL_MCP_MANAGED,
-    CHANNEL_MCP_PUBLIC, CLIENT_AUTH_X509, CLIENT_ROLE_APP_LOGIN, CLIENT_ROLE_HUMAN_LOGIN,
-    CLIENT_ROLE_KERNEL_EXCHANGE, CLIENT_ROLE_MCP_CLOUD, CLIENT_ROLE_MCP_KERNEL_EXCHANGE,
-    CLIENT_ROLE_MCP_MANAGED, CLIENT_ROLE_MCP_PUBLIC, DEFAULT_GROUP_CLAIM,
-    DEFAULT_HOSTED_MODEL_CLEARANCE, DEFAULT_LOGIN_REDIRECT_URIS, DEFAULT_LOWEST_DATA_CLASS,
-    DecodedJwtClaims, IdentityAdapter, IdentityError, IdentityLeaderWorker, IdentityReconciler,
-    IdentityReconcilerConfig, IdentityRuntimeConfig, IdentityTrigger,
-    KERNEL_EXCHANGE_ACCESS_TOKEN_LIFESPAN_SECS, KeycloakAdapterConfig, KeycloakIdentityAdapter,
-    LOGIN_ACCESS_TOKEN_LIFESPAN_SECS, LOGIN_DEFAULT_CLIENT_SCOPE, LOGIN_PKCE_METHOD,
-    MAPPER_APP_CHANNEL, MAPPER_APP_GROUPS, MAPPER_APP_HUMAN, MAPPER_APP_KERNEL_EXCHANGE_AUDIENCE,
-    MAPPER_KERNEL_AUDIENCE, MAPPER_KERNEL_CHANNEL, MAPPER_KERNEL_HUMAN, MAPPER_KERNEL_ROLES,
-    MAPPER_MCP_APPLICATION_ROLES, MAPPER_MCP_CHANNEL, MAPPER_MCP_DESTINATION_CLEARANCE,
-    MAPPER_MCP_HUMAN, MAPPER_MCP_KERNEL_APPLICATION_ROLES, MAPPER_MCP_KERNEL_AUDIENCE,
-    MAPPER_MCP_KERNEL_CHANNEL, MAPPER_MCP_KERNEL_EXCHANGE_AUDIENCE, MAPPER_MCP_KERNEL_HUMAN,
-    MAPPER_MCP_KERNEL_ROLES, MAPPER_MCP_RESOURCE_AUDIENCE, MAPPER_MCP_TRUST_TIER,
-    MAPPER_STREAM_AUDIENCE, MAPPER_STREAM_GROUPS, MAPPER_STREAM_HUMAN, MCP_LOOPBACK_REDIRECT_URI,
-    MCP_SCOPE_DRAFT, MCP_SCOPE_READ, MCP_SCOPE_UPLOAD, McpOperation, PublicJwks,
-    RFC7523_JWT_BEARER_ASSERTION_TYPE, RFC8693_ACCESS_TOKEN_TYPE,
+    CHANNEL_MCP_PUBLIC, CLIENT_AUTH_X509, CLIENT_ROLE_APP_LOGIN, CLIENT_ROLE_HOST_SERVICE_EXCHANGE,
+    CLIENT_ROLE_HUMAN_LOGIN, CLIENT_ROLE_KERNEL_EXCHANGE, CLIENT_ROLE_MCP_CLOUD,
+    CLIENT_ROLE_MCP_KERNEL_EXCHANGE, CLIENT_ROLE_MCP_MANAGED, CLIENT_ROLE_MCP_PUBLIC,
+    DEFAULT_GROUP_CLAIM, DEFAULT_HOSTED_MODEL_CLEARANCE, DEFAULT_LOGIN_REDIRECT_URIS,
+    DEFAULT_LOWEST_DATA_CLASS, DecodedJwtClaims, HostServiceAudienceRule, IdentityAdapter,
+    IdentityError, IdentityLeaderWorker, IdentityReconciler, IdentityReconcilerConfig,
+    IdentityRuntimeConfig, IdentityTrigger, KERNEL_EXCHANGE_ACCESS_TOKEN_LIFESPAN_SECS,
+    KeycloakAdapterConfig, KeycloakIdentityAdapter, LOGIN_ACCESS_TOKEN_LIFESPAN_SECS,
+    LOGIN_DEFAULT_CLIENT_SCOPE, LOGIN_PKCE_METHOD, MAPPER_APP_CHANNEL, MAPPER_APP_GROUPS,
+    MAPPER_APP_HOST_SERVICE_EXCHANGE_AUDIENCE_PREFIX, MAPPER_APP_HUMAN,
+    MAPPER_APP_KERNEL_EXCHANGE_AUDIENCE, MAPPER_HOST_SERVICE_AUDIENCE, MAPPER_HOST_SERVICE_HUMAN,
+    MAPPER_HOST_SERVICE_ROLES, MAPPER_KERNEL_AUDIENCE, MAPPER_KERNEL_CHANNEL, MAPPER_KERNEL_HUMAN,
+    MAPPER_KERNEL_ROLES, MAPPER_MCP_APPLICATION_ROLES, MAPPER_MCP_CHANNEL,
+    MAPPER_MCP_DESTINATION_CLEARANCE, MAPPER_MCP_HUMAN, MAPPER_MCP_KERNEL_APPLICATION_ROLES,
+    MAPPER_MCP_KERNEL_AUDIENCE, MAPPER_MCP_KERNEL_CHANNEL, MAPPER_MCP_KERNEL_EXCHANGE_AUDIENCE,
+    MAPPER_MCP_KERNEL_HUMAN, MAPPER_MCP_KERNEL_ROLES, MAPPER_MCP_RESOURCE_AUDIENCE,
+    MAPPER_MCP_TRUST_TIER, MAPPER_STREAM_AUDIENCE, MAPPER_STREAM_GROUPS, MAPPER_STREAM_HUMAN,
+    MCP_LOOPBACK_REDIRECT_URI, MCP_SCOPE_DRAFT, MCP_SCOPE_READ, MCP_SCOPE_UPLOAD, McpOperation,
+    PublicJwks, RFC7523_JWT_BEARER_ASSERTION_TYPE, RFC8693_ACCESS_TOKEN_TYPE,
     RFC8693_TOKEN_EXCHANGE_GRANT_TYPE, ReconcileAction, STREAM_KERNEL_EXCHANGE_SUBJECT,
     STREAM_MCP_EXCHANGE_SUBJECT, StreamClientIdTemplate, StreamIdentitySource,
     StreamIdentityTarget, StreamMcpRegistration, StreamSaIssuer, TRUST_TIER_CLOUD_CONNECTOR,
@@ -8773,21 +8775,30 @@ async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isola
         .await;
     assert_eq!(status, 204);
 
-    // Kernel audience target client (`werkhof-kernel-api`).
-    let (status, body) = kc
-        .admin(
-            post.clone(),
-            "/clients",
-            &admin,
-            Some(json!({
-                "clientId": kernel_audience,
-                "enabled": true,
-                "publicClient": false,
-                "bearerOnly": true,
-            })),
-        )
-        .await;
-    assert_eq!(status, 201, "create kernel audience client: {body}");
+    // Kernel audience target client (`werkhof-kernel-api`), Stream-scoped host-service audience
+    // client (`mod-catalog-api`, scoped strictly to Stream `alpha`), and an undeclared target
+    // client (`undeclared-target-api`) for live D19 single-audience & refusal proofs.
+    let module_audience = "mod-catalog-api";
+    let undeclared_audience = "undeclared-target-api";
+    for target_cid in [kernel_audience, module_audience, undeclared_audience] {
+        let (status, body) = kc
+            .admin(
+                post.clone(),
+                "/clients",
+                &admin,
+                Some(json!({
+                    "clientId": target_cid,
+                    "enabled": true,
+                    "publicClient": false,
+                    "bearerOnly": true,
+                })),
+            )
+            .await;
+        assert_eq!(
+            status, 201,
+            "create bearerOnly audience client {target_cid}: {body}"
+        );
+    }
 
     // 2. Reconcile Streams `alpha` (full UX-1a MCP + apps + usesKernel) and `beta` (for cross-Stream role isolation).
     let ctrl_jwt = make_controller_sa_jwt(&ctrl_key, host_issuer, &realm_issuer, "ux1a-live-1");
@@ -8801,6 +8812,12 @@ async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isola
     cfg.sa_token_path = sa_path.clone();
     cfg.app_domain = Some(app_domain.to_owned());
     cfg.kernel_audience = Some(kernel_audience.to_owned());
+    cfg.host_service_audiences = vec![HostServiceAudienceRule {
+        alias: "catalog-api".to_owned(),
+        audience: module_audience.to_owned(),
+        streams: Some(vec!["alpha".to_owned()]),
+        workload_namespace: Some("apps".to_owned()),
+    }];
     cfg.factory_name = Some("werkhof".to_owned());
     cfg.lowest_data_class = DEFAULT_LOWEST_DATA_CLASS.to_owned();
     cfg.hosted_model_clearance = DEFAULT_HOSTED_MODEL_CLEARANCE.to_owned();
@@ -9409,10 +9426,28 @@ async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isola
         status, 200,
         "live first-party RFC 8693 exchange at stream-alpha-kernel failed: {fp_exchanged}"
     );
-    let fp_ex_claims = DecodedJwtClaims::from_json_value(
-        &decode_jwt_part(fp_exchanged["access_token"].as_str().unwrap(), 1).unwrap(),
-    )
-    .unwrap();
+    let fp_ex_json = decode_jwt_part(fp_exchanged["access_token"].as_str().unwrap(), 1).unwrap();
+    // D19 live proof: requesting `audience=<kernelAudience>` on a Stream that ALSO declares
+    // `hostServices[].audience` yields exact single audience `<kernelAudience>` with ZERO
+    // `<moduleAudience>` leak!
+    assert_eq!(
+        fp_ex_json.get("aud"),
+        Some(&Value::String(kernel_audience.to_owned())),
+        "live stream-alpha-kernel exchange for kernelAudience must carry exact single aud (zero module leak): {fp_ex_json}"
+    );
+    assert_eq!(
+        fp_ex_json.get("azp"),
+        Some(&Value::String("stream-alpha-kernel".to_owned()))
+    );
+    assert_eq!(fp_ex_json.get("human"), Some(&Value::Bool(true)));
+    assert!(
+        fp_ex_json
+            .get("roles")
+            .and_then(Value::as_array)
+            .is_some_and(|r| r.iter().any(|v| v == "/werkhof/alpha/admin")),
+        "live stream-alpha-kernel kernel exchange must carry roles: {fp_ex_json}"
+    );
+    let fp_ex_claims = DecodedJwtClaims::from_json_value(&fp_ex_json).unwrap();
     assert_eq!(
         fp_ex_claims.nexus_channel.as_deref(),
         Some(CHANNEL_FIRST_PARTY)
@@ -9434,6 +9469,224 @@ async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isola
             "first-party exchanged token must be admitted on {ep_path}"
         );
     }
+
+    // D19 live proof (omitted-audience regression guard): omitting `audience=` on `stream-alpha-kernel`
+    // STILL yields exact single `aud == <kernelAudience>` (ZERO `<moduleAudience>` leak!), and
+    // requesting `audience=<moduleAudience>` on `stream-alpha-kernel` is REFUSED fail-closed (400).
+    let fp_no_aud_assertion = key_a1.sign_rs256_jwt(&json!({
+        "iss": alpha_issuer.as_str(),
+        "sub": STREAM_KERNEL_EXCHANGE_SUBJECT,
+        "aud": realm_issuer,
+        "jti": format!("ux1a-live-fp-noaud-1-{now_ke}"),
+        "iat": now_ke,
+        "nbf": now_ke,
+        "exp": now_ke + 600,
+    }));
+    let (status, fp_no_aud_exchanged) = kc
+        .token(
+            realm,
+            &[
+                ("grant_type", RFC8693_TOKEN_EXCHANGE_GRANT_TYPE),
+                ("client_id", "stream-alpha-kernel"),
+                ("client_assertion_type", RFC7523_JWT_BEARER_ASSERTION_TYPE),
+                ("client_assertion", &fp_no_aud_assertion),
+                ("subject_token", &fp_raw),
+                ("subject_token_type", RFC8693_ACCESS_TOKEN_TYPE),
+            ],
+        )
+        .await;
+    assert_eq!(
+        status, 200,
+        "live omitted-audience exchange at stream-alpha-kernel failed: {fp_no_aud_exchanged}"
+    );
+    let fp_no_aud_json =
+        decode_jwt_part(fp_no_aud_exchanged["access_token"].as_str().unwrap(), 1).unwrap();
+    assert_eq!(
+        fp_no_aud_json.get("aud"),
+        Some(&Value::String(kernel_audience.to_owned())),
+        "omitting audience on stream-alpha-kernel must emit ONLY kernelAudience (D19): {fp_no_aud_json}"
+    );
+    let fp_ke_mod_refuse_assertion = key_a1.sign_rs256_jwt(&json!({
+        "iss": alpha_issuer.as_str(),
+        "sub": STREAM_KERNEL_EXCHANGE_SUBJECT,
+        "aud": realm_issuer,
+        "jti": format!("ux1a-live-fp-kemod-refuse-1-{now_ke}"),
+        "iat": now_ke,
+        "nbf": now_ke,
+        "exp": now_ke + 600,
+    }));
+    let (status, ke_mod_refused) = kc
+        .token(
+            realm,
+            &[
+                ("grant_type", RFC8693_TOKEN_EXCHANGE_GRANT_TYPE),
+                ("client_id", "stream-alpha-kernel"),
+                ("client_assertion_type", RFC7523_JWT_BEARER_ASSERTION_TYPE),
+                ("client_assertion", &fp_ke_mod_refuse_assertion),
+                ("subject_token", &fp_raw),
+                ("subject_token_type", RFC8693_ACCESS_TOKEN_TYPE),
+                ("audience", module_audience),
+            ],
+        )
+        .await;
+    assert_eq!(
+        status, 400,
+        "live stream-alpha-kernel must stay strictly kernel-only and refuse {module_audience}: {ke_mod_refused}"
+    );
+
+    // D19 live host-service single-audience exchange proof on dedicated client
+    // `stream-alpha-host-catalog-api` (authenticated with its unique derived virtual SA subject
+    // `system:serviceaccount:apps:host-exchange-catalog-api`):
+    // 1. `audience=<moduleAudience>` -> 200, exact single `aud == <moduleAudience>` (ZERO `<kernelAudience>` leak!),
+    //    `roles`, `human: true`, `azp: stream-alpha-host-catalog-api`, ZERO `nexus_channel`.
+    let alpha_hs_sub = "system:serviceaccount:apps:host-exchange-catalog-api";
+    let fp_mod_assertion = key_a1.sign_rs256_jwt(&json!({
+        "iss": alpha_issuer.as_str(),
+        "sub": alpha_hs_sub,
+        "aud": realm_issuer,
+        "jti": format!("ux1a-live-fp-mod-1-{now_ke}"),
+        "iat": now_ke,
+        "nbf": now_ke,
+        "exp": now_ke + 600,
+    }));
+    let (status, mod_exchanged) = kc
+        .token(
+            realm,
+            &[
+                ("grant_type", RFC8693_TOKEN_EXCHANGE_GRANT_TYPE),
+                ("client_id", "stream-alpha-host-catalog-api"),
+                ("client_assertion_type", RFC7523_JWT_BEARER_ASSERTION_TYPE),
+                ("client_assertion", &fp_mod_assertion),
+                ("subject_token", &fp_raw),
+                ("subject_token_type", RFC8693_ACCESS_TOKEN_TYPE),
+                ("audience", module_audience),
+            ],
+        )
+        .await;
+    assert_eq!(
+        status, 200,
+        "live host-service RFC 8693 exchange (aud={module_audience}) at stream-alpha-host-catalog-api failed: {mod_exchanged}"
+    );
+    let mod_ex_json = decode_jwt_part(mod_exchanged["access_token"].as_str().unwrap(), 1).unwrap();
+    assert_eq!(
+        mod_ex_json.get("aud"),
+        Some(&Value::String(module_audience.to_owned())),
+        "live stream-alpha-host-catalog-api exchange for moduleAudience must carry exact single aud (zero kernelAudience leak): {mod_ex_json}"
+    );
+    assert_eq!(
+        mod_ex_json.get("azp"),
+        Some(&Value::String("stream-alpha-host-catalog-api".to_owned()))
+    );
+    assert_eq!(mod_ex_json.get("human"), Some(&Value::Bool(true)));
+    assert!(
+        mod_ex_json.get("nexus_channel").is_none(),
+        "host-service exchange token must never carry kernel nexus_channel: {mod_ex_json}"
+    );
+    assert!(
+        mod_ex_json
+            .get("roles")
+            .and_then(Value::as_array)
+            .is_some_and(|r| r.iter().any(|v| v == "/werkhof/alpha/admin")),
+        "live stream-alpha-host-catalog-api exchange must carry roles: {mod_ex_json}"
+    );
+
+    // 2. Omitting `audience=` on `stream-alpha-host-catalog-api` ALSO yields exact single
+    //    `aud == <moduleAudience>` (zero `<kernelAudience>`, zero `nexus_channel`, D19).
+    let fp_mod_noaud_assertion = key_a1.sign_rs256_jwt(&json!({
+        "iss": alpha_issuer.as_str(),
+        "sub": alpha_hs_sub,
+        "aud": realm_issuer,
+        "jti": format!("ux1a-live-fp-mod-noaud-1-{now_ke}"),
+        "iat": now_ke,
+        "nbf": now_ke,
+        "exp": now_ke + 600,
+    }));
+    let (status, mod_noaud_exchanged) = kc
+        .token(
+            realm,
+            &[
+                ("grant_type", RFC8693_TOKEN_EXCHANGE_GRANT_TYPE),
+                ("client_id", "stream-alpha-host-catalog-api"),
+                ("client_assertion_type", RFC7523_JWT_BEARER_ASSERTION_TYPE),
+                ("client_assertion", &fp_mod_noaud_assertion),
+                ("subject_token", &fp_raw),
+                ("subject_token_type", RFC8693_ACCESS_TOKEN_TYPE),
+            ],
+        )
+        .await;
+    assert_eq!(
+        status, 200,
+        "live omitted-audience exchange at stream-alpha-host-catalog-api failed: {mod_noaud_exchanged}"
+    );
+    let mod_noaud_json =
+        decode_jwt_part(mod_noaud_exchanged["access_token"].as_str().unwrap(), 1).unwrap();
+    assert_eq!(
+        mod_noaud_json.get("aud"),
+        Some(&Value::String(module_audience.to_owned())),
+        "omitting audience on stream-alpha-host-catalog-api must emit ONLY moduleAudience: {mod_noaud_json}"
+    );
+    assert!(mod_noaud_json.get("nexus_channel").is_none());
+
+    // 3. Requesting `kernelAudience` OR an undeclared enabled realm client (`undeclared-target-api`)
+    //    at `stream-alpha-host-catalog-api` is REFUSED fail-closed (400)!
+    for (tag, bad_aud) in [("kern", kernel_audience), ("undec", undeclared_audience)] {
+        let hs_bad_assertion = key_a1.sign_rs256_jwt(&json!({
+            "iss": alpha_issuer.as_str(),
+            "sub": alpha_hs_sub,
+            "aud": realm_issuer,
+            "jti": format!("ux1a-live-hs-bad-{tag}-{now_ke}"),
+            "iat": now_ke,
+            "nbf": now_ke,
+            "exp": now_ke + 600,
+        }));
+        let (status, bad_refused) = kc
+            .token(
+                realm,
+                &[
+                    ("grant_type", RFC8693_TOKEN_EXCHANGE_GRANT_TYPE),
+                    ("client_id", "stream-alpha-host-catalog-api"),
+                    ("client_assertion_type", RFC7523_JWT_BEARER_ASSERTION_TYPE),
+                    ("client_assertion", &hs_bad_assertion),
+                    ("subject_token", &fp_raw),
+                    ("subject_token_type", RFC8693_ACCESS_TOKEN_TYPE),
+                    ("audience", bad_aud),
+                ],
+            )
+            .await;
+        assert_eq!(
+            status, 400,
+            "live stream-alpha-host-catalog-api MUST refuse audience {bad_aud}: {bad_refused}"
+        );
+    }
+
+    // 4. Presenting an MCP subject token at `stream-alpha-host-catalog-api` is REFUSED (403)!
+    let hs_mcp_sub_assertion = key_a1.sign_rs256_jwt(&json!({
+        "iss": alpha_issuer.as_str(),
+        "sub": alpha_hs_sub,
+        "aud": realm_issuer,
+        "jti": format!("ux1a-live-hs-mcp-sub-{now_ke}"),
+        "iat": now_ke,
+        "nbf": now_ke,
+        "exp": now_ke + 600,
+    }));
+    let (status, hs_mcp_refused) = kc
+        .token(
+            realm,
+            &[
+                ("grant_type", RFC8693_TOKEN_EXCHANGE_GRANT_TYPE),
+                ("client_id", "stream-alpha-host-catalog-api"),
+                ("client_assertion_type", RFC7523_JWT_BEARER_ASSERTION_TYPE),
+                ("client_assertion", &hs_mcp_sub_assertion),
+                ("subject_token", &alice_mcp_raw),
+                ("subject_token_type", RFC8693_ACCESS_TOKEN_TYPE),
+                ("audience", module_audience),
+            ],
+        )
+        .await;
+    assert_eq!(
+        status, 403,
+        "MCP subject token MUST NOT exchange at first-party stream-alpha-host-catalog-api: {hs_mcp_refused}"
+    );
 
     // Unisolated Stream `beta` (`isolatedConfirmationOrigin == false`): neither `stream-beta-apps`
     // nor `stream-beta-kernel` stamps `nexus_channel`, so first-party-only writes are refused!
@@ -9478,9 +9731,71 @@ async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isola
     );
     let beta_ex_json =
         decode_jwt_part(beta_exchanged["access_token"].as_str().unwrap(), 1).unwrap();
+    assert_eq!(
+        beta_ex_json.get("aud"),
+        Some(&Value::String(kernel_audience.to_owned()))
+    );
     assert!(
         beta_ex_json.get("nexus_channel").is_none(),
         "unisolated stream-beta-kernel must omit nexus_channel: {beta_ex_json}"
+    );
+    // Stream `beta` is NOT in `host_service_audiences[0].streams` (`["alpha"]`), so requesting
+    // `audience=<moduleAudience>` from `stream-beta-kernel` is REFUSED fail-closed (400)!
+    let beta_mod_assertion = key_b1.sign_rs256_jwt(&json!({
+        "iss": beta_issuer.as_str(),
+        "sub": STREAM_KERNEL_EXCHANGE_SUBJECT,
+        "aud": realm_issuer,
+        "jti": format!("ux1a-live-beta-mod-1-{now_ke}"),
+        "iat": now_ke,
+        "nbf": now_ke,
+        "exp": now_ke + 600,
+    }));
+    let (status, beta_mod_refused) = kc
+        .token(
+            realm,
+            &[
+                ("grant_type", RFC8693_TOKEN_EXCHANGE_GRANT_TYPE),
+                ("client_id", "stream-beta-kernel"),
+                ("client_assertion_type", RFC7523_JWT_BEARER_ASSERTION_TYPE),
+                ("client_assertion", &beta_mod_assertion),
+                ("subject_token", &beta_apps_raw),
+                ("subject_token_type", RFC8693_ACCESS_TOKEN_TYPE),
+                ("audience", module_audience),
+            ],
+        )
+        .await;
+    assert_eq!(
+        status, 400,
+        "live stream-beta-kernel MUST refuse alpha-only host-service audience {module_audience}: {beta_mod_refused}"
+    );
+    // Stream `beta` ALSO has no `stream-beta-host-catalog-api` client; presenting a `host-exchange-catalog-api`
+    // assertion from `beta`'s issuer fails closed (401)!
+    let beta_hs_forged = key_b1.sign_rs256_jwt(&json!({
+        "iss": beta_issuer.as_str(),
+        "sub": "system:serviceaccount:apps:host-exchange-catalog-api",
+        "aud": realm_issuer,
+        "jti": format!("ux1a-live-beta-hs-forged-1-{now_ke}"),
+        "iat": now_ke,
+        "nbf": now_ke,
+        "exp": now_ke + 600,
+    }));
+    let (status, beta_hs_refused) = kc
+        .token(
+            realm,
+            &[
+                ("grant_type", RFC8693_TOKEN_EXCHANGE_GRANT_TYPE),
+                ("client_id", "stream-beta-host-catalog-api"),
+                ("client_assertion_type", RFC7523_JWT_BEARER_ASSERTION_TYPE),
+                ("client_assertion", &beta_hs_forged),
+                ("subject_token", &beta_apps_raw),
+                ("subject_token_type", RFC8693_ACCESS_TOKEN_TYPE),
+                ("audience", module_audience),
+            ],
+        )
+        .await;
+    assert!(
+        status == 400 || status == 401,
+        "non-matching Stream beta must have no stream-beta-host-catalog-api client: {status} {beta_hs_refused}"
     );
     let beta_ex_claims = DecodedJwtClaims::from_json_value(&beta_ex_json).unwrap();
     assert_eq!(
@@ -9675,6 +9990,35 @@ async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isola
         status, 403,
         "managed MCP token MUST NOT exchange at first-party stream-alpha-kernel: {managed_cross_refused}"
     );
+    // MCP kernel exchange client (`stream-alpha-mcp-kernel`) stays kernel-only and MUST refuse
+    // `hostServices[].audience` (`mod-catalog-api`) fail-closed (400).
+    let mcp_mod_assertion = key_a1.sign_rs256_jwt(&json!({
+        "iss": alpha_issuer.as_str(),
+        "sub": STREAM_MCP_EXCHANGE_SUBJECT,
+        "aud": realm_issuer,
+        "jti": format!("ux1a-live-mcp-mod-1-{now_ke}"),
+        "iat": now_ke,
+        "nbf": now_ke,
+        "exp": now_ke + 600,
+    }));
+    let (status, mcp_mod_refused) = kc
+        .token(
+            realm,
+            &[
+                ("grant_type", RFC8693_TOKEN_EXCHANGE_GRANT_TYPE),
+                ("client_id", "stream-alpha-mcp-kernel"),
+                ("client_assertion_type", RFC7523_JWT_BEARER_ASSERTION_TYPE),
+                ("client_assertion", &mcp_mod_assertion),
+                ("subject_token", &managed_raw),
+                ("subject_token_type", RFC8693_ACCESS_TOKEN_TYPE),
+                ("audience", module_audience),
+            ],
+        )
+        .await;
+    assert_eq!(
+        status, 400,
+        "stream-alpha-mcp-kernel must stay kernel-only and refuse host-service audience {module_audience}: {mcp_mod_refused}"
+    );
 
     // 6e. Live cloud connector + realm MCP scope attribute verification.
     let (_, cloud_list) = kc
@@ -9756,6 +10100,641 @@ async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isola
             .await
             .unwrap(),
         None
+    );
+
+    let _ = fs::remove_dir_all(sa_path.parent().unwrap());
+}
+
+#[tokio::test]
+async fn kernel_exchange_host_service_audiences_scoping_drift_repair_and_refusal() {
+    let entry_domain = "ws.kestrel.example.org";
+    let kernel_audience = "kestrel-kernel-api";
+    let scoped_audience = "mod-catalog-api";
+    let shared_audience = "mod-shared-api";
+    let undeclared_audience = "mod-undeclared-api";
+
+    let ctrl_key = TestRsaKeypair::from_prime_offsets("hs-ctrl-1", KEY_PAIR_CONTROLLER);
+    let key_alpha = TestRsaKeypair::from_prime_offsets("hs-alpha-k1", KEY_PAIR_STREAM_A_V1);
+    let key_beta = TestRsaKeypair::from_prime_offsets("hs-beta-k1", KEY_PAIR_STREAM_B_V1);
+
+    let host_issuer = "https://kubernetes.default.svc.cluster.local";
+    let server = MockKeycloakServer::start(
+        "kestrel",
+        "workspace-controller-kestrel",
+        &ctrl_key,
+        host_issuer,
+        false,
+    )
+    .await;
+    let ctrl_jwt = make_controller_sa_jwt(
+        &ctrl_key,
+        host_issuer,
+        &server.realm_issuer(),
+        "hs-ctrl-jti-1",
+    );
+    let sa_path = write_temp_sa_token("host-svc-aud-ctrl", &ctrl_jwt);
+
+    let fetcher = MapJwksFetcher::default();
+    fetcher.set_keys("alpha", &[&key_alpha]);
+    fetcher.set_keys("beta", &[&key_beta]);
+
+    let alpha = StreamName::parse("alpha").unwrap();
+    let beta = StreamName::parse("beta").unwrap();
+    let alpha_issuer = StreamSaIssuer::for_stream(&alpha, entry_domain).unwrap();
+    let beta_issuer = StreamSaIssuer::for_stream(&beta, entry_domain).unwrap();
+
+    // Register enabled bearerOnly target clients in mock Keycloak.
+    for (uuid, cid) in [
+        ("kc-target-kern", kernel_audience),
+        ("kc-target-scoped", scoped_audience),
+        ("kc-target-shared", shared_audience),
+        ("kc-target-undec", undeclared_audience),
+    ] {
+        let mut obj = Map::new();
+        obj.insert("id".to_owned(), Value::String(uuid.to_owned()));
+        obj.insert("clientId".to_owned(), Value::String(cid.to_owned()));
+        obj.insert("enabled".to_owned(), Value::Bool(true));
+        obj.insert("publicClient".to_owned(), Value::Bool(false));
+        obj.insert("bearerOnly".to_owned(), Value::Bool(true));
+        server.insert_preexisting_client(uuid, obj);
+    }
+
+    let mut cfg = server.adapter_config(sa_path.clone(), StreamClientIdTemplate::default());
+    cfg.kernel_audience = Some(kernel_audience.to_owned());
+    cfg.app_domain = Some("apps.kestrel.example.org".to_owned());
+    cfg.host_service_audiences = vec![
+        HostServiceAudienceRule {
+            alias: "catalog-api".to_owned(),
+            audience: scoped_audience.to_owned(),
+            streams: Some(vec!["alpha".to_owned()]),
+            workload_namespace: Some("apps".to_owned()),
+        },
+        HostServiceAudienceRule {
+            alias: "shared-api".to_owned(),
+            audience: shared_audience.to_owned(),
+            streams: None,
+            workload_namespace: None,
+        },
+    ];
+    let reconciler = IdentityReconciler::new(
+        IdentityReconcilerConfig::new(entry_domain).unwrap(),
+        fetcher.clone(),
+        KeycloakIdentityAdapter::new(cfg.clone()).unwrap(),
+    );
+
+    let alpha_target = StreamIdentityTarget::new(alpha.clone(), Lifecycle::Active)
+        .with_uses_kernel(true)
+        .with_applications(true)
+        .with_isolated_confirmation_origin(true);
+    let beta_target = StreamIdentityTarget::new(beta.clone(), Lifecycle::Active)
+        .with_uses_kernel(true)
+        .with_applications(true);
+
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&alpha_target)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Created
+    );
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&beta_target)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Created
+    );
+
+    // Strict idempotency (zero writes on second pass).
+    let m0 = server.metrics();
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&alpha_target)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Unchanged
+    );
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&beta_target)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Unchanged
+    );
+    let m1 = server.metrics();
+    assert_eq!(m1.admin_updates, m0.admin_updates);
+    assert_eq!(m1.mapper_updates, m0.mapper_updates);
+
+    // Verify Option A client isolation:
+    // - `stream-alpha-kernel` & `stream-beta-kernel` stay 100% kernel-only (zero host-service mappers).
+    // - `stream-alpha-host-catalog-api`, `stream-alpha-host-shared-api`, and `stream-beta-host-shared-api`
+    //   exist with unique `host-exchange-<alias>` subjects and sole audience mappers (zero nexus_channel).
+    // - `stream-beta-host-catalog-api` does NOT exist.
+    // - `stream-alpha-apps` maps `aud` to `stream-alpha-kernel` + both alpha host-service clients;
+    //   `stream-alpha-login` NEVER receives any host-service mapper.
+    let alpha_ke = server
+        .get_client_by_client_id("stream-alpha-kernel")
+        .unwrap();
+    let beta_ke = server
+        .get_client_by_client_id("stream-beta-kernel")
+        .unwrap();
+    let alpha_hs_cat = server
+        .get_client_by_client_id("stream-alpha-host-catalog-api")
+        .unwrap();
+    let alpha_hs_shared = server
+        .get_client_by_client_id("stream-alpha-host-shared-api")
+        .unwrap();
+    let beta_hs_shared = server
+        .get_client_by_client_id("stream-beta-host-shared-api")
+        .unwrap();
+    assert!(
+        server
+            .get_client_by_client_id("stream-beta-host-catalog-api")
+            .is_none(),
+        "beta must not receive alpha-scoped stream-beta-host-catalog-api client"
+    );
+    let alpha_apps = server.get_client_by_client_id("stream-alpha-apps").unwrap();
+    let beta_apps = server.get_client_by_client_id("stream-beta-apps").unwrap();
+    let alpha_login = server
+        .get_client_by_client_id("stream-alpha-login")
+        .unwrap();
+
+    assert_eq!(
+        alpha_hs_cat["attributes"][ATTR_WORKSPACE_CLIENT_ROLE],
+        CLIENT_ROLE_HOST_SERVICE_EXCHANGE
+    );
+    assert_eq!(
+        alpha_hs_cat["attributes"]["jwt.credential.sub"],
+        "system:serviceaccount:apps:host-exchange-catalog-api"
+    );
+    assert_eq!(
+        alpha_hs_shared["attributes"]["jwt.credential.sub"],
+        "system:serviceaccount:default:host-exchange-shared-api"
+    );
+    assert_eq!(
+        beta_hs_shared["attributes"]["jwt.credential.sub"],
+        "system:serviceaccount:default:host-exchange-shared-api"
+    );
+
+    let mapper_names = |client: &Map<String, Value>| -> Vec<String> {
+        let mut names: Vec<String> = client["protocolMappers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["name"].as_str().unwrap().to_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(
+        mapper_names(&alpha_ke),
+        vec![
+            MAPPER_KERNEL_AUDIENCE.to_owned(),
+            MAPPER_KERNEL_CHANNEL.to_owned(),
+            MAPPER_KERNEL_HUMAN.to_owned(),
+            MAPPER_KERNEL_ROLES.to_owned(),
+        ]
+    );
+    assert_eq!(
+        mapper_names(&beta_ke),
+        vec![
+            MAPPER_KERNEL_AUDIENCE.to_owned(),
+            MAPPER_KERNEL_HUMAN.to_owned(),
+            MAPPER_KERNEL_ROLES.to_owned(),
+        ]
+    );
+    for hs_client in [&alpha_hs_cat, &alpha_hs_shared, &beta_hs_shared] {
+        assert_eq!(
+            mapper_names(hs_client),
+            vec![
+                MAPPER_HOST_SERVICE_AUDIENCE.to_owned(),
+                MAPPER_HOST_SERVICE_HUMAN.to_owned(),
+                MAPPER_HOST_SERVICE_ROLES.to_owned(),
+            ]
+        );
+    }
+    assert_eq!(
+        mapper_names(&alpha_apps),
+        vec![
+            MAPPER_APP_CHANNEL.to_owned(),
+            MAPPER_APP_GROUPS.to_owned(),
+            format!("{MAPPER_APP_HOST_SERVICE_EXCHANGE_AUDIENCE_PREFIX}catalog-api"),
+            format!("{MAPPER_APP_HOST_SERVICE_EXCHANGE_AUDIENCE_PREFIX}shared-api"),
+            MAPPER_APP_HUMAN.to_owned(),
+            MAPPER_APP_KERNEL_EXCHANGE_AUDIENCE.to_owned(),
+        ]
+    );
+    assert_eq!(
+        mapper_names(&beta_apps),
+        vec![
+            MAPPER_APP_GROUPS.to_owned(),
+            format!("{MAPPER_APP_HOST_SERVICE_EXCHANGE_AUDIENCE_PREFIX}shared-api"),
+            MAPPER_APP_HUMAN.to_owned(),
+            MAPPER_APP_KERNEL_EXCHANGE_AUDIENCE.to_owned(),
+        ]
+    );
+    assert!(
+        !mapper_names(&alpha_login)
+            .iter()
+            .any(|n| n.contains("host-service")),
+        "stream-alpha-login must never receive host-service mappers"
+    );
+
+    // Exchange proofs (including omitted-`audience=` D19 proofs on BOTH `-kernel` and `-host-*`):
+    let realm_issuer = server.realm_issuer();
+    let sign_sa_jwt = |key: &TestRsaKeypair, issuer: &StreamSaIssuer, sub: &str, jti: &str| {
+        let now = unix_now_secs();
+        key.sign_rs256_jwt(&json!({
+            "iss": issuer.as_str(),
+            "sub": sub,
+            "aud": realm_issuer,
+            "jti": jti,
+            "iat": now,
+            "nbf": now,
+            "exp": now + 600,
+        }))
+    };
+    let alpha_sub_tok = server.mint_realm_human_token(
+        "acct-human-001",
+        "stream-alpha-apps",
+        &[
+            "stream-alpha-kernel",
+            "stream-alpha-host-catalog-api",
+            "stream-alpha-host-shared-api",
+        ],
+        &["/kestrel/alpha/admin"],
+        600,
+    );
+    // 1. `stream-alpha-kernel`: both explicit `audience=<kernelAudience>` AND omitted `audience=`
+    //    yield exact single `aud == <kernelAudience>` (zero module leak!); requesting `<scoped_audience>` -> 400.
+    for (jti, req_aud) in [
+        ("hs-alpha-ke-exp", Some(kernel_audience)),
+        ("hs-alpha-ke-omitted", None),
+    ] {
+        let jwt = sign_sa_jwt(
+            &key_alpha,
+            &alpha_issuer,
+            STREAM_KERNEL_EXCHANGE_SUBJECT,
+            jti,
+        );
+        let (st, body) = server
+            .present_token_exchange("stream-alpha-kernel", &jwt, &alpha_sub_tok, req_aud, None)
+            .await;
+        assert_eq!(st, 200, "kernel exchange ({jti}) failed: {body}");
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        let claims = server.verify_realm_token(parsed["access_token"].as_str().unwrap());
+        assert_eq!(claims["aud"], Value::String(kernel_audience.to_owned()));
+        assert_eq!(claims["azp"], "stream-alpha-kernel");
+        assert_eq!(claims["human"], Value::Bool(true));
+        assert_eq!(claims["nexus_channel"], CHANNEL_FIRST_PARTY);
+    }
+    let ke_mod_jwt = sign_sa_jwt(
+        &key_alpha,
+        &alpha_issuer,
+        STREAM_KERNEL_EXCHANGE_SUBJECT,
+        "hs-alpha-ke-refuse-mod",
+    );
+    let (st_ke_mod, _) = server
+        .present_token_exchange(
+            "stream-alpha-kernel",
+            &ke_mod_jwt,
+            &alpha_sub_tok,
+            Some(scoped_audience),
+            None,
+        )
+        .await;
+    assert_eq!(
+        st_ke_mod, 400,
+        "stream-alpha-kernel must refuse host-service audience"
+    );
+
+    // 2. `stream-alpha-host-catalog-api`: both explicit `audience=<scoped_audience>` AND omitted
+    //    `audience=` yield exact single `aud == <scoped_audience>`, ZERO `nexus_channel`, `human: true`, `roles`.
+    let alpha_cat_sub = "system:serviceaccount:apps:host-exchange-catalog-api";
+    for (jti, req_aud) in [
+        ("hs-alpha-cat-exp", Some(scoped_audience)),
+        ("hs-alpha-cat-omitted", None),
+    ] {
+        let jwt = sign_sa_jwt(&key_alpha, &alpha_issuer, alpha_cat_sub, jti);
+        let (st, body) = server
+            .present_token_exchange(
+                "stream-alpha-host-catalog-api",
+                &jwt,
+                &alpha_sub_tok,
+                req_aud,
+                None,
+            )
+            .await;
+        assert_eq!(st, 200, "host-service exchange ({jti}) failed: {body}");
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        let claims = server.verify_realm_token(parsed["access_token"].as_str().unwrap());
+        assert_eq!(claims["aud"], Value::String(scoped_audience.to_owned()));
+        assert_eq!(claims["azp"], "stream-alpha-host-catalog-api");
+        assert_eq!(claims["human"], Value::Bool(true));
+        assert_eq!(claims["roles"], json!(["/kestrel/alpha/admin"]));
+        assert!(claims.get("nexus_channel").is_none());
+    }
+    for (jti, bad_aud) in [
+        ("hs-alpha-cat-kern", kernel_audience),
+        ("hs-alpha-cat-shared", shared_audience),
+        ("hs-alpha-cat-undec", undeclared_audience),
+    ] {
+        let jwt = sign_sa_jwt(&key_alpha, &alpha_issuer, alpha_cat_sub, jti);
+        let (st, _) = server
+            .present_token_exchange(
+                "stream-alpha-host-catalog-api",
+                &jwt,
+                &alpha_sub_tok,
+                Some(bad_aud),
+                None,
+            )
+            .await;
+        assert_eq!(
+            st, 400,
+            "stream-alpha-host-catalog-api must refuse foreign audience {bad_aud}"
+        );
+    }
+
+    // 3. Cross-Stream scoping proof: `stream-beta-host-shared-api` exchanges for `shared_audience`
+    //    and refuses `scoped_audience`.
+    let beta_sub_tok = server.mint_realm_human_token(
+        "acct-human-002",
+        "stream-beta-apps",
+        &["stream-beta-kernel", "stream-beta-host-shared-api"],
+        &["/kestrel/beta/admin"],
+        600,
+    );
+    let beta_shared_sub = "system:serviceaccount:default:host-exchange-shared-api";
+    let beta_shared_jwt = sign_sa_jwt(&key_beta, &beta_issuer, beta_shared_sub, "hs-beta-shared-1");
+    let (st_beta_shared, body_beta_shared) = server
+        .present_token_exchange(
+            "stream-beta-host-shared-api",
+            &beta_shared_jwt,
+            &beta_sub_tok,
+            Some(shared_audience),
+            None,
+        )
+        .await;
+    assert_eq!(
+        st_beta_shared, 200,
+        "beta shared audience failed: {body_beta_shared}"
+    );
+    let beta_claims = server.verify_realm_token(
+        serde_json::from_str::<Value>(&body_beta_shared).unwrap()["access_token"]
+            .as_str()
+            .unwrap(),
+    );
+    assert_eq!(
+        beta_claims["aud"],
+        Value::String(shared_audience.to_owned())
+    );
+    assert!(beta_claims.get("nexus_channel").is_none());
+
+    let beta_scoped_jwt = sign_sa_jwt(&key_beta, &beta_issuer, beta_shared_sub, "hs-beta-scoped-1");
+    let (st_beta_scoped, _) = server
+        .present_token_exchange(
+            "stream-beta-host-shared-api",
+            &beta_scoped_jwt,
+            &beta_sub_tok,
+            Some(scoped_audience),
+            None,
+        )
+        .await;
+    assert_eq!(
+        st_beta_scoped, 400,
+        "stream-beta-host-shared-api must refuse alpha-only host-service audience"
+    );
+
+    // 4. Removal & Detach proof: dropping `catalog-api` from config deletes
+    //    `stream-alpha-host-catalog-api` AND removes its mapper from `stream-alpha-apps`,
+    //    and detaching `alpha` removes all remaining `-host-*` clients cleanly.
+    let mut reduced_cfg = cfg.clone();
+    reduced_cfg.host_service_audiences = vec![HostServiceAudienceRule {
+        alias: "shared-api".to_owned(),
+        audience: shared_audience.to_owned(),
+        streams: None,
+        workload_namespace: None,
+    }];
+    let reduced_reconciler = IdentityReconciler::new(
+        IdentityReconcilerConfig::new(entry_domain).unwrap(),
+        fetcher,
+        KeycloakIdentityAdapter::new(reduced_cfg).unwrap(),
+    );
+    assert_eq!(
+        reduced_reconciler
+            .reconcile_stream(&alpha_target)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Updated
+    );
+    assert!(
+        server
+            .get_client_by_client_id("stream-alpha-host-catalog-api")
+            .is_none(),
+        "removed host service client must be deleted on reconcile"
+    );
+    assert!(
+        server
+            .get_client_by_client_id("stream-alpha-host-shared-api")
+            .is_some()
+    );
+    let alpha_apps_after = server.get_client_by_client_id("stream-alpha-apps").unwrap();
+    assert!(
+        !mapper_names(&alpha_apps_after).contains(&format!(
+            "{MAPPER_APP_HOST_SERVICE_EXCHANGE_AUDIENCE_PREFIX}catalog-api"
+        )),
+        "removed host service exchange audience mapper must be pruned from stream-alpha-apps"
+    );
+    assert_eq!(
+        reduced_reconciler
+            .reconcile_stream(&StreamIdentityTarget::new(
+                alpha.clone(),
+                Lifecycle::Detached
+            ))
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Deleted
+    );
+    assert_eq!(
+        reduced_reconciler
+            .adapter()
+            .find_remaining_stream_registration(&alpha, &alpha_issuer)
+            .await
+            .unwrap(),
+        None
+    );
+
+    // Unmanaged client outside the reserved alias namespace (`stream-beta-host-gateway`, where
+    // `gateway` is forbidden as a host-service alias) is ignored cleanly, whereas an unmanaged
+    // client inside the reserved alias namespace (`stream-beta-host-portal`) fails closed.
+    let mut non_alias_client = Map::new();
+    non_alias_client.insert(
+        "id".to_owned(),
+        Value::String("manual-non-alias-host-uuid".to_owned()),
+    );
+    non_alias_client.insert(
+        "clientId".to_owned(),
+        Value::String("stream-beta-host-gateway".to_owned()),
+    );
+    non_alias_client.insert("publicClient".to_owned(), Value::Bool(true));
+    server.insert_preexisting_client("manual-non-alias-host-uuid", non_alias_client);
+    assert_eq!(
+        reduced_reconciler
+            .reconcile_stream(&beta_target)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Unchanged,
+        "unmanaged client outside reserved host-service alias namespace must not disrupt reconcile"
+    );
+    let mut reserved_alias_client = Map::new();
+    reserved_alias_client.insert(
+        "id".to_owned(),
+        Value::String("manual-reserved-host-uuid".to_owned()),
+    );
+    reserved_alias_client.insert(
+        "clientId".to_owned(),
+        Value::String("stream-beta-host-portal".to_owned()),
+    );
+    reserved_alias_client.insert("publicClient".to_owned(), Value::Bool(true));
+    server.insert_preexisting_client("manual-reserved-host-uuid", reserved_alias_client);
+    assert_eq!(
+        reduced_reconciler
+            .reconcile_stream(&beta_target)
+            .await
+            .unwrap_err()
+            .code(),
+        "identity-ownership-conflict",
+        "unmanaged client inside reserved stream-<name>-host-<alias> namespace must fail closed"
+    );
+
+    // Env-var parsing + fail-closed validation via `IdentityRuntimeConfig::from_controller_config_and_env`.
+    let base_ctrl = ControllerConfig {
+        namespace: DnsLabel::parse("ws-ctrl", "namespace").unwrap(),
+        lease_name: DnsLabel::parse("ws-lease", "leaseName").unwrap(),
+        holder_identity: "hs-test-replica".to_owned(),
+        lease_duration_secs: 15,
+        lease_renew_interval_secs: 1,
+        probe_listen_addr: "127.0.0.1:0".parse().unwrap(),
+        shutdown_grace_secs: 5,
+        log_level: LogLevel::Info,
+        otel_endpoint: None,
+        otel_service_name: "hs-test".to_owned(),
+        otel_headers: Redacted::new(Vec::new()),
+        installation_name: Some(DnsLabel::parse("kestrel-eu", "installationName").unwrap()),
+        webhook_hmac_secret: None,
+    };
+    let base_env = |extra: &[(&'static str, &'static str)]| {
+        let mut map = BTreeMap::from([
+            (
+                "WORKSPACE_CONTROLLER_IDENTITY_ADMIN_URL",
+                "https://id.kestrel.example.org/admin/realms/kestrel",
+            ),
+            (
+                "WORKSPACE_CONTROLLER_IDENTITY_ISSUER",
+                "https://id.kestrel.example.org/realms/kestrel",
+            ),
+            (
+                "WORKSPACE_CONTROLLER_LABEL_PREFIX",
+                "ws.kestrel.example.org",
+            ),
+            (
+                "WORKSPACE_CONTROLLER_ENTRY_DOMAIN",
+                "ws.kestrel.example.org",
+            ),
+            (
+                "WORKSPACE_CONTROLLER_IDENTITY_CLIENT_ID",
+                "workspace-controller",
+            ),
+            ("WORKSPACE_CONTROLLER_KERNEL_AUDIENCE", "kestrel-kernel-api"),
+            (
+                "WORKSPACE_CONTROLLER_APP_DOMAIN",
+                "apps.kestrel.example.org",
+            ),
+        ]);
+        for (k, v) in extra {
+            map.insert(*k, *v);
+        }
+        move |k: &str| map.get(k).map(|v| (*v).to_owned())
+    };
+    let ok_rt = IdentityRuntimeConfig::from_controller_config_and_env(
+        &base_ctrl,
+        base_env(&[(
+            "WORKSPACE_CONTROLLER_HOST_SERVICE_AUDIENCES_JSON",
+            r#"[{"alias":"catalog-api","audience":"mod-catalog-api","streams":["alpha"],"workloadNamespace":"apps"}]"#,
+        )]),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(ok_rt.keycloak().host_service_audiences.len(), 1);
+    assert_eq!(
+        ok_rt.keycloak().host_service_audiences[0].alias,
+        "catalog-api"
+    );
+    assert_eq!(
+        ok_rt.keycloak().host_service_audiences[0]
+            .workload_namespace
+            .as_deref(),
+        Some("apps")
+    );
+
+    for bad_json in [
+        "not-json",
+        r#"[{"alias":"kernel","audience":"mod-a"}]"#,
+        r#"[{"alias":"catalog-api","audience":"stream-alpha"}]"#,
+        r#"[{"alias":"catalog-api","audience":"forgejo"}]"#,
+        r#"[{"alias":"catalog-api","audience":"realm-management"}]"#,
+        r#"[{"alias":"catalog-api","audience":"account"}]"#,
+        r#"[{"alias":"catalog-api","audience":"kestrel-kernel-api"}]"#,
+        r#"[{"alias":"catalog-api","audience":"workspace-controller"}]"#,
+        r#"[{"alias":"catalog-api","audience":"https://alpha-mcp.apps.kestrel.example.org/mcp"}]"#,
+        r#"[{"alias":"catalog-api","audience":"https://ledger-mcp.apps.kestrel.example.org/mcp"}]"#,
+        r#"[{"alias":"catalog-api","audience":"mod-a","workloadNamespace":"kube-system"}]"#,
+        r#"[{"alias":"catalog-api","audience":"mod-a","streams":[]}]"#,
+        r#"[{"alias":"a","audience":"dup"},{"alias":"b","audience":"dup"}]"#,
+    ] {
+        assert!(
+            IdentityRuntimeConfig::from_controller_config_and_env(
+                &base_ctrl,
+                base_env(&[("WORKSPACE_CONTROLLER_HOST_SERVICE_AUDIENCES_JSON", bad_json)]),
+            )
+            .is_err(),
+            "expected fail-closed config rejection for {bad_json}"
+        );
+    }
+
+    // Custom `clientIdTemplate` with 60 stripped chars still succeeds when `hostServices` is
+    // empty (preserving the 62-char pre-host-services budget), and fails closed once a
+    // host-service alias pushes `<template>-host-<alias>` over 128 chars for a 35-char Stream.
+    const LONG_TPL: &str = "pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp{stream}";
+    assert_eq!(LONG_TPL.len() - "{stream}".len(), 60);
+    assert!(
+        IdentityRuntimeConfig::from_controller_config_and_env(
+            &base_ctrl,
+            base_env(&[("WORKSPACE_CONTROLLER_IDENTITY_CLIENT_ID_TEMPLATE", LONG_TPL,)]),
+        )
+        .is_ok(),
+        "60-char custom clientIdTemplate must remain accepted when hostServices is empty"
+    );
+    assert!(
+        IdentityRuntimeConfig::from_controller_config_and_env(
+            &base_ctrl,
+            base_env(&[
+                ("WORKSPACE_CONTROLLER_IDENTITY_CLIENT_ID_TEMPLATE", LONG_TPL,),
+                (
+                    "WORKSPACE_CONTROLLER_HOST_SERVICE_AUDIENCES_JSON",
+                    r#"[{"alias":"very-long-host-service-alias-012","audience":"mod-long-api"}]"#,
+                ),
+            ]),
+        )
+        .is_err(),
+        "custom clientIdTemplate + host-service alias exceeding 128 chars must be refused"
     );
 
     let _ = fs::remove_dir_all(sa_path.parent().unwrap());

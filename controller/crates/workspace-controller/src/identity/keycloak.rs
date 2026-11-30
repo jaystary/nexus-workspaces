@@ -9,6 +9,7 @@
 //! `federated-jwt` client bound exclusively to that provider (Keycloak 26.8.2, `U5`).
 
 use core::fmt;
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Read as _;
@@ -16,15 +17,17 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use workspace_model::declarations::{InstallationSpec, McpManagedClientSpec};
 use workspace_model::domain::StreamName;
 use workspace_model::error::Redacted;
 use workspace_model::quantities::{
-    MAX_LOGIN_REDIRECT_URIS, is_dns_label, is_factory_name, is_group_claim, is_https_redirect_uri,
-    is_kernel_audience, is_login_redirect_uri, is_mcp_scope, is_mcp_subject_dn, is_mcp_vendor_name,
-    parse_pem_ca_bundle_with_limit,
+    MAX_CORE_HOST_SERVICE_STREAMS, MAX_CORE_HOST_SERVICES, MAX_LOGIN_REDIRECT_URIS,
+    is_derived_mcp_resource_uri_for_app_domain, is_dns_label, is_factory_name, is_group_claim,
+    is_host_service_alias, is_host_service_audience, is_https_redirect_uri, is_kernel_audience,
+    is_login_redirect_uri, is_mcp_scope, is_mcp_subject_dn, is_mcp_vendor_name,
+    is_workload_subject, parse_pem_ca_bundle_with_limit,
 };
 use workspace_model::{
     MAX_MCP_CLOUD_CONNECTORS, MAX_MCP_CLOUD_REDIRECT_URIS, MAX_MCP_MANAGED_REDIRECT_URIS,
@@ -88,7 +91,7 @@ pub const ATTR_JWT_CREDENTIAL_SUB: &str = "jwt.credential.sub";
 /// Default subject of the virtual service account whose token a Stream's client accepts:
 /// `workload` in namespace `default` inside the virtual cluster *(Vorschlag)*; Keycloak binds one
 /// exact subject per `federated-jwt` client (`installation.identity.workloadSubject`).
-pub const STREAM_WORKLOAD_SUBJECT: &str = "system:serviceaccount:default:workload";
+pub const STREAM_WORKLOAD_SUBJECT: &str = workspace_model::quantities::DEFAULT_WORKLOAD_SUBJECT;
 
 /// Default subject of the virtual service account whose token a Stream's RFC 8693 human
 /// token-exchange client (`stream-<name>-kernel`, `W5`) accepts *(Vorschlag)*.
@@ -97,13 +100,15 @@ pub const STREAM_WORKLOAD_SUBJECT: &str = "system:serviceaccount:default:workloa
 /// `DefaultClientAssertionStrategy` / `DefaultAlternativeLookupProvider` resolves `federated-jwt`
 /// clients uniquely by `(jwt.credential.issuer, jwt.credential.sub)` and returns `401` if two
 /// enabled clients in the same realm share the same pair.
-pub const STREAM_KERNEL_EXCHANGE_SUBJECT: &str = "system:serviceaccount:default:kernel-exchange";
+pub const STREAM_KERNEL_EXCHANGE_SUBJECT: &str =
+    workspace_model::quantities::DEFAULT_KERNEL_EXCHANGE_SUBJECT;
 
 /// Default subject of the virtual service account whose token a Stream's RFC 8693 MCP
 /// token-exchange client (`stream-<name>-mcp-kernel`, `W5`, `UX-1a`) accepts *(Vorschlag)*.
 ///
 /// Strictly distinct from both [`STREAM_WORKLOAD_SUBJECT`] and [`STREAM_KERNEL_EXCHANGE_SUBJECT`].
-pub const STREAM_MCP_EXCHANGE_SUBJECT: &str = "system:serviceaccount:default:mcp-exchange";
+pub const STREAM_MCP_EXCHANGE_SUBJECT: &str =
+    workspace_model::quantities::DEFAULT_MCP_EXCHANGE_SUBJECT;
 
 /// Keycloak identity provider type that accepts a static key set (`useJwksUrl=false`), so the
 /// identity service needs no network path to a virtual API server (`SPEC.md` §5.7).
@@ -158,6 +163,10 @@ pub const CLIENT_ROLE_MCP_CLOUD: &str = "mcp-cloud";
 /// Value of [`ATTR_WORKSPACE_CLIENT_ROLE`] on a Stream's confidential RFC 8693 MCP kernel
 /// token-exchange client (`stream-<name>-mcp-kernel`, `UX-1a`).
 pub const CLIENT_ROLE_MCP_KERNEL_EXCHANGE: &str = "mcp-kernel-token-exchange";
+
+/// Value of [`ATTR_WORKSPACE_CLIENT_ROLE`] on a Stream's dedicated confidential RFC 8693
+/// host-service token-exchange client (`stream-<name>-host-<alias>`, `SPEC.md` §§5.7, 7.1, `D19`).
+pub const CLIENT_ROLE_HOST_SERVICE_EXCHANGE: &str = "host-service-token-exchange";
 
 /// Exact RFC 8252 §8.6 loopback redirect URI registered on `stream-<name>-mcp` (zero wildcards;
 /// Keycloak permits any ephemeral port on `127.0.0.1` with exact path `/callback`).
@@ -300,6 +309,11 @@ pub const MAPPER_APP_HUMAN: &str = "app-human";
 /// `stream-<name>-kernel` exchanges (`SPEC.md` §5.9).
 pub const MAPPER_APP_KERNEL_EXCHANGE_AUDIENCE: &str = "app-kernel-exchange-audience";
 
+/// Protocol mapper name prefix on `stream-<name>-apps` emitting `aud: stream-<name>-host-<alias>`
+/// on the access token only so first-party `stream-<name>-apps` tokens (and never MCP tokens) may
+/// be exchanged at the dedicated host-service client (`D19`, `SPEC.md` §§5.7, 5.9).
+pub const MAPPER_APP_HOST_SERVICE_EXCHANGE_AUDIENCE_PREFIX: &str = "app-host-service-exchange-";
+
 /// Protocol mapper name on `stream-<name>-apps` emitting `nexus_channel: "first-party"` when
 /// `stream.isolatedConfirmationOrigin == true`.
 pub const MAPPER_APP_CHANNEL: &str = "app-channel";
@@ -307,6 +321,18 @@ pub const MAPPER_APP_CHANNEL: &str = "app-channel";
 /// Protocol mapper name on `stream-<name>-kernel` emitting `aud: <core.kernelAudience>` onto
 /// exchanged access tokens (`D19`, `W5`).
 pub const MAPPER_KERNEL_AUDIENCE: &str = "kernel-audience";
+
+/// Protocol mapper name on `stream-<name>-host-<alias>` emitting exact single
+/// `aud: <core.hostServices[].audience>` onto exchanged access tokens (`D19`, `SPEC.md` §§5.7, 7.1).
+pub const MAPPER_HOST_SERVICE_AUDIENCE: &str = "host-service-audience";
+
+/// Protocol mapper name on `stream-<name>-host-<alias>` emitting full group paths under `roles`
+/// onto exchanged access tokens (`SPEC.md` §5.7).
+pub const MAPPER_HOST_SERVICE_ROLES: &str = "host-service-roles";
+
+/// Protocol mapper name on `stream-<name>-host-<alias>` emitting boolean `human: true` onto
+/// exchanged access tokens (`SPEC.md` §5.7).
+pub const MAPPER_HOST_SERVICE_HUMAN: &str = "host-service-human";
 
 /// Protocol mapper name on `stream-<name>-kernel` emitting full group paths under `roles` onto
 /// exchanged access tokens (`W5`, `nexus_v2` `edge.rs`).
@@ -377,6 +403,61 @@ const FORBIDDEN_KERNEL_EXCHANGE_GRANT_ATTRS: [&str; 3] = [
 /// drifted backchannel/admin URLs cannot redirect callbacks.
 const EMPTY_CLIENT_URL_FIELDS: [&str; 3] = ["rootUrl", "baseUrl", "adminUrl"];
 
+/// One validated optional `installation.core.hostServices[]` target JWT audience rule reconciled as
+/// a dedicated confidential RFC 8693 exchange client `stream-<name>-host-<alias>` (`SPEC.md`
+/// §§4.2, 5.7, 7.1, `D19`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostServiceAudienceRule {
+    /// Unique host-service alias (`1..=32` char RFC 1035 label, distinct from `gateway`/`telemetry`/`kernel`).
+    pub alias: String,
+    /// Target D19 JWT audience string (`1..=256` visible ASCII, never `stream-*`, `forgejo`, or Keycloak built-ins).
+    pub audience: String,
+    /// Optional non-empty list of Stream names; when `None`, applies to all `usesKernel: true` Streams.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streams: Option<Vec<String>>,
+    /// Optional virtual cluster namespace (`workloadNamespace`) determining the derived
+    /// `system:serviceaccount:<ns>:host-exchange-<alias>` subject; falls back to the namespace of
+    /// `kernelExchangeSubject` when omitted.
+    #[serde(
+        default,
+        rename = "workloadNamespace",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub workload_namespace: Option<String>,
+}
+
+impl HostServiceAudienceRule {
+    /// Returns true when this host-service audience rule applies to `stream`.
+    #[must_use]
+    pub fn applies_to_stream(&self, stream: &StreamName) -> bool {
+        match self.streams {
+            None => true,
+            Some(ref allowed) => allowed.iter().any(|s| s == stream.as_str()),
+        }
+    }
+
+    /// Derives the unique virtual ServiceAccount subject
+    /// `system:serviceaccount:<ns>:host-exchange-<alias>` bound to `stream-<name>-host-<alias>`
+    /// (required because Keycloak 26.8.2 `DefaultClientAssertionStrategy` looks up `federated-jwt`
+    /// clients strictly by `(jwt.credential.issuer, jwt.credential.sub)`).
+    #[must_use]
+    pub fn exchange_subject(&self, kernel_exchange_subject: &str) -> Option<String> {
+        let ns = match self.workload_namespace.as_deref() {
+            Some(wl_ns) => wl_ns,
+            None => {
+                let rest = kernel_exchange_subject.strip_prefix("system:serviceaccount:")?;
+                let (ke_ns, _) = rest.split_once(':')?;
+                ke_ns
+            }
+        };
+        Some(format!(
+            "system:serviceaccount:{ns}:host-exchange-{}",
+            self.alias
+        ))
+    }
+}
+
 /// Configuration for [`KeycloakIdentityAdapter`] (`SPEC.md` §§4.2, 7.1, `W7`).
 #[derive(Clone)]
 pub struct KeycloakAdapterConfig {
@@ -428,6 +509,12 @@ pub struct KeycloakAdapterConfig {
     /// `None` in standalone mode (`installation.core` omitted), preventing creation of any
     /// `stream-<name>-kernel` token-exchange client.
     pub kernel_audience: Option<String>,
+    /// Optional per-host-service D19 target JWT audiences (`installation.core.hostServices[]`)
+    /// reconciled as dedicated confidential RFC 8693 clients `stream-<name>-host-<alias>` on
+    /// matching `usesKernel: true` Streams so `stream-<name>-kernel` remains strictly kernel-only
+    /// and every exchanged host-service token carries exact single `aud` even when `audience=` is
+    /// omitted (`SPEC.md` §§5.7, 7.1).
+    pub host_service_audiences: Vec<HostServiceAudienceRule>,
     /// Optional application domain (`installation.entry.appDomain`, `SPEC.md` §5.9): the only
     /// redirect URI of `stream-<name>-apps` is `https://<stream>.<app_domain>[:<app_entry_port>]/oauth2/callback`.
     pub app_domain: Option<String>,
@@ -472,6 +559,7 @@ impl KeycloakAdapterConfig {
                 .map(|uri| (*uri).to_owned())
                 .collect(),
             kernel_audience: None,
+            host_service_audiences: Vec::new(),
             app_domain: None,
             app_entry_port: 443,
             ca_cert_pem: None,
@@ -529,6 +617,23 @@ impl KeycloakAdapterConfig {
             cfg.ca_cert_pem = Some(ca_pem.as_bytes().to_vec());
         }
         cfg.kernel_audience = spec.core.as_ref().map(|core| core.kernel_audience.clone());
+        cfg.host_service_audiences = spec
+            .core
+            .as_ref()
+            .map(|core| {
+                core.host_services
+                    .iter()
+                    .filter_map(|hs| {
+                        hs.audience.as_ref().map(|aud| HostServiceAudienceRule {
+                            alias: hs.alias.clone(),
+                            audience: aud.clone(),
+                            streams: hs.streams.clone(),
+                            workload_namespace: hs.workload_namespace.clone(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         cfg.app_domain.clone_from(&spec.entry.app_domain);
         if let Some(port) = spec.connect.as_ref().and_then(|c| c.entry_port) {
             cfg.app_entry_port = port;
@@ -570,6 +675,17 @@ impl KeycloakAdapterConfig {
                 reason: "must be between 1 and 65535",
             });
         }
+        validate_host_service_audiences(
+            &self.host_service_audiences,
+            self.kernel_audience.as_deref(),
+            &self.controller_client_id,
+            &self.client_id_template,
+            self.app_domain.as_deref(),
+            self.app_entry_port,
+            &self.workload_subject,
+            &self.kernel_exchange_subject,
+            &self.mcp_exchange_subject,
+        )?;
         if self.kernel_audience.is_some() {
             if self.kernel_exchange_subject == self.workload_subject {
                 return Err(IdentityError::InvalidConfig {
@@ -688,6 +804,7 @@ pub struct KeycloakIdentityAdapter {
     group_scheme: String,
     login_redirect_uris: Vec<String>,
     kernel_audience: Option<String>,
+    host_service_audiences: Vec<HostServiceAudienceRule>,
     app_domain: Option<String>,
     app_entry_port: u16,
     request_timeout: Duration,
@@ -743,6 +860,17 @@ impl KeycloakIdentityAdapter {
                 reason: "must be between 1 and 65535",
             });
         }
+        validate_host_service_audiences(
+            &config.host_service_audiences,
+            config.kernel_audience.as_deref(),
+            &config.controller_client_id,
+            &config.client_id_template,
+            config.app_domain.as_deref(),
+            config.app_entry_port,
+            &config.workload_subject,
+            &config.kernel_exchange_subject,
+            &config.mcp_exchange_subject,
+        )?;
         if config.kernel_audience.is_some() {
             if config.kernel_exchange_subject == config.workload_subject {
                 return Err(IdentityError::InvalidConfig {
@@ -823,6 +951,7 @@ impl KeycloakIdentityAdapter {
             group_scheme: config.group_scheme,
             login_redirect_uris: config.login_redirect_uris,
             kernel_audience: config.kernel_audience,
+            host_service_audiences: config.host_service_audiences,
             app_domain: config.app_domain,
             app_entry_port: config.app_entry_port,
             request_timeout: config.request_timeout,
@@ -915,6 +1044,25 @@ impl KeycloakIdentityAdapter {
     #[must_use]
     pub fn stream_mcp_cloud_prefix(&self, stream: &StreamName) -> String {
         self.client_id_template.render_mcp_cloud_prefix(stream)
+    }
+
+    /// Renders a dedicated host-service RFC 8693 token-exchange `clientId`
+    /// (`stream-<name>-host-<alias>`, `SPEC.md` §§5.7, 7.1, `D19`).
+    #[must_use]
+    pub fn stream_host_service_exchange_client_id(
+        &self,
+        stream: &StreamName,
+        alias: &str,
+    ) -> String {
+        self.client_id_template
+            .render_host_service_exchange(stream, alias)
+    }
+
+    /// Renders the prefix `<workload>-host-` for discovering owned host-service exchange clients.
+    #[must_use]
+    pub fn stream_host_service_exchange_prefix(&self, stream: &StreamName) -> String {
+        self.client_id_template
+            .render_host_service_exchange_prefix(stream)
     }
 
     /// Clears the in-memory short-lived admin bearer token cache.
@@ -1344,13 +1492,13 @@ impl KeycloakIdentityAdapter {
             percent_encode_component(client_uuid),
         );
         let existing = self.list_client_protocol_mappers(client_uuid).await?;
-        let mut kept_desired: BTreeSet<&'static str> = BTreeSet::new();
+        let mut kept_desired: BTreeSet<&str> = BTreeSet::new();
 
         for mapper in existing {
             let mapper_id = extract_safe_client_uuid(&mapper, "reconcile_login_protocol_mapper")?;
             let mapper_path = format!("{models_path}/{}", percent_encode_component(&mapper_id));
             let name = mapper.get("name").and_then(Value::as_str);
-            let target = name.and_then(|n| desired.iter().find(|d| d.name == n));
+            let target = name.and_then(|n| desired.iter().find(|d| d.name.as_ref() == n));
 
             let Some(desired_mapper) = target else {
                 self.delete_admin_object(&mapper_path, "delete_login_protocol_mapper")
@@ -1358,7 +1506,7 @@ impl KeycloakIdentityAdapter {
                 continue;
             };
 
-            if !kept_desired.insert(desired_mapper.name) {
+            if !kept_desired.insert(desired_mapper.name.as_ref()) {
                 // Duplicate mapper with the same name: remove the extra copy.
                 self.delete_admin_object(&mapper_path, "delete_login_protocol_mapper")
                     .await?;
@@ -1374,7 +1522,7 @@ impl KeycloakIdentityAdapter {
                 // Replacing protocol/protocolMapper type cleanly via DELETE + re-CREATE below.
                 self.delete_admin_object(&mapper_path, "delete_login_protocol_mapper")
                     .await?;
-                kept_desired.remove(desired_mapper.name);
+                kept_desired.remove(desired_mapper.name.as_ref());
             } else if !single_protocol_mapper_matches(&mapper, desired_mapper) {
                 let mut payload = desired_mapper.to_json_map();
                 payload.insert("id".to_owned(), Value::String(mapper_id));
@@ -1389,7 +1537,7 @@ impl KeycloakIdentityAdapter {
         }
 
         for desired_mapper in desired {
-            if !kept_desired.contains(desired_mapper.name) {
+            if !kept_desired.contains(desired_mapper.name.as_ref()) {
                 self.write_admin_object(
                     http::Method::POST,
                     &models_path,
@@ -2288,6 +2436,7 @@ impl KeycloakIdentityAdapter {
         mcp_managed_name: &str,
         mcp_kernel_exchange_name: &str,
         mcp_cloud_prefix: &str,
+        host_service_prefix: &str,
         stream: &StreamName,
         issuer: &StreamSaIssuer,
         want_kernel_exchange: bool,
@@ -2296,6 +2445,7 @@ impl KeycloakIdentityAdapter {
         want_mcp_managed: bool,
         want_mcp_kernel_exchange: bool,
         desired_cloud_client_ids: &BTreeSet<String>,
+        desired_host_service_client_ids: &BTreeSet<String>,
     ) -> Result<OwnedStreamRegistration, IdentityError> {
         if workload_name == self.controller_client_id
             || login_name == self.controller_client_id
@@ -2305,10 +2455,15 @@ impl KeycloakIdentityAdapter {
             || mcp_managed_name == self.controller_client_id
             || mcp_kernel_exchange_name == self.controller_client_id
             || desired_cloud_client_ids.contains(&self.controller_client_id)
+            || desired_host_service_client_ids.contains(&self.controller_client_id)
             || self
                 .controller_client_id
                 .strip_prefix(mcp_cloud_prefix)
                 .is_some_and(is_mcp_vendor_name)
+            || self
+                .controller_client_id
+                .strip_prefix(host_service_prefix)
+                .is_some_and(is_host_service_alias)
         {
             return Err(IdentityError::OwnershipConflict {
                 stream: stream.as_str().to_owned(),
@@ -2324,6 +2479,7 @@ impl KeycloakIdentityAdapter {
         let mut mcp_kernel_exchange_client =
             self.find_client_by_id(mcp_kernel_exchange_name).await?;
         let raw_mcp_cloud_clients = self.find_clients_by_prefix(mcp_cloud_prefix).await?;
+        let raw_host_service_clients = self.find_clients_by_prefix(host_service_prefix).await?;
 
         if let Some(ref obj) = idp {
             verify_idp_ownership(obj, stream, issuer)?;
@@ -2450,6 +2606,42 @@ impl KeycloakIdentityAdapter {
                 }
             }
         }
+        let mut host_service_exchange_clients = Vec::new();
+        for obj in raw_host_service_clients {
+            let cid = obj
+                .get("clientId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            match verify_public_client_ownership(
+                &obj,
+                stream,
+                issuer,
+                CLIENT_ROLE_HOST_SERVICE_EXCHANGE,
+            ) {
+                Ok(()) => host_service_exchange_clients.push(obj),
+                Err(err) => {
+                    let wanted = desired_host_service_client_ids.contains(&cid);
+                    let in_reserved_host_space = cid
+                        .strip_prefix(host_service_prefix)
+                        .is_some_and(is_host_service_alias);
+                    if !wanted
+                        && (!in_reserved_host_space
+                            || is_controller_owned_sibling_client(
+                                &obj,
+                                stream,
+                                issuer,
+                                &cid,
+                                &self.client_id_template,
+                            )
+                            || is_other_installation_owned_client(&obj, issuer))
+                    {
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
         Ok(OwnedStreamRegistration {
             idp,
             workload_client,
@@ -2460,12 +2652,13 @@ impl KeycloakIdentityAdapter {
             mcp_managed_client,
             mcp_kernel_exchange_client,
             mcp_cloud_clients,
+            host_service_exchange_clients,
         })
     }
 
     /// Read-only probe inspecting all Keycloak objects belonging to `stream` (IdP, workload,
-    /// `-login`, `-kernel`, `-apps`, `-mcp`, `-mcp-managed`, `-mcp-kernel`, and `-mcp-cloud-*`)
-    /// for `issuer`.
+    /// `-login`, `-kernel`, `-apps`, `-mcp`, `-mcp-managed`, `-mcp-kernel`, `-mcp-cloud-*`, and
+    /// `-host-*`) for `issuer`.
     pub async fn find_remaining_stream_registration(
         &self,
         stream: &StreamName,
@@ -2479,6 +2672,7 @@ impl KeycloakIdentityAdapter {
         let mcp_managed_name = self.stream_mcp_managed_client_id(stream);
         let mcp_kernel_exchange_name = self.stream_mcp_kernel_exchange_client_id(stream);
         let mcp_cloud_prefix = self.stream_mcp_cloud_prefix(stream);
+        let host_service_prefix = self.stream_host_service_exchange_prefix(stream);
 
         let idp_owned = match self.find_idp(&workload_name).await? {
             Some(obj) => match verify_idp_ownership(&obj, stream, issuer) {
@@ -2563,6 +2757,19 @@ impl KeycloakIdentityAdapter {
                 remaining_cloud_id = Some(cid);
             }
         }
+        let mut remaining_host_service_id: Option<String> = None;
+        for obj in self.find_clients_by_prefix(&host_service_prefix).await? {
+            let cid = obj
+                .get("clientId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            if check_client_owned(Some(obj), Some(CLIENT_ROLE_HOST_SERVICE_EXCHANGE))?
+                && remaining_host_service_id.is_none()
+            {
+                remaining_host_service_id = Some(cid);
+            }
+        }
 
         if idp_owned || workload_owned {
             Ok(Some(workload_name))
@@ -2580,6 +2787,8 @@ impl KeycloakIdentityAdapter {
             Ok(Some(mcp_kernel_exchange_name))
         } else if let Some(cloud_id) = remaining_cloud_id {
             Ok(Some(cloud_id))
+        } else if let Some(hs_id) = remaining_host_service_id {
+            Ok(Some(hs_id))
         } else {
             Ok(None)
         }
@@ -2596,6 +2805,7 @@ struct OwnedStreamRegistration {
     mcp_managed_client: Option<Map<String, Value>>,
     mcp_kernel_exchange_client: Option<Map<String, Value>>,
     mcp_cloud_clients: Vec<Map<String, Value>>,
+    host_service_exchange_clients: Vec<Map<String, Value>>,
 }
 
 impl IdentityAdapter for KeycloakIdentityAdapter {
@@ -2617,10 +2827,33 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
         let mcp_managed_name = self.stream_mcp_managed_client_id(stream);
         let mcp_kernel_exchange_name = self.stream_mcp_kernel_exchange_client_id(stream);
         let mcp_cloud_prefix = self.stream_mcp_cloud_prefix(stream);
+        let host_service_prefix = self.stream_host_service_exchange_prefix(stream);
 
         let desired_kernel_audience = uses_kernel
             .then_some(())
             .and(self.kernel_audience.as_deref());
+        let mut desired_host_service_rules: Vec<&HostServiceAudienceRule> =
+            if desired_kernel_audience.is_some() {
+                self.host_service_audiences
+                    .iter()
+                    .filter(|rule| rule.applies_to_stream(stream))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        desired_host_service_rules.sort_unstable_by_key(|rule| rule.alias.as_str());
+        let desired_host_service_targets: Vec<(&HostServiceAudienceRule, String)> =
+            desired_host_service_rules
+                .into_iter()
+                .map(|rule| {
+                    let cid = self.stream_host_service_exchange_client_id(stream, &rule.alias);
+                    (rule, cid)
+                })
+                .collect();
+        let desired_host_service_client_ids: BTreeSet<String> = desired_host_service_targets
+            .iter()
+            .map(|(_, cid)| cid.clone())
+            .collect();
         let desired_apps_uris = if applications {
             let app_domain = self.app_domain.as_deref().ok_or(IdentityError::InvalidConfig {
                 field: "appDomain",
@@ -2683,6 +2916,7 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
                 &mcp_managed_name,
                 &mcp_kernel_exchange_name,
                 &mcp_cloud_prefix,
+                &host_service_prefix,
                 stream,
                 issuer,
                 desired_kernel_audience.is_some(),
@@ -2691,6 +2925,7 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
                 want_mcp_managed,
                 want_mcp_kernel,
                 &desired_cloud_client_ids,
+                &desired_host_service_client_ids,
             )
             .await?;
 
@@ -2799,11 +3034,16 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
         );
 
         // 4. Public PKCE browser application login client (`stream-<name>-apps`)
+        let desired_apps_host_targets: Vec<(&str, &str)> = desired_host_service_targets
+            .iter()
+            .map(|(rule, cid)| (rule.alias.as_str(), cid.as_str()))
+            .collect();
         let apps_outcome = match (desired_apps_uris, reg.apps_client) {
             (Some((redirect_uris, post_logout_uri)), existing) => {
                 let desired_app_mappers = desired_app_protocol_mappers(
                     &self.group_claim,
                     desired_kernel_audience.map(|_| kernel_exchange_name.as_str()),
+                    &desired_apps_host_targets,
                     isolated_confirmation_origin,
                 );
                 self.upsert_public_client(
@@ -2834,7 +3074,8 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
         };
         outcomes.push(apps_outcome);
 
-        // 5. RFC 8693 human kernel token-exchange client (`stream-<name>-kernel`)
+        // 5a. RFC 8693 human kernel token-exchange client (`stream-<name>-kernel`): strictly
+        //     kernel-only (`aud: <core.kernelAudience>` even when `audience=` is omitted, `D19`).
         let kernel_exchange_outcome = match (desired_kernel_audience, reg.kernel_exchange_client) {
             (Some(kernel_aud), existing) => {
                 let desired_ke_mappers = desired_kernel_exchange_protocol_mappers(
@@ -2867,6 +3108,53 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
             (None, None) => UpsertOutcome::Unchanged,
         };
         outcomes.push(kernel_exchange_outcome);
+
+        // 5b. Dedicated RFC 8693 host-service token-exchange clients (`stream-<name>-host-<alias>`):
+        //     each matching `core.hostServices[].audience` gets its own confidential `federated-jwt`
+        //     client with a unique `system:serviceaccount:<ns>:host-exchange-<alias>` subject and
+        //     sole audience `<aud>` (zero `kernelAudience` and zero `nexus_channel`, `D19`).
+        let mut existing_hs_by_id: std::collections::BTreeMap<String, Map<String, Value>> =
+            std::collections::BTreeMap::new();
+        for obj in reg.host_service_exchange_clients {
+            if let Some(cid) = obj.get("clientId").and_then(Value::as_str) {
+                existing_hs_by_id.insert(cid.to_owned(), obj);
+            }
+        }
+        for (rule, hs_cid) in &desired_host_service_targets {
+            let hs_subject = rule.exchange_subject(&self.kernel_exchange_subject).ok_or(
+                IdentityError::InvalidConfig {
+                    field: "hostServiceAudiences",
+                    reason: "unable to derive host-service exchange ServiceAccount subject",
+                },
+            )?;
+            let existing = existing_hs_by_id.remove(hs_cid);
+            let desired_hs_mappers = desired_host_service_exchange_protocol_mappers(&rule.audience);
+            let hs_outcome = self
+                .upsert_kernel_exchange_client(
+                    existing,
+                    hs_cid,
+                    &workload_name,
+                    &hs_subject,
+                    CLIENT_ROLE_HOST_SERVICE_EXCHANGE,
+                    &desired_hs_mappers,
+                    stream,
+                    issuer,
+                )
+                .await?;
+            outcomes.push(hs_outcome);
+        }
+        for (_stale_cid, stale_obj) in existing_hs_by_id {
+            let internal_id =
+                extract_safe_client_uuid(&stale_obj, "delete_host_service_exchange_client")?;
+            let path = format!(
+                "{}/clients/{}",
+                self.admin_base_path,
+                percent_encode_component(&internal_id),
+            );
+            self.delete_admin_object(&path, "delete_host_service_exchange_client")
+                .await?;
+            outcomes.push(UpsertOutcome::Updated);
+        }
 
         // 6. MCP/CLI OAuth 2.1 trust-tier clients, optional scopes, Stream-scoped roles, and
         //    dedicated MCP RFC 8693 kernel exchange client (`UX-1a`, `SPEC.md` §§5.7, 5.9).
@@ -3234,7 +3522,9 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
         let mcp_managed_name = self.stream_mcp_managed_client_id(stream);
         let mcp_kernel_exchange_name = self.stream_mcp_kernel_exchange_client_id(stream);
         let mcp_cloud_prefix = self.stream_mcp_cloud_prefix(stream);
+        let host_service_prefix = self.stream_host_service_exchange_prefix(stream);
         let empty_clouds = BTreeSet::new();
+        let empty_host_services = BTreeSet::new();
         let reg = self
             .find_owned_registration(
                 &workload_name,
@@ -3245,6 +3535,7 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
                 &mcp_managed_name,
                 &mcp_kernel_exchange_name,
                 &mcp_cloud_prefix,
+                &host_service_prefix,
                 stream,
                 issuer,
                 false,
@@ -3253,6 +3544,7 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
                 false,
                 false,
                 &empty_clouds,
+                &empty_host_services,
             )
             .await?;
         if reg.idp.is_none()
@@ -3264,11 +3556,12 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
             && reg.mcp_managed_client.is_none()
             && reg.mcp_kernel_exchange_client.is_none()
             && reg.mcp_cloud_clients.is_empty()
+            && reg.host_service_exchange_clients.is_empty()
         {
             return Ok(DeleteOutcome::NotFound);
         }
         // Clients first: without them neither workload assertions, human logins, MCP logins, nor
-        // kernel token exchanges are accepted.
+        // kernel/host-service token exchanges are accepted.
         for (client_opt, op) in [
             (reg.mcp_client, "delete_mcp_client"),
             (reg.mcp_managed_client, "delete_mcp_managed_client"),
@@ -3299,6 +3592,17 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
                 percent_encode_component(&internal_id),
             );
             self.delete_admin_object(&path, "delete_mcp_cloud_client")
+                .await?;
+        }
+        for obj in reg.host_service_exchange_clients {
+            let internal_id =
+                extract_safe_client_uuid(&obj, "delete_host_service_exchange_client")?;
+            let path = format!(
+                "{}/clients/{}",
+                self.admin_base_path,
+                percent_encode_component(&internal_id),
+            );
+            self.delete_admin_object(&path, "delete_host_service_exchange_client")
                 .await?;
         }
         if reg.idp.is_some() {
@@ -3439,7 +3743,7 @@ fn desired_login_client_fields(
 }
 
 struct DesiredProtocolMapper {
-    name: &'static str,
+    name: Cow<'static, str>,
     protocol: &'static str,
     protocol_mapper: &'static str,
     config: Vec<(&'static str, String)>,
@@ -3452,7 +3756,10 @@ impl DesiredProtocolMapper {
             cfg.insert((*k).to_owned(), Value::String(v.clone()));
         }
         let mut obj = Map::new();
-        obj.insert("name".to_owned(), Value::String(self.name.to_owned()));
+        obj.insert(
+            "name".to_owned(),
+            Value::String(self.name.as_ref().to_owned()),
+        );
         obj.insert(
             "protocol".to_owned(),
             Value::String(self.protocol.to_owned()),
@@ -3478,7 +3785,7 @@ fn desired_login_protocol_mappers(
 ) -> [DesiredProtocolMapper; 3] {
     [
         DesiredProtocolMapper {
-            name: MAPPER_STREAM_AUDIENCE,
+            name: Cow::Borrowed(MAPPER_STREAM_AUDIENCE),
             protocol: "openid-connect",
             protocol_mapper: "oidc-audience-mapper",
             config: vec![
@@ -3489,7 +3796,7 @@ fn desired_login_protocol_mappers(
             ],
         },
         DesiredProtocolMapper {
-            name: MAPPER_STREAM_GROUPS,
+            name: Cow::Borrowed(MAPPER_STREAM_GROUPS),
             protocol: "openid-connect",
             protocol_mapper: "oidc-group-membership-mapper",
             config: vec![
@@ -3501,7 +3808,7 @@ fn desired_login_protocol_mappers(
             ],
         },
         DesiredProtocolMapper {
-            name: MAPPER_STREAM_HUMAN,
+            name: Cow::Borrowed(MAPPER_STREAM_HUMAN),
             protocol: "openid-connect",
             protocol_mapper: "oidc-hardcoded-claim-mapper",
             config: vec![
@@ -3524,11 +3831,12 @@ fn desired_login_protocol_mappers(
 fn desired_app_protocol_mappers(
     group_claim: &str,
     kernel_exchange_client: Option<&str>,
+    host_service_exchange_clients: &[(&str, &str)],
     isolated_confirmation_origin: bool,
 ) -> Vec<DesiredProtocolMapper> {
     let mut mappers = vec![
         DesiredProtocolMapper {
-            name: MAPPER_APP_GROUPS,
+            name: Cow::Borrowed(MAPPER_APP_GROUPS),
             protocol: "openid-connect",
             protocol_mapper: "oidc-group-membership-mapper",
             config: vec![
@@ -3542,7 +3850,7 @@ fn desired_app_protocol_mappers(
             ],
         },
         DesiredProtocolMapper {
-            name: MAPPER_APP_HUMAN,
+            name: Cow::Borrowed(MAPPER_APP_HUMAN),
             protocol: "openid-connect",
             protocol_mapper: "oidc-hardcoded-claim-mapper",
             config: vec![
@@ -3557,7 +3865,7 @@ fn desired_app_protocol_mappers(
     ];
     if isolated_confirmation_origin {
         mappers.push(DesiredProtocolMapper {
-            name: MAPPER_APP_CHANNEL,
+            name: Cow::Borrowed(MAPPER_APP_CHANNEL),
             protocol: "openid-connect",
             protocol_mapper: "oidc-hardcoded-claim-mapper",
             config: vec![
@@ -3572,11 +3880,26 @@ fn desired_app_protocol_mappers(
     }
     if let Some(kernel_client) = kernel_exchange_client {
         mappers.push(DesiredProtocolMapper {
-            name: MAPPER_APP_KERNEL_EXCHANGE_AUDIENCE,
+            name: Cow::Borrowed(MAPPER_APP_KERNEL_EXCHANGE_AUDIENCE),
             protocol: "openid-connect",
             protocol_mapper: "oidc-audience-mapper",
             config: vec![
                 ("included.custom.audience", kernel_client.to_owned()),
+                ("id.token.claim", "false".to_owned()),
+                ("access.token.claim", "true".to_owned()),
+                ("lightweight.claim", "false".to_owned()),
+            ],
+        });
+    }
+    for (alias, hs_client_id) in host_service_exchange_clients {
+        mappers.push(DesiredProtocolMapper {
+            name: Cow::Owned(format!(
+                "{MAPPER_APP_HOST_SERVICE_EXCHANGE_AUDIENCE_PREFIX}{alias}"
+            )),
+            protocol: "openid-connect",
+            protocol_mapper: "oidc-audience-mapper",
+            config: vec![
+                ("included.custom.audience", (*hs_client_id).to_owned()),
                 ("id.token.claim", "false".to_owned()),
                 ("access.token.claim", "true".to_owned()),
                 ("lightweight.claim", "false".to_owned()),
@@ -3604,7 +3927,7 @@ fn desired_mcp_protocol_mappers(
 ) -> Vec<DesiredProtocolMapper> {
     let mut mappers = vec![
         DesiredProtocolMapper {
-            name: MAPPER_MCP_RESOURCE_AUDIENCE,
+            name: Cow::Borrowed(MAPPER_MCP_RESOURCE_AUDIENCE),
             protocol: "openid-connect",
             protocol_mapper: "oidc-audience-mapper",
             config: vec![
@@ -3615,7 +3938,7 @@ fn desired_mcp_protocol_mappers(
             ],
         },
         DesiredProtocolMapper {
-            name: MAPPER_MCP_HUMAN,
+            name: Cow::Borrowed(MAPPER_MCP_HUMAN),
             protocol: "openid-connect",
             protocol_mapper: "oidc-hardcoded-claim-mapper",
             config: vec![
@@ -3628,7 +3951,7 @@ fn desired_mcp_protocol_mappers(
             ],
         },
         DesiredProtocolMapper {
-            name: MAPPER_MCP_CHANNEL,
+            name: Cow::Borrowed(MAPPER_MCP_CHANNEL),
             protocol: "openid-connect",
             protocol_mapper: "oidc-hardcoded-claim-mapper",
             config: vec![
@@ -3641,7 +3964,7 @@ fn desired_mcp_protocol_mappers(
             ],
         },
         DesiredProtocolMapper {
-            name: MAPPER_MCP_TRUST_TIER,
+            name: Cow::Borrowed(MAPPER_MCP_TRUST_TIER),
             protocol: "openid-connect",
             protocol_mapper: "oidc-hardcoded-claim-mapper",
             config: vec![
@@ -3654,7 +3977,7 @@ fn desired_mcp_protocol_mappers(
             ],
         },
         DesiredProtocolMapper {
-            name: MAPPER_MCP_DESTINATION_CLEARANCE,
+            name: Cow::Borrowed(MAPPER_MCP_DESTINATION_CLEARANCE),
             protocol: "openid-connect",
             protocol_mapper: "oidc-hardcoded-claim-mapper",
             config: vec![
@@ -3667,7 +3990,7 @@ fn desired_mcp_protocol_mappers(
             ],
         },
         DesiredProtocolMapper {
-            name: MAPPER_MCP_APPLICATION_ROLES,
+            name: Cow::Borrowed(MAPPER_MCP_APPLICATION_ROLES),
             protocol: "openid-connect",
             protocol_mapper: "oidc-usermodel-client-role-mapper",
             config: vec![
@@ -3686,7 +4009,7 @@ fn desired_mcp_protocol_mappers(
     ];
     if let Some(mcp_ke_client) = mcp_kernel_exchange_client {
         mappers.push(DesiredProtocolMapper {
-            name: MAPPER_MCP_KERNEL_EXCHANGE_AUDIENCE,
+            name: Cow::Borrowed(MAPPER_MCP_KERNEL_EXCHANGE_AUDIENCE),
             protocol: "openid-connect",
             protocol_mapper: "oidc-audience-mapper",
             config: vec![
@@ -3755,18 +4078,21 @@ fn desired_kernel_exchange_client_fields(
 }
 
 /// Desired protocol mappers for `stream-<name>-kernel` (`D19`, `W5`, `UX-1a`):
-/// 1. `kernel-audience`: `aud: <core.kernelAudience>`
+/// 1. `kernel-audience`: exact single `aud: <core.kernelAudience>`
 /// 2. `kernel-roles`: full group paths into `roles`
 /// 3. `kernel-human`: boolean `human: true`
 /// 4. `kernel-channel` (ONLY when `isolated_confirmation_origin == true`):
 ///    `nexus_channel: "first-party"`
+///
+/// Strictly kernel-only: never attaches host-service audiences so even an exchange request omitting
+/// `audience=` always yields exact single `aud: <core.kernelAudience>` (`D19`).
 fn desired_kernel_exchange_protocol_mappers(
     kernel_audience: &str,
     isolated_confirmation_origin: bool,
 ) -> Vec<DesiredProtocolMapper> {
     let mut mappers = vec![
         DesiredProtocolMapper {
-            name: MAPPER_KERNEL_AUDIENCE,
+            name: Cow::Borrowed(MAPPER_KERNEL_AUDIENCE),
             protocol: "openid-connect",
             protocol_mapper: "oidc-audience-mapper",
             config: vec![
@@ -3777,7 +4103,7 @@ fn desired_kernel_exchange_protocol_mappers(
             ],
         },
         DesiredProtocolMapper {
-            name: MAPPER_KERNEL_ROLES,
+            name: Cow::Borrowed(MAPPER_KERNEL_ROLES),
             protocol: "openid-connect",
             protocol_mapper: "oidc-group-membership-mapper",
             config: vec![
@@ -3789,7 +4115,7 @@ fn desired_kernel_exchange_protocol_mappers(
             ],
         },
         DesiredProtocolMapper {
-            name: MAPPER_KERNEL_HUMAN,
+            name: Cow::Borrowed(MAPPER_KERNEL_HUMAN),
             protocol: "openid-connect",
             protocol_mapper: "oidc-hardcoded-claim-mapper",
             config: vec![
@@ -3804,7 +4130,7 @@ fn desired_kernel_exchange_protocol_mappers(
     ];
     if isolated_confirmation_origin {
         mappers.push(DesiredProtocolMapper {
-            name: MAPPER_KERNEL_CHANNEL,
+            name: Cow::Borrowed(MAPPER_KERNEL_CHANNEL),
             protocol: "openid-connect",
             protocol_mapper: "oidc-hardcoded-claim-mapper",
             config: vec![
@@ -3820,6 +4146,58 @@ fn desired_kernel_exchange_protocol_mappers(
     mappers
 }
 
+/// Desired protocol mappers for a dedicated host-service RFC 8693 token-exchange client
+/// (`stream-<name>-host-<alias>`, `SPEC.md` §§5.7, 7.1, `D19`):
+/// 1. `host-service-audience`: exact single `aud: <core.hostServices[].audience>` (zero
+///    `kernelAudience` even if the caller omits `audience=`)
+/// 2. `host-service-roles`: full group paths into `roles` for Stream/installation authorization
+/// 3. `host-service-human`: boolean `human: true`
+///
+/// Intentionally omits `nexus_channel` (kernel confirmation-channel proof stays exclusively on
+/// `stream-<name>-kernel`) and never attaches `kernelAudience` or any other host service's audience.
+fn desired_host_service_exchange_protocol_mappers(
+    host_service_audience: &str,
+) -> Vec<DesiredProtocolMapper> {
+    vec![
+        DesiredProtocolMapper {
+            name: Cow::Borrowed(MAPPER_HOST_SERVICE_AUDIENCE),
+            protocol: "openid-connect",
+            protocol_mapper: "oidc-audience-mapper",
+            config: vec![
+                ("included.custom.audience", host_service_audience.to_owned()),
+                ("id.token.claim", "false".to_owned()),
+                ("access.token.claim", "true".to_owned()),
+                ("lightweight.claim", "false".to_owned()),
+            ],
+        },
+        DesiredProtocolMapper {
+            name: Cow::Borrowed(MAPPER_HOST_SERVICE_ROLES),
+            protocol: "openid-connect",
+            protocol_mapper: "oidc-group-membership-mapper",
+            config: vec![
+                ("claim.name", "roles".to_owned()),
+                ("full.path", "true".to_owned()),
+                ("id.token.claim", "false".to_owned()),
+                ("access.token.claim", "true".to_owned()),
+                ("userinfo.token.claim", "false".to_owned()),
+            ],
+        },
+        DesiredProtocolMapper {
+            name: Cow::Borrowed(MAPPER_HOST_SERVICE_HUMAN),
+            protocol: "openid-connect",
+            protocol_mapper: "oidc-hardcoded-claim-mapper",
+            config: vec![
+                ("claim.name", "human".to_owned()),
+                ("claim.value", "true".to_owned()),
+                ("jsonType.label", "boolean".to_owned()),
+                ("id.token.claim", "false".to_owned()),
+                ("access.token.claim", "true".to_owned()),
+                ("userinfo.token.claim", "false".to_owned()),
+            ],
+        },
+    ]
+}
+
 /// Desired protocol mappers for `stream-<name>-mcp-kernel` (`UX-1a`, `W5`, `D19`):
 /// stamps `aud: <core.kernelAudience>`, `human: true`, `nexus_channel: "mcp"` (never
 /// `"first-party"`), Stream-scoped bare `applicationRoles`, and (when `role_prefix` is present)
@@ -3833,7 +4211,7 @@ fn desired_mcp_kernel_exchange_protocol_mappers(
 ) -> Vec<DesiredProtocolMapper> {
     let mut mappers = vec![
         DesiredProtocolMapper {
-            name: MAPPER_MCP_KERNEL_AUDIENCE,
+            name: Cow::Borrowed(MAPPER_MCP_KERNEL_AUDIENCE),
             protocol: "openid-connect",
             protocol_mapper: "oidc-audience-mapper",
             config: vec![
@@ -3844,7 +4222,7 @@ fn desired_mcp_kernel_exchange_protocol_mappers(
             ],
         },
         DesiredProtocolMapper {
-            name: MAPPER_MCP_KERNEL_HUMAN,
+            name: Cow::Borrowed(MAPPER_MCP_KERNEL_HUMAN),
             protocol: "openid-connect",
             protocol_mapper: "oidc-hardcoded-claim-mapper",
             config: vec![
@@ -3857,7 +4235,7 @@ fn desired_mcp_kernel_exchange_protocol_mappers(
             ],
         },
         DesiredProtocolMapper {
-            name: MAPPER_MCP_KERNEL_CHANNEL,
+            name: Cow::Borrowed(MAPPER_MCP_KERNEL_CHANNEL),
             protocol: "openid-connect",
             protocol_mapper: "oidc-hardcoded-claim-mapper",
             config: vec![
@@ -3870,7 +4248,7 @@ fn desired_mcp_kernel_exchange_protocol_mappers(
             ],
         },
         DesiredProtocolMapper {
-            name: MAPPER_MCP_KERNEL_APPLICATION_ROLES,
+            name: Cow::Borrowed(MAPPER_MCP_KERNEL_APPLICATION_ROLES),
             protocol: "openid-connect",
             protocol_mapper: "oidc-usermodel-client-role-mapper",
             config: vec![
@@ -3889,7 +4267,7 @@ fn desired_mcp_kernel_exchange_protocol_mappers(
     ];
     if let Some(prefix) = role_prefix {
         mappers.push(DesiredProtocolMapper {
-            name: MAPPER_MCP_KERNEL_ROLES,
+            name: Cow::Borrowed(MAPPER_MCP_KERNEL_ROLES),
             protocol: "openid-connect",
             protocol_mapper: "oidc-usermodel-client-role-mapper",
             config: vec![
@@ -4312,6 +4690,9 @@ fn is_controller_owned_sibling_client(
         Some(CLIENT_ROLE_MCP_CLOUD) => probed_client_id
             .strip_prefix(&format!("{sib_base}-mcp-cloud-"))
             .is_some_and(is_mcp_vendor_name),
+        Some(CLIENT_ROLE_HOST_SERVICE_EXCHANGE) => probed_client_id
+            .strip_prefix(&format!("{sib_base}-host-"))
+            .is_some_and(is_host_service_alias),
         Some(_) => false,
     }
 }
@@ -4597,7 +4978,7 @@ fn single_protocol_mapper_matches(
     actual: &Map<String, Value>,
     desired: &DesiredProtocolMapper,
 ) -> bool {
-    if actual.get("name").and_then(Value::as_str) != Some(desired.name)
+    if actual.get("name").and_then(Value::as_str) != Some(desired.name.as_ref())
         || actual.get("protocol").and_then(Value::as_str) != Some(desired.protocol)
         || actual.get("protocolMapper").and_then(Value::as_str) != Some(desired.protocol_mapper)
     {
@@ -4640,10 +5021,11 @@ fn protocol_mappers_match_desired(
         let Some(name) = obj.get("name").and_then(Value::as_str) else {
             return false;
         };
-        let Some(expected) = desired.iter().find(|d| d.name == name) else {
+        let Some(expected) = desired.iter().find(|d| d.name.as_ref() == name) else {
             return false;
         };
-        if !matched.insert(expected.name) || !single_protocol_mapper_matches(obj, expected) {
+        if !matched.insert(expected.name.as_ref()) || !single_protocol_mapper_matches(obj, expected)
+        {
             return false;
         }
     }
@@ -4992,6 +5374,130 @@ fn validate_optional_kernel_audience(value: Option<&str>) -> Result<(), Identity
             field: "kernelAudience",
             reason: "D19 violation: kernelAudience must never start with `stream-`",
         });
+    }
+    Ok(())
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "validates host-service audience rules against all installation D19 and subject invariants"
+)]
+fn validate_host_service_audiences(
+    rules: &[HostServiceAudienceRule],
+    kernel_audience: Option<&str>,
+    controller_client_id: &str,
+    client_id_template: &StreamClientIdTemplate,
+    app_domain: Option<&str>,
+    app_entry_port: u16,
+    workload_subject: &str,
+    kernel_exchange_subject: &str,
+    mcp_exchange_subject: &str,
+) -> Result<(), IdentityError> {
+    if rules.is_empty() {
+        return Ok(());
+    }
+    let Some(kernel_aud) = kernel_audience else {
+        return Err(IdentityError::InvalidConfig {
+            field: "hostServiceAudiences",
+            reason: "hostServiceAudiences requires kernelAudience to be configured",
+        });
+    };
+    if rules.len() > MAX_CORE_HOST_SERVICES {
+        return Err(IdentityError::InvalidConfig {
+            field: "hostServiceAudiences",
+            reason: "hostServiceAudiences must contain at most 16 entries",
+        });
+    }
+    let mut seen_aliases = BTreeSet::new();
+    let mut seen_audiences = BTreeSet::new();
+    for rule in rules {
+        if !is_host_service_alias(&rule.alias) {
+            return Err(IdentityError::InvalidConfig {
+                field: "hostServiceAudiences",
+                reason: "alias must be a 1..=32 char RFC 1035 label distinct from gateway, telemetry, and kernel",
+            });
+        }
+        if client_id_template.max_rendered_host_service_client_id_len(&rule.alias)
+            > super::adapter::MAX_CLIENT_ID_LEN
+        {
+            return Err(IdentityError::InvalidConfig {
+                field: "hostServiceAudiences",
+                reason: "rendered host-service exchange client id may exceed 128 characters for a 35-character Stream name",
+            });
+        }
+        if !seen_aliases.insert(rule.alias.as_str()) {
+            return Err(IdentityError::InvalidConfig {
+                field: "hostServiceAudiences",
+                reason: "duplicate host service alias",
+            });
+        }
+        if !is_host_service_audience(&rule.audience) {
+            return Err(IdentityError::InvalidConfig {
+                field: "hostServiceAudiences",
+                reason: "D19 violation: audience must be 1..=256 visible ASCII chars, never starting with `stream-` and never `forgejo` or a built-in Keycloak client",
+            });
+        }
+        if rule.audience == kernel_aud || rule.audience == controller_client_id {
+            return Err(IdentityError::InvalidConfig {
+                field: "hostServiceAudiences",
+                reason: "D19 violation: host service audience must be distinct from kernelAudience and controllerClientId",
+            });
+        }
+        if let Some(dom) = app_domain
+            && is_derived_mcp_resource_uri_for_app_domain(&rule.audience, dom, Some(app_entry_port))
+        {
+            return Err(IdentityError::InvalidConfig {
+                field: "hostServiceAudiences",
+                reason: "D19 violation: host service audience must not equal a derived Stream MCP resource URI",
+            });
+        }
+        if !seen_audiences.insert(rule.audience.as_str()) {
+            return Err(IdentityError::InvalidConfig {
+                field: "hostServiceAudiences",
+                reason: "duplicate host service audience",
+            });
+        }
+        if let Some(ref wl_ns) = rule.workload_namespace
+            && (!is_dns_label(wl_ns) || wl_ns == "kube-system")
+        {
+            return Err(IdentityError::InvalidConfig {
+                field: "hostServiceAudiences",
+                reason: "workloadNamespace must be a valid DNS-1123 label outside kube-system",
+            });
+        }
+        let Some(derived_sub) = rule.exchange_subject(kernel_exchange_subject) else {
+            return Err(IdentityError::InvalidConfig {
+                field: "hostServiceAudiences",
+                reason: "unable to derive host-service exchange ServiceAccount subject",
+            });
+        };
+        if !is_workload_subject(&derived_sub)
+            || derived_sub == workload_subject
+            || derived_sub == kernel_exchange_subject
+            || derived_sub == mcp_exchange_subject
+        {
+            return Err(IdentityError::InvalidConfig {
+                field: "hostServiceAudiences",
+                reason: "derived host-service exchange subject must be a valid virtual ServiceAccount distinct from workloadSubject, kernelExchangeSubject, and mcpExchangeSubject",
+            });
+        }
+        if let Some(ref streams) = rule.streams {
+            if streams.is_empty() || streams.len() > MAX_CORE_HOST_SERVICE_STREAMS {
+                return Err(IdentityError::InvalidConfig {
+                    field: "hostServiceAudiences",
+                    reason: "streams must contain 1..=64 unique Stream names when present",
+                });
+            }
+            let mut seen_streams = BTreeSet::new();
+            for s in streams {
+                if StreamName::parse(s).is_err() || !seen_streams.insert(s.as_str()) {
+                    return Err(IdentityError::InvalidConfig {
+                        field: "hostServiceAudiences",
+                        reason: "streams must contain unique valid Stream names",
+                    });
+                }
+            }
+        }
     }
     Ok(())
 }

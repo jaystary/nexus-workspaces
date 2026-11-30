@@ -50,6 +50,13 @@
 {{- if eq (toString $kernelAudience) $audience -}}
 {{- fail (printf "D19 violation: installation.core.kernelAudience %q must never equal Stream audience %q" $kernelAudience $audience) -}}
 {{- end -}}
+{{- if and (hasKey $inst.core "hostServices") (kindIs "slice" (index $inst.core "hostServices")) -}}
+{{- range $hs := index $inst.core "hostServices" -}}
+{{- if and (kindIs "map" $hs) (hasKey $hs "audience") (eq (toString (index $hs "audience")) $audience) -}}
+{{- fail (printf "D19 violation: installation.core.hostServices[].audience %q must never equal Stream audience %q" (index $hs "audience") $audience) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 apiVersion: v1
 kind: ConfigMap

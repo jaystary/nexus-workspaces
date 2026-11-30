@@ -48,8 +48,15 @@ pub const MCP_KERNEL_EXCHANGE_CLIENT_SUFFIX: &str = "-mcp-kernel";
 /// cloud AI connector clients (`stream-<name>-mcp-cloud-<vendor>`, `UX-1a`).
 pub const MCP_CLOUD_CLIENT_PREFIX: &str = "-mcp-cloud-";
 
-/// Longest per-Stream client suffix reserved by `workspace-controller`
-/// (`-mcp-cloud-` (11) + 20-char vendor = 31 bytes).
+/// Prefix appended to a Stream's workload client identifier before `<alias>` for dedicated
+/// host-service RFC 8693 token-exchange clients (`stream-<name>-host-<alias>`, `SPEC.md` §§5.7,
+/// 7.1, `D19`).
+pub const HOST_SERVICE_EXCHANGE_CLIENT_PREFIX: &str = "-host-";
+
+/// Longest built-in per-Stream client suffix reserved unconditionally by `workspace-controller`
+/// (`-mcp-cloud-` (11) + 20-char vendor = 31 bytes). Host-service exchange clients (`-host-<alias>`)
+/// are additionally checked against [`MAX_CLIENT_ID_LEN`] when `hostServiceAudiences` are configured,
+/// preserving the full 62-char custom-template budget when `core.hostServices` is absent.
 const MAX_RESERVED_CLIENT_SUFFIX_LEN: usize =
     MCP_CLOUD_CLIENT_PREFIX.len() + workspace_model::MAX_MCP_VENDOR_NAME_LEN;
 
@@ -165,6 +172,36 @@ impl StreamClientIdTemplate {
     #[must_use]
     pub fn render_mcp_cloud_prefix(&self, stream: &StreamName) -> String {
         format!("{}{MCP_CLOUD_CLIENT_PREFIX}", self.render(stream))
+    }
+
+    /// Renders a dedicated host-service RFC 8693 token-exchange client identifier
+    /// (`<workload>-host-<alias>`, `SPEC.md` §§5.7, 7.1, `D19`).
+    #[must_use]
+    pub fn render_host_service_exchange(&self, stream: &StreamName, alias: &str) -> String {
+        format!(
+            "{}{HOST_SERVICE_EXCHANGE_CLIENT_PREFIX}{alias}",
+            self.render(stream)
+        )
+    }
+
+    /// Renders the prefix `<workload>-host-` used to discover owned host-service exchange clients.
+    #[must_use]
+    pub fn render_host_service_exchange_prefix(&self, stream: &StreamName) -> String {
+        format!(
+            "{}{HOST_SERVICE_EXCHANGE_CLIENT_PREFIX}",
+            self.render(stream)
+        )
+    }
+
+    /// Worst-case byte length of `<workload>-host-<alias>` across any valid 35-character Stream name.
+    #[must_use]
+    pub fn max_rendered_host_service_client_id_len(&self, alias: &str) -> usize {
+        self.0
+            .len()
+            .saturating_sub(STREAM_PLACEHOLDER.len())
+            .saturating_add(workspace_model::MAX_STREAM_NAME_LEN)
+            .saturating_add(HOST_SERVICE_EXCHANGE_CLIENT_PREFIX.len())
+            .saturating_add(alias.len())
     }
 
     /// Borrows the raw template string.

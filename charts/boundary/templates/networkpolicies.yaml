@@ -53,6 +53,7 @@
 {{- end -}}
 {{- $isZeroEgressPushBroker := false -}}
 {{- $isZeroEgressPushBroker := eq (include "boundary.validatePushBroker" .) "true" -}}
+{{- $matchingHostServicesYaml := include "boundary.matchingHostServicesYaml" . -}}
 {{- $lifecycle := include "boundary.lifecycle" . -}}
 {{- $hasTerminal := eq (include "boundary.validateTerminal" .) "true" -}}
 {{- $hasTerminalActive := and $hasTerminal (ne $lifecycle "detached") -}}
@@ -509,6 +510,60 @@ spec:
         - protocol: TCP
           port: {{ $inst.core.kernel.port }}
     {{- end }}
+{{- end }}
+{{- if and $hasCore $stream.usesKernel (not $isZeroEgressPushBroker) (not (empty $matchingHostServicesYaml)) }}
+{{- $matchingHs := fromYamlArray $matchingHostServicesYaml }}
+{{- $hsByWlNs := dict }}
+{{- range $hs := $matchingHs }}
+  {{- $wlKey := "" }}
+  {{- if hasKey $hs "workloadNamespace" }}
+    {{- $wlKey = toString (index $hs "workloadNamespace") }}
+  {{- end }}
+  {{- $cur := index $hsByWlNs $wlKey | default list }}
+  {{- $_ := set $hsByWlNs $wlKey (append $cur $hs) }}
+{{- end }}
+{{- $wlKeys := keys $hsByWlNs | sortAlpha }}
+{{- range $wlKey := $wlKeys }}
+  {{- $groupHs := index $hsByWlNs $wlKey }}
+  {{- $npName := "allow-workload-to-host-services" }}
+  {{- if ne $wlKey "" }}
+    {{- $npName = printf "allow-workload-to-host-services-%s" $wlKey }}
+  {{- end }}
+---
+# 8b. Workload pods -> declared installation.core.hostServices[] (SPEC.md section 5.2).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $npName | quote }}
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" $ | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      vcluster.loft.sh/managed-by: {{ $release | quote }}
+      {{- if ne $wlKey "" }}
+      vcluster.loft.sh/namespace: {{ $wlKey | quote }}
+      {{- end }}
+  policyTypes:
+    - Egress
+  egress:
+    {{- range $hs := $groupHs }}
+    {{- $hsNs := include "boundary.serviceNamespace" $hs.service }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $hsNs | quote }}
+          podSelector:
+            matchLabels:
+              {{- range $lk := keys $hs.podLabels | sortAlpha }}
+              {{ $lk | quote }}: {{ index $hs.podLabels $lk | quote }}
+              {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ printf "%d" (int64 $hs.port) }}
+    {{- end }}
+{{- end }}
 {{- end }}
 {{- if not $isZeroEgressPushBroker }}
 {{- range $offer := ($stream.offers | default list) }}

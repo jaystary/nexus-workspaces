@@ -457,6 +457,14 @@
                 "$ref": "#/$defs/coreScheduler"
               },
               "description": "Optional dedicated non-stream schedulers (up to 32) rendering Layer-2 installationCalls (inbound + optional project) and installationAuthority.start[] bounded under 512 KiB (SPEC.md section 8.6)."
+            },
+            "hostServices": {
+              "type": "array",
+              "maxItems": 16,
+              "items": {
+                "$ref": "#/$defs/coreHostService"
+              },
+              "description": "Optional list of up to 16 host-cluster Services replicated into matching usesKernel non-pushBroker Streams as workspace/<alias>, with boundary egress NetworkPolicy and optional D19 single-audience RFC 8693 token-exchange audience on dedicated stream-<name>-host-<alias> clients (SPEC.md sections 4.2, 5.2, 5.7, 7.1)."
             }
           },
           "allOf": [
@@ -1514,6 +1522,92 @@
         },
         "podSelector": {
           "$ref": "#/$defs/k8sLabelMap"
+        }
+      }
+    },
+    "coreHostService": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "alias",
+        "service",
+        "port",
+        "podLabels"
+      ],
+      "properties": {
+        "alias": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "pattern": "^[a-z](?:[a-z0-9-]{0,30}[a-z0-9])?$",
+          "not": {
+            "enum": [
+              "gateway",
+              "telemetry",
+              "kernel"
+            ]
+          },
+          "description": "Unique alias replicated inside matching Stream vClusters as workspace/<alias> (1..=32 char lowercase label, distinct from gateway, telemetry, and kernel)."
+        },
+        "service": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 127,
+          "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?/[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$",
+          "not": {
+            "pattern": "^(?:default|kube-[a-z0-9-]*|stream-[a-z0-9-]*|adapter-[a-z0-9-]*|scheduler-[a-z0-9-]*)/"
+          },
+          "description": "Host Kubernetes Service as <namespace>/<serviceName> (DNS-1123 namespace / RFC 1035 service name), refusing default and reserved namespace prefixes (kube-*, stream-*, adapter-*, scheduler-*); installation-specific system and core namespaces are additionally rejected by check and Helm templates."
+        },
+        "port": {
+          "$ref": "#/$defs/portNumber",
+          "description": "Host pod TCP target port opened by charts/boundary NetworkPolicy egress (1..=65535); Stream clients dial the host Service's own port at <alias>.workspace.svc."
+        },
+        "podLabels": {
+          "$ref": "#/$defs/k8sLabelMap",
+          "description": "Non-empty Kubernetes pod label selector in the host Service's namespace for charts/boundary egress NetworkPolicy."
+        },
+        "streams": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/streamName"
+          },
+          "description": "Optional non-empty unique list of declared Stream names (must exist with usesKernel: true and no pushBroker); when present, replication, boundary egress, and host-service token exchange apply only to these Streams; when omitted, they apply to all usesKernel: true non-pushBroker Streams."
+        },
+        "workloadNamespace": {
+          "$ref": "#/$defs/dnsLabel",
+          "not": {
+            "const": "kube-system"
+          },
+          "description": "Optional virtual cluster namespace (DNS-1123 label outside kube-system); when present, scopes the charts/boundary egress NetworkPolicy podSelector to vcluster.loft.sh/namespace: <workloadNamespace> and sets the virtual namespace of the derived host-exchange-<alias> ServiceAccount (advisory for access: admin Streams where admins can schedule pods in any virtual namespace)."
+        },
+        "audience": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^[!-~]{1,256}$",
+          "not": {
+            "anyOf": [
+              {
+                "pattern": "^stream-"
+              },
+              {
+                "enum": [
+                  "forgejo",
+                  "account",
+                  "account-console",
+                  "admin-cli",
+                  "broker",
+                  "realm-management",
+                  "security-admin-console"
+                ]
+              }
+            ]
+          },
+          "description": "Optional D19 target JWT audience registered on a dedicated per-Stream RFC 8693 exchange client stream-<name>-host-<alias> (1..=256 visible ASCII chars, unique across hostServices, never stream-*, forgejo, Keycloak built-in clients, core.kernelAudience, controller.identityClientId, connect.clientId, or derived MCP resource URIs)."
         }
       }
     },

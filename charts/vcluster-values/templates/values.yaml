@@ -393,6 +393,177 @@ sync:
       enabled: false
     csiStorageCapacities:
       enabled: false
+{{- $matchingHostServices := list }}
+{{- if $hasCore }}
+  {{- $hsCore := index $inst "core" }}
+  {{- if hasKey $hsCore "hostServices" }}
+    {{- $rawHs := index $hsCore "hostServices" }}
+    {{- if or (kindIs "invalid" $rawHs) (not (kindIs "slice" $rawHs)) }}
+      {{- fail "installation.core.hostServices must be a list when present" }}
+    {{- end }}
+    {{- if gt (len $rawHs) 16 }}
+      {{- fail (printf "installation.core.hostServices must contain at most 16 entries, got %d" (len $rawHs)) }}
+    {{- end }}
+    {{- $hsKernelAud := toString (index $hsCore "kernelAudience") }}
+    {{- $hsCtrlId := toString (required "installation.controller.identityClientId is required" $inst.controller.identityClientId) }}
+    {{- $hsCtrlNs := toString (required "installation.controller.namespace is required" $inst.controller.namespace) }}
+    {{- $hsDelNs := toString (required "installation.delivery.namespace is required" $inst.delivery.namespace) }}
+    {{- $hsForbiddenNs := list "default" $hsCtrlNs $hsDelNs (toString $inst.entry.dataPlaneNamespace) (toString $inst.host.dns.namespace) (index (splitList "/" (toString $hsCore.kernel.service)) 0) (index (splitList "/" (toString $hsCore.gateway.service)) 0) (index (splitList "/" (toString $hsCore.telemetry.service)) 0) (index (splitList "/" (toString $hsCore.spiffeTrustBundleConfigMap)) 0) }}
+    {{- if contains "/" (toString $inst.entry.gateway) }}
+      {{- $hsForbiddenNs = append $hsForbiddenNs (index (splitList "/" (toString $inst.entry.gateway)) 0) }}
+    {{- end }}
+    {{- if and (hasKey $inst.identity "service") (not (kindIs "invalid" (index $inst.identity "service"))) (contains "/" (toString (index $inst.identity "service"))) }}
+      {{- $hsForbiddenNs = append $hsForbiddenNs (index (splitList "/" (toString (index $inst.identity "service"))) 0) }}
+    {{- end }}
+    {{- if and (hasKey $hsCore "adapters") (kindIs "map" (index $hsCore "adapters")) (hasKey (index $hsCore "adapters") "credentialGateway") (kindIs "map" (index (index $hsCore "adapters") "credentialGateway")) (hasKey (index (index $hsCore "adapters") "credentialGateway") "service") }}
+      {{- $hsCgwSvc := toString (index (index (index $hsCore "adapters") "credentialGateway") "service") }}
+      {{- if contains "/" $hsCgwSvc }}
+        {{- $hsForbiddenNs = append $hsForbiddenNs (index (splitList "/" $hsCgwSvc) 0) }}
+      {{- end }}
+    {{- end }}
+    {{- $hsConnectId := "" }}
+    {{- $hsAppEntryPort := 0 }}
+    {{- if and (hasKey $inst "connect") (kindIs "map" (index $inst "connect")) }}
+      {{- $hsConn := index $inst "connect" }}
+      {{- if hasKey $hsConn "clientId" }}
+        {{- $hsConnectId = toString (index $hsConn "clientId") }}
+      {{- end }}
+      {{- if and (hasKey $hsConn "entryPort") (not (kindIs "invalid" (index $hsConn "entryPort"))) }}
+        {{- $hsAppEntryPort = int (index $hsConn "entryPort") }}
+      {{- end }}
+    {{- end }}
+    {{- $hsAppDomain := "" }}
+    {{- if and (hasKey $inst.entry "appDomain") (not (kindIs "invalid" (index $inst.entry "appDomain"))) }}
+      {{- $hsAppDomain = toString (index $inst.entry "appDomain") }}
+    {{- end }}
+    {{- $seenAliases := dict }}
+    {{- $seenAudiences := dict }}
+    {{- range $idx, $hs := $rawHs }}
+      {{- if not (kindIs "map" $hs) }}
+        {{- fail (printf "installation.core.hostServices[%d] must be a mapping" $idx) }}
+      {{- end }}
+      {{- range $hk, $_ := $hs }}
+        {{- if not (has $hk (list "alias" "service" "port" "podLabels" "streams" "workloadNamespace" "audience")) }}
+          {{- fail (printf "unexpected key installation.core.hostServices[%d].%s" $idx $hk) }}
+        {{- end }}
+      {{- end }}
+      {{- if not (hasKey $hs "alias") }}
+        {{- fail (printf "installation.core.hostServices[%d].alias is required" $idx) }}
+      {{- end }}
+      {{- $hsAlias := index $hs "alias" }}
+      {{- if or (not (kindIs "string" $hsAlias)) (not (regexMatch "^[a-z]([a-z0-9-]{0,30}[a-z0-9])?$" $hsAlias)) }}
+        {{- fail (printf "installation.core.hostServices[%d].alias must match ^[a-z]([a-z0-9-]{0,30}[a-z0-9])?$, got %v" $idx $hsAlias) }}
+      {{- end }}
+      {{- if has $hsAlias (list "gateway" "telemetry" "kernel") }}
+        {{- fail (printf "installation.core.hostServices[%d].alias %q collides with reserved workspace alias" $idx $hsAlias) }}
+      {{- end }}
+      {{- if hasKey $seenAliases $hsAlias }}
+        {{- fail (printf "installation.core.hostServices contains duplicate alias %q" $hsAlias) }}
+      {{- end }}
+      {{- $_ := set $seenAliases $hsAlias true }}
+      {{- if not (hasKey $hs "service") }}
+        {{- fail (printf "installation.core.hostServices[%d].service is required" $idx) }}
+      {{- end }}
+      {{- $hsSvc := index $hs "service" }}
+      {{- if or (not (kindIs "string" $hsSvc)) (not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?/[a-z]([a-z0-9-]{0,61}[a-z0-9])?$" $hsSvc)) }}
+        {{- fail (printf "installation.core.hostServices[%d].service must be <namespace>/<serviceName> (RFC 1035 service name), got %v" $idx $hsSvc) }}
+      {{- end }}
+      {{- $hsSvcNs := index (splitList "/" $hsSvc) 0 }}
+      {{- if or (has $hsSvcNs $hsForbiddenNs) (hasPrefix "kube-" $hsSvcNs) (hasPrefix "stream-" $hsSvcNs) (hasPrefix "adapter-" $hsSvcNs) (hasPrefix "scheduler-" $hsSvcNs) }}
+        {{- fail (printf "installation.core.hostServices[%d].service %q targets a reserved or installation-protected host namespace" $idx $hsSvc) }}
+      {{- end }}
+      {{- if not (hasKey $hs "port") }}
+        {{- fail (printf "installation.core.hostServices[%d].port is required" $idx) }}
+      {{- end }}
+      {{- $rawHsPort := index $hs "port" }}
+      {{- if or (kindIs "invalid" $rawHsPort) (kindIs "bool" $rawHsPort) (kindIs "string" $rawHsPort) (kindIs "map" $rawHsPort) (kindIs "slice" $rawHsPort) }}
+        {{- fail (printf "installation.core.hostServices[%d].port must be an integer in 1..65535, got %v" $idx $rawHsPort) }}
+      {{- end }}
+      {{- $hsPort := int64 $rawHsPort }}
+      {{- if or (ne (float64 $hsPort) (float64 $rawHsPort)) (lt $hsPort 1) (gt $hsPort 65535) }}
+        {{- fail (printf "installation.core.hostServices[%d].port must be in 1..65535, got %v" $idx $rawHsPort) }}
+      {{- end }}
+      {{- if not (hasKey $hs "podLabels") }}
+        {{- fail (printf "installation.core.hostServices[%d].podLabels is required" $idx) }}
+      {{- end }}
+      {{- $hsLabels := index $hs "podLabels" }}
+      {{- if or (not (kindIs "map" $hsLabels)) (eq (len $hsLabels) 0) }}
+        {{- fail (printf "installation.core.hostServices[%d].podLabels must be a non-empty label map" $idx) }}
+      {{- end }}
+      {{- range $lk, $lv := $hsLabels }}
+        {{- if or (gt (len $lk) 317) (not (regexMatch "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*/)?[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$" $lk)) }}
+          {{- fail (printf "installation.core.hostServices[%d].podLabels contains invalid key %q" $idx $lk) }}
+        {{- end }}
+        {{- $lkParts := splitList "/" $lk }}
+        {{- if and (eq (len $lkParts) 2) (gt (len (index $lkParts 0)) 253) }}
+          {{- fail (printf "installation.core.hostServices[%d].podLabels key %q prefix exceeds 253 characters" $idx $lk) }}
+        {{- end }}
+        {{- if or (not (kindIs "string" $lv)) (gt (len $lv) 63) (not (regexMatch "^([A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?)?$" $lv)) }}
+          {{- fail (printf "installation.core.hostServices[%d].podLabels[%q] contains invalid label value %v" $idx $lk $lv) }}
+        {{- end }}
+      {{- end }}
+      {{- $hsMatchesStream := true }}
+      {{- if hasKey $hs "streams" }}
+        {{- $hsStreams := index $hs "streams" }}
+        {{- if or (not (kindIs "slice" $hsStreams)) (eq (len $hsStreams) 0) (gt (len $hsStreams) 64) }}
+          {{- fail (printf "installation.core.hostServices[%d].streams must contain 1..=64 unique Stream names" $idx) }}
+        {{- end }}
+        {{- $hsMatchesStream = false }}
+        {{- $seenStreams := dict }}
+        {{- range $sIdx, $sn := $hsStreams }}
+          {{- if or (not (kindIs "string" $sn)) (not (regexMatch "^[a-z]([a-z0-9-]{0,33}[a-z0-9])?$" $sn)) }}
+            {{- fail (printf "installation.core.hostServices[%d].streams[%d] must be a valid Stream name, got %v" $idx $sIdx $sn) }}
+          {{- end }}
+          {{- if hasKey $seenStreams $sn }}
+            {{- fail (printf "installation.core.hostServices[%d].streams contains duplicate entry %q" $idx $sn) }}
+          {{- end }}
+          {{- $_ := set $seenStreams $sn true }}
+          {{- if eq $sn $name }}
+            {{- $hsMatchesStream = true }}
+          {{- end }}
+        {{- end }}
+      {{- end }}
+      {{- if hasKey $hs "workloadNamespace" }}
+        {{- $hsWlNs := index $hs "workloadNamespace" }}
+        {{- if or (not (kindIs "string" $hsWlNs)) (eq $hsWlNs "kube-system") (not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" $hsWlNs)) }}
+          {{- fail (printf "installation.core.hostServices[%d].workloadNamespace must be a valid DNS-1123 label outside kube-system, got %v" $idx $hsWlNs) }}
+        {{- end }}
+      {{- end }}
+      {{- if hasKey $hs "audience" }}
+        {{- $hsAud := index $hs "audience" }}
+        {{- if or (not (kindIs "string" $hsAud)) (lt (len $hsAud) 1) (gt (len $hsAud) 256) (not (regexMatch "^[!-~]{1,256}$" $hsAud)) }}
+          {{- fail (printf "installation.core.hostServices[%d].audience must be 1..=256 visible ASCII chars, got %v" $idx $hsAud) }}
+        {{- end }}
+        {{- if or (hasPrefix "stream-" $hsAud) (has $hsAud (list "forgejo" "account" "account-console" "admin-cli" "broker" "realm-management" "security-admin-console")) (eq $hsAud $hsKernelAud) (eq $hsAud $hsCtrlId) (and (not (empty $hsConnectId)) (eq $hsAud $hsConnectId)) }}
+          {{- fail (printf "installation.core.hostServices[%d].audience %q violates D19 audience isolation" $idx $hsAud) }}
+        {{- end }}
+        {{- if not (empty $hsAppDomain) }}
+          {{- $hsEscDom := regexReplaceAll "\\." $hsAppDomain "\\." }}
+          {{- $hsMcpPat := printf "^(?i)https://[a-z]([a-z0-9-]{0,33}[a-z0-9])?-mcp\\.%s/mcp$" $hsEscDom }}
+          {{- $hsMcpPortPat := "" }}
+          {{- if and (gt $hsAppEntryPort 0) (ne $hsAppEntryPort 443) }}
+            {{- $hsMcpPortPat = printf "^(?i)https://[a-z]([a-z0-9-]{0,33}[a-z0-9])?-mcp\\.%s:%d/mcp$" $hsEscDom $hsAppEntryPort }}
+          {{- end }}
+          {{- if or (regexMatch $hsMcpPat $hsAud) (and (not (empty $hsMcpPortPat)) (regexMatch $hsMcpPortPat $hsAud)) }}
+            {{- fail (printf "installation.core.hostServices[%d].audience %q must not match a derived Stream MCP resource URI" $idx $hsAud) }}
+          {{- end }}
+        {{- end }}
+        {{- if hasKey $seenAudiences $hsAud }}
+          {{- fail (printf "installation.core.hostServices contains duplicate audience %q" $hsAud) }}
+        {{- end }}
+        {{- $_ := set $seenAudiences $hsAud true }}
+      {{- end }}
+      {{- if and (not $isPushBroker) $stream.usesKernel $hsMatchesStream }}
+        {{- range $reach := ($stream.reaches | default list) }}
+          {{- if eq (printf "%s-%s" $reach.stream $reach.service) $hsAlias }}
+            {{- fail (printf "installation.core.hostServices[%d].alias %q collides with stream.reaches %s-%s in workspace namespace" $idx $hsAlias $reach.stream $reach.service) }}
+          {{- end }}
+        {{- end }}
+        {{- $matchingHostServices = append $matchingHostServices $hs }}
+      {{- end }}
+    {{- end }}
+  {{- end }}
+{{- end }}
 networking:
   advanced:
     fallbackHostCluster: false
@@ -406,6 +577,10 @@ networking:
       {{- if $stream.usesKernel }}
       - from: {{ required "installation.core.kernel.service is required" $inst.core.kernel.service | quote }}
         to: workspace/kernel
+      {{- range $hs := $matchingHostServices }}
+      - from: {{ $hs.service | quote }}
+        to: {{ printf "workspace/%s" $hs.alias | quote }}
+      {{- end }}
       {{- end }}
       {{- end }}
       - from: {{ printf "%s/kube-dns-x-kube-system-x-%s" $ns $release | quote }}

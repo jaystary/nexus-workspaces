@@ -1010,6 +1010,153 @@ class ApplicationSetVClusterParityTests(unittest.TestCase):
             INSTALL.render_generated_application(appset, nw_inst, bad_null, "lagerplanung.yaml")
         self.assertIn("must be a non-empty mapping", str(ctx_null.exception))
 
+    def test_core_host_services_applicationset_vcluster_and_boundary_values_parity(self) -> None:
+        nw_inst = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "installation.yaml").read_text(encoding="utf-8"))
+        ab_stream = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "streams" / "abrechnung.yaml").read_text(encoding="utf-8"))
+        vs_stream = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "streams" / "versand.yaml").read_text(encoding="utf-8"))
+
+        # 1. When hostServices is omitted, boundary valuesObject omits `hostServices` completely (zero drift).
+        base_appset = render_appset_from_inst_dict(nw_inst, "par-hs-base")
+        base_app = INSTALL.render_generated_application(base_appset, nw_inst, ab_stream, "abrechnung.yaml")
+        self.assertNotIn("hostServices", base_app["spec"]["sources"][1]["helm"]["valuesObject"])
+
+        # 2. With core.hostServices[] (one stream-scoped + one unscoped), matching Stream gets both in
+        #    vCluster fromHost AND boundary valuesObject, while non-matching Stream gets only the unscoped entry,
+        #    and usesKernel: false Stream gets neither!
+        hs_inst = copy.deepcopy(nw_inst)
+        scoped_hs = {
+            "alias": "catalog-api",
+            "service": "platform-mod/catalog-svc",
+            "port": 8443,
+            "podLabels": {"app.kubernetes.io/name": "catalog-svc"},
+            "streams": ["abrechnung"],
+            "workloadNamespace": "apps",
+            "audience": "mod-catalog-api",
+        }
+        shared_hs = {
+            "alias": "shared-helper",
+            "service": "platform-mod/helper-svc",
+            "port": 9443,
+            "podLabels": {"app": "helper"},
+        }
+        hs_inst["installation"]["core"]["hostServices"] = [scoped_hs, shared_hs]
+        hs_appset = render_appset_from_inst_dict(hs_inst, "par-hs-full")
+
+        vc_ab = self._assert_exact_parity(
+            case_label="nordwerk/hostServices-abrechnung",
+            appset=hs_appset,
+            inst_doc=hs_inst,
+            stream_doc=ab_stream,
+            stream_filename="abrechnung.yaml",
+            run_boundary_audit=False,
+        )
+        from_host_ab = vc_ab["networking"]["replicateServices"]["fromHost"]
+        self.assertIn({"from": "platform-mod/catalog-svc", "to": "workspace/catalog-api"}, from_host_ab)
+        self.assertIn({"from": "platform-mod/helper-svc", "to": "workspace/shared-helper"}, from_host_ab)
+        self.assertEqual(list(self.vcluster_values_validator.iter_errors(vc_ab)), [])
+
+        app_ab = INSTALL.render_generated_application(hs_appset, hs_inst, ab_stream, "abrechnung.yaml")
+        bd_vals_ab = app_ab["spec"]["sources"][1]["helm"]["valuesObject"]
+        # M3: boundary reads solely from `installation.core.hostServices`; ApplicationSet never emits redundant top-level `hostServices`.
+        self.assertNotIn("hostServices", bd_vals_ab)
+        with tempfile.TemporaryDirectory(prefix="ws-hs-bd-") as tmp_dir:
+            vf = Path(tmp_dir) / "bd.yaml"
+            vf.write_text(yaml.safe_dump(bd_vals_ab, sort_keys=False), encoding="utf-8")
+            _, bd_docs = BOUNDARY.render_boundary([vf], release_name="boundary-abrechnung")
+        hs_np_names = sorted(
+            d["metadata"]["name"]
+            for d in bd_docs
+            if d["kind"] == "NetworkPolicy" and "host-services" in d["metadata"]["name"]
+        )
+        self.assertEqual(hs_np_names, ["allow-workload-to-host-services", "allow-workload-to-host-services-apps"])
+
+        # Non-matching stream `versand` gets ONLY `shared-helper`, NOT `catalog-api`.
+        vc_vs = self._assert_exact_parity(
+            case_label="nordwerk/hostServices-versand",
+            appset=hs_appset,
+            inst_doc=hs_inst,
+            stream_doc=vs_stream,
+            stream_filename="versand.yaml",
+            run_boundary_audit=False,
+        )
+        from_host_vs = vc_vs["networking"]["replicateServices"]["fromHost"]
+        self.assertNotIn({"from": "platform-mod/catalog-svc", "to": "workspace/catalog-api"}, from_host_vs)
+        self.assertIn({"from": "platform-mod/helper-svc", "to": "workspace/shared-helper"}, from_host_vs)
+        app_vs = INSTALL.render_generated_application(hs_appset, hs_inst, vs_stream, "versand.yaml")
+        bd_vals_vs = app_vs["spec"]["sources"][1]["helm"]["valuesObject"]
+        self.assertNotIn("hostServices", bd_vals_vs)
+        with tempfile.TemporaryDirectory(prefix="ws-hs-bd-vs-") as tmp_dir:
+            vf = Path(tmp_dir) / "bd.yaml"
+            vf.write_text(yaml.safe_dump(bd_vals_vs, sort_keys=False), encoding="utf-8")
+            _, bd_docs_vs = BOUNDARY.render_boundary([vf], release_name="boundary-versand")
+        self.assertEqual(
+            [d["metadata"]["name"] for d in bd_docs_vs if d["kind"] == "NetworkPolicy" and "host-services" in d["metadata"]["name"]],
+            ["allow-workload-to-host-services"],
+        )
+
+        # usesKernel: false Stream gets ZERO hostServices in BOTH vCluster and boundary.
+        no_kern = copy.deepcopy(ab_stream)
+        no_kern["stream"]["usesKernel"] = False
+        vc_nk = self._assert_exact_parity(
+            case_label="nordwerk/hostServices-nokern",
+            appset=hs_appset,
+            inst_doc=hs_inst,
+            stream_doc=no_kern,
+            stream_filename="abrechnung.yaml",
+            run_boundary_audit=False,
+        )
+        from_host_nk = vc_nk["networking"]["replicateServices"]["fromHost"]
+        self.assertNotIn({"from": "platform-mod/catalog-svc", "to": "workspace/catalog-api"}, from_host_nk)
+        self.assertNotIn({"from": "platform-mod/helper-svc", "to": "workspace/shared-helper"}, from_host_nk)
+        app_nk = INSTALL.render_generated_application(hs_appset, hs_inst, no_kern, "abrechnung.yaml")
+        self.assertNotIn("hostServices", app_nk["spec"]["sources"][1]["helm"]["valuesObject"])
+
+        # 3. L7: Single shared negative matrix enforced across ALL FOUR chart renderers
+        #    (charts/installation, ApplicationSet templatePatch, charts/vcluster-values, charts/boundary).
+        nw_with_app = copy.deepcopy(nw_inst)
+        nw_with_app["installation"]["entry"]["appDomain"] = "apps.nordwerk.example.org"
+        for bad_label, base_doc, bad_hs, expected_err, check_installation_chart in (
+            ("reserved-alias", nw_inst, [{**scoped_hs, "alias": "kernel"}], "reserved workspace alias", True),
+            ("service-leading-digit", nw_inst, [{**scoped_hs, "service": "platform-mod/1catalog"}], "RFC 1035", True),
+            ("reserved-ns-default", nw_inst, [{**scoped_hs, "service": "default/kubernetes"}], "reserved or installation-protected", True),
+            ("reserved-ns-kube-public", nw_inst, [{**scoped_hs, "service": "kube-public/svc"}], "reserved or installation-protected", True),
+            ("reserved-ns-stream", nw_inst, [{**scoped_hs, "service": "stream-x/svc"}], "reserved or installation-protected", True),
+            ("reserved-ns-adapter", nw_inst, [{**scoped_hs, "service": "adapter-erp/proxy"}], "reserved or installation-protected", True),
+            ("reserved-ns-scheduler", nw_inst, [{**scoped_hs, "service": "scheduler-main/worker"}], "reserved or installation-protected", True),
+            ("nordwerk-identity-ns", nw_inst, [{**scoped_hs, "service": "id-sys/idp-http"}], "reserved or installation-protected", True),
+            ("nordwerk-kernel-ns", nw_inst, [{**scoped_hs, "service": "kern-sys/kernel-api"}], "reserved or installation-protected", True),
+            ("nordwerk-trust-ns", nw_inst, [{**scoped_hs, "service": "trust-root/spire-server"}], "reserved or installation-protected", True),
+            ("nordwerk-gateway-ns", nw_inst, [{**scoped_hs, "service": "edge-gw/other-svc"}], "reserved or installation-protected", True),
+            ("nordwerk-telemetry-ns", nw_inst, [{**scoped_hs, "service": "obs-sys/otel"}], "reserved or installation-protected", True),
+            ("nordwerk-entry-ns", nw_inst, [{**scoped_hs, "service": "edge-entry/gw"}], "reserved or installation-protected", True),
+            ("audience-stream-prefix", nw_inst, [{**scoped_hs, "audience": "stream-abrechnung"}], "D19", True),
+            ("audience-kc-realm-management", nw_inst, [{**scoped_hs, "audience": "realm-management"}], "D19", True),
+            ("audience-kc-account", nw_inst, [{**scoped_hs, "audience": "account"}], "D19", True),
+            ("audience-mcp-uri-undeclared", nw_with_app, [{**scoped_hs, "audience": "https://ledger-mcp.apps.nordwerk.example.org/mcp"}], "MCP resource URI", True),
+            ("reach-collision", nw_inst, [{**scoped_hs, "alias": "lagerplanung-lager-api"}], "collides with stream.reaches", False),
+        ):
+            with self.subTest(bad_hs_all_renderers=bad_label):
+                bad_inst = copy.deepcopy(base_doc)
+                bad_inst["installation"]["core"]["hostServices"] = bad_hs
+                with self.assertRaises(RuntimeError) as ctx_as:
+                    INSTALL.render_generated_application(base_appset, bad_inst, ab_stream, "abrechnung.yaml")
+                self.assertIn(expected_err, str(ctx_as.exception))
+                with self.assertRaises((RuntimeError, AssertionError)) as ctx_vc:
+                    render_vcluster_values_from_dicts(bad_inst, ab_stream)
+                self.assertIn(expected_err, str(ctx_vc.exception))
+                with tempfile.TemporaryDirectory(prefix="ws-hs-bad-bd-") as tmp_dir:
+                    vf_inst = Path(tmp_dir) / "inst.yaml"
+                    vf_stream = Path(tmp_dir) / "stream.yaml"
+                    vf_inst.write_text(yaml.safe_dump(bad_inst, sort_keys=False), encoding="utf-8")
+                    vf_stream.write_text(yaml.safe_dump(ab_stream, sort_keys=False), encoding="utf-8")
+                    with self.assertRaises((RuntimeError, AssertionError)) as ctx_bd:
+                        BOUNDARY.render_boundary([vf_inst, vf_stream], release_name="boundary-bad")
+                    self.assertIn(expected_err, str(ctx_bd.exception))
+                if check_installation_chart:
+                    with self.assertRaises(RuntimeError) as ctx_inst:
+                        render_appset_from_inst_dict(bad_inst, f"par-bad-{bad_label[:16].rstrip('-')}")
+                    self.assertIn(expected_err, str(ctx_inst.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
