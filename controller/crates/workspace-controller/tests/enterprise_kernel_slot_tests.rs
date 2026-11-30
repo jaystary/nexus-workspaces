@@ -43,10 +43,13 @@ use workspace_model::canonical::{
     CanonicalJsonError, EMPTY_BOOTSTRAP_AUTHORITY_CANONICAL, MAX_CANONICAL_AUTHORITY_BYTES,
     canonical_json_bytes, parse_canonical_json,
 };
+use workspace_model::declarations::TreeSide;
 use workspace_model::enterprise::{
     ALLOWED_CAPABILITY_CALLS, ALLOWED_FACTORY_CALLS, ALLOWED_KERNEL_GENERATED_DECLARATION_KEYS,
     ALLOWED_KERNEL_GENERATED_TOP_LEVEL_KEYS, KERNEL_GENERATED_REPO_PATH,
+    validate_enterprise_binding_value, validate_kernel_generated_value,
 };
+use workspace_model::strict_yaml::parse_strict_yaml_with_spans;
 use workspace_model::validate::ValidationOptions;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -2867,6 +2870,10 @@ fn kernel_022_wave1_declarations_units_duties_inbound_and_rule_signatures() {
             "  roles:\n",
             "    lead:\n",
             "      stream: versand\n",
+            "  units:\n",
+            "    - id: org-root\n",
+            "    - id: dept-north\n",
+            "      parent: org-root\n",
             "  longestTerm: 365\n",
             "  accounts:\n",
             "    - id: acct-1\n",
@@ -3611,4 +3618,540 @@ fn n11d_factory_staging_and_staging_read_calls_admit_and_fail_closed() {
             res.findings
         );
     }
+}
+
+#[test]
+fn n63a_bitemporal_account_unit_assignments_admit_and_fail_closed() {
+    // 1. Positive matrix (`nexus_v2@4b87c62` N63a + `nexus-enterprise@adcb126`):
+    //    - Open-ended bitemporal assignment (`{unit, valid_from, recorded_from}`)
+    //    - `valid_until: null` / `recorded_until: null` and `units[].parent: null` in
+    //      `enterprise/<enterprise>.yaml` normalizing identically to omitted fields in
+    //      `kernel/enterprise.generated.yaml`
+    //    - Single-day inclusive window (`valid_from == valid_until`, `recorded_from == recorded_until`)
+    //    - Sequential valid-time transfer on the same unit (`2026-01-01..=2026-06-30` + `2026-07-01..`)
+    //    - Disjoint retroactive recording-time correction on the same valid window
+    //    - Mixed legacy string on one unit + bitemporal window(s) on another unit
+    let ent_ok_yaml = concat!(
+        "schema: enterprise/v1\n",
+        "enterprise:\n",
+        "  capabilities:\n",
+        "    invoicing:\n",
+        "      stream: versand\n",
+        "  roles:\n",
+        "    lead:\n",
+        "      stream: versand\n",
+        "  units:\n",
+        "    - id: org-root\n",
+        "      parent: null\n",
+        "      attributes:\n",
+        "        region: \"DE-HH\"\n",
+        "        note: \"line1\\nline2\\tindent\"\n",
+        "        tags: [\"core\", \"ops\"]\n",
+        "    - id: dept-north\n",
+        "      parent: org-root\n",
+        "    - id: dept-south\n",
+        "      parent: org-root\n",
+        "  longestTerm: 365\n",
+        "  accounts:\n",
+        "    - id: acct-open\n",
+        "      forge: user-open\n",
+        "      units:\n",
+        "        - unit: dept-north\n",
+        "          valid_from: \"2026-11-01\"\n",
+        "          recorded_from: \"2026-11-30\"\n",
+        "      memberships:\n",
+        "        - role: lead\n",
+        "          unit: dept-north\n",
+        "          from: \"2026-11-01\"\n",
+        "          until: \"2027-10-31\"\n",
+        "          record: \"rec-1\"\n",
+        "    - id: acct-bitemporal-rich\n",
+        "      forge: user-rich\n",
+        "      units:\n",
+        "        - dept-south\n",
+        "        - unit: dept-north\n",
+        "          valid_from: \"2026-01-01\"\n",
+        "          valid_until: \"2026-06-30\"\n",
+        "          recorded_from: \"2026-01-01\"\n",
+        "          recorded_until: \"2026-03-31\"\n",
+        "        - unit: dept-north\n",
+        "          valid_from: \"2026-01-01\"\n",
+        "          valid_until: \"2026-06-30\"\n",
+        "          recorded_from: \"2026-04-01\"\n",
+        "          recorded_until: null\n",
+        "        - unit: dept-north\n",
+        "          valid_from: \"2026-07-01\"\n",
+        "          valid_until: null\n",
+        "          recorded_from: \"2026-07-01\"\n",
+        "        - unit: org-root\n",
+        "          valid_from: \"2026-05-15\"\n",
+        "          valid_until: \"2026-05-15\"\n",
+        "          recorded_from: \"2026-05-15\"\n",
+        "          recorded_until: \"2026-05-15\"\n",
+        "      memberships: []\n",
+        "    - id: acct-legacy\n",
+        "      forge: user-legacy\n",
+        "      units:\n",
+        "        - dept-south\n",
+        "      memberships: []\n",
+    );
+    let kgen_ok_yaml = concat!(
+        "declarations:\n",
+        "  authority:\n",
+        "    capabilities: []\n",
+        "    rows: []\n",
+        "    units:\n",
+        "      - id: \"org-root\"\n",
+        "      - id: \"dept-north\"\n",
+        "        parent: \"org-root\"\n",
+        "      - id: \"dept-south\"\n",
+        "        parent: \"org-root\"\n",
+        "    longest_term: 365\n",
+        "    accounts:\n",
+        "      - id: \"acct-open\"\n",
+        "        forge: \"user-open\"\n",
+        "        units:\n",
+        "          - unit: \"dept-north\"\n",
+        "            valid_from: \"2026-11-01\"\n",
+        "            recorded_from: \"2026-11-30\"\n",
+        "        memberships:\n",
+        "          - subject: \"group:/nordwerk/versand/lead@dept-north\"\n",
+        "            from: \"2026-11-01\"\n",
+        "            until: \"2027-10-31\"\n",
+        "            record: \"rec-1\"\n",
+        "      - id: \"acct-bitemporal-rich\"\n",
+        "        forge: \"user-rich\"\n",
+        "        units:\n",
+        "          - \"dept-south\"\n",
+        "          - unit: \"dept-north\"\n",
+        "            valid_from: \"2026-01-01\"\n",
+        "            valid_until: \"2026-06-30\"\n",
+        "            recorded_from: \"2026-01-01\"\n",
+        "            recorded_until: \"2026-03-31\"\n",
+        "          - unit: \"dept-north\"\n",
+        "            valid_from: \"2026-01-01\"\n",
+        "            valid_until: \"2026-06-30\"\n",
+        "            recorded_from: \"2026-04-01\"\n",
+        "          - unit: \"dept-north\"\n",
+        "            valid_from: \"2026-07-01\"\n",
+        "            recorded_from: \"2026-07-01\"\n",
+        "          - unit: \"org-root\"\n",
+        "            valid_from: \"2026-05-15\"\n",
+        "            valid_until: \"2026-05-15\"\n",
+        "            recorded_from: \"2026-05-15\"\n",
+        "            recorded_until: \"2026-05-15\"\n",
+        "        memberships: []\n",
+        "      - id: \"acct-legacy\"\n",
+        "        forge: \"user-legacy\"\n",
+        "        units:\n",
+        "          - \"dept-south\"\n",
+        "        memberships: []\n",
+    );
+
+    let fx_ok = W2Fixture::from_vocab("nordwerk");
+    fx_ok.write_head("enterprise/nordwerk-ent.yaml", ent_ok_yaml);
+    fx_ok.write_head(KERNEL_GENERATED_REPO_PATH, kgen_ok_yaml);
+    let ok_res = fx_ok.run_with_webhook_parity();
+    assert_eq!(
+        ok_res.status,
+        CheckStatus::Ok,
+        "valid N63a bitemporal unitAssignment declarations must pass check & webhook parity: {:?}",
+        ok_res.findings
+    );
+
+    // Direct model parity check: `enterprise/<enterprise>.yaml` (with `null` open-ended bounds)
+    // and lowered `kernel/enterprise.generated.yaml` (with omitted open-ended bounds) produce
+    // identical normalized `AccountUnitAssignment` vectors and declared unit sets.
+    let (ent_val, ent_spans) = parse_strict_yaml_with_spans(ent_ok_yaml).unwrap();
+    let (ent_doc, ent_findings) = validate_enterprise_binding_value(
+        "nordwerk-ent",
+        &ent_val,
+        &ent_spans,
+        "enterprise/nordwerk-ent.yaml",
+        TreeSide::Head,
+    );
+    assert!(ent_findings.is_empty(), "{ent_findings:?}");
+    let ent_doc = ent_doc.unwrap();
+
+    let (kgen_val, kgen_spans) = parse_strict_yaml_with_spans(kgen_ok_yaml).unwrap();
+    let (kgen_doc, kgen_findings) = validate_kernel_generated_value(
+        &kgen_val,
+        &kgen_spans,
+        KERNEL_GENERATED_REPO_PATH,
+        TreeSide::Head,
+    );
+    assert!(kgen_findings.is_empty(), "{kgen_findings:?}");
+    let kgen_doc = kgen_doc.unwrap();
+
+    assert_eq!(ent_doc.declared_units, kgen_doc.authority_units);
+    assert_eq!(
+        ent_doc.accounts.len(),
+        kgen_doc.authority_account_units.len()
+    );
+    for acc in &ent_doc.accounts {
+        assert_eq!(
+            kgen_doc.authority_account_units.get(&acc.id),
+            Some(&acc.units),
+            "account `{}` units must normalize identically across enterprise & kernel-generated",
+            acc.id
+        );
+    }
+
+    // 2. Negative fail-closed matrix for `declarations.authority.accounts[].units[]` (and closed account keys).
+    let auth_negatives: Vec<(&str, &str, &str)> = vec![
+        (
+            "auth-unknown-key-in-unit-assignment",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n    units: [{id: \"dept-north\"}]\n    accounts:\n      - id: \"a1\"\n        units: [{unit: \"dept-north\", valid_from: \"2026-01-01\", recorded_from: \"2026-01-01\", extra: true}]\n        memberships: []\n",
+            "schema-unknown-field",
+        ),
+        (
+            "auth-unknown-key-on-account",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n    accounts:\n      - id: \"a1\"\n        extra: \"nope\"\n        memberships: []\n",
+            "schema-unknown-field",
+        ),
+        (
+            "auth-missing-unit",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n    units: [{id: \"dept-north\"}]\n    accounts:\n      - id: \"a1\"\n        units: [{valid_from: \"2026-01-01\", recorded_from: \"2026-01-01\"}]\n        memberships: []\n",
+            "schema-missing-field",
+        ),
+        (
+            "auth-missing-valid-from",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n    units: [{id: \"dept-north\"}]\n    accounts:\n      - id: \"a1\"\n        units: [{unit: \"dept-north\", recorded_from: \"2026-01-01\"}]\n        memberships: []\n",
+            "schema-missing-field",
+        ),
+        (
+            "auth-missing-recorded-from",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n    units: [{id: \"dept-north\"}]\n    accounts:\n      - id: \"a1\"\n        units: [{unit: \"dept-north\", valid_from: \"2026-01-01\"}]\n        memberships: []\n",
+            "schema-missing-field",
+        ),
+        (
+            "auth-non-string-non-object-int",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n    units: [{id: \"dept-north\"}]\n    accounts:\n      - id: \"a1\"\n        units: [42]\n        memberships: []\n",
+            "schema-invalid-type",
+        ),
+        (
+            "auth-non-string-non-object-array",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n    units: [{id: \"dept-north\"}]\n    accounts:\n      - id: \"a1\"\n        units: [[]]\n        memberships: []\n",
+            "schema-invalid-type",
+        ),
+        (
+            "auth-null-parent-forbidden-in-kernel-generated",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n    units: [{id: \"org-root\", parent: null}]\n",
+            "kernel-generated-null-forbidden",
+        ),
+        (
+            "auth-null-valid-until-forbidden-in-kernel-generated",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n    units: [{id: \"dept-north\"}]\n    accounts:\n      - id: \"a1\"\n        units: [{unit: \"dept-north\", valid_from: \"2026-01-01\", valid_until: null, recorded_from: \"2026-01-01\"}]\n        memberships: []\n",
+            "kernel-generated-null-forbidden",
+        ),
+        (
+            "auth-null-recorded-until-forbidden-in-kernel-generated",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n    units: [{id: \"dept-north\"}]\n    accounts:\n      - id: \"a1\"\n        units: [{unit: \"dept-north\", valid_from: \"2026-01-01\", recorded_from: \"2026-01-01\", recorded_until: null}]\n        memberships: []\n",
+            "kernel-generated-null-forbidden",
+        ),
+        (
+            "auth-empty-unit-in-object",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n    units: [{id: \"dept-north\"}]\n    accounts:\n      - id: \"a1\"\n        units: [{unit: \"\", valid_from: \"2026-01-01\", recorded_from: \"2026-01-01\"}]\n        memberships: []\n",
+            "schema-invalid-format",
+        ),
+        (
+            "auth-invalid-unit-id-in-object",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n    units: [{id: \"dept-north\"}]\n    accounts:\n      - id: \"a1\"\n        units: [{unit: \"-bad\", valid_from: \"2026-01-01\", recorded_from: \"2026-01-01\"}]\n        memberships: []\n",
+            "schema-invalid-format",
+        ),
+        (
+            "auth-spiffe-unit-in-object",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n    units: [{id: \"dept-north\"}]\n    accounts:\n      - id: \"a1\"\n        units: [{unit: \"SPIFFE://trust.nordwerk.example.org/u\", valid_from: \"2026-01-01\", recorded_from: \"2026-01-01\"}]\n        memberships: []\n",
+            "authority-spiffe-subject-forbidden",
+        ),
+        (
+            "auth-undeclared-unit-with-units-list",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n    units: [{id: \"dept-north\"}]\n    accounts:\n      - id: \"a1\"\n        units: [{unit: \"ghost-unit\", valid_from: \"2026-01-01\", recorded_from: \"2026-01-01\"}]\n        memberships: []\n",
+            "authority-unknown-unit",
+        ),
+        (
+            "auth-undeclared-unit-without-units-section",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n    accounts:\n      - id: \"a1\"\n        units: [{unit: \"dept-north\", valid_from: \"2026-01-01\", recorded_from: \"2026-01-01\"}]\n        memberships: []\n",
+            "authority-unknown-unit",
+        ),
+        (
+            "auth-bad-date-non-leap",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n    units: [{id: \"dept-north\"}]\n    accounts:\n      - id: \"a1\"\n        units: [{unit: \"dept-north\", valid_from: \"2025-02-29\", recorded_from: \"2026-01-01\"}]\n        memberships: []\n",
+            "schema-invalid-format",
+        ),
+        (
+            "auth-bad-date-year-zero",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n    units: [{id: \"dept-north\"}]\n    accounts:\n      - id: \"a1\"\n        units: [{unit: \"dept-north\", valid_from: \"0000-01-01\", recorded_from: \"2026-01-01\"}]\n        memberships: []\n",
+            "schema-invalid-format",
+        ),
+        (
+            "auth-bad-date-timestamp",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n    units: [{id: \"dept-north\"}]\n    accounts:\n      - id: \"a1\"\n        units: [{unit: \"dept-north\", valid_from: \"2026-01-01\", recorded_from: \"2026-01-01T00:00:00Z\"}]\n        memberships: []\n",
+            "schema-invalid-format",
+        ),
+        (
+            "auth-inverted-valid-range",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n    units: [{id: \"dept-north\"}]\n    accounts:\n      - id: \"a1\"\n        units: [{unit: \"dept-north\", valid_from: \"2026-06-01\", valid_until: \"2026-05-31\", recorded_from: \"2026-01-01\"}]\n        memberships: []\n",
+            "schema-invalid-format",
+        ),
+        (
+            "auth-inverted-recorded-range",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n    units: [{id: \"dept-north\"}]\n    accounts:\n      - id: \"a1\"\n        units: [{unit: \"dept-north\", valid_from: \"2026-01-01\", recorded_from: \"2026-06-01\", recorded_until: \"2026-05-31\"}]\n        memberships: []\n",
+            "schema-invalid-format",
+        ),
+        (
+            "auth-overlap-interior",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n    units: [{id: \"dept-north\"}]\n    accounts:\n      - id: \"a1\"\n        units:\n          - {unit: \"dept-north\", valid_from: \"2026-01-01\", valid_until: \"2026-06-30\", recorded_from: \"2026-01-01\"}\n          - {unit: \"dept-north\", valid_from: \"2026-06-01\", valid_until: \"2026-12-31\", recorded_from: \"2026-05-01\"}\n        memberships: []\n",
+            "schema-duplicate-entry",
+        ),
+        (
+            "auth-overlap-valid-boundary-day",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n    units: [{id: \"dept-north\"}]\n    accounts:\n      - id: \"a1\"\n        units:\n          - {unit: \"dept-north\", valid_from: \"2026-01-01\", valid_until: \"2026-06-30\", recorded_from: \"2026-01-01\"}\n          - {unit: \"dept-north\", valid_from: \"2026-06-30\", valid_until: \"2026-12-31\", recorded_from: \"2026-07-01\"}\n        memberships: []\n",
+            "schema-duplicate-entry",
+        ),
+        (
+            "auth-overlap-recorded-boundary-day",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n    units: [{id: \"dept-north\"}]\n    accounts:\n      - id: \"a1\"\n        units:\n          - {unit: \"dept-north\", valid_from: \"2026-01-01\", valid_until: \"2026-12-31\", recorded_from: \"2026-01-01\", recorded_until: \"2026-03-31\"}\n          - {unit: \"dept-north\", valid_from: \"2026-01-01\", valid_until: \"2026-12-31\", recorded_from: \"2026-03-31\"}\n        memberships: []\n",
+            "schema-duplicate-entry",
+        ),
+        (
+            "auth-overlap-legacy-then-bitemporal",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n    units: [{id: \"dept-north\"}]\n    accounts:\n      - id: \"a1\"\n        units:\n          - \"dept-north\"\n          - {unit: \"dept-north\", valid_from: \"2026-01-01\", recorded_from: \"2026-01-01\"}\n        memberships: []\n",
+            "schema-duplicate-entry",
+        ),
+        (
+            "auth-overlap-bitemporal-then-legacy",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n    units: [{id: \"dept-north\"}]\n    accounts:\n      - id: \"a1\"\n        units:\n          - {unit: \"dept-north\", valid_from: \"2026-01-01\", recorded_from: \"2026-01-01\"}\n          - \"dept-north\"\n        memberships: []\n",
+            "schema-duplicate-entry",
+        ),
+        (
+            "auth-overlap-open-ended-and-later",
+            "declarations:\n  authority:\n    capabilities: []\n    rows: []\n    units: [{id: \"dept-north\"}]\n    accounts:\n      - id: \"a1\"\n        units:\n          - {unit: \"dept-north\", valid_from: \"2026-01-01\", recorded_from: \"2026-01-01\"}\n          - {unit: \"dept-north\", valid_from: \"2026-07-01\", recorded_from: \"2026-07-01\"}\n        memberships: []\n",
+            "schema-duplicate-entry",
+        ),
+    ];
+
+    for (label, kgen_doc_yaml, expected_code) in auth_negatives {
+        let fx = W2Fixture::from_vocab("nordwerk");
+        fx.write_head("enterprise/nordwerk-ent.yaml", ent_ok_yaml);
+        fx.write_head(KERNEL_GENERATED_REPO_PATH, kgen_doc_yaml);
+        let res = fx.run_with_webhook_parity();
+        assert_eq!(
+            res.status,
+            CheckStatus::Failed,
+            "negative authority case `{label}` expected `{expected_code}`, but check passed!"
+        );
+        assert!(
+            res.findings.iter().any(|f| f.code == expected_code),
+            "negative authority case `{label}` expected `{expected_code}`, got {:?}",
+            res.findings
+        );
+    }
+
+    // 3. Negative fail-closed matrix for `enterprise/<enterprise>.yaml` (`enterprise.units` & `enterprise.accounts[].units[]`).
+    let ent_negatives: Vec<(&str, &str, &str)> = vec![
+        (
+            "ent-unknown-key-in-unit-assignment",
+            "schema: enterprise/v1\nenterprise:\n  capabilities: {invoicing: {stream: versand}}\n  roles: {lead: {stream: versand}}\n  units: [{id: dept-north}]\n  accounts:\n    - id: a1\n      units: [{unit: dept-north, valid_from: \"2026-01-01\", recorded_from: \"2026-01-01\", extra: 1}]\n      memberships: []\n",
+            "schema-unknown-field",
+        ),
+        (
+            "ent-missing-recorded-from",
+            "schema: enterprise/v1\nenterprise:\n  capabilities: {invoicing: {stream: versand}}\n  roles: {lead: {stream: versand}}\n  units: [{id: dept-north}]\n  accounts:\n    - id: a1\n      units: [{unit: dept-north, valid_from: \"2026-01-01\"}]\n      memberships: []\n",
+            "schema-missing-field",
+        ),
+        (
+            "ent-null-valid-from",
+            "schema: enterprise/v1\nenterprise:\n  capabilities: {invoicing: {stream: versand}}\n  roles: {lead: {stream: versand}}\n  units: [{id: dept-north}]\n  accounts:\n    - id: a1\n      units: [{unit: dept-north, valid_from: null, recorded_from: \"2026-01-01\"}]\n      memberships: []\n",
+            "schema-invalid-type",
+        ),
+        (
+            "ent-null-recorded-from",
+            "schema: enterprise/v1\nenterprise:\n  capabilities: {invoicing: {stream: versand}}\n  roles: {lead: {stream: versand}}\n  units: [{id: dept-north}]\n  accounts:\n    - id: a1\n      units: [{unit: dept-north, valid_from: \"2026-01-01\", recorded_from: null}]\n      memberships: []\n",
+            "schema-invalid-type",
+        ),
+        (
+            "ent-non-string-non-object-bool",
+            "schema: enterprise/v1\nenterprise:\n  capabilities: {invoicing: {stream: versand}}\n  roles: {lead: {stream: versand}}\n  units: [{id: dept-north}]\n  accounts:\n    - id: a1\n      units: [true]\n      memberships: []\n",
+            "schema-invalid-type",
+        ),
+        (
+            "ent-spiffe-unit-in-object",
+            "schema: enterprise/v1\nenterprise:\n  capabilities: {invoicing: {stream: versand}}\n  roles: {lead: {stream: versand}}\n  units: [{id: dept-north}]\n  accounts:\n    - id: a1\n      units: [{unit: \"spiffe://trust.nordwerk.example.org/u\", valid_from: \"2026-01-01\", recorded_from: \"2026-01-01\"}]\n      memberships: []\n",
+            "enterprise-spiffe-subject-forbidden",
+        ),
+        (
+            "ent-undeclared-unit-in-bitemporal",
+            "schema: enterprise/v1\nenterprise:\n  capabilities: {invoicing: {stream: versand}}\n  roles: {lead: {stream: versand}}\n  units: [{id: dept-north}]\n  accounts:\n    - id: a1\n      units: [{unit: ghost-unit, valid_from: \"2026-01-01\", recorded_from: \"2026-01-01\"}]\n      memberships: []\n",
+            "enterprise-unknown-unit",
+        ),
+        (
+            "ent-undeclared-unit-without-units-section",
+            "schema: enterprise/v1\nenterprise:\n  capabilities: {invoicing: {stream: versand}}\n  roles: {lead: {stream: versand}}\n  accounts:\n    - id: a1\n      units: [{unit: dept-north, valid_from: \"2026-01-01\", recorded_from: \"2026-01-01\"}]\n      memberships: []\n",
+            "enterprise-unknown-unit",
+        ),
+        (
+            "ent-undeclared-membership-unit",
+            "schema: enterprise/v1\nenterprise:\n  capabilities: {invoicing: {stream: versand}}\n  roles: {lead: {stream: versand}}\n  units: [{id: dept-north}]\n  accounts:\n    - id: a1\n      memberships: [{role: lead, unit: ghost-unit, from: \"2026-01-01\", until: \"2026-12-31\", record: \"r1\"}]\n",
+            "enterprise-unknown-unit",
+        ),
+        (
+            "ent-duplicate-declared-unit",
+            "schema: enterprise/v1\nenterprise:\n  capabilities: {invoicing: {stream: versand}}\n  roles: {lead: {stream: versand}}\n  units: [{id: dept-north}, {id: dept-north}]\n",
+            "enterprise-duplicate-unit",
+        ),
+        (
+            "ent-unknown-parent-unit",
+            "schema: enterprise/v1\nenterprise:\n  capabilities: {invoicing: {stream: versand}}\n  roles: {lead: {stream: versand}}\n  units: [{id: dept-north, parent: missing-root}]\n",
+            "enterprise-unknown-unit",
+        ),
+        (
+            "ent-cycle-declared-unit",
+            "schema: enterprise/v1\nenterprise:\n  capabilities: {invoicing: {stream: versand}}\n  roles: {lead: {stream: versand}}\n  units: [{id: u1, parent: u2}, {id: u2, parent: u1}]\n",
+            "enterprise-unit-cycle",
+        ),
+        (
+            "ent-bad-valid-until-date",
+            "schema: enterprise/v1\nenterprise:\n  capabilities: {invoicing: {stream: versand}}\n  roles: {lead: {stream: versand}}\n  units: [{id: dept-north}]\n  accounts:\n    - id: a1\n      units: [{unit: dept-north, valid_from: \"2026-01-01\", valid_until: \"2026-04-31\", recorded_from: \"2026-01-01\"}]\n      memberships: []\n",
+            "schema-invalid-format",
+        ),
+        (
+            "ent-inverted-valid-range",
+            "schema: enterprise/v1\nenterprise:\n  capabilities: {invoicing: {stream: versand}}\n  roles: {lead: {stream: versand}}\n  units: [{id: dept-north}]\n  accounts:\n    - id: a1\n      units: [{unit: dept-north, valid_from: \"2026-06-01\", valid_until: \"2026-05-31\", recorded_from: \"2026-01-01\"}]\n      memberships: []\n",
+            "schema-invalid-format",
+        ),
+        (
+            "ent-inverted-recorded-range",
+            "schema: enterprise/v1\nenterprise:\n  capabilities: {invoicing: {stream: versand}}\n  roles: {lead: {stream: versand}}\n  units: [{id: dept-north}]\n  accounts:\n    - id: a1\n      units: [{unit: dept-north, valid_from: \"2026-01-01\", recorded_from: \"2026-06-01\", recorded_until: \"2026-05-31\"}]\n      memberships: []\n",
+            "schema-invalid-format",
+        ),
+        (
+            "ent-overlap-bitemporal-windows",
+            "schema: enterprise/v1\nenterprise:\n  capabilities: {invoicing: {stream: versand}}\n  roles: {lead: {stream: versand}}\n  units: [{id: dept-north}]\n  accounts:\n    - id: a1\n      units:\n        - {unit: dept-north, valid_from: \"2026-01-01\", valid_until: \"2026-06-30\", recorded_from: \"2026-01-01\"}\n        - {unit: dept-north, valid_from: \"2026-06-30\", valid_until: \"2026-12-31\", recorded_from: \"2026-05-01\"}\n      memberships: []\n",
+            "schema-duplicate-entry",
+        ),
+        (
+            "ent-null-unit-field",
+            "schema: enterprise/v1\nenterprise:\n  capabilities: {invoicing: {stream: versand}}\n  roles: {lead: {stream: versand}}\n  units: [{id: dept-north}]\n  accounts:\n    - id: a1\n      units: [{unit: null, valid_from: \"2026-01-01\", recorded_from: \"2026-01-01\"}]\n      memberships: []\n",
+            "schema-invalid-type",
+        ),
+        (
+            "ent-null-list-item-in-account-units",
+            "schema: enterprise/v1\nenterprise:\n  capabilities: {invoicing: {stream: versand}}\n  roles: {lead: {stream: versand}}\n  units: [{id: dept-north}]\n  accounts:\n    - id: a1\n      units: [null]\n      memberships: []\n",
+            "schema-invalid-type",
+        ),
+        (
+            "ent-empty-units-array-with-account-reference",
+            "schema: enterprise/v1\nenterprise:\n  capabilities: {invoicing: {stream: versand}}\n  roles: {lead: {stream: versand}}\n  units: []\n  accounts:\n    - id: a1\n      units: [{unit: dept-north, valid_from: \"2026-01-01\", recorded_from: \"2026-01-01\"}]\n      memberships: []\n",
+            "enterprise-unknown-unit",
+        ),
+        (
+            "ent-malformed-units-map",
+            "schema: enterprise/v1\nenterprise:\n  capabilities: {invoicing: {stream: versand}}\n  roles: {lead: {stream: versand}}\n  units: {}\n",
+            "schema-invalid-type",
+        ),
+        (
+            "ent-unit-attr-nul-forbidden",
+            "schema: enterprise/v1\nenterprise:\n  capabilities: {invoicing: {stream: versand}}\n  roles: {lead: {stream: versand}}\n  units: [{id: dept-north, attributes: {region: \"bad\\u0000val\"}}]\n",
+            "schema-invalid-format",
+        ),
+        (
+            "ent-unit-attr-empty-forbidden",
+            "schema: enterprise/v1\nenterprise:\n  capabilities: {invoicing: {stream: versand}}\n  roles: {lead: {stream: versand}}\n  units: [{id: dept-north, attributes: {region: \"\"}}]\n",
+            "schema-invalid-format",
+        ),
+        (
+            "ent-unit-attr-null-forbidden",
+            "schema: enterprise/v1\nenterprise:\n  capabilities: {invoicing: {stream: versand}}\n  roles: {lead: {stream: versand}}\n  units: [{id: dept-north, attributes: {region: null}}]\n",
+            "schema-invalid-type",
+        ),
+        (
+            "ent-unit-attr-nested-map-forbidden",
+            "schema: enterprise/v1\nenterprise:\n  capabilities: {invoicing: {stream: versand}}\n  roles: {lead: {stream: versand}}\n  units: [{id: dept-north, attributes: {nested: {k: \"v\"}}}]\n",
+            "schema-invalid-type",
+        ),
+        (
+            "ent-overlap-legacy-and-bitemporal",
+            "schema: enterprise/v1\nenterprise:\n  capabilities: {invoicing: {stream: versand}}\n  roles: {lead: {stream: versand}}\n  units: [{id: dept-north}]\n  accounts:\n    - id: a1\n      units:\n        - dept-north\n        - {unit: dept-north, valid_from: \"2026-01-01\", recorded_from: \"2026-01-01\"}\n      memberships: []\n",
+            "schema-duplicate-entry",
+        ),
+    ];
+
+    for (label, bad_ent_yaml, expected_code) in ent_negatives {
+        let fx = W2Fixture::from_vocab("nordwerk");
+        fx.write_head("enterprise/nordwerk-ent.yaml", bad_ent_yaml);
+        let res = fx.run_with_webhook_parity();
+        assert_eq!(
+            res.status,
+            CheckStatus::Failed,
+            "negative enterprise case `{label}` expected `{expected_code}`, but check passed!"
+        );
+        assert!(
+            res.findings.iter().any(|f| f.code == expected_code),
+            "negative enterprise case `{label}` expected `{expected_code}`, got {:?}",
+            res.findings
+        );
+    }
+
+    // 4. Exact unit-tree `MAX_WORK` (`1 << 16` = 65,536 parent-walk steps) boundary parity with
+    //    `nexus_v2@4b87c62` `kernel-core/src/authority.rs::build_unit_tree`:
+    //    - 362-unit chain (65,341 steps) + 1 unit under `u194` (+195 steps) = 65,536 -> ADMITTED
+    //    - 362-unit chain (65,341 steps) + 1 unit under `u195` (+196 steps) = 65,537 -> REFUSED
+    let build_unit_chain = |count: usize, indent: &str, extra_parent: Option<&str>| -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        for i in 0..count {
+            let _ = writeln!(out, "{indent}- id: \"u{i}\"");
+            if i > 0 {
+                let _ = writeln!(out, "{indent}  parent: \"u{}\"", i - 1);
+            }
+        }
+        if let Some(parent) = extra_parent {
+            let _ = writeln!(out, "{indent}- id: \"u-boundary\"");
+            let _ = writeln!(out, "{indent}  parent: \"{parent}\"");
+        }
+        out
+    };
+
+    let ent_chain_exact_limit = format!(
+        "schema: enterprise/v1\nenterprise:\n  capabilities: {{invoicing: {{stream: versand}}}}\n  roles: {{lead: {{stream: versand}}}}\n  units:\n{}",
+        build_unit_chain(362, "    ", Some("u194"))
+    );
+    let kgen_chain_exact_limit = format!(
+        "declarations:\n  authority:\n    capabilities: []\n    rows: []\n    units:\n{}",
+        build_unit_chain(362, "      ", Some("u194"))
+    );
+    let fx_chain_ok = W2Fixture::from_vocab("nordwerk");
+    fx_chain_ok.write_head("enterprise/nordwerk-ent.yaml", &ent_chain_exact_limit);
+    fx_chain_ok.write_head(KERNEL_GENERATED_REPO_PATH, &kgen_chain_exact_limit);
+    let chain_ok_res = fx_chain_ok.run_with_webhook_parity();
+    assert_eq!(
+        chain_ok_res.status,
+        CheckStatus::Ok,
+        "exact 65,536-step unit tree (== MAX_WORK) must pass: {:?}",
+        chain_ok_res.findings
+    );
+
+    let ent_chain_over_limit = format!(
+        "schema: enterprise/v1\nenterprise:\n  capabilities: {{invoicing: {{stream: versand}}}}\n  roles: {{lead: {{stream: versand}}}}\n  units:\n{}",
+        build_unit_chain(362, "    ", Some("u195"))
+    );
+    let fx_ent_chain_over = W2Fixture::from_vocab("nordwerk");
+    fx_ent_chain_over.write_head("enterprise/nordwerk-ent.yaml", &ent_chain_over_limit);
+    assert_has_code(
+        &fx_ent_chain_over.run_with_webhook_parity(),
+        "enterprise-unit-tree-limit",
+    );
+
+    let kgen_chain_over_limit = format!(
+        "declarations:\n  authority:\n    capabilities: []\n    rows: []\n    units:\n{}",
+        build_unit_chain(362, "      ", Some("u195"))
+    );
+    let fx_auth_chain_over = W2Fixture::from_vocab("nordwerk");
+    fx_auth_chain_over.write_head("enterprise/nordwerk-ent.yaml", &ent_chain_exact_limit);
+    fx_auth_chain_over.write_head(KERNEL_GENERATED_REPO_PATH, &kgen_chain_over_limit);
+    assert_has_code(
+        &fx_auth_chain_over.run_with_webhook_parity(),
+        "authority-unit-tree-limit",
+    );
 }
