@@ -120,11 +120,85 @@ pub struct EnterpriseBindingFile {
     pub capabilities: BTreeMap<String, String>,
     /// Map of role name -> target Stream name.
     pub roles: BTreeMap<String, String>,
+    /// Declared organizational unit IDs from `enterprise.units[]` (`nexus_v2` `N42`).
+    pub declared_units: BTreeSet<String>,
     pub accounts: Vec<EnterpriseAccountSpec>,
     pub longest_term: Option<u64>,
     pub has_principles: bool,
     pub emergency: Vec<String>,
     pub adapters: BTreeMap<String, EnterpriseAdapterSpec>,
+}
+
+/// One validated direct organizational-unit assignment inside `accounts[].units[]`,
+/// admitting either a legacy unbounded `unitId` string (`nexus_v2` `N42`) or an `N63a`
+/// bitemporal window `{unit, valid_from, valid_until?, recorded_from, recorded_until?}`
+/// (`nexus_v2@4b87c62` `kernel-load/src/authority.rs::unit_assignment`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountUnitAssignment {
+    pub unit: String,
+    pub valid_from: Option<String>,
+    pub valid_until: Option<String>,
+    pub recorded_from: Option<String>,
+    pub recorded_until: Option<String>,
+}
+
+impl AccountUnitAssignment {
+    /// Legacy unbounded direct unit assignment (`"units": ["<unitId>"]`).
+    #[must_use]
+    pub fn unbounded(unit: String) -> Self {
+        Self {
+            unit,
+            valid_from: None,
+            valid_until: None,
+            recorded_from: None,
+            recorded_until: None,
+        }
+    }
+
+    /// Returns `true` when this assignment is a legacy unbounded string assignment.
+    #[must_use]
+    pub fn is_unbounded(&self) -> bool {
+        self.valid_from.is_none()
+            && self.valid_until.is_none()
+            && self.recorded_from.is_none()
+            && self.recorded_until.is_none()
+    }
+
+    /// Exact parity with `nexus_v2@4b87c62` `kernel-core/src/authority.rs::UnitAssignment::overlaps`:
+    /// `true` iff both assignments target the same unit with overlapping inclusive valid-time
+    /// windows AND overlapping inclusive recording-time windows.
+    ///
+    /// Parses each bound into `(year, month, day)` so malformed unvalidated strings fail closed
+    /// (treated as unbounded) rather than comparing raw text.
+    #[must_use]
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.unit == other.unit
+            && date_intervals_overlap(
+                self.valid_from.as_deref().and_then(parse_calendar_ymd),
+                self.valid_until.as_deref().and_then(parse_calendar_ymd),
+                other.valid_from.as_deref().and_then(parse_calendar_ymd),
+                other.valid_until.as_deref().and_then(parse_calendar_ymd),
+            )
+            && date_intervals_overlap(
+                self.recorded_from.as_deref().and_then(parse_calendar_ymd),
+                self.recorded_until.as_deref().and_then(parse_calendar_ymd),
+                other.recorded_from.as_deref().and_then(parse_calendar_ymd),
+                other.recorded_until.as_deref().and_then(parse_calendar_ymd),
+            )
+    }
+}
+
+/// Exact parity with `nexus_v2@4b87c62` `kernel-core/src/authority.rs::intervals_overlap` over
+/// parsed `(year, month, day)` Gregorian tuples (`0001-01-01..=9999-12-31`).
+fn date_intervals_overlap(
+    a_from: Option<(u32, u32, u32)>,
+    a_until: Option<(u32, u32, u32)>,
+    b_from: Option<(u32, u32, u32)>,
+    b_until: Option<(u32, u32, u32)>,
+) -> bool {
+    let a_before_b = a_until.zip(b_from).is_some_and(|(au, bf)| au < bf);
+    let b_before_a = b_until.zip(a_from).is_some_and(|(bu, af)| bu < af);
+    !a_before_b && !b_before_a
 }
 
 /// One validated account entry inside `enterprise.accounts[]`.
@@ -133,6 +207,7 @@ pub struct EnterpriseAccountSpec {
     pub id: String,
     pub forge: Option<String>,
     pub person: Option<String>,
+    pub units: Vec<AccountUnitAssignment>,
     pub memberships: Vec<EnterpriseMembershipSpec>,
 }
 
@@ -210,6 +285,11 @@ pub struct KernelGeneratedFile {
     pub authority_canonical_bytes: Vec<u8>,
     pub authority_subjects: Vec<KernelAuthoritySubject>,
     pub authority_membership_subjects: Vec<KernelAuthorityMembershipSubject>,
+    /// Declared organizational unit IDs from `declarations.authority.units[]` (`nexus_v2` `N42`).
+    pub authority_units: BTreeSet<String>,
+    /// Validated per-account direct unit assignments from `declarations.authority.accounts[].units[]`
+    /// (`nexus_v2` `N42` / `N63a`), keyed by account `id`.
+    pub authority_account_units: BTreeMap<String, Vec<AccountUnitAssignment>>,
     pub capability_token_roles: Vec<KernelCapabilityTokenRole>,
     /// Declared capability names from `declarations.capabilities[]` (`N11c` / `N40b`).
     pub declared_capabilities: BTreeSet<String>,
@@ -376,29 +456,23 @@ pub fn is_valid_adapter_host_port(raw: &str) -> bool {
     port_str.parse::<u16>().is_ok_and(|p| p >= 1)
 }
 
-/// Validates a strict ISO-8601 calendar date `YYYY-MM-DD` with real month and leap-year bounds
-/// (matching `nexus-enterprise` `schemas/installation-binding.schema.json` and `nexus_v2` O27).
-#[must_use]
-pub fn is_valid_calendar_date(raw: &str) -> bool {
+/// Parses a strict ISO-8601 calendar date `YYYY-MM-DD` (`0001-01-01..=9999-12-31`) into
+/// `(year, month, day)`, enforcing real month and leap-year bounds (matching `nexus_v2`
+/// `kernel-core/src/functions.rs` and `nexus-enterprise` `schemas/installation-binding.schema.json`).
+fn parse_calendar_ymd(raw: &str) -> Option<(u32, u32, u32)> {
     let b = raw.as_bytes();
     if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
-        return false;
+        return None;
     }
     let digit_positions = [0, 1, 2, 3, 5, 6, 8, 9];
     if !digit_positions.iter().all(|&i| b[i].is_ascii_digit()) {
-        return false;
+        return None;
     }
-    let Ok(year) = raw[0..4].parse::<u32>() else {
-        return false;
-    };
-    let Ok(month) = raw[5..7].parse::<u32>() else {
-        return false;
-    };
-    let Ok(day) = raw[8..10].parse::<u32>() else {
-        return false;
-    };
-    if !(1..=12).contains(&month) {
-        return false;
+    let year = raw[0..4].parse::<u32>().ok()?;
+    let month = raw[5..7].parse::<u32>().ok()?;
+    let day = raw[8..10].parse::<u32>().ok()?;
+    if !(1..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return None;
     }
     let leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
     let max_day = match month {
@@ -406,9 +480,16 @@ pub fn is_valid_calendar_date(raw: &str) -> bool {
         4 | 6 | 9 | 11 => 30,
         2 if leap => 29,
         2 => 28,
-        _ => return false,
+        _ => return None,
     };
-    (1..=max_day).contains(&day)
+    (1..=max_day).contains(&day).then_some((year, month, day))
+}
+
+/// Validates a strict ISO-8601 calendar date `YYYY-MM-DD` with real month and leap-year bounds
+/// (matching `nexus-enterprise` `schemas/installation-binding.schema.json` and `nexus_v2` O27).
+#[must_use]
+pub fn is_valid_calendar_date(raw: &str) -> bool {
+    parse_calendar_ymd(raw).is_some()
 }
 
 /// Returns `true` if `value` begins with the `group:` role prefix (case-insensitive).
@@ -419,6 +500,10 @@ pub fn has_group_prefix_ci(value: &str) -> bool {
 
 /// Maximum byte length of an organizational unit identifier (`nexus_v2` `N42`, `authority.rs`).
 pub const UNIT_ID_MAX_LEN: usize = 128;
+
+/// Maximum cumulative parent-walk steps permitted when traversing a declared organizational unit
+/// tree (`nexus_v2@4b87c62` `kernel-core/src/authority.rs::MAX_WORK` = `1 << 16`).
+pub const MAX_UNIT_TREE_WORK: usize = 1 << 16;
 
 /// Validates an organizational unit identifier (`nexus_v2` `N42`, `kernel-core/src/authority.rs`):
 /// non-empty, at most 128 bytes, first byte ASCII alphanumeric, all bytes ASCII alphanumeric or
@@ -974,6 +1059,24 @@ pub fn validate_enterprise_binding_value(
         }
     }
 
+    let declared_units = match ent_obj.get("units") {
+        None => Some(BTreeSet::new()),
+        Some(units_val) if units_val.is_null() => None,
+        Some(units_val) => validate_declared_units_section(
+            &mut ctx,
+            units_val,
+            &UnitsTreeContext {
+                units_ptr: "/enterprise/units",
+                allow_null_parent: true,
+                spiffe_code: "enterprise-spiffe-subject-forbidden",
+                duplicate_code: "enterprise-duplicate-unit",
+                unknown_code: "enterprise-unknown-unit",
+                cycle_code: "enterprise-unit-cycle",
+                limit_code: "enterprise-unit-tree-limit",
+            },
+        ),
+    };
+
     let mut accounts = Vec::new();
     if let Some(accs_val) = ent_obj.get("accounts") {
         let ptr = "/enterprise/accounts";
@@ -1070,54 +1173,20 @@ pub fn validate_enterprise_binding_value(
                         }
                     }
 
+                    let mut units = Vec::new();
                     if let Some(units_val) = acc_obj.get("units") {
                         let units_ptr = join_pointer(&item_ptr, "units");
-                        match units_val.as_array() {
-                            Some(u_items) => {
-                                let mut seen_units: BTreeSet<String> = BTreeSet::new();
-                                for (u_idx, u_item) in u_items.iter().enumerate() {
-                                    let up = join_index(&units_ptr, u_idx);
-                                    if let Some(u_str) =
-                                        ctx.as_trimmed_non_empty_string(u_item, &up)
-                                    {
-                                        if contains_spiffe_scheme_ci(&u_str) {
-                                            ctx.err_val(
-                                                &up,
-                                                "enterprise-spiffe-subject-forbidden",
-                                                "W6",
-                                                "`enterprise.accounts[].units[]` must not carry a `spiffe://` subject (`SPEC.md` §8.4)",
-                                            );
-                                        } else if !is_valid_unit_id(&u_str) {
-                                            ctx.err_val(
-                                                &up,
-                                                "schema-invalid-format",
-                                                "schema",
-                                                format!(
-                                                    "`{}` must be a valid organizational unit id (`nexus_v2` `N42`)",
-                                                    display_ptr(&up)
-                                                ),
-                                            );
-                                        } else if !seen_units.insert(u_str.clone()) {
-                                            ctx.err_val(
-                                                &up,
-                                                "schema-duplicate-entry",
-                                                "schema",
-                                                format!(
-                                                    "duplicate unit id `{u_str}` in `{}` (`nexus_v2` `N42`)",
-                                                    display_ptr(&units_ptr)
-                                                ),
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                            None => ctx.err_val(
-                                &units_ptr,
-                                "schema-invalid-type",
-                                "schema",
-                                format!("`{}` must be a YAML sequence", display_ptr(&units_ptr)),
-                            ),
-                        }
+                        units = validate_account_units_list(
+                            &mut ctx,
+                            units_val,
+                            &units_ptr,
+                            &AccountUnitsContext {
+                                allow_null_until: true,
+                                spiffe_code: "enterprise-spiffe-subject-forbidden",
+                                unknown_unit_code: "enterprise-unknown-unit",
+                                declared_units: declared_units.as_ref(),
+                            },
+                        );
                     }
 
                     let mut memberships = Vec::new();
@@ -1156,6 +1225,18 @@ pub fn validate_enterprise_binding_value(
                                                     "schema",
                                                     format!(
                                                         "`{}` must be a valid organizational unit id (`nexus_v2` `N42`)",
+                                                        display_ptr(&unit_ptr)
+                                                    ),
+                                                );
+                                            } else if let Some(ref declared) = declared_units
+                                                && !declared.contains(&unit_str)
+                                            {
+                                                ctx.err_val(
+                                                    &unit_ptr,
+                                                    "enterprise-unknown-unit",
+                                                    "W6",
+                                                    format!(
+                                                        "`{}` references undeclared organizational unit `{unit_str}` (`nexus_v2` `N42`)",
                                                         display_ptr(&unit_ptr)
                                                     ),
                                                 );
@@ -1241,6 +1322,7 @@ pub fn validate_enterprise_binding_value(
                             id,
                             forge,
                             person,
+                            units,
                             memberships,
                         });
                     }
@@ -1362,6 +1444,7 @@ pub fn validate_enterprise_binding_value(
                 enterprise_name: enterprise_name.to_owned(),
                 capabilities,
                 roles,
+                declared_units: declared_units.unwrap_or_default(),
                 accounts,
                 longest_term,
                 has_principles,
@@ -1558,6 +1641,8 @@ pub fn validate_kernel_generated_value(
     let mut parsed_authority: Option<(Value, Vec<u8>)> = None;
     let mut authority_subjects = Vec::new();
     let mut authority_membership_subjects = Vec::new();
+    let mut authority_units = BTreeSet::new();
+    let mut authority_account_units = BTreeMap::new();
     if let Some(auth_val) = ctx.require_field(decl_obj, "/declarations", "authority")
         && !auth_val.is_null()
     {
@@ -1567,6 +1652,8 @@ pub fn validate_kernel_generated_value(
             side,
             &mut authority_subjects,
             &mut authority_membership_subjects,
+            &mut authority_units,
+            &mut authority_account_units,
         );
     }
 
@@ -2175,6 +2262,8 @@ pub fn validate_kernel_generated_value(
                 authority_canonical_bytes,
                 authority_subjects,
                 authority_membership_subjects,
+                authority_units,
+                authority_account_units,
                 capability_token_roles,
                 declared_capabilities: declared_cap_counts.into_keys().collect(),
                 object_view_types,
@@ -3429,6 +3518,8 @@ fn validate_authority_section(
     side: TreeSide,
     authority_subjects: &mut Vec<KernelAuthoritySubject>,
     membership_subjects: &mut Vec<KernelAuthorityMembershipSubject>,
+    authority_units: &mut BTreeSet<String>,
+    authority_account_units: &mut BTreeMap<String, Vec<AccountUnitAssignment>>,
 ) -> Option<(Value, Vec<u8>)> {
     let ptr = "/declarations/authority";
     ctx.check_no_deep_null(auth_val, ptr);
@@ -3441,6 +3532,29 @@ fn validate_authority_section(
         "schema-unknown-field",
         "W6",
     );
+
+    // Validate `declarations.authority.units` first so `accounts[].units[]` can verify every
+    // referenced unit exists in the declared acyclic unit tree (`nexus_v2` `N42` / `N63a`).
+    let declared_authority_units = match auth_obj.get("units") {
+        None => Some(BTreeSet::new()),
+        Some(units_val) if units_val.is_null() => None,
+        Some(units_val) => validate_declared_units_section(
+            ctx,
+            units_val,
+            &UnitsTreeContext {
+                units_ptr: "/declarations/authority/units",
+                allow_null_parent: false,
+                spiffe_code: "authority-spiffe-subject-forbidden",
+                duplicate_code: "authority-duplicate-unit",
+                unknown_code: "authority-unknown-unit",
+                cycle_code: "authority-unit-cycle",
+                limit_code: "authority-unit-tree-limit",
+            },
+        ),
+    };
+    if let Some(ref declared) = declared_authority_units {
+        authority_units.extend(declared.iter().cloned());
+    }
 
     // Explicit `capabilities` and `rows` arrays are BOTH required so raw-file hashing matches
     // Helm's merged `input.json` from `values.yaml` (`SPEC.md` §8.4).
@@ -3502,6 +3616,14 @@ fn validate_authority_section(
                     let Some(obj) = ctx.require_object(item, &ip) else {
                         continue;
                     };
+                    ctx.check_closed_keys(
+                        obj,
+                        &ip,
+                        &["id", "memberships", "forge", "person", "units"],
+                        "schema-unknown-field",
+                        "schema",
+                    );
+                    let mut valid_account_id: Option<String> = None;
                     if let Some(id_str) = ctx.require_trimmed_non_empty_string(obj, &ip, "id") {
                         let id_ptr = join_pointer(&ip, "id");
                         if contains_spiffe_scheme_ci(&id_str) {
@@ -3527,6 +3649,8 @@ fn validate_authority_section(
                                     "duplicate account `id` `{id_str}` across `declarations.authority.accounts[]` (`nexus_v2#207`)"
                                 ),
                             );
+                        } else {
+                            valid_account_id = Some(id_str);
                         }
                     }
                     if let Some(forge_val) = obj.get("forge") {
@@ -3551,59 +3675,25 @@ fn validate_authority_section(
                             }
                         }
                     }
-                    // `nexus_v2#210` / `#242` optional `accounts[].person` and `accounts[].units` fields.
+                    // `nexus_v2#210` / `#242` / `#291` (`N63a`) optional `accounts[].person` and `accounts[].units` fields.
                     check_subject_field_no_spiffe(ctx, obj, &ip, "person");
+                    let mut account_units = Vec::new();
                     if let Some(units_val) = obj.get("units") {
                         let up = join_pointer(&ip, "units");
-                        match units_val.as_array() {
-                            Some(u_items) => {
-                                let mut seen_units: BTreeSet<String> = BTreeSet::new();
-                                for (u_idx, u_item) in u_items.iter().enumerate() {
-                                    let uip = join_index(&up, u_idx);
-                                    if let Some(u_str) =
-                                        ctx.as_trimmed_non_empty_string(u_item, &uip)
-                                    {
-                                        if contains_spiffe_scheme_ci(&u_str) {
-                                            ctx.err_val(
-                                                &uip,
-                                                "authority-spiffe-subject-forbidden",
-                                                "W6",
-                                                format!(
-                                                    "`{}` must not carry a `spiffe://` subject (`SPEC.md` §8.4)",
-                                                    display_ptr(&uip)
-                                                ),
-                                            );
-                                        } else if !is_valid_unit_id(&u_str) {
-                                            ctx.err_val(
-                                                &uip,
-                                                "schema-invalid-format",
-                                                "schema",
-                                                format!(
-                                                    "`{}` must be a valid organizational unit id (`nexus_v2` `N42`)",
-                                                    display_ptr(&uip)
-                                                ),
-                                            );
-                                        } else if !seen_units.insert(u_str.clone()) {
-                                            ctx.err_val(
-                                                &uip,
-                                                "schema-duplicate-entry",
-                                                "schema",
-                                                format!(
-                                                    "duplicate unit id `{u_str}` in `{}` (`nexus_v2` `N42`)",
-                                                    display_ptr(&up)
-                                                ),
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                            None => ctx.err_val(
-                                &up,
-                                "schema-invalid-type",
-                                "schema",
-                                format!("`{}` must be a YAML sequence", display_ptr(&up)),
-                            ),
-                        }
+                        account_units = validate_account_units_list(
+                            ctx,
+                            units_val,
+                            &up,
+                            &AccountUnitsContext {
+                                allow_null_until: false,
+                                spiffe_code: "authority-spiffe-subject-forbidden",
+                                unknown_unit_code: "authority-unknown-unit",
+                                declared_units: declared_authority_units.as_ref(),
+                            },
+                        );
+                    }
+                    if let Some(acc_id) = valid_account_id {
+                        authority_account_units.insert(acc_id, account_units);
                     }
                     if let Some(mem_val) = ctx.require_field(obj, &ip, "memberships") {
                         let mp = join_pointer(&ip, "memberships");
@@ -3746,175 +3836,6 @@ fn validate_authority_section(
         }
     }
 
-    if let Some(units_val) = auth_obj.get("units") {
-        let up = "/declarations/authority/units";
-        match units_val.as_array() {
-            Some(items) => {
-                let mut seen_ids: BTreeSet<String> = BTreeSet::new();
-                let mut parent_links: Vec<(String, String, String)> = Vec::new();
-                for (idx, item) in items.iter().enumerate() {
-                    let ip = join_index(up, idx);
-                    let Some(obj) = ctx.require_object(item, &ip) else {
-                        continue;
-                    };
-                    ctx.check_closed_keys(
-                        obj,
-                        &ip,
-                        &["id", "parent", "attributes"],
-                        "schema-unknown-field",
-                        "schema",
-                    );
-                    let mut valid_id: Option<String> = None;
-                    if let Some(id_str) = ctx.require_trimmed_non_empty_string(obj, &ip, "id") {
-                        let id_ptr = join_pointer(&ip, "id");
-                        if contains_spiffe_scheme_ci(&id_str) {
-                            ctx.err_val(
-                                &id_ptr,
-                                "authority-spiffe-subject-forbidden",
-                                "W6",
-                                format!(
-                                    "`{}` must not carry a `spiffe://` subject (`SPEC.md` §8.4)",
-                                    display_ptr(&id_ptr)
-                                ),
-                            );
-                        } else if !is_valid_unit_id(&id_str) {
-                            ctx.err_val(
-                                &id_ptr,
-                                "schema-invalid-format",
-                                "schema",
-                                format!(
-                                    "`{}` must be a valid organizational unit id (`nexus_v2` `N42`)",
-                                    display_ptr(&id_ptr)
-                                ),
-                            );
-                        } else if !seen_ids.insert(id_str.clone()) {
-                            ctx.err_val(
-                                &id_ptr,
-                                "authority-duplicate-unit",
-                                "W6",
-                                format!(
-                                    "duplicate organizational unit id `{id_str}` in `/declarations/authority/units` (`nexus_v2` `N42`)"
-                                ),
-                            );
-                        } else {
-                            valid_id = Some(id_str);
-                        }
-                    }
-                    if let Some(parent_val) = obj.get("parent") {
-                        let parent_ptr = join_pointer(&ip, "parent");
-                        if let Some(parent_str) =
-                            ctx.as_trimmed_non_empty_string(parent_val, &parent_ptr)
-                        {
-                            if contains_spiffe_scheme_ci(&parent_str) {
-                                ctx.err_val(
-                                    &parent_ptr,
-                                    "authority-spiffe-subject-forbidden",
-                                    "W6",
-                                    format!(
-                                        "`{}` must not carry a `spiffe://` subject (`SPEC.md` §8.4)",
-                                        display_ptr(&parent_ptr)
-                                    ),
-                                );
-                            } else if !is_valid_unit_id(&parent_str) {
-                                ctx.err_val(
-                                    &parent_ptr,
-                                    "schema-invalid-format",
-                                    "schema",
-                                    format!(
-                                        "`{}` must be a valid organizational unit id (`nexus_v2` `N42`)",
-                                        display_ptr(&parent_ptr)
-                                    ),
-                                );
-                            } else if let Some(ref unit_id) = valid_id {
-                                parent_links.push((unit_id.clone(), parent_str, parent_ptr));
-                            }
-                        }
-                    }
-                    if let Some(attrs_val) = obj.get("attributes") {
-                        let ap = join_pointer(&ip, "attributes");
-                        if let Some(attrs_map) = ctx.require_object(attrs_val, &ap) {
-                            for (k, v) in attrs_map {
-                                let kp = join_pointer(&ap, k);
-                                if !is_trimmed_non_empty_printable(k) {
-                                    ctx.err_key(
-                                        &kp,
-                                        "schema-invalid-format",
-                                        "schema",
-                                        "unit attribute key must be a trimmed non-empty printable string",
-                                    );
-                                }
-                                match v {
-                                    Value::String(_) => {
-                                        let _ = ctx.as_non_empty_string(v, &kp);
-                                    }
-                                    Value::Array(vals) => {
-                                        for (v_idx, item_v) in vals.iter().enumerate() {
-                                            let _ = ctx.as_non_empty_string(
-                                                item_v,
-                                                &join_index(&kp, v_idx),
-                                            );
-                                        }
-                                    }
-                                    _ => ctx.err_val(
-                                        &kp,
-                                        "schema-invalid-type",
-                                        "schema",
-                                        format!(
-                                            "`{}` must be a string or sequence of strings (`nexus_v2` `N42`)",
-                                            display_ptr(&kp)
-                                        ),
-                                    ),
-                                }
-                            }
-                        }
-                    }
-                }
-                let mut parent_map: BTreeMap<&str, &str> = BTreeMap::new();
-                for (unit_id, parent_id, parent_ptr) in &parent_links {
-                    if !seen_ids.contains(parent_id) {
-                        ctx.err_val(
-                            parent_ptr,
-                            "authority-unknown-unit",
-                            "W6",
-                            format!(
-                                "`{}` references undeclared parent unit `{parent_id}` (`nexus_v2` `N42`)",
-                                display_ptr(parent_ptr)
-                            ),
-                        );
-                    } else {
-                        parent_map.insert(unit_id.as_str(), parent_id.as_str());
-                    }
-                }
-                for (unit_id, _, parent_ptr) in &parent_links {
-                    let mut at = unit_id.as_str();
-                    let mut steps = 0usize;
-                    while let Some(&next) = parent_map.get(at) {
-                        steps = steps.saturating_add(1);
-                        if steps > seen_ids.len() {
-                            ctx.err_val(
-                                parent_ptr,
-                                "authority-unit-cycle",
-                                "W6",
-                                format!(
-                                    "`{}` participates in an organizational unit parent cycle (`nexus_v2` `N42`)",
-                                    display_ptr(parent_ptr)
-                                ),
-                            );
-                            break;
-                        }
-                        at = next;
-                    }
-                }
-            }
-            None => ctx.err_val(
-                up,
-                "schema-invalid-type",
-                "schema",
-                "`/declarations/authority/units` must be a YAML sequence",
-            ),
-        }
-    }
-
     if let Some(term_val) = auth_obj.get("longest_term") {
         let tp = "/declarations/authority/longest_term";
         let valid = term_val
@@ -3959,6 +3880,496 @@ fn validate_authority_section(
             None
         }
     }
+}
+
+struct UnitsTreeContext {
+    units_ptr: &'static str,
+    allow_null_parent: bool,
+    spiffe_code: &'static str,
+    duplicate_code: &'static str,
+    unknown_code: &'static str,
+    cycle_code: &'static str,
+    limit_code: &'static str,
+}
+
+fn check_unit_attr_text(ctx: &mut EnterpriseValidatorCtx<'_>, val: &Value, pointer: &str) {
+    match val.as_str() {
+        Some(s) if !s.is_empty() && !s.contains('\0') => {}
+        Some(_) => ctx.err_val(
+            pointer,
+            "schema-invalid-format",
+            "schema",
+            format!(
+                "`{}` must be a non-empty string without NUL (`nexus_v2` `N42`)",
+                display_ptr(pointer)
+            ),
+        ),
+        None => ctx.err_val(
+            pointer,
+            "schema-invalid-type",
+            "schema",
+            format!("`{}` must be a string", display_ptr(pointer)),
+        ),
+    }
+}
+
+fn validate_declared_units_section(
+    ctx: &mut EnterpriseValidatorCtx<'_>,
+    units_val: &Value,
+    tree_ctx: &UnitsTreeContext,
+) -> Option<BTreeSet<String>> {
+    let up = tree_ctx.units_ptr;
+    let Some(items) = units_val.as_array() else {
+        ctx.err_val(
+            up,
+            "schema-invalid-type",
+            "schema",
+            format!("`{up}` must be a YAML sequence"),
+        );
+        return None;
+    };
+    let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+    let mut parent_links: Vec<(String, String, String)> = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        let ip = join_index(up, idx);
+        let Some(obj) = ctx.require_object(item, &ip) else {
+            continue;
+        };
+        ctx.check_closed_keys(
+            obj,
+            &ip,
+            &["id", "parent", "attributes"],
+            "schema-unknown-field",
+            "schema",
+        );
+        let mut valid_id: Option<String> = None;
+        if let Some(id_str) = ctx.require_trimmed_non_empty_string(obj, &ip, "id") {
+            let id_ptr = join_pointer(&ip, "id");
+            if contains_spiffe_scheme_ci(&id_str) {
+                ctx.err_val(
+                    &id_ptr,
+                    tree_ctx.spiffe_code,
+                    "W6",
+                    format!(
+                        "`{}` must not carry a `spiffe://` subject (`SPEC.md` §8.4)",
+                        display_ptr(&id_ptr)
+                    ),
+                );
+            } else if !is_valid_unit_id(&id_str) {
+                ctx.err_val(
+                    &id_ptr,
+                    "schema-invalid-format",
+                    "schema",
+                    format!(
+                        "`{}` must be a valid organizational unit id (`nexus_v2` `N42`)",
+                        display_ptr(&id_ptr)
+                    ),
+                );
+            } else if !seen_ids.insert(id_str.clone()) {
+                ctx.err_val(
+                    &id_ptr,
+                    tree_ctx.duplicate_code,
+                    "W6",
+                    format!(
+                        "duplicate organizational unit id `{id_str}` in `{up}` (`nexus_v2` `N42`)"
+                    ),
+                );
+            } else {
+                valid_id = Some(id_str);
+            }
+        }
+        if let Some(parent_val) = obj.get("parent")
+            && !(tree_ctx.allow_null_parent && parent_val.is_null())
+        {
+            let parent_ptr = join_pointer(&ip, "parent");
+            if let Some(parent_str) = ctx.as_trimmed_non_empty_string(parent_val, &parent_ptr) {
+                if contains_spiffe_scheme_ci(&parent_str) {
+                    ctx.err_val(
+                        &parent_ptr,
+                        tree_ctx.spiffe_code,
+                        "W6",
+                        format!(
+                            "`{}` must not carry a `spiffe://` subject (`SPEC.md` §8.4)",
+                            display_ptr(&parent_ptr)
+                        ),
+                    );
+                } else if !is_valid_unit_id(&parent_str) {
+                    ctx.err_val(
+                        &parent_ptr,
+                        "schema-invalid-format",
+                        "schema",
+                        format!(
+                            "`{}` must be a valid organizational unit id (`nexus_v2` `N42`)",
+                            display_ptr(&parent_ptr)
+                        ),
+                    );
+                } else if let Some(ref unit_id) = valid_id {
+                    parent_links.push((unit_id.clone(), parent_str, parent_ptr));
+                }
+            }
+        }
+        if let Some(attrs_val) = obj.get("attributes") {
+            let ap = join_pointer(&ip, "attributes");
+            if let Some(attrs_map) = ctx.require_object(attrs_val, &ap) {
+                for (k, v) in attrs_map {
+                    let kp = join_pointer(&ap, k);
+                    if !is_trimmed_non_empty_printable(k) {
+                        ctx.err_key(
+                            &kp,
+                            "schema-invalid-format",
+                            "schema",
+                            "unit attribute key must be a trimmed non-empty printable string",
+                        );
+                    }
+                    match v {
+                        Value::String(_) => check_unit_attr_text(ctx, v, &kp),
+                        Value::Array(vals) => {
+                            for (v_idx, item_v) in vals.iter().enumerate() {
+                                check_unit_attr_text(ctx, item_v, &join_index(&kp, v_idx));
+                            }
+                        }
+                        _ => ctx.err_val(
+                            &kp,
+                            "schema-invalid-type",
+                            "schema",
+                            format!(
+                                "`{}` must be a string or sequence of strings (`nexus_v2` `N42`)",
+                                display_ptr(&kp)
+                            ),
+                        ),
+                    }
+                }
+            }
+        }
+    }
+    let mut parent_map: BTreeMap<&str, &str> = BTreeMap::new();
+    for (unit_id, parent_id, parent_ptr) in &parent_links {
+        if !seen_ids.contains(parent_id) {
+            ctx.err_val(
+                parent_ptr,
+                tree_ctx.unknown_code,
+                "W6",
+                format!(
+                    "`{}` references undeclared parent unit `{parent_id}` (`nexus_v2` `N42`)",
+                    display_ptr(parent_ptr)
+                ),
+            );
+        } else {
+            parent_map.insert(unit_id.as_str(), parent_id.as_str());
+        }
+    }
+    let mut total_walk: usize = 0;
+    'walk: for (unit_id, _, parent_ptr) in &parent_links {
+        let mut at = unit_id.as_str();
+        let mut steps: usize = 0;
+        while let Some(&next) = parent_map.get(at) {
+            steps = steps.saturating_add(1);
+            total_walk = total_walk.saturating_add(1);
+            if steps > seen_ids.len() {
+                ctx.err_val(
+                    parent_ptr,
+                    tree_ctx.cycle_code,
+                    "W6",
+                    format!(
+                        "`{}` participates in an organizational unit parent cycle (`nexus_v2` `N42`)",
+                        display_ptr(parent_ptr)
+                    ),
+                );
+                break;
+            }
+            if total_walk > MAX_UNIT_TREE_WORK {
+                ctx.err_val(
+                    up,
+                    tree_ctx.limit_code,
+                    "W6",
+                    format!(
+                        "`{up}` parent-walk work exceeds maximum {MAX_UNIT_TREE_WORK} steps (`nexus_v2` `MAX_WORK`)"
+                    ),
+                );
+                break 'walk;
+            }
+            at = next;
+        }
+    }
+    Some(seen_ids)
+}
+
+struct AccountUnitsContext<'a> {
+    allow_null_until: bool,
+    spiffe_code: &'static str,
+    unknown_unit_code: &'static str,
+    declared_units: Option<&'a BTreeSet<String>>,
+}
+
+/// Validates `accounts[].units[]` for both `enterprise/<enterprise>.yaml` and
+/// `declarations.authority`, admitting either legacy plain `unitId` strings (`N42`) or `N63a`
+/// bitemporal `{unit, valid_from, valid_until?, recorded_from, recorded_until?}` objects
+/// matching `nexus_v2@4b87c62` `kernel-load/src/authority.rs::unit_assignment` and
+/// `UnitAssignment::overlaps`.
+fn validate_account_units_list(
+    ctx: &mut EnterpriseValidatorCtx<'_>,
+    units_val: &Value,
+    units_ptr: &str,
+    acct_ctx: &AccountUnitsContext<'_>,
+) -> Vec<AccountUnitAssignment> {
+    let Some(u_items) = units_val.as_array() else {
+        ctx.err_val(
+            units_ptr,
+            "schema-invalid-type",
+            "schema",
+            format!("`{}` must be a YAML sequence", display_ptr(units_ptr)),
+        );
+        return Vec::new();
+    };
+    let mut accepted: Vec<AccountUnitAssignment> = Vec::new();
+    for (u_idx, u_item) in u_items.iter().enumerate() {
+        let up = join_index(units_ptr, u_idx);
+        match u_item {
+            Value::String(_) => {
+                if let Some(u_str) = ctx.as_trimmed_non_empty_string(u_item, &up) {
+                    if contains_spiffe_scheme_ci(&u_str) {
+                        ctx.err_val(
+                            &up,
+                            acct_ctx.spiffe_code,
+                            "W6",
+                            format!(
+                                "`{}` must not carry a `spiffe://` subject (`SPEC.md` §8.4)",
+                                display_ptr(&up)
+                            ),
+                        );
+                    } else if !is_valid_unit_id(&u_str) {
+                        ctx.err_val(
+                            &up,
+                            "schema-invalid-format",
+                            "schema",
+                            format!(
+                                "`{}` must be a valid organizational unit id (`nexus_v2` `N42`)",
+                                display_ptr(&up)
+                            ),
+                        );
+                    } else {
+                        if let Some(declared) = acct_ctx.declared_units
+                            && !declared.contains(&u_str)
+                        {
+                            ctx.err_val(
+                                &up,
+                                acct_ctx.unknown_unit_code,
+                                "W6",
+                                format!(
+                                    "`{}` references undeclared organizational unit `{u_str}` (`nexus_v2` `N42`)",
+                                    display_ptr(&up)
+                                ),
+                            );
+                        }
+                        let assignment = AccountUnitAssignment::unbounded(u_str);
+                        if let Some(prev) = accepted.iter().find(|prev| assignment.overlaps(prev)) {
+                            let msg = if prev.is_unbounded() {
+                                format!(
+                                    "duplicate unit id `{}` in `{}` (`nexus_v2` `N42`)",
+                                    assignment.unit,
+                                    display_ptr(units_ptr)
+                                )
+                            } else {
+                                format!(
+                                    "unbounded unit `{}` overlaps existing bitemporal assignment in `{}` (`nexus_v2` `N63a`)",
+                                    assignment.unit,
+                                    display_ptr(units_ptr)
+                                )
+                            };
+                            ctx.err_val(&up, "schema-duplicate-entry", "schema", msg);
+                        } else {
+                            accepted.push(assignment);
+                        }
+                    }
+                }
+            }
+            Value::Object(u_obj) => {
+                ctx.check_closed_keys(
+                    u_obj,
+                    &up,
+                    &[
+                        "unit",
+                        "valid_from",
+                        "valid_until",
+                        "recorded_from",
+                        "recorded_until",
+                    ],
+                    "schema-unknown-field",
+                    "schema",
+                );
+                let unit_ptr = join_pointer(&up, "unit");
+                let mut valid_unit: Option<String> = None;
+                if let Some(u_str) = ctx.require_trimmed_non_empty_string(u_obj, &up, "unit") {
+                    if contains_spiffe_scheme_ci(&u_str) {
+                        ctx.err_val(
+                            &unit_ptr,
+                            acct_ctx.spiffe_code,
+                            "W6",
+                            format!(
+                                "`{}` must not carry a `spiffe://` subject (`SPEC.md` §8.4)",
+                                display_ptr(&unit_ptr)
+                            ),
+                        );
+                    } else if !is_valid_unit_id(&u_str) {
+                        ctx.err_val(
+                            &unit_ptr,
+                            "schema-invalid-format",
+                            "schema",
+                            format!(
+                                "`{}` must be a valid organizational unit id (`nexus_v2` `N42`)",
+                                display_ptr(&unit_ptr)
+                            ),
+                        );
+                    } else {
+                        if let Some(declared) = acct_ctx.declared_units
+                            && !declared.contains(&u_str)
+                        {
+                            ctx.err_val(
+                                &unit_ptr,
+                                acct_ctx.unknown_unit_code,
+                                "W6",
+                                format!(
+                                    "`{}` references undeclared organizational unit `{u_str}` (`nexus_v2` `N42`)",
+                                    display_ptr(&unit_ptr)
+                                ),
+                            );
+                        }
+                        valid_unit = Some(u_str);
+                    }
+                }
+
+                let valid_from =
+                    validate_required_unit_assignment_date(ctx, u_obj, &up, "valid_from");
+                let (valid_until, valid_until_ok) = validate_optional_unit_assignment_date(
+                    ctx,
+                    u_obj,
+                    &up,
+                    "valid_until",
+                    acct_ctx.allow_null_until,
+                );
+                let mut valid_range_ok = valid_from.is_some() && valid_until_ok;
+                if let (Some(vf), Some(vu)) = (valid_from.as_deref(), valid_until.as_deref())
+                    && vu < vf
+                {
+                    ctx.err_val(
+                        &join_pointer(&up, "valid_until"),
+                        "schema-invalid-format",
+                        "schema",
+                        "unit assignment `valid_until` must not precede `valid_from` (`nexus_v2` `N63a`)",
+                    );
+                    valid_range_ok = false;
+                }
+
+                let recorded_from =
+                    validate_required_unit_assignment_date(ctx, u_obj, &up, "recorded_from");
+                let (recorded_until, recorded_until_ok) = validate_optional_unit_assignment_date(
+                    ctx,
+                    u_obj,
+                    &up,
+                    "recorded_until",
+                    acct_ctx.allow_null_until,
+                );
+                let mut recorded_range_ok = recorded_from.is_some() && recorded_until_ok;
+                if let (Some(rf), Some(ru)) = (recorded_from.as_deref(), recorded_until.as_deref())
+                    && ru < rf
+                {
+                    ctx.err_val(
+                        &join_pointer(&up, "recorded_until"),
+                        "schema-invalid-format",
+                        "schema",
+                        "unit assignment `recorded_until` must not precede `recorded_from` (`nexus_v2` `N63a`)",
+                    );
+                    recorded_range_ok = false;
+                }
+
+                if let (Some(unit), true, true) = (valid_unit, valid_range_ok, recorded_range_ok) {
+                    let assignment = AccountUnitAssignment {
+                        unit,
+                        valid_from,
+                        valid_until,
+                        recorded_from,
+                        recorded_until,
+                    };
+                    if accepted.iter().any(|prev| assignment.overlaps(prev)) {
+                        ctx.err_val(
+                            &up,
+                            "schema-duplicate-entry",
+                            "schema",
+                            format!(
+                                "overlapping bitemporal unit assignment for `{}` in `{}` (`nexus_v2` `N63a`)",
+                                assignment.unit,
+                                display_ptr(units_ptr)
+                            ),
+                        );
+                    } else {
+                        accepted.push(assignment);
+                    }
+                }
+            }
+            _ => {
+                ctx.err_val(
+                    &up,
+                    "schema-invalid-type",
+                    "schema",
+                    format!(
+                        "`{}` must be a unit id string or bitemporal unit assignment object (`nexus_v2` `N63a`)",
+                        display_ptr(&up)
+                    ),
+                );
+            }
+        }
+    }
+    accepted
+}
+
+fn validate_required_unit_assignment_date(
+    ctx: &mut EnterpriseValidatorCtx<'_>,
+    obj: &Map<String, Value>,
+    parent_ptr: &str,
+    field: &str,
+) -> Option<String> {
+    let val = ctx.require_field(obj, parent_ptr, field)?;
+    let ptr = join_pointer(parent_ptr, field);
+    let raw = ctx.as_non_empty_string(val, &ptr)?;
+    if !is_valid_calendar_date(&raw) {
+        ctx.err_val(
+            &ptr,
+            "schema-invalid-format",
+            "schema",
+            format!("unit assignment `{field}` must be a valid calendar date (`YYYY-MM-DD`)"),
+        );
+        return None;
+    }
+    Some(raw)
+}
+
+fn validate_optional_unit_assignment_date(
+    ctx: &mut EnterpriseValidatorCtx<'_>,
+    obj: &Map<String, Value>,
+    parent_ptr: &str,
+    field: &str,
+    allow_null: bool,
+) -> (Option<String>, bool) {
+    let Some(val) = obj.get(field) else {
+        return (None, true);
+    };
+    if allow_null && val.is_null() {
+        return (None, true);
+    }
+    let ptr = join_pointer(parent_ptr, field);
+    let Some(raw) = ctx.as_non_empty_string(val, &ptr) else {
+        return (None, false);
+    };
+    if !is_valid_calendar_date(&raw) {
+        ctx.err_val(
+            &ptr,
+            "schema-invalid-format",
+            "schema",
+            format!("unit assignment `{field}` must be a valid calendar date (`YYYY-MM-DD`)"),
+        );
+        return (None, false);
+    }
+    (Some(raw), true)
 }
 
 fn collect_authority_subject(
@@ -4191,10 +4602,88 @@ mod tests {
     fn calendar_date_validation_enforces_calendar_bounds() {
         assert!(is_valid_calendar_date("2026-11-01"));
         assert!(is_valid_calendar_date("2024-02-29"));
+        assert!(is_valid_calendar_date("0001-01-01"));
+        assert!(is_valid_calendar_date("9999-12-31"));
+        assert!(!is_valid_calendar_date("0000-01-01"));
         assert!(!is_valid_calendar_date("2025-02-29"));
         assert!(!is_valid_calendar_date("2026-11-25T08:30:00Z"));
         assert!(!is_valid_calendar_date("2026-13-01"));
         assert!(!is_valid_calendar_date("2026-00-10"));
         assert!(!is_valid_calendar_date("2026-04-31"));
+    }
+
+    #[test]
+    fn account_unit_assignment_overlaps_matches_kernel_core_semantics() {
+        let mk = |u: &str, vf: &str, vu: Option<&str>, rf: &str, ru: Option<&str>| {
+            AccountUnitAssignment {
+                unit: u.to_owned(),
+                valid_from: Some(vf.to_owned()),
+                valid_until: vu.map(str::to_owned),
+                recorded_from: Some(rf.to_owned()),
+                recorded_until: ru.map(str::to_owned),
+            }
+        };
+
+        let legacy_a = AccountUnitAssignment::unbounded("dept-a".to_owned());
+        let legacy_b = AccountUnitAssignment::unbounded("dept-b".to_owned());
+        let open_a = mk("dept-a", "2026-01-01", None, "2026-01-01", None);
+        let h1_a = mk(
+            "dept-a",
+            "2026-01-01",
+            Some("2026-06-30"),
+            "2026-01-01",
+            None,
+        );
+        let h2_a = mk(
+            "dept-a",
+            "2026-07-01",
+            Some("2026-12-31"),
+            "2026-01-01",
+            None,
+        );
+        let touch_valid_a = mk(
+            "dept-a",
+            "2026-06-30",
+            Some("2026-12-31"),
+            "2026-01-01",
+            None,
+        );
+        let corr_old_a = mk(
+            "dept-a",
+            "2026-01-01",
+            Some("2026-12-31"),
+            "2026-01-01",
+            Some("2026-03-31"),
+        );
+        let corr_new_a = mk(
+            "dept-a",
+            "2026-01-01",
+            Some("2026-12-31"),
+            "2026-04-01",
+            None,
+        );
+        let corr_touch_a = mk(
+            "dept-a",
+            "2026-01-01",
+            Some("2026-12-31"),
+            "2026-03-31",
+            None,
+        );
+
+        // Same unit + overlapping valid and recording windows -> overlaps.
+        assert!(legacy_a.overlaps(&legacy_a));
+        assert!(legacy_a.overlaps(&open_a));
+        assert!(open_a.overlaps(&legacy_a));
+        assert!(open_a.overlaps(&h1_a));
+        assert!(h1_a.overlaps(&touch_valid_a));
+        assert!(corr_old_a.overlaps(&corr_touch_a));
+
+        // Disjoint unit, disjoint valid-time, or disjoint recording-time -> non-overlapping.
+        assert!(!legacy_a.overlaps(&legacy_b));
+        assert!(!legacy_b.overlaps(&open_a));
+        assert!(!h1_a.overlaps(&h2_a));
+        assert!(!h2_a.overlaps(&h1_a));
+        assert!(!corr_old_a.overlaps(&corr_new_a));
+        assert!(!corr_new_a.overlaps(&corr_old_a));
     }
 }
