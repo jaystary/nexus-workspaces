@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -2232,6 +2233,7 @@ APP_PROXY_LABELS = {
 def _app_objects(apps: list[dict[str, Any]]) -> set[tuple[str, str]]:
     """The objects section 5.9 adds for `apps` (no CA ConfigMap: nordwerk declares no private CA)."""
     objs = {
+        ("ConfigMap", "apps-login-templates"),
         ("Deployment", "apps-login"),
         ("Service", "apps-login"),
         ("HTTPRoute", "apps-login"),
@@ -2458,6 +2460,50 @@ class ApplicationsRenderTests(unittest.TestCase):
                 # The proxy's identity headers overwrite any client copy (SPEC.md section 5.9).
                 self.assertIn("--pass-user-headers=true", args)
                 self.assertIn("--skip-auth-strip-headers=true", args)
+                # Auth UX hardening (#202): dark custom error.html template, 15m CSRF, non-forcing prompt.
+                self.assertIn("--approval-prompt=auto", args)
+                self.assertIn("--custom-templates-dir=/etc/oauth2-proxy/templates", args)
+                self.assertIn("--cookie-csrf-expire=15m", args)
+                self.assertNotIn("--cookie-csrf-expire=5m", args)
+                tpl_cm = got[("ConfigMap", "apps-login-templates")]
+                error_html = tpl_cm["data"]["error.html"]
+                self.assertEqual(
+                    dep["template"]["metadata"]["annotations"]["checksum/oauth2-proxy-templates"],
+                    hashlib.sha256(error_html.encode("utf-8")).hexdigest(),
+                )
+                self.assertIn(
+                    {"name": "oauth2-templates", "mountPath": "/etc/oauth2-proxy/templates", "readOnly": True},
+                    pod["containers"][0]["volumeMounts"],
+                )
+                tpl_vol = next(v for v in pod["volumes"] if v["name"] == "oauth2-templates")
+                self.assertEqual(
+                    tpl_vol["configMap"],
+                    {"name": "apps-login-templates", "defaultMode": 0o444},
+                )
+                # Strict CSP / zero-JS / zero-external-URL / dark Nexus error.html invariants + chart parity.
+                self.assertEqual(
+                    (BOUNDARY_CHART / "files" / "oauth2-proxy-error.html").read_text(encoding="utf-8"),
+                    (REPO_ROOT / "charts" / "installation" / "files" / "oauth2-proxy-error.html").read_text(encoding="utf-8"),
+                )
+                self.assertNotRegex(
+                    error_html,
+                    r"(?i)<script|javascript:|\bon[a-z]+\s*=|https?://|//|url\s*\(|@import|<link\b|<form\b|user-scalable\s*=\s*no|\{\{\s*\.(?:Redirect|Version|Footer)\b",
+                )
+                self.assertIn(
+                    '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src \'none\'; base-uri \'none\'; form-action \'none\'">',
+                    error_html,
+                )
+                self.assertIn("#0b101b", error_html)
+                self.assertIn('href="/">Continue / Sign in again</a>', error_html)
+                self.assertIn('href="{{.ProxyPrefix}}/sign_in">Start fresh sign-in</a>', error_html)
+                self.assertIn("Service temporarily unavailable", error_html)
+                self.assertIn("{{.StatusCode}}", error_html)
+                self.assertTrue(error_html.startswith('{{define "error.html"}}'))
+                self.assertEqual(
+                    len(re.findall(r"\{\{\s*(?:define|if)\b", error_html)),
+                    len(re.findall(r"\{\{\s*end\s*\}\}", error_html)),
+                    "Go template define/if blocks must balance end markers",
+                )
                 # oauth2-proxy decodes the cookie key as unpadded URL-safe base64 only.
                 self.assertIn("tr -d '\\n=' | tr '+/' '-_'", pod["initContainers"][0]["command"][-1])
                 self.assertEqual(
@@ -2612,10 +2658,33 @@ class ApplicationsRenderTests(unittest.TestCase):
         keys = [(d["kind"], d["metadata"]["name"]) for d in docs]
         self.assertEqual(len(keys), len(set(keys)), sorted(k for k in keys if keys.count(k) > 1))
         self.assertEqual(set(self._by_key(docs)) - set(self._by_key(self._render_apps([])[0])), _app_objects(apps))
+        apps_route = self._by_key(docs)[("HTTPRoute", "apps-login")]
+        rules = apps_route["spec"]["rules"]
         self.assertEqual(
-            [r["backendRefs"] for r in self._by_key(docs)[("HTTPRoute", "apps-login")]["spec"]["rules"]],
+            [r["backendRefs"] for r in rules[:-1]],
             [[{"name": "apps-login", "port": 4180}]] * (len(apps) + 1),
         )
+        # Sub-path-only apps (no `/` app) get an Exact `/` 302 RequestRedirect to the first app's path (SPEC.md §5.9).
+        self.assertEqual(
+            rules[-1],
+            {
+                "matches": [{"path": {"type": "Exact", "value": "/"}}],
+                "filters": [
+                    {
+                        "type": "RequestRedirect",
+                        "requestRedirect": {
+                            "path": {"type": "ReplaceFullPath", "replaceFullPath": "/login/"},
+                            "statusCode": 302,
+                        },
+                    }
+                ],
+            },
+        )
+        hr_crd = yaml.safe_load(
+            (REPO_ROOT / "deploy" / "throwaway-gateway" / "crds" / "gateway-api-httproutes.yaml").read_text(encoding="utf-8")
+        )
+        hr_validator = jsonschema.Draft202012Validator(hr_crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"])
+        self.assertEqual(list(hr_validator.iter_errors(apps_route)), [])
         rendered_services = {n for k, n in keys if k == "Service"}
         self.assertEqual(rendered_services & {t["to"] for t in vals["networking"]["replicateServices"]["toHost"]}, set())
 
@@ -2709,9 +2778,33 @@ class ApplicationsRenderTests(unittest.TestCase):
         ]
         term_rules = got[("HTTPRoute", "apps-login")]["spec"]["rules"]
         route_paths = [r["matches"][0]["path"]["value"] for r in term_rules]
-        self.assertEqual(route_paths, ["/oauth2/", "/terminal/"])
-        for r in term_rules:
+        self.assertEqual(route_paths, ["/oauth2/", "/terminal/", "/"])
+        for r in term_rules[:-1]:
             self.assertEqual(r.get("filters"), expected_strip_filters)
+        self.assertEqual(
+            term_rules[-1],
+            {
+                "matches": [{"path": {"type": "Exact", "value": "/"}}],
+                "filters": [
+                    {
+                        "type": "RequestRedirect",
+                        "requestRedirect": {
+                            "path": {"type": "ReplaceFullPath", "replaceFullPath": "/terminal/"},
+                            "statusCode": 302,
+                        },
+                    }
+                ],
+            },
+        )
+        # Terminal-only Stream mounted directly at `terminal.path: "/"` MUST NOT emit a self-redirect loop on `/`.
+        root_term_inst, root_term_stream = self._docs([])
+        root_term_stream["stream"]["terminal"] = dict(term_cfg, path="/")
+        root_term_docs, _ = self._render(root_term_inst, root_term_stream)
+        root_term_rules = self._by_key(root_term_docs)[("HTTPRoute", "apps-login")]["spec"]["rules"]
+        self.assertEqual([r["matches"][0]["path"]["value"] for r in root_term_rules], ["/oauth2/", "/"])
+        for r in root_term_rules:
+            self.assertEqual(r.get("filters"), expected_strip_filters)
+            self.assertEqual(r["backendRefs"], [{"name": "apps-login", "port": 4180}])
         cni_dns = [
             entry["matchName"]
             for entry in got[("CiliumNetworkPolicy", "allow-apps-login-cni-egress")]["spec"]["egress"][0]["toPorts"][0]["rules"]["dns"]
@@ -3228,9 +3321,25 @@ class ApplicationsRenderTests(unittest.TestCase):
             },
         )
         full_rules = full_k[("HTTPRoute", "apps-login")]["spec"]["rules"]
-        self.assertEqual([r["matches"][0]["path"]["value"] for r in full_rules], ["/oauth2/", "/terminal/", "/desk/"])
-        for r in full_rules:
+        self.assertEqual([r["matches"][0]["path"]["value"] for r in full_rules], ["/oauth2/", "/terminal/", "/desk/", "/"])
+        for r in full_rules[:-1]:
             self.assertNotIn("filters", r)
+        # Terminal-only Stream with desktop enabled redirects Exact `/` to desktop.path (`/desk/`).
+        self.assertEqual(
+            full_rules[-1],
+            {
+                "matches": [{"path": {"type": "Exact", "value": "/"}}],
+                "filters": [
+                    {
+                        "type": "RequestRedirect",
+                        "requestRedirect": {
+                            "path": {"type": "ReplaceFullPath", "replaceFullPath": "/desk/"},
+                            "statusCode": 302,
+                        },
+                    }
+                ],
+            },
+        )
         full_args = full_k[("Deployment", "apps-login")]["spec"]["template"]["spec"]["containers"][0]["args"]
         self.assertIn(
             "--upstream=http://app-terminal-broker.stream-lagerplanung.svc.cluster.local.:7681/desk/",

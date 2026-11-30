@@ -708,7 +708,10 @@ class TestSampleTerminalManifestsAndHelmParity(unittest.TestCase):
                     self.assertIn(f"--allowed-group=/sample-factory/{expected_name}/gitops", args)
 
                     route = by_kn[("HTTPRoute", "apps-login")]
-                    for rule in route["spec"]["rules"]:
+                    backend_rules = [r for r in route["spec"]["rules"] if r.get("backendRefs")]
+                    redirect_rules = [r for r in route["spec"]["rules"] if not r.get("backendRefs")]
+                    self.assertGreaterEqual(len(backend_rules), 2)
+                    for rule in backend_rules:
                         filters = rule.get("filters") or []
                         removed = [
                             hdr
@@ -718,6 +721,23 @@ class TestSampleTerminalManifestsAndHelmParity(unittest.TestCase):
                         ]
                         self.assertIn("X-Forwarded-Uri", removed)
                         self.assertIn("X-Original-URL", removed)
+                    self.assertEqual(
+                        redirect_rules,
+                        [
+                            {
+                                "matches": [{"path": {"type": "Exact", "value": "/"}}],
+                                "filters": [
+                                    {
+                                        "type": "RequestRedirect",
+                                        "requestRedirect": {
+                                            "path": {"type": "ReplaceFullPath", "replaceFullPath": "/terminal/"},
+                                            "statusCode": 302,
+                                        },
+                                    }
+                                ],
+                            }
+                        ],
+                    )
 
                     for np_name in (
                         "allow-app-terminal-broker",

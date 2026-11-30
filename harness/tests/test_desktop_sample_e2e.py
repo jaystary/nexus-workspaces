@@ -1198,7 +1198,10 @@ class TestSampleDesktopManifestsAndHelmParity(unittest.TestCase):
             ]
             self.assertIn("/terminal/", prefixes)
             self.assertIn("/desktop/", prefixes)
-            for rule in route["spec"]["rules"]:
+            backend_rules = [r for r in route["spec"]["rules"] if r.get("backendRefs")]
+            redirect_rules = [r for r in route["spec"]["rules"] if not r.get("backendRefs")]
+            self.assertGreaterEqual(len(backend_rules), 3)
+            for rule in backend_rules:
                 removed = [
                     hdr
                     for flt in (rule.get("filters") or [])
@@ -1207,6 +1210,23 @@ class TestSampleDesktopManifestsAndHelmParity(unittest.TestCase):
                 ]
                 self.assertIn("X-Forwarded-Uri", removed)
                 self.assertIn("X-Original-URL", removed)
+            self.assertEqual(
+                redirect_rules,
+                [
+                    {
+                        "matches": [{"path": {"type": "Exact", "value": "/"}}],
+                        "filters": [
+                            {
+                                "type": "RequestRedirect",
+                                "requestRedirect": {
+                                    "path": {"type": "ReplaceFullPath", "replaceFullPath": "/desktop/"},
+                                    "statusCode": 302,
+                                },
+                            }
+                        ],
+                    }
+                ],
+            )
 
             # Verify host-CNI desktop boundary allows TCP 18081 alongside 7682 between broker and sessions (#185).
             np_sess_in = by_kn[("NetworkPolicy", "allow-terminal-session-ingress")]

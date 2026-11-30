@@ -7265,6 +7265,9 @@ async fn app_login_client_created_repaired_removed_and_foreign_refused() {
         apps["redirectUris"],
         json!(["https://alpha.apps.nordwerk.example.org/oauth2/callback"])
     );
+    assert_eq!(apps["baseUrl"], "https://alpha.apps.nordwerk.example.org/");
+    assert_eq!(apps["rootUrl"], "");
+    assert_eq!(apps["adminUrl"], "");
     assert_eq!(apps["publicClient"], true);
     assert_eq!(apps["directAccessGrantsEnabled"], false);
     assert_eq!(
@@ -7275,6 +7278,15 @@ async fn app_login_client_created_repaired_removed_and_foreign_refused() {
         apps["attributes"][workspace_controller::identity::ATTR_POST_LOGOUT_REDIRECT_URIS],
         "https://alpha.apps.nordwerk.example.org/oauth2/sign_in"
     );
+    // Non-browser clients keep empty `baseUrl` (fail-closed against spurious return links).
+    for non_browser in ["stream-alpha", "stream-alpha-login", "stream-alpha-kernel"] {
+        let client = server.get_client_by_client_id(non_browser).unwrap();
+        assert_eq!(
+            client.get("baseUrl").and_then(Value::as_str).unwrap_or(""),
+            "",
+            "{non_browser} must keep empty baseUrl"
+        );
+    }
     assert_eq!(
         mapper_names(&apps),
         BTreeSet::from([
@@ -7326,12 +7338,14 @@ async fn app_login_client_created_repaired_removed_and_foreign_refused() {
         )
     );
 
-    // 3. Drift (a widened redirect URI, a widened post-logout URI, a dropped mapper) is repaired.
+    // 3. Drift (widened redirect URI, tampered baseUrl, widened post-logout URI, dropped mapper) is repaired.
     server.mutate_client_by_client_id("stream-alpha-apps", |c| {
         c.insert(
             "redirectUris".to_owned(),
             json!(["https://*.apps.nordwerk.example.org/*"]),
         );
+        c.insert("baseUrl".to_owned(), json!("https://evil.example.invalid/"));
+        c.insert("rootUrl".to_owned(), json!("https://evil.example.invalid"));
         c.get_mut("attributes")
             .unwrap()
             .as_object_mut()
@@ -7357,10 +7371,79 @@ async fn app_login_client_created_repaired_removed_and_foreign_refused() {
         json!(["https://alpha.apps.nordwerk.example.org/oauth2/callback"])
     );
     assert_eq!(
+        repaired["baseUrl"],
+        "https://alpha.apps.nordwerk.example.org/"
+    );
+    assert_eq!(repaired["rootUrl"], "");
+    assert_eq!(repaired["adminUrl"], "");
+    assert_eq!(
         repaired["attributes"][workspace_controller::identity::ATTR_POST_LOGOUT_REDIRECT_URIS],
         "https://alpha.apps.nordwerk.example.org/oauth2/sign_in"
     );
     assert!(mapper_names(&repaired).contains(MAPPER_APP_HUMAN));
+
+    // Clearing `baseUrl` alone also triggers drift repair, then stays idempotent.
+    server.mutate_client_by_client_id("stream-alpha-apps", |c| {
+        c.insert("baseUrl".to_owned(), json!(""));
+    });
+    assert_eq!(
+        reconcile(with_apps()).await.unwrap().action,
+        ReconcileAction::Updated
+    );
+    let repaired_base = server.get_client_by_client_id("stream-alpha-apps").unwrap();
+    assert_eq!(
+        repaired_base["baseUrl"],
+        "https://alpha.apps.nordwerk.example.org/"
+    );
+    assert_eq!(
+        reconcile(with_apps()).await.unwrap().action,
+        ReconcileAction::Unchanged
+    );
+
+    // Non-443 `app_entry_port` includes explicit port on `baseUrl`, `redirectUris`, and `post.logout.redirect.uris`.
+    let mut port_cfg = server.adapter_config(sa_path.clone(), StreamClientIdTemplate::default());
+    port_cfg.kernel_audience = Some("nordwerk-kernel-api".to_owned());
+    port_cfg.app_domain = Some(app_domain.to_owned());
+    port_cfg.app_entry_port = 8443;
+    let port_reconciler = IdentityReconciler::new(
+        IdentityReconcilerConfig::new(entry_domain).unwrap(),
+        fetcher.clone(),
+        KeycloakIdentityAdapter::new(port_cfg).unwrap(),
+    );
+    assert_eq!(
+        port_reconciler
+            .reconcile_stream(&with_apps())
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Updated
+    );
+    let port_apps = server.get_client_by_client_id("stream-alpha-apps").unwrap();
+    assert_eq!(
+        port_apps["baseUrl"],
+        "https://alpha.apps.nordwerk.example.org:8443/"
+    );
+    assert_eq!(
+        port_apps["redirectUris"],
+        json!(["https://alpha.apps.nordwerk.example.org:8443/oauth2/callback"])
+    );
+    assert_eq!(
+        port_apps["attributes"][workspace_controller::identity::ATTR_POST_LOGOUT_REDIRECT_URIS],
+        "https://alpha.apps.nordwerk.example.org:8443/oauth2/sign_in"
+    );
+    assert_eq!(
+        port_reconciler
+            .reconcile_stream(&with_apps())
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Unchanged
+    );
+    // Restore default 443 reconciler state before remaining checks.
+    assert_eq!(
+        reconcile(with_apps()).await.unwrap().action,
+        ReconcileAction::Updated
+    );
 
     // 4. Without the kernel the exchange audience goes away.
     reconcile(StreamIdentityTarget::new(alpha.clone(), Lifecycle::Active).with_applications(true))
@@ -8899,13 +8982,118 @@ async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isola
         ReconcileAction::Unchanged
     );
 
+    // 2b. Live Keycloak 26.8.2 verification of canonical `baseUrl` on `stream-<name>-apps`
+    //     (creation, non-browser emptiness, and drift repair when cleared or tampered).
+    let admin = kc.master_token().await;
+    let (_, alpha_apps_list) = kc
+        .admin(
+            http::Method::GET,
+            "/clients?clientId=stream-alpha-apps",
+            &admin,
+            None,
+        )
+        .await;
+    let alpha_apps_obj = alpha_apps_list
+        .as_array()
+        .and_then(|arr| arr.first())
+        .expect("live stream-alpha-apps must exist")
+        .clone();
+    assert_eq!(
+        alpha_apps_obj["baseUrl"], "https://alpha.apps.werkhof.example.org/",
+        "live Keycloak stream-alpha-apps must set canonical baseUrl"
+    );
+    assert_eq!(
+        alpha_apps_obj
+            .get("rootUrl")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+        ""
+    );
+    assert_eq!(
+        alpha_apps_obj
+            .get("adminUrl")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+        ""
+    );
+    assert_eq!(
+        alpha_apps_obj["redirectUris"],
+        json!(["https://alpha.apps.werkhof.example.org/oauth2/callback"])
+    );
+    for non_browser in [
+        "stream-alpha",
+        "stream-alpha-login",
+        "stream-alpha-kernel",
+        "stream-alpha-mcp",
+    ] {
+        let (_, list) = kc
+            .admin(
+                http::Method::GET,
+                &format!("/clients?clientId={non_browser}"),
+                &admin,
+                None,
+            )
+            .await;
+        let obj = list.as_array().and_then(|a| a.first()).unwrap();
+        assert_eq!(
+            obj.get("baseUrl").and_then(Value::as_str).unwrap_or(""),
+            "",
+            "live non-browser client {non_browser} must keep baseUrl empty"
+        );
+    }
+    let alpha_apps_uuid = alpha_apps_obj["id"].as_str().unwrap().to_owned();
+    for tampered_base in ["", "https://evil.example.invalid/"] {
+        let mut mutated = alpha_apps_obj.clone();
+        mutated
+            .as_object_mut()
+            .unwrap()
+            .insert("baseUrl".to_owned(), json!(tampered_base));
+        let (st, put_body) = kc
+            .admin(
+                http::Method::PUT,
+                &format!("/clients/{alpha_apps_uuid}"),
+                &admin,
+                Some(mutated),
+            )
+            .await;
+        assert_eq!(st, 204, "tampering live baseUrl failed: {put_body}");
+        assert_eq!(
+            reconciler
+                .reconcile_stream(&alpha_target)
+                .await
+                .unwrap()
+                .action,
+            ReconcileAction::Updated,
+            "live reconcile must repair tampered baseUrl={tampered_base:?}"
+        );
+        let (_, repaired_list) = kc
+            .admin(
+                http::Method::GET,
+                "/clients?clientId=stream-alpha-apps",
+                &admin,
+                None,
+            )
+            .await;
+        assert_eq!(
+            repaired_list[0]["baseUrl"],
+            "https://alpha.apps.werkhof.example.org/"
+        );
+    }
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&alpha_target)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Unchanged
+    );
+
     // 3. Wire Keycloak groups (`/werkhof/alpha/admin` -> `stream-alpha` role `admin`,
     //    `/werkhof/beta/admin` -> `stream-beta` role `admin`,
     //    `/werkhof/beta/beta-only` -> `stream-beta` role `beta-only`) and two users:
     //    - `alice`: in `/werkhof/alpha/admin`, `/werkhof/beta/admin`, AND `/werkhof/beta/beta-only`
     //      (proving distinct foreign-Stream role `beta-only` NEVER leaks into `alpha`'s `applicationRoles`!)
     //    - `bob`: ONLY in `/werkhof/beta/admin` and `/werkhof/beta/beta-only`
-    let admin = kc.master_token().await;
     let alpha_wl_uuid = kc.client_uuid(&admin, "stream-alpha").await;
     let beta_wl_uuid = kc.client_uuid(&admin, "stream-beta").await;
     let (_, alpha_admin_role) = kc
