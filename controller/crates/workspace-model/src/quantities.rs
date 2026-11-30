@@ -31,6 +31,47 @@ pub const MAX_SANDBOXED_INSTANCE_FAMILIES: usize = 16;
 /// Maximum number of entries in `installation.pools.controlPlane.tolerations` (`installation.schema.json`).
 pub const MAX_CONTROL_PLANE_TOLERATIONS: usize = 8;
 
+/// Maximum number of entries in `installation.core.hostServices` (`installation.schema.json`).
+pub const MAX_CORE_HOST_SERVICES: usize = 16;
+
+/// Maximum length of `installation.core.hostServices[].alias` (`installation.schema.json`).
+pub const MAX_CORE_HOST_SERVICE_ALIAS_LEN: usize = 32;
+
+/// Maximum number of Stream names in `installation.core.hostServices[].streams` (`installation.schema.json`).
+pub const MAX_CORE_HOST_SERVICE_STREAMS: usize = 64;
+
+/// Reserved virtual `workspace/*` aliases that `installation.core.hostServices[].alias` may never reuse.
+pub const RESERVED_HOST_SERVICE_ALIASES: &[&str] = &["gateway", "telemetry", "kernel"];
+
+/// Reserved host namespace prefixes that `installation.core.hostServices[].service` may never target
+/// (in addition to `default` and all installation-specific system/core namespaces).
+pub const RESERVED_HOST_SERVICE_NAMESPACE_PREFIXES: &[&str] =
+    &["kube-", "stream-", "adapter-", "scheduler-"];
+
+/// Default virtual ServiceAccount subject for a Stream's workload `federated-jwt` client
+/// (`installation.identity.workloadSubject`, `SPEC.md` §5.7).
+pub const DEFAULT_WORKLOAD_SUBJECT: &str = "system:serviceaccount:default:workload";
+
+/// Default virtual ServiceAccount subject for a Stream's kernel RFC 8693 token-exchange client
+/// (`installation.identity.kernelExchangeSubject`, `SPEC.md` §5.7).
+pub const DEFAULT_KERNEL_EXCHANGE_SUBJECT: &str = "system:serviceaccount:default:kernel-exchange";
+
+/// Default virtual ServiceAccount subject for a Stream's MCP/CLI RFC 8693 token-exchange client
+/// (`installation.identity.mcpExchangeSubject`, `SPEC.md` §5.7).
+pub const DEFAULT_MCP_EXCHANGE_SUBJECT: &str = "system:serviceaccount:default:mcp-exchange";
+
+/// Reserved built-in identity / Git client IDs that `installation.core.hostServices[].audience`
+/// may never target (`D19`).
+pub const RESERVED_HOST_SERVICE_AUDIENCES: &[&str] = &[
+    "forgejo",
+    "account",
+    "account-console",
+    "admin-cli",
+    "broker",
+    "realm-management",
+    "security-admin-console",
+];
+
 /// Exact positive CPU quantity in integer millicores (`SPEC.md` §4.2, `installation.schema.json`).
 ///
 /// `shortcut: CPU and byte quantities are bounded to u128 rather than arbitrary-precision
@@ -612,6 +653,72 @@ pub fn is_identity_client_id(raw: &str) -> bool {
 #[must_use]
 pub fn is_kernel_audience(raw: &str) -> bool {
     (1..=256).contains(&raw.len()) && is_token_ident_chars(raw)
+}
+
+/// Validates `core.hostServices[].alias` (`^[a-z](?:[a-z0-9-]{0,30}[a-z0-9])?$`, 1..=32,
+/// distinct from reserved `gateway`, `telemetry`, and `kernel`).
+#[must_use]
+pub fn is_host_service_alias(raw: &str) -> bool {
+    validate_rfc1035_label(raw, MAX_CORE_HOST_SERVICE_ALIAS_LEN).is_ok()
+        && !RESERVED_HOST_SERVICE_ALIASES.contains(&raw)
+}
+
+/// Returns true when `ns` is `default` or uses a reserved platform namespace prefix
+/// (`kube-*`, `stream-*`, `adapter-*`, `scheduler-*`).
+/// Installation-specific system and core namespaces are additionally enforced dynamically against
+/// `InstallationSpec` in `validate.rs`.
+#[must_use]
+pub fn is_reserved_host_service_namespace(ns: &str) -> bool {
+    ns == "default"
+        || RESERVED_HOST_SERVICE_NAMESPACE_PREFIXES
+            .iter()
+            .any(|prefix| ns.starts_with(prefix))
+}
+
+/// Validates `core.hostServices[].service` (`<namespace>/<serviceName>`: DNS-1123 namespace and
+/// RFC 1035 service name starting with a lowercase letter, refusing `default` and reserved prefixes).
+#[must_use]
+pub fn is_host_service_ref(raw: &str) -> bool {
+    let Some((ns, svc)) = raw.split_once('/') else {
+        return false;
+    };
+    !svc.contains('/')
+        && is_dns_label(ns)
+        && validate_rfc1035_label(svc, 63).is_ok()
+        && !is_reserved_host_service_namespace(ns)
+}
+
+/// Validates `core.hostServices[].audience` (1..=256 visible ASCII `0x21..=0x7e`, never starting
+/// with `stream-` and never `"forgejo"` or a Keycloak built-in client ID, `D19`).
+#[must_use]
+pub fn is_host_service_audience(raw: &str) -> bool {
+    (1..=256).contains(&raw.len())
+        && raw.bytes().all(|b| (b'!'..=b'~').contains(&b))
+        && !raw.starts_with("stream-")
+        && !RESERVED_HOST_SERVICE_AUDIENCES.contains(&raw)
+}
+
+/// Returns `true` when `audience` matches the derived Stream MCP OAuth 2.1 resource URI syntax
+/// `https://<valid-stream-name>-mcp.<app_domain>[:<port>]/mcp` (case-insensitive scheme/authority),
+/// shared between `check` (`validate.rs`) and `serve` (`keycloak.rs`) so they never disagree (`D19`).
+#[must_use]
+pub fn is_derived_mcp_resource_uri_for_app_domain(
+    audience: &str,
+    app_domain: &str,
+    app_entry_port: Option<u16>,
+) -> bool {
+    let lower = audience.to_ascii_lowercase();
+    let dom = app_domain.to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("https://") else {
+        return false;
+    };
+    let portless_suffix = format!("-mcp.{dom}/mcp");
+    let candidate = rest.strip_suffix(&portless_suffix).or_else(|| {
+        app_entry_port
+            .filter(|&p| p != 443)
+            .and_then(|p| rest.strip_suffix(&format!("-mcp.{dom}:{p}/mcp")))
+    });
+    candidate.is_some_and(is_stream_name)
 }
 
 fn is_token_ident_chars(raw: &str) -> bool {

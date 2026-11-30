@@ -15,19 +15,21 @@ use crate::domain::{AccessMode, Lifecycle, PoolKind, RuntimeKind, validate_rfc10
 use crate::quantities::{
     CpuMillicores, ExactBytes, K8sVersion, MAX_BOARD_ITEM, MAX_CONNECT_COMPONENT_CATEGORY_LEN,
     MAX_CONNECT_COMPONENT_DESCRIPTION_LEN, MAX_CONNECT_COMPONENT_LABEL_LEN, MAX_CONNECT_COMPONENTS,
-    MAX_CONTROL_PLANE_TOLERATIONS, MAX_LOGIN_REDIRECT_URIS, MAX_SAFE_MODEL_TOKENS,
-    MAX_SANDBOXED_INSTANCE_FAMILIES, UrlSchemeKind, has_non_zero_sha256_digest, is_adapter_name,
-    is_board_label, is_board_repo, is_cidr, is_connect_component_id, is_connect_component_text,
-    is_connect_component_url_syntax, is_connect_rights_file, is_desktop_work_volume_size,
-    is_dns_label, is_dns_subdomain, is_ec2_instance_family, is_entry_domain, is_factory_name,
-    is_git_revision, is_group_claim, is_group_scheme, is_https_redirect_uri, is_identity_client_id,
-    is_identity_group_url_template, is_k8s_label_key, is_k8s_label_value, is_k8s_taint_value,
-    is_kernel_audience, is_login_redirect_uri, is_mcp_scope, is_mcp_subject_dn, is_mcp_vendor_name,
-    is_namespaced_dns_label, is_namespaced_service_name, is_namespaced_subdomain, is_oci_chart_ref,
-    is_offer_service_name, is_pinned_image_ref, is_pod_security_version, is_provider_name,
-    is_qualified_dns_name, is_relative_repo_path, is_rfc1035_service_name, is_spiffe_id,
-    is_status_context, is_stream_name, is_trust_domain, is_url_path, is_usage_kind_name,
-    is_valid_url, is_workload_subject, parse_pem_ca_bundle, parse_ring_key,
+    MAX_CONTROL_PLANE_TOLERATIONS, MAX_CORE_HOST_SERVICE_STREAMS, MAX_CORE_HOST_SERVICES,
+    MAX_LOGIN_REDIRECT_URIS, MAX_SAFE_MODEL_TOKENS, MAX_SANDBOXED_INSTANCE_FAMILIES, UrlSchemeKind,
+    has_non_zero_sha256_digest, is_adapter_name, is_board_label, is_board_repo, is_cidr,
+    is_connect_component_id, is_connect_component_text, is_connect_component_url_syntax,
+    is_connect_rights_file, is_desktop_work_volume_size, is_dns_label, is_dns_subdomain,
+    is_ec2_instance_family, is_entry_domain, is_factory_name, is_git_revision, is_group_claim,
+    is_group_scheme, is_host_service_alias, is_host_service_audience, is_host_service_ref,
+    is_https_redirect_uri, is_identity_client_id, is_identity_group_url_template, is_k8s_label_key,
+    is_k8s_label_value, is_k8s_taint_value, is_kernel_audience, is_login_redirect_uri,
+    is_mcp_scope, is_mcp_subject_dn, is_mcp_vendor_name, is_namespaced_dns_label,
+    is_namespaced_service_name, is_namespaced_subdomain, is_oci_chart_ref, is_offer_service_name,
+    is_pinned_image_ref, is_pod_security_version, is_provider_name, is_qualified_dns_name,
+    is_relative_repo_path, is_rfc1035_service_name, is_spiffe_id, is_status_context,
+    is_stream_name, is_trust_domain, is_url_path, is_usage_kind_name, is_valid_url,
+    is_workload_subject, parse_pem_ca_bundle, parse_ring_key,
 };
 use crate::scheduler::{
     CoreSchedulerRuntimeSpec, CoreSchedulerSpec, MAX_SCHEDULER_VIEW_OBJECT_TYPES,
@@ -646,6 +648,32 @@ pub struct CoreAdaptersSpec {
     pub tolerations: Vec<K8sToleration>,
 }
 
+/// Validated optional host-cluster Service entry declared under `installation.core.hostServices[]`
+/// (`SPEC.md` §§4.2, 5.2, 5.7, 7.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreHostServiceSpec {
+    pub alias: String,
+    pub service: String,
+    pub port: u16,
+    pub pod_labels: BTreeMap<String, String>,
+    pub streams: Option<Vec<String>>,
+    pub workload_namespace: Option<String>,
+    pub audience: Option<String>,
+}
+
+impl CoreHostServiceSpec {
+    /// Returns true when this host service matches `stream_name` (either `streams` is omitted or
+    /// explicitly lists `stream_name`). Callers must additionally check `usesKernel: true` and
+    /// non-`pushBroker`.
+    #[must_use]
+    pub fn applies_to_stream(&self, stream_name: &str) -> bool {
+        match self.streams {
+            None => true,
+            Some(ref allowed) => allowed.iter().any(|s| s == stream_name),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoreSpec {
     pub kernel: CoreServiceEndpoint,
@@ -661,6 +689,7 @@ pub struct CoreSpec {
     pub adapters: Option<CoreAdaptersSpec>,
     pub scheduler_runtime: Option<CoreSchedulerRuntimeSpec>,
     pub schedulers: Vec<CoreSchedulerSpec>,
+    pub host_services: Vec<CoreHostServiceSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2946,15 +2975,15 @@ fn validate_installation_spec(
             let eff_wl = ident
                 .workload_subject
                 .as_deref()
-                .unwrap_or("system:serviceaccount:default:workload");
+                .unwrap_or(crate::quantities::DEFAULT_WORKLOAD_SUBJECT);
             let eff_ke = ident
                 .kernel_exchange_subject
                 .as_deref()
-                .unwrap_or("system:serviceaccount:default:kernel-exchange");
+                .unwrap_or(crate::quantities::DEFAULT_KERNEL_EXCHANGE_SUBJECT);
             let eff_mcp = ident
                 .mcp_exchange_subject
                 .as_deref()
-                .unwrap_or("system:serviceaccount:default:mcp-exchange");
+                .unwrap_or(crate::quantities::DEFAULT_MCP_EXCHANGE_SUBJECT);
             if eff_wl == eff_ke {
                 ctx.err_val(
                     "/installation/identity/kernelExchangeSubject",
@@ -4366,6 +4395,7 @@ fn validate_core(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<CoreSpec> {
             "adapters",
             "schedulerRuntime",
             "schedulers",
+            "hostServices",
         ],
     );
     let kernel = ctx
@@ -4525,7 +4555,18 @@ fn validate_core(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<CoreSpec> {
         );
         scheduler_runtime_ok = false;
     }
-    if !adapters_ok || !scheduler_runtime_ok || !schedulers_ok {
+    let mut host_services_ok = true;
+    let host_services = match obj.get("hostServices") {
+        Some(v) => match validate_core_host_services(ctx, v, kernel_audience.as_deref()) {
+            Some(list) => list,
+            None => {
+                host_services_ok = false;
+                Vec::new()
+            }
+        },
+        None => Vec::new(),
+    };
+    if !adapters_ok || !scheduler_runtime_ok || !schedulers_ok || !host_services_ok {
         return None;
     }
 
@@ -4543,7 +4584,249 @@ fn validate_core(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<CoreSpec> {
         adapters,
         scheduler_runtime,
         schedulers,
+        host_services,
     })
+}
+
+fn validate_core_host_services(
+    ctx: &mut ValidatorCtx<'_>,
+    val: &Value,
+    kernel_audience: Option<&str>,
+) -> Option<Vec<CoreHostServiceSpec>> {
+    let p = "/installation/core/hostServices";
+    let Some(arr) = val.as_array() else {
+        ctx.err_val(
+            p,
+            "schema-invalid-type",
+            "schema",
+            "`/installation/core/hostServices` must be a list",
+        );
+        return None;
+    };
+    if arr.len() > MAX_CORE_HOST_SERVICES {
+        ctx.err_val(
+            p,
+            "schema-out-of-range",
+            "schema",
+            format!("`/installation/core/hostServices` must contain at most {MAX_CORE_HOST_SERVICES} items"),
+        );
+        return None;
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    let mut seen_aliases = BTreeSet::new();
+    let mut seen_audiences = BTreeSet::new();
+    let mut ok = true;
+    for (idx, item) in arr.iter().enumerate() {
+        let ip = join_index(p, idx);
+        let Some(item_obj) = ctx.require_object(item, &ip) else {
+            ok = false;
+            continue;
+        };
+        let before = ctx.findings.len();
+        ctx.check_closed_keys(
+            item_obj,
+            &ip,
+            &[
+                "alias",
+                "service",
+                "port",
+                "podLabels",
+                "streams",
+                "workloadNamespace",
+                "audience",
+            ],
+        );
+        if ctx.findings.len() > before {
+            ok = false;
+        }
+        let alias = ctx
+            .require_formatted_string(
+                item_obj,
+                &ip,
+                "alias",
+                is_host_service_alias,
+                "schema",
+                "must be a 1..=32 character lowercase label (^[a-z](?:[a-z0-9-]{0,30}[a-z0-9])?$) distinct from `gateway`, `telemetry`, and `kernel`",
+            )
+            .and_then(|a| {
+                if !seen_aliases.insert(a.clone()) {
+                    ctx.err_val(
+                        &join_pointer(&ip, "alias"),
+                        "host-service-duplicate-alias",
+                        "U9",
+                        format!("duplicate host service alias `{a}` in `/installation/core/hostServices`"),
+                    );
+                    None
+                } else {
+                    Some(a)
+                }
+            });
+        let service = ctx.require_formatted_string(
+            item_obj,
+            &ip,
+            "service",
+            is_host_service_ref,
+            "W9",
+            "must be `<namespace>/<serviceName>` (DNS-1123 namespace, RFC 1035 service name) outside `default` and reserved prefixes (`kube-*`, `stream-*`, `adapter-*`, `scheduler-*`)",
+        );
+        let port = ctx.require_port(item_obj, &ip, "port");
+        let pod_labels = ctx
+            .require_field(item_obj, &ip, "podLabels")
+            .and_then(|v| ctx.validate_k8s_label_map(v, &join_pointer(&ip, "podLabels")));
+
+        let mut streams_ok = true;
+        let streams = match item_obj.get("streams") {
+            Some(v) => {
+                let sp = join_pointer(&ip, "streams");
+                match v.as_array() {
+                    Some(list)
+                        if !list.is_empty() && list.len() <= MAX_CORE_HOST_SERVICE_STREAMS =>
+                    {
+                        let mut parsed = Vec::with_capacity(list.len());
+                        let mut seen = BTreeSet::new();
+                        for (sidx, sv) in list.iter().enumerate() {
+                            let sip = join_index(&sp, sidx);
+                            if let Some(s) = ctx.as_string(sv, &sip) {
+                                if !is_stream_name(&s) {
+                                    ctx.err_val(
+                                        &sip,
+                                        "schema-invalid-format",
+                                        "schema",
+                                        format!("`{sip}` must be a valid Stream name (1..=35 character RFC 1035 label)"),
+                                    );
+                                    streams_ok = false;
+                                } else if !seen.insert(s.clone()) {
+                                    ctx.err_val(
+                                        &sip,
+                                        "schema-duplicate-item",
+                                        "schema",
+                                        format!("`{sp}` contains duplicate Stream `{s}`"),
+                                    );
+                                    streams_ok = false;
+                                } else {
+                                    parsed.push(s);
+                                }
+                            } else {
+                                streams_ok = false;
+                            }
+                        }
+                        if streams_ok { Some(parsed) } else { None }
+                    }
+                    Some(_) => {
+                        ctx.err_val(
+                            &sp,
+                            "schema-out-of-range",
+                            "schema",
+                            format!("`{sp}` must contain 1..={MAX_CORE_HOST_SERVICE_STREAMS} unique Stream names when present"),
+                        );
+                        streams_ok = false;
+                        None
+                    }
+                    None => {
+                        ctx.err_val(
+                            &sp,
+                            "schema-invalid-type",
+                            "schema",
+                            format!("`{sp}` must be a list of Stream names"),
+                        );
+                        streams_ok = false;
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+
+        let mut workload_ns_ok = true;
+        let workload_namespace = match item_obj.get("workloadNamespace") {
+            Some(v) => {
+                let wp = join_pointer(&ip, "workloadNamespace");
+                match ctx.as_string(v, &wp) {
+                    Some(s) if is_dns_label(&s) && s != "kube-system" => Some(s),
+                    Some(_) => {
+                        ctx.err_val(
+                            &wp,
+                            "schema-invalid-format",
+                            "schema",
+                            format!("`{wp}` must be a valid RFC 1123 DNS label (1..=63) distinct from `kube-system`"),
+                        );
+                        workload_ns_ok = false;
+                        None
+                    }
+                    None => {
+                        workload_ns_ok = false;
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+
+        let mut audience_ok = true;
+        let audience = match item_obj.get("audience") {
+            Some(v) => {
+                let ap = join_pointer(&ip, "audience");
+                match ctx.as_string(v, &ap) {
+                    Some(s) if !is_host_service_audience(&s) => {
+                        ctx.err_val(
+                            &ap,
+                            "schema-d19-host-service-audience",
+                            "D19",
+                            format!("`{ap}` must be 1..=256 visible ASCII characters, never starting with `stream-` and never `forgejo` or a built-in Keycloak client (`D19`)"),
+                        );
+                        audience_ok = false;
+                        None
+                    }
+                    Some(s) if kernel_audience == Some(s.as_str()) => {
+                        ctx.err_val(
+                            &ap,
+                            "host-service-audience-collision",
+                            "D19",
+                            format!("`{ap}` (`{s}`) must be distinct from `installation.core.kernelAudience` (`D19`)"),
+                        );
+                        audience_ok = false;
+                        None
+                    }
+                    Some(s) if !seen_audiences.insert(s.clone()) => {
+                        ctx.err_val(
+                            &ap,
+                            "host-service-duplicate-audience",
+                            "D19",
+                            format!("duplicate host service audience `{s}` in `/installation/core/hostServices` (`D19`)"),
+                        );
+                        audience_ok = false;
+                        None
+                    }
+                    Some(s) => Some(s),
+                    None => {
+                        audience_ok = false;
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+
+        match (alias, service, port, pod_labels) {
+            (Some(alias), Some(service), Some(port), Some(pod_labels))
+                if streams_ok && workload_ns_ok && audience_ok =>
+            {
+                out.push(CoreHostServiceSpec {
+                    alias,
+                    service,
+                    port,
+                    pod_labels,
+                    streams,
+                    workload_namespace,
+                    audience,
+                });
+            }
+            _ => {
+                ok = false;
+            }
+        }
+    }
+    if ok { Some(out) } else { None }
 }
 
 fn validate_core_scheduler_runtime(

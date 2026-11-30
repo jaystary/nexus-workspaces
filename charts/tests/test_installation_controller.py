@@ -3130,6 +3130,100 @@ class InstallationControllerChartTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError, msg=f"expected fail-closed for {bad_label}"):
                     render_mutated(bad)
 
+    def test_core_host_services_controller_env_and_fail_closed(self) -> None:
+        # 1. Default fixtures without hostServices omit WORKSPACE_CONTROLLER_HOST_SERVICE_AUDIENCES_JSON (zero drift).
+        for label, docs in (("standalone", self.standalone_docs), ("nordwerk", self.nordwerk_docs)):
+            with self.subTest(fixture_zero_drift=label):
+                dep = one_by_kind(docs, "Deployment")
+                ctrl_c = next(c for c in dep["spec"]["template"]["spec"]["containers"] if c["name"] == "workspace-controller")
+                envs = env_map(ctrl_c)
+                self.assertNotIn("WORKSPACE_CONTROLLER_HOST_SERVICE_AUDIENCES_JSON", envs)
+
+        # 2. hostServices without any `audience` field also omits the env var (zero drift).
+        nw_no_aud = copy.deepcopy(self.nordwerk_doc)
+        nw_no_aud["installation"]["core"]["hostServices"] = [
+            {
+                "alias": "shared-helper",
+                "service": "platform-mod/helper-svc",
+                "port": 9443,
+                "podLabels": {"app": "helper"},
+            }
+        ]
+        dep_no_aud = one_by_kind(render_mutated(nw_no_aud), "Deployment")
+        ctrl_no_aud = next(c for c in dep_no_aud["spec"]["template"]["spec"]["containers"] if c["name"] == "workspace-controller")
+        self.assertNotIn("WORKSPACE_CONTROLLER_HOST_SERVICE_AUDIENCES_JSON", env_map(ctrl_no_aud))
+
+        # 3. hostServices with `audience` entries emits canonical sorted JSON env var paired with Rust source.
+        nw_aud = copy.deepcopy(self.nordwerk_doc)
+        nw_aud["installation"]["core"]["hostServices"] = [
+            {
+                "alias": "zeta-api",
+                "service": "platform-mod/zeta-svc",
+                "port": 8443,
+                "podLabels": {"app": "zeta"},
+                "audience": "mod-zeta-api",
+            },
+            {
+                "alias": "alpha-api",
+                "service": "platform-mod/alpha-svc",
+                "port": 8444,
+                "podLabels": {"app": "alpha"},
+                "streams": ["abrechnung"],
+                "workloadNamespace": "apps",
+                "audience": "mod-alpha-api",
+            },
+        ]
+        dep_aud = one_by_kind(render_mutated(nw_aud), "Deployment")
+        ctrl_aud = next(c for c in dep_aud["spec"]["template"]["spec"]["containers"] if c["name"] == "workspace-controller")
+        envs = env_map(ctrl_aud)
+        self.assertEqual(sorted(set(envs.keys()) - self.rust_env_vars), [])
+        self.assertEqual(
+            json.loads(envs["WORKSPACE_CONTROLLER_HOST_SERVICE_AUDIENCES_JSON"]["value"]),
+            [
+                {"alias": "alpha-api", "audience": "mod-alpha-api", "streams": ["abrechnung"], "workloadNamespace": "apps"},
+                {"alias": "zeta-api", "audience": "mod-zeta-api"},
+            ],
+        )
+
+        # 4. Fail-closed invalid hostServices cases (including real nordwerk core/identity/trust/entry namespaces, C1/H1/L4/L5).
+        valid_hs = {
+            "alias": "catalog-api",
+            "service": "platform-mod/catalog-svc",
+            "port": 8443,
+            "podLabels": {"app": "catalog"},
+            "audience": "mod-catalog-api",
+        }
+        nw_with_app = copy.deepcopy(self.nordwerk_doc)
+        nw_with_app["installation"]["entry"]["appDomain"] = "apps.nordwerk.example.org"
+        for bad_label, base_doc, bad_list in (
+            ("reserved-alias-gateway", self.nordwerk_doc, [{**valid_hs, "alias": "gateway"}]),
+            ("duplicate-alias", self.nordwerk_doc, [valid_hs, {**valid_hs, "audience": "mod-catalog-2"}]),
+            ("service-leading-digit", self.nordwerk_doc, [{**valid_hs, "service": "platform-mod/1catalog"}]),
+            ("reserved-ns-default", self.nordwerk_doc, [{**valid_hs, "service": "default/kubernetes"}]),
+            ("reserved-ns-kube-system", self.nordwerk_doc, [{**valid_hs, "service": "kube-system/dns"}]),
+            ("reserved-ns-stream", self.nordwerk_doc, [{**valid_hs, "service": "stream-a/svc"}]),
+            ("reserved-ns-adapter", self.nordwerk_doc, [{**valid_hs, "service": "adapter-erp/proxy"}]),
+            ("reserved-ns-scheduler", self.nordwerk_doc, [{**valid_hs, "service": "scheduler-main/worker"}]),
+            ("nordwerk-identity-ns", self.nordwerk_doc, [{**valid_hs, "service": "id-sys/idp-http"}]),
+            ("nordwerk-kernel-ns", self.nordwerk_doc, [{**valid_hs, "service": "kern-sys/kernel-api"}]),
+            ("nordwerk-trust-ns", self.nordwerk_doc, [{**valid_hs, "service": "trust-root/spire-server"}]),
+            ("nordwerk-gateway-ns", self.nordwerk_doc, [{**valid_hs, "service": "edge-gw/other-svc"}]),
+            ("nordwerk-telemetry-ns", self.nordwerk_doc, [{**valid_hs, "service": "obs-sys/otel"}]),
+            ("nordwerk-entry-ns", self.nordwerk_doc, [{**valid_hs, "service": "edge-entry/gw"}]),
+            ("audience-stream-prefix", self.nordwerk_doc, [{**valid_hs, "audience": "stream-alpha"}]),
+            ("audience-forgejo", self.nordwerk_doc, [{**valid_hs, "audience": "forgejo"}]),
+            ("audience-kc-realm-management", self.nordwerk_doc, [{**valid_hs, "audience": "realm-management"}]),
+            ("audience-equals-kernel", self.nordwerk_doc, [{**valid_hs, "audience": self.nordwerk_doc["installation"]["core"]["kernelAudience"]}]),
+            ("audience-equals-controller", self.nordwerk_doc, [{**valid_hs, "audience": self.nordwerk_doc["installation"]["controller"]["identityClientId"]}]),
+            ("audience-mcp-uri-undeclared", nw_with_app, [{**valid_hs, "audience": "https://ledger-mcp.apps.nordwerk.example.org/mcp"}]),
+            ("duplicate-audience", self.nordwerk_doc, [valid_hs, {**valid_hs, "alias": "catalog-2"}]),
+        ):
+            with self.subTest(bad_ctrl_hs=bad_label):
+                bad = copy.deepcopy(base_doc)
+                bad["installation"]["core"]["hostServices"] = bad_list
+                with self.assertRaises(RuntimeError, msg=f"expected fail-closed for {bad_label}"):
+                    render_mutated(bad)
+
 
 if __name__ == "__main__":
     unittest.main()

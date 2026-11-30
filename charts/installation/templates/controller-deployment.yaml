@@ -12,6 +12,10 @@ monthly epic budget enforcement env wiring when `installation.budgets` is presen
 {{- $inst := .Values.installation -}}
 {{- $ctrlVals := .Values.controller | default dict -}}
 {{- $hasCore := eq (include "installation.hasCore" .) "true" -}}
+{{- $hostServiceAudiencesJson := "" -}}
+{{- if $hasCore -}}
+  {{- $hostServiceAudiencesJson = include "installation.hostServiceAudiencesJson" . -}}
+{{- end -}}
 {{- $hasConnect := eq (include "installation.hasConnect" .) "true" -}}
 {{- $hasBudgets := eq (include "installation.hasBudgets" .) "true" -}}
 {{- $ctrlNs := required "installation.controller.namespace is required" $inst.controller.namespace -}}
@@ -673,6 +677,10 @@ spec:
               value: {{ $kernelUrl | quote }}
             - name: WORKSPACE_CONTROLLER_KERNEL_AUDIENCE
               value: {{ $kernelAudience | quote }}
+            {{- if not (empty $hostServiceAudiencesJson) }}
+            - name: WORKSPACE_CONTROLLER_HOST_SERVICE_AUDIENCES_JSON
+              value: {{ $hostServiceAudiencesJson | quote }}
+            {{- end }}
             {{- if not (empty $kernelExchangeSubject) }}
             - name: WORKSPACE_CONTROLLER_IDENTITY_KERNEL_EXCHANGE_SUBJECT
               value: {{ $kernelExchangeSubject | quote }}

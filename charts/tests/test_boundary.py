@@ -5468,6 +5468,157 @@ class Phase3SchedulerGatewayAndPushBrokerTests(unittest.TestCase):
         ]
         self.assertLessEqual(len(max_proj_cm["data"]["kernel-values-overlay.json"].encode("utf-8")), 524288)
 
+    def test_core_host_services_boundary_networkpolicies_and_fail_closed(self) -> None:
+        nw_inst = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "installation.yaml").read_text(encoding="utf-8"))
+        sa_inst = yaml.safe_load((FIXTURES_DIR / "standalone" / "installation.yaml").read_text(encoding="utf-8"))
+        ab_stream = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "streams" / "abrechnung.yaml").read_text(encoding="utf-8"))
+        vs_stream = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "streams" / "versand.yaml").read_text(encoding="utf-8"))
+        sa_stream = yaml.safe_load((FIXTURES_DIR / "standalone" / "streams" / "atelier.yaml").read_text(encoding="utf-8"))
+
+        # 1. Omitted and empty hostServices render zero allow-workload-to-host-services policies (zero drift).
+        base_docs = self._helm_render(REPO_ROOT / "charts" / "boundary", "bd-hs-base", [nw_inst, ab_stream])
+        self.assertEqual(
+            [d for d in base_docs if d["kind"] == "NetworkPolicy" and "host-services" in d["metadata"]["name"]],
+            [],
+        )
+        empty_inst = copy.deepcopy(nw_inst)
+        empty_inst["installation"]["core"]["hostServices"] = []
+        empty_docs = self._helm_render(REPO_ROOT / "charts" / "boundary", "bd-hs-empty", [empty_inst, ab_stream])
+        self.assertEqual(base_docs, empty_docs)
+
+        # 2. Single scoped entry renders exact NetworkPolicy/allow-workload-to-host-services-<workloadNamespace>
+        #    (always suffixed so adding another group never causes rename churn, L1).
+        scoped_inst = copy.deepcopy(nw_inst)
+        scoped_entry = {
+            "alias": "catalog-api",
+            "service": "platform-mod/catalog-svc",
+            "port": 8443,
+            "podLabels": {"app.kubernetes.io/name": "catalog-svc"},
+            "streams": ["abrechnung"],
+            "workloadNamespace": "apps",
+            "audience": "mod-catalog-api",
+        }
+        scoped_inst["installation"]["core"]["hostServices"] = [scoped_entry]
+        scoped_docs = self._helm_render(REPO_ROOT / "charts" / "boundary", "bd-hs-scoped", [scoped_inst, ab_stream])
+        hs_nps = [d for d in scoped_docs if d["kind"] == "NetworkPolicy" and "host-services" in d["metadata"]["name"]]
+        self.assertEqual([d["metadata"]["name"] for d in hs_nps], ["allow-workload-to-host-services-apps"])
+        self.assertEqual(
+            hs_nps[0]["spec"]["podSelector"],
+            {"matchLabels": {"vcluster.loft.sh/managed-by": "vc-abrechnung", "vcluster.loft.sh/namespace": "apps"}},
+        )
+        self.assertEqual(
+            hs_nps[0]["spec"]["egress"],
+            [
+                {
+                    "to": [
+                        {
+                            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "platform-mod"}},
+                            "podSelector": {"matchLabels": {"app.kubernetes.io/name": "catalog-svc"}},
+                        }
+                    ],
+                    "ports": [{"protocol": "TCP", "port": 8443}],
+                }
+            ],
+        )
+
+        # 3. Non-matching Stream (via `streams` filter), `usesKernel: false` Stream, and `pushBroker` Stream emit zero host-services NP.
+        other_docs = self._helm_render(REPO_ROOT / "charts" / "boundary", "bd-hs-other", [scoped_inst, vs_stream])
+        self.assertEqual(
+            [d for d in other_docs if d["kind"] == "NetworkPolicy" and "host-services" in d["metadata"]["name"]],
+            [],
+        )
+        no_kern_stream = copy.deepcopy(ab_stream)
+        no_kern_stream["stream"]["usesKernel"] = False
+        unscoped_inst = copy.deepcopy(nw_inst)
+        unscoped_inst["installation"]["core"]["hostServices"] = [
+            {
+                "alias": "shared-helper",
+                "service": "platform-mod/helper-svc",
+                "port": 9443,
+                "podLabels": {"app": "helper"},
+            }
+        ]
+        no_kern_docs = self._helm_render(REPO_ROOT / "charts" / "boundary", "bd-hs-nokern", [unscoped_inst, no_kern_stream])
+        self.assertEqual(
+            [d for d in no_kern_docs if d["kind"] == "NetworkPolicy" and "host-services" in d["metadata"]["name"]],
+            [],
+        )
+
+        # 4. Multiple distinct workloadNamespace groups split policies cleanly so no namespace bleeds egress.
+        multi_inst = copy.deepcopy(nw_inst)
+        multi_inst["installation"]["core"]["hostServices"] = [
+            scoped_entry,
+            {
+                "alias": "shared-helper",
+                "service": "platform-mod/helper-svc",
+                "port": 9443,
+                "podLabels": {"app": "helper"},
+            },
+        ]
+        multi_docs = self._helm_render(REPO_ROOT / "charts" / "boundary", "bd-hs-multi", [multi_inst, ab_stream])
+        multi_nps = {
+            d["metadata"]["name"]: d
+            for d in multi_docs
+            if d["kind"] == "NetworkPolicy" and "host-services" in d["metadata"]["name"]
+        }
+        self.assertEqual(set(multi_nps.keys()), {"allow-workload-to-host-services", "allow-workload-to-host-services-apps"})
+        self.assertEqual(
+            multi_nps["allow-workload-to-host-services"]["spec"]["podSelector"],
+            {"matchLabels": {"vcluster.loft.sh/managed-by": "vc-abrechnung"}},
+        )
+        self.assertEqual(
+            multi_nps["allow-workload-to-host-services-apps"]["spec"]["podSelector"],
+            {"matchLabels": {"vcluster.loft.sh/managed-by": "vc-abrechnung", "vcluster.loft.sh/namespace": "apps"}},
+        )
+
+        # 5. M3: Top-level `hostServices` values override is unconditionally forbidden (boundary reads
+        #    exclusively from `installation.core.hostServices`).
+        for bad_top_label, base_inst_doc, base_stream_doc in (
+            ("with-core-matching", scoped_inst, ab_stream),
+            ("with-core-undeclared", nw_inst, ab_stream),
+            ("standalone", sa_inst, sa_stream),
+        ):
+            with self.subTest(forbidden_top_level_hostServices=bad_top_label):
+                with self.assertRaises(AssertionError):
+                    self._helm_render(
+                        REPO_ROOT / "charts" / "boundary",
+                        f"bd-hs-top-{bad_top_label}",
+                        [base_inst_doc, base_stream_doc, {"hostServices": [scoped_entry]}],
+                    )
+
+        # 6. Fail-closed invalid hostServices cases (including real nordwerk core/identity/trust/entry namespaces, C1/H1/L4/L5).
+        nw_with_app = copy.deepcopy(nw_inst)
+        nw_with_app["installation"]["entry"]["appDomain"] = "apps.nordwerk.example.org"
+        for bad_label, base_doc, bad_hs in (
+            ("reserved-alias-kernel", nw_inst, [{**scoped_entry, "alias": "kernel"}]),
+            ("service-leading-digit", nw_inst, [{**scoped_entry, "service": "platform-mod/1catalog"}]),
+            ("reserved-ns-default", nw_inst, [{**scoped_entry, "service": "default/kubernetes"}]),
+            ("reserved-ns-kube-system", nw_inst, [{**scoped_entry, "service": "kube-system/kube-dns"}]),
+            ("reserved-ns-kube-public", nw_inst, [{**scoped_entry, "service": "kube-public/svc"}]),
+            ("reserved-ns-stream", nw_inst, [{**scoped_entry, "service": "stream-alpha/svc"}]),
+            ("reserved-ns-adapter", nw_inst, [{**scoped_entry, "service": "adapter-erp/proxy"}]),
+            ("reserved-ns-scheduler", nw_inst, [{**scoped_entry, "service": "scheduler-main/worker"}]),
+            ("nordwerk-identity-ns", nw_inst, [{**scoped_entry, "service": "id-sys/idp-http"}]),
+            ("nordwerk-kernel-ns", nw_inst, [{**scoped_entry, "service": "kern-sys/kernel-api"}]),
+            ("nordwerk-trust-ns", nw_inst, [{**scoped_entry, "service": "trust-root/spire-server"}]),
+            ("nordwerk-gateway-ns", nw_inst, [{**scoped_entry, "service": "edge-gw/other-svc"}]),
+            ("nordwerk-telemetry-ns", nw_inst, [{**scoped_entry, "service": "obs-sys/otel"}]),
+            ("nordwerk-entry-ns", nw_inst, [{**scoped_entry, "service": "edge-entry/gw"}]),
+            ("reserved-ns-controller", nw_inst, [{**scoped_entry, "service": f"{nw_inst['installation']['controller']['namespace']}/webhook"}]),
+            ("empty-podLabels", nw_inst, [{**scoped_entry, "podLabels": {}}]),
+            ("audience-stream-prefix", nw_inst, [{**scoped_entry, "audience": "stream-abrechnung"}]),
+            ("audience-forgejo", nw_inst, [{**scoped_entry, "audience": "forgejo"}]),
+            ("audience-kc-realm-management", nw_inst, [{**scoped_entry, "audience": "realm-management"}]),
+            ("audience-kernel-collision", nw_inst, [{**scoped_entry, "audience": nw_inst["installation"]["core"]["kernelAudience"]}]),
+            ("audience-mcp-uri-undeclared-stream", nw_with_app, [{**scoped_entry, "audience": "https://ledger-mcp.apps.nordwerk.example.org/mcp"}]),
+            ("reach-alias-collision", nw_inst, [{**scoped_entry, "alias": "lagerplanung-lager-api"}]),
+        ):
+            with self.subTest(bad_boundary_hs=bad_label):
+                bad_inst = copy.deepcopy(base_doc)
+                bad_inst["installation"]["core"]["hostServices"] = bad_hs
+                with self.assertRaises(AssertionError, msg=f"boundary admitted invalid hostServices case {bad_label}"):
+                    self._helm_render(REPO_ROOT / "charts" / "boundary", f"bd-hs-bad-{bad_label}", [bad_inst, ab_stream])
+
 
 def _cpu_milli(qty: str) -> int:
     return int(qty[:-1]) if qty.endswith("m") else round(float(qty) * 1000)

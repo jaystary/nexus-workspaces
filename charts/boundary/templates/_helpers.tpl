@@ -940,3 +940,201 @@ false
 {{- end -}}
 {{- $out | toJson -}}
 {{- end -}}
+
+{{- /*
+Validates a hostServices list fail-closed and emits YAML array of entries matching this Stream
+(when usesKernel: true and not pushBroker), or empty string when none apply (SPEC.md sections 4.2, 5.2, 5.7).
+*/ -}}
+{{- define "boundary.validateAndFilterHostServices" -}}
+{{- $field := .field -}}
+{{- $raw := .items -}}
+{{- $inst := .inst -}}
+{{- $stream := .stream -}}
+{{- $isPushBroker := .isPushBroker -}}
+{{- if or (kindIs "invalid" $raw) (not (kindIs "slice" $raw)) -}}
+  {{- fail (printf "%s must be a list when present" $field) -}}
+{{- end -}}
+{{- if gt (len $raw) 16 -}}
+  {{- fail (printf "%s must contain at most 16 entries, got %d" $field (len $raw)) -}}
+{{- end -}}
+{{- $core := index $inst "core" -}}
+{{- $kernelAud := toString (index $core "kernelAudience") -}}
+{{- $ctrlId := toString (required "installation.controller.identityClientId is required" $inst.controller.identityClientId) -}}
+{{- $ctrlNs := toString (required "installation.controller.namespace is required" $inst.controller.namespace) -}}
+{{- $delNs := toString (required "installation.delivery.namespace is required" $inst.delivery.namespace) -}}
+{{- $forbiddenNs := list "default" $ctrlNs $delNs (toString $inst.entry.dataPlaneNamespace) (toString $inst.host.dns.namespace) (index (splitList "/" (toString $core.kernel.service)) 0) (index (splitList "/" (toString $core.gateway.service)) 0) (index (splitList "/" (toString $core.telemetry.service)) 0) (index (splitList "/" (toString $core.spiffeTrustBundleConfigMap)) 0) -}}
+{{- if contains "/" (toString $inst.entry.gateway) -}}
+  {{- $forbiddenNs = append $forbiddenNs (index (splitList "/" (toString $inst.entry.gateway)) 0) -}}
+{{- end -}}
+{{- if and (hasKey $inst.identity "service") (not (kindIs "invalid" (index $inst.identity "service"))) (contains "/" (toString (index $inst.identity "service"))) -}}
+  {{- $forbiddenNs = append $forbiddenNs (index (splitList "/" (toString (index $inst.identity "service"))) 0) -}}
+{{- end -}}
+{{- if and (hasKey $core "adapters") (kindIs "map" (index $core "adapters")) (hasKey (index $core "adapters") "credentialGateway") (kindIs "map" (index (index $core "adapters") "credentialGateway")) (hasKey (index (index $core "adapters") "credentialGateway") "service") -}}
+  {{- $cgwSvc := toString (index (index (index $core "adapters") "credentialGateway") "service") -}}
+  {{- if contains "/" $cgwSvc -}}
+    {{- $forbiddenNs = append $forbiddenNs (index (splitList "/" $cgwSvc) 0) -}}
+  {{- end -}}
+{{- end -}}
+{{- $connectId := "" -}}
+{{- $appEntryPort := 0 -}}
+{{- if and (hasKey $inst "connect") (kindIs "map" (index $inst "connect")) -}}
+  {{- $conn := index $inst "connect" -}}
+  {{- if hasKey $conn "clientId" -}}
+    {{- $connectId = toString (index $conn "clientId") -}}
+  {{- end -}}
+  {{- if and (hasKey $conn "entryPort") (not (kindIs "invalid" (index $conn "entryPort"))) -}}
+    {{- $appEntryPort = int (index $conn "entryPort") -}}
+  {{- end -}}
+{{- end -}}
+{{- $appDomain := "" -}}
+{{- if and (hasKey $inst.entry "appDomain") (not (kindIs "invalid" (index $inst.entry "appDomain"))) -}}
+  {{- $appDomain = toString (index $inst.entry "appDomain") -}}
+{{- end -}}
+{{- $seenAliases := dict -}}
+{{- $seenAudiences := dict -}}
+{{- $matching := list -}}
+{{- range $idx, $hs := $raw -}}
+  {{- if not (kindIs "map" $hs) -}}
+    {{- fail (printf "%s[%d] must be a mapping" $field $idx) -}}
+  {{- end -}}
+  {{- range $hk, $_ := $hs -}}
+    {{- if not (has $hk (list "alias" "service" "port" "podLabels" "streams" "workloadNamespace" "audience")) -}}
+      {{- fail (printf "unexpected key %s[%d].%s" $field $idx $hk) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if not (hasKey $hs "alias") -}}
+    {{- fail (printf "%s[%d].alias is required" $field $idx) -}}
+  {{- end -}}
+  {{- $alias := index $hs "alias" -}}
+  {{- if or (not (kindIs "string" $alias)) (not (regexMatch "^[a-z]([a-z0-9-]{0,30}[a-z0-9])?$" $alias)) -}}
+    {{- fail (printf "%s[%d].alias must match ^[a-z]([a-z0-9-]{0,30}[a-z0-9])?$, got %v" $field $idx $alias) -}}
+  {{- end -}}
+  {{- if has $alias (list "gateway" "telemetry" "kernel") -}}
+    {{- fail (printf "%s[%d].alias %q collides with reserved workspace alias" $field $idx $alias) -}}
+  {{- end -}}
+  {{- if hasKey $seenAliases $alias -}}
+    {{- fail (printf "%s contains duplicate alias %q" $field $alias) -}}
+  {{- end -}}
+  {{- $_ := set $seenAliases $alias true -}}
+  {{- if not (hasKey $hs "service") -}}
+    {{- fail (printf "%s[%d].service is required" $field $idx) -}}
+  {{- end -}}
+  {{- $svc := index $hs "service" -}}
+  {{- if or (not (kindIs "string" $svc)) (not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?/[a-z]([a-z0-9-]{0,61}[a-z0-9])?$" $svc)) -}}
+    {{- fail (printf "%s[%d].service must be <namespace>/<serviceName> (RFC 1035 service name), got %v" $field $idx $svc) -}}
+  {{- end -}}
+  {{- $svcNs := index (splitList "/" $svc) 0 -}}
+  {{- if or (has $svcNs $forbiddenNs) (hasPrefix "kube-" $svcNs) (hasPrefix "stream-" $svcNs) (hasPrefix "adapter-" $svcNs) (hasPrefix "scheduler-" $svcNs) -}}
+    {{- fail (printf "%s[%d].service %q targets a reserved or installation-protected host namespace" $field $idx $svc) -}}
+  {{- end -}}
+  {{- if not (hasKey $hs "port") -}}
+    {{- fail (printf "%s[%d].port is required" $field $idx) -}}
+  {{- end -}}
+  {{- $rawPort := index $hs "port" -}}
+  {{- if or (kindIs "invalid" $rawPort) (kindIs "bool" $rawPort) (kindIs "string" $rawPort) (kindIs "map" $rawPort) (kindIs "slice" $rawPort) -}}
+    {{- fail (printf "%s[%d].port must be an integer in 1..65535, got %v" $field $idx $rawPort) -}}
+  {{- end -}}
+  {{- $port := int64 $rawPort -}}
+  {{- if or (ne (float64 $port) (float64 $rawPort)) (lt $port 1) (gt $port 65535) -}}
+    {{- fail (printf "%s[%d].port must be in 1..65535, got %v" $field $idx $rawPort) -}}
+  {{- end -}}
+  {{- if not (hasKey $hs "podLabels") -}}
+    {{- fail (printf "%s[%d].podLabels is required" $field $idx) -}}
+  {{- end -}}
+  {{- $podLabels := index $hs "podLabels" -}}
+  {{- if or (not (kindIs "map" $podLabels)) (eq (len $podLabels) 0) -}}
+    {{- fail (printf "%s[%d].podLabels must be a non-empty label map" $field $idx) -}}
+  {{- end -}}
+  {{- range $lk, $lv := $podLabels -}}
+    {{- if or (gt (len $lk) 317) (not (regexMatch "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*/)?[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$" $lk)) -}}
+      {{- fail (printf "%s[%d].podLabels contains invalid key %q" $field $idx $lk) -}}
+    {{- end -}}
+    {{- $lkParts := splitList "/" $lk -}}
+    {{- if and (eq (len $lkParts) 2) (gt (len (index $lkParts 0)) 253) -}}
+      {{- fail (printf "%s[%d].podLabels key %q prefix exceeds 253 characters" $field $idx $lk) -}}
+    {{- end -}}
+    {{- if or (not (kindIs "string" $lv)) (gt (len $lv) 63) (not (regexMatch "^([A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?)?$" $lv)) -}}
+      {{- fail (printf "%s[%d].podLabels[%q] contains invalid label value %v" $field $idx $lk $lv) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $matchesStream := true -}}
+  {{- if hasKey $hs "streams" -}}
+    {{- $streams := index $hs "streams" -}}
+    {{- if or (not (kindIs "slice" $streams)) (eq (len $streams) 0) (gt (len $streams) 64) -}}
+      {{- fail (printf "%s[%d].streams must contain 1..=64 unique Stream names" $field $idx) -}}
+    {{- end -}}
+    {{- $matchesStream = false -}}
+    {{- $seenStreams := dict -}}
+    {{- range $sIdx, $sn := $streams -}}
+      {{- if or (not (kindIs "string" $sn)) (not (regexMatch "^[a-z]([a-z0-9-]{0,33}[a-z0-9])?$" $sn)) -}}
+        {{- fail (printf "%s[%d].streams[%d] must be a valid Stream name, got %v" $field $idx $sIdx $sn) -}}
+      {{- end -}}
+      {{- if hasKey $seenStreams $sn -}}
+        {{- fail (printf "%s[%d].streams contains duplicate entry %q" $field $idx $sn) -}}
+      {{- end -}}
+      {{- $_ := set $seenStreams $sn true -}}
+      {{- if eq $sn $stream.name -}}
+        {{- $matchesStream = true -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if hasKey $hs "workloadNamespace" -}}
+    {{- $wlNs := index $hs "workloadNamespace" -}}
+    {{- if or (not (kindIs "string" $wlNs)) (eq $wlNs "kube-system") (not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" $wlNs)) -}}
+      {{- fail (printf "%s[%d].workloadNamespace must be a valid DNS-1123 label outside kube-system, got %v" $field $idx $wlNs) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if hasKey $hs "audience" -}}
+    {{- $aud := index $hs "audience" -}}
+    {{- if or (not (kindIs "string" $aud)) (lt (len $aud) 1) (gt (len $aud) 256) (not (regexMatch "^[!-~]{1,256}$" $aud)) -}}
+      {{- fail (printf "%s[%d].audience must be 1..=256 visible ASCII chars, got %v" $field $idx $aud) -}}
+    {{- end -}}
+    {{- if or (hasPrefix "stream-" $aud) (has $aud (list "forgejo" "account" "account-console" "admin-cli" "broker" "realm-management" "security-admin-console")) (eq $aud $kernelAud) (eq $aud $ctrlId) (and (not (empty $connectId)) (eq $aud $connectId)) -}}
+      {{- fail (printf "%s[%d].audience %q violates D19 audience isolation" $field $idx $aud) -}}
+    {{- end -}}
+    {{- if not (empty $appDomain) -}}
+      {{- $escDom := regexReplaceAll "\\." $appDomain "\\." -}}
+      {{- $mcpPat := printf "^(?i)https://[a-z]([a-z0-9-]{0,33}[a-z0-9])?-mcp\\.%s/mcp$" $escDom -}}
+      {{- $mcpPortPat := "" -}}
+      {{- if and (gt $appEntryPort 0) (ne $appEntryPort 443) -}}
+        {{- $mcpPortPat = printf "^(?i)https://[a-z]([a-z0-9-]{0,33}[a-z0-9])?-mcp\\.%s:%d/mcp$" $escDom $appEntryPort -}}
+      {{- end -}}
+      {{- if or (regexMatch $mcpPat $aud) (and (not (empty $mcpPortPat)) (regexMatch $mcpPortPat $aud)) -}}
+        {{- fail (printf "%s[%d].audience %q must not match a derived Stream MCP resource URI" $field $idx $aud) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if hasKey $seenAudiences $aud -}}
+      {{- fail (printf "%s contains duplicate audience %q" $field $aud) -}}
+    {{- end -}}
+    {{- $_ := set $seenAudiences $aud true -}}
+  {{- end -}}
+  {{- if and (not $isPushBroker) $stream.usesKernel $matchesStream -}}
+    {{- range $reach := ($stream.reaches | default list) -}}
+      {{- if eq (printf "%s-%s" $reach.stream $reach.service) $alias -}}
+        {{- fail (printf "%s[%d].alias %q collides with stream.reaches %s-%s in workspace namespace" $field $idx $alias $reach.stream $reach.service) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- $matching = append $matching $hs -}}
+  {{- end -}}
+{{- end -}}
+{{- if gt (len $matching) 0 -}}
+  {{- $matching | toYaml -}}
+{{- end -}}
+{{- end -}}
+
+{{- /*
+Resolves and validates matching hostServices for this Stream exclusively from
+installation.core.hostServices (refusing any undeclared top-level values hostServices override).
+*/ -}}
+{{- define "boundary.matchingHostServicesYaml" -}}
+{{- if hasKey .Values "hostServices" -}}
+  {{- fail "top-level hostServices value is forbidden; declare host services solely under installation.core.hostServices" -}}
+{{- end -}}
+{{- $inst := .Values.installation -}}
+{{- $stream := .Values.stream -}}
+{{- $hasCore := eq (include "boundary.hasCore" .) "true" -}}
+{{- $isPushBroker := eq (include "boundary.validatePushBroker" .) "true" -}}
+{{- if and $hasCore (hasKey (index $inst "core") "hostServices") -}}
+  {{- include "boundary.validateAndFilterHostServices" (dict "field" "installation.core.hostServices" "items" (index (index $inst "core") "hostServices") "inst" $inst "stream" $stream "isPushBroker" $isPushBroker) -}}
+{{- end -}}
+{{- end -}}

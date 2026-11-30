@@ -2145,3 +2145,195 @@ true
 {{- end -}}
 {{- end -}}
 
+{{- /*
+Validates optional installation.core.hostServices[] fail-closed (SPEC.md sections 4.2, 5.2, 5.7, 7.1).
+No-op with zero drift when installation.core is absent or core.hostServices is omitted/empty.
+*/ -}}
+{{- define "installation.validateHostServices" -}}
+{{- if eq (include "installation.hasCore" .) "true" -}}
+  {{- $inst := .Values.installation -}}
+  {{- $core := index $inst "core" -}}
+  {{- if hasKey $core "hostServices" -}}
+    {{- $raw := index $core "hostServices" -}}
+    {{- if or (kindIs "invalid" $raw) (not (kindIs "slice" $raw)) -}}
+      {{- fail "installation.core.hostServices must be a list when present" -}}
+    {{- end -}}
+    {{- if gt (len $raw) 16 -}}
+      {{- fail (printf "installation.core.hostServices must contain at most 16 entries, got %d" (len $raw)) -}}
+    {{- end -}}
+    {{- $kernelAud := toString (index $core "kernelAudience") -}}
+    {{- $ctrlId := toString (required "installation.controller.identityClientId is required" $inst.controller.identityClientId) -}}
+    {{- $ctrlNs := toString (required "installation.controller.namespace is required" $inst.controller.namespace) -}}
+    {{- $delNs := toString (required "installation.delivery.namespace is required" $inst.delivery.namespace) -}}
+    {{- $forbiddenNs := list "default" $ctrlNs $delNs (toString $inst.entry.dataPlaneNamespace) (toString $inst.host.dns.namespace) (include "installation.serviceNamespace" (dict "name" "installation.core.kernel.service" "value" $core.kernel.service)) (include "installation.serviceNamespace" (dict "name" "installation.core.gateway.service" "value" $core.gateway.service)) (include "installation.serviceNamespace" (dict "name" "installation.core.telemetry.service" "value" $core.telemetry.service)) (index (splitList "/" (toString $core.spiffeTrustBundleConfigMap)) 0) -}}
+    {{- if contains "/" (toString $inst.entry.gateway) -}}
+      {{- $forbiddenNs = append $forbiddenNs (index (splitList "/" (toString $inst.entry.gateway)) 0) -}}
+    {{- end -}}
+    {{- if eq (include "installation.effectiveIdentityMode" .) "service" -}}
+      {{- $forbiddenNs = append $forbiddenNs (include "installation.serviceNamespace" (dict "name" "installation.identity.service" "value" $inst.identity.service)) -}}
+    {{- end -}}
+    {{- if and (hasKey $core "adapters") (kindIs "map" (index $core "adapters")) (hasKey (index $core "adapters") "credentialGateway") (kindIs "map" (index (index $core "adapters") "credentialGateway")) (hasKey (index (index $core "adapters") "credentialGateway") "service") -}}
+      {{- $cgwSvc := toString (index (index (index $core "adapters") "credentialGateway") "service") -}}
+      {{- if contains "/" $cgwSvc -}}
+        {{- $forbiddenNs = append $forbiddenNs (index (splitList "/" $cgwSvc) 0) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- $connectId := "" -}}
+    {{- $appEntryPort := 0 -}}
+    {{- if and (hasKey $inst "connect") (kindIs "map" (index $inst "connect")) -}}
+      {{- $conn := index $inst "connect" -}}
+      {{- if hasKey $conn "clientId" -}}
+        {{- $connectId = toString (index $conn "clientId") -}}
+      {{- end -}}
+      {{- if and (hasKey $conn "entryPort") (not (kindIs "invalid" (index $conn "entryPort"))) -}}
+        {{- $appEntryPort = int (index $conn "entryPort") -}}
+      {{- end -}}
+    {{- end -}}
+    {{- $appDomain := "" -}}
+    {{- if and (hasKey $inst "entry") (kindIs "map" (index $inst "entry")) (hasKey (index $inst "entry") "appDomain") (not (kindIs "invalid" (index (index $inst "entry") "appDomain"))) -}}
+      {{- $appDomain = toString (index (index $inst "entry") "appDomain") -}}
+    {{- end -}}
+    {{- $seenAliases := dict -}}
+    {{- $seenAudiences := dict -}}
+    {{- range $idx, $item := $raw -}}
+      {{- if not (kindIs "map" $item) -}}
+        {{- fail (printf "installation.core.hostServices[%d] must be a mapping" $idx) -}}
+      {{- end -}}
+      {{- range $k, $_ := $item -}}
+        {{- if not (has $k (list "alias" "service" "port" "podLabels" "streams" "workloadNamespace" "audience")) -}}
+          {{- fail (printf "unexpected key installation.core.hostServices[%d].%s" $idx $k) -}}
+        {{- end -}}
+      {{- end -}}
+      {{- if not (hasKey $item "alias") -}}
+        {{- fail (printf "installation.core.hostServices[%d].alias is required" $idx) -}}
+      {{- end -}}
+      {{- $alias := index $item "alias" -}}
+      {{- if or (not (kindIs "string" $alias)) (not (regexMatch "^[a-z]([a-z0-9-]{0,30}[a-z0-9])?$" $alias)) -}}
+        {{- fail (printf "installation.core.hostServices[%d].alias must match ^[a-z]([a-z0-9-]{0,30}[a-z0-9])?$, got %v" $idx $alias) -}}
+      {{- end -}}
+      {{- if has $alias (list "gateway" "telemetry" "kernel") -}}
+        {{- fail (printf "installation.core.hostServices[%d].alias %q collides with reserved workspace alias" $idx $alias) -}}
+      {{- end -}}
+      {{- if hasKey $seenAliases $alias -}}
+        {{- fail (printf "installation.core.hostServices contains duplicate alias %q" $alias) -}}
+      {{- end -}}
+      {{- $_ := set $seenAliases $alias true -}}
+      {{- if not (hasKey $item "service") -}}
+        {{- fail (printf "installation.core.hostServices[%d].service is required" $idx) -}}
+      {{- end -}}
+      {{- $svc := index $item "service" -}}
+      {{- if or (not (kindIs "string" $svc)) (not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?/[a-z]([a-z0-9-]{0,61}[a-z0-9])?$" $svc)) -}}
+        {{- fail (printf "installation.core.hostServices[%d].service must be <namespace>/<serviceName> (RFC 1035 service name), got %v" $idx $svc) -}}
+      {{- end -}}
+      {{- $svcNs := index (splitList "/" $svc) 0 -}}
+      {{- if or (has $svcNs $forbiddenNs) (hasPrefix "kube-" $svcNs) (hasPrefix "stream-" $svcNs) (hasPrefix "adapter-" $svcNs) (hasPrefix "scheduler-" $svcNs) -}}
+        {{- fail (printf "installation.core.hostServices[%d].service %q targets a reserved or installation-protected host namespace" $idx $svc) -}}
+      {{- end -}}
+      {{- if not (hasKey $item "port") -}}
+        {{- fail (printf "installation.core.hostServices[%d].port is required" $idx) -}}
+      {{- end -}}
+      {{- $_ := include "installation.validatePort" (dict "name" (printf "installation.core.hostServices[%d].port" $idx) "value" (index $item "port")) -}}
+      {{- if not (hasKey $item "podLabels") -}}
+        {{- fail (printf "installation.core.hostServices[%d].podLabels is required" $idx) -}}
+      {{- end -}}
+      {{- $podLabels := index $item "podLabels" -}}
+      {{- if or (not (kindIs "map" $podLabels)) (eq (len $podLabels) 0) -}}
+        {{- fail (printf "installation.core.hostServices[%d].podLabels must be a non-empty label map" $idx) -}}
+      {{- end -}}
+      {{- range $lk, $lv := $podLabels -}}
+        {{- if or (gt (len $lk) 317) (not (regexMatch "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*/)?[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$" $lk)) -}}
+          {{- fail (printf "installation.core.hostServices[%d].podLabels contains invalid key %q" $idx $lk) -}}
+        {{- end -}}
+        {{- $lkParts := splitList "/" $lk -}}
+        {{- if and (eq (len $lkParts) 2) (gt (len (index $lkParts 0)) 253) -}}
+          {{- fail (printf "installation.core.hostServices[%d].podLabels key %q prefix exceeds 253 characters" $idx $lk) -}}
+        {{- end -}}
+        {{- if or (not (kindIs "string" $lv)) (gt (len $lv) 63) (not (regexMatch "^([A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?)?$" $lv)) -}}
+          {{- fail (printf "installation.core.hostServices[%d].podLabels[%q] contains invalid label value %v" $idx $lk $lv) -}}
+        {{- end -}}
+      {{- end -}}
+      {{- if hasKey $item "streams" -}}
+        {{- $streams := index $item "streams" -}}
+        {{- if or (not (kindIs "slice" $streams)) (eq (len $streams) 0) (gt (len $streams) 64) -}}
+          {{- fail (printf "installation.core.hostServices[%d].streams must contain 1..=64 unique Stream names" $idx) -}}
+        {{- end -}}
+        {{- $seenStreams := dict -}}
+        {{- range $sIdx, $sn := $streams -}}
+          {{- if or (not (kindIs "string" $sn)) (not (regexMatch "^[a-z]([a-z0-9-]{0,33}[a-z0-9])?$" $sn)) -}}
+            {{- fail (printf "installation.core.hostServices[%d].streams[%d] must be a valid Stream name, got %v" $idx $sIdx $sn) -}}
+          {{- end -}}
+          {{- if hasKey $seenStreams $sn -}}
+            {{- fail (printf "installation.core.hostServices[%d].streams contains duplicate entry %q" $idx $sn) -}}
+          {{- end -}}
+          {{- $_ := set $seenStreams $sn true -}}
+        {{- end -}}
+      {{- end -}}
+      {{- if hasKey $item "workloadNamespace" -}}
+        {{- $wlNs := index $item "workloadNamespace" -}}
+        {{- if or (not (kindIs "string" $wlNs)) (eq $wlNs "kube-system") (not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" $wlNs)) -}}
+          {{- fail (printf "installation.core.hostServices[%d].workloadNamespace must be a valid DNS-1123 label outside kube-system, got %v" $idx $wlNs) -}}
+        {{- end -}}
+      {{- end -}}
+      {{- if hasKey $item "audience" -}}
+        {{- $aud := index $item "audience" -}}
+        {{- if or (not (kindIs "string" $aud)) (lt (len $aud) 1) (gt (len $aud) 256) (not (regexMatch "^[!-~]{1,256}$" $aud)) -}}
+          {{- fail (printf "installation.core.hostServices[%d].audience must be 1..=256 visible ASCII chars, got %v" $idx $aud) -}}
+        {{- end -}}
+        {{- if or (hasPrefix "stream-" $aud) (has $aud (list "forgejo" "account" "account-console" "admin-cli" "broker" "realm-management" "security-admin-console")) (eq $aud $kernelAud) (eq $aud $ctrlId) (and (not (empty $connectId)) (eq $aud $connectId)) -}}
+          {{- fail (printf "installation.core.hostServices[%d].audience %q violates D19 audience isolation" $idx $aud) -}}
+        {{- end -}}
+        {{- if not (empty $appDomain) -}}
+          {{- $escDom := regexReplaceAll "\\." $appDomain "\\." -}}
+          {{- $mcpPat := printf "^(?i)https://[a-z]([a-z0-9-]{0,33}[a-z0-9])?-mcp\\.%s/mcp$" $escDom -}}
+          {{- $mcpPortPat := "" -}}
+          {{- if and (gt $appEntryPort 0) (ne $appEntryPort 443) -}}
+            {{- $mcpPortPat = printf "^(?i)https://[a-z]([a-z0-9-]{0,33}[a-z0-9])?-mcp\\.%s:%d/mcp$" $escDom $appEntryPort -}}
+          {{- end -}}
+          {{- if or (regexMatch $mcpPat $aud) (and (not (empty $mcpPortPat)) (regexMatch $mcpPortPat $aud)) -}}
+            {{- fail (printf "installation.core.hostServices[%d].audience %q must not match a derived Stream MCP resource URI" $idx $aud) -}}
+          {{- end -}}
+        {{- end -}}
+        {{- if hasKey $seenAudiences $aud -}}
+          {{- fail (printf "installation.core.hostServices contains duplicate audience %q" $aud) -}}
+        {{- end -}}
+        {{- $_ := set $seenAudiences $aud true -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- /*
+Emits canonical JSON array of {alias, audience, streams?, workloadNamespace?} for
+core.hostServices[] entries that declare an audience, or empty string when none exist (zero drift
+on controller-deployment.yaml).
+*/ -}}
+{{- define "installation.hostServiceAudiencesJson" -}}
+{{- $_ := include "installation.validateHostServices" . -}}
+{{- if eq (include "installation.hasCore" .) "true" -}}
+  {{- $core := index .Values.installation "core" -}}
+  {{- if hasKey $core "hostServices" -}}
+    {{- $rulesByAlias := dict -}}
+    {{- range $item := index $core "hostServices" -}}
+      {{- if hasKey $item "audience" -}}
+        {{- $entry := dict "alias" (index $item "alias") "audience" (index $item "audience") -}}
+        {{- if hasKey $item "streams" -}}
+          {{- $_ := set $entry "streams" (index $item "streams") -}}
+        {{- end -}}
+        {{- if hasKey $item "workloadNamespace" -}}
+          {{- $_ := set $entry "workloadNamespace" (index $item "workloadNamespace") -}}
+        {{- end -}}
+        {{- $_ := set $rulesByAlias (index $item "alias") $entry -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if gt (len $rulesByAlias) 0 -}}
+      {{- $out := list -}}
+      {{- range $k := keys $rulesByAlias | sortAlpha -}}
+        {{- $out = append $out (index $rulesByAlias $k) -}}
+      {{- end -}}
+      {{- $out | toRawJson -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+

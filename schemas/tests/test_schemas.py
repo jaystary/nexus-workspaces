@@ -3883,6 +3883,130 @@ class SchemaSuiteTest(unittest.TestCase):
                     f"accepted invalid stream.terminal.desktop case {label}",
                 )
 
+    def test_core_host_services_positive_and_negative_matrices(self) -> None:
+        """Optional installation.core.hostServices[] (SPEC.md §§4.2, 5.2, 5.7): positive & negative
+        matrices across two disjoint vocabularies (W7), preserving zero drift when omitted/empty."""
+        inst_validator = self.validators["installation.schema.json"]
+
+        # Omitted and empty arrays remain valid across disjoint vocabularies.
+        for vocab in ("nordwerk", "suedlicht"):
+            base_doc = load_yaml(FIXTURES_DIR / vocab / "installation.yaml")
+            self.assertNotIn("hostServices", base_doc["installation"]["core"])
+            self.assertEqual(list(inst_validator.iter_errors(base_doc)), [])
+
+            empty_doc = copy.deepcopy(base_doc)
+            empty_doc["installation"]["core"]["hostServices"] = []
+            self.assertEqual(list(inst_validator.iter_errors(empty_doc)), [])
+
+            full_doc = copy.deepcopy(base_doc)
+            full_doc["installation"]["core"]["hostServices"] = [
+                {
+                    "alias": "catalog-api",
+                    "service": "platform-mod/catalog-svc",
+                    "port": 8443,
+                    "podLabels": {"app.kubernetes.io/name": "catalog-svc"},
+                },
+                {
+                    "alias": "policy-engine",
+                    "service": "mod-policy/policy-api",
+                    "port": 443,
+                    "podLabels": {"app": "policy-api", "tier": "backend"},
+                    "streams": ["alpha", "beta"],
+                    "workloadNamespace": "apps",
+                    "audience": "mod-policy-api",
+                },
+            ]
+            self.assertEqual(list(inst_validator.iter_errors(full_doc)), [])
+
+        # Boundary: 16 entries allowed, 17 refused.
+        nw = load_yaml(FIXTURES_DIR / "nordwerk" / "installation.yaml")
+        sixteen = [
+            {
+                "alias": f"svc-{i}",
+                "service": f"mod-{i}/api-{i}",
+                "port": 8080 + i,
+                "podLabels": {"app": f"api-{i}"},
+            }
+            for i in range(16)
+        ]
+        doc16 = copy.deepcopy(nw)
+        doc16["installation"]["core"]["hostServices"] = sixteen
+        self.assertEqual(list(inst_validator.iter_errors(doc16)), [])
+
+        doc17 = copy.deepcopy(nw)
+        doc17["installation"]["core"]["hostServices"] = sixteen + [
+            {
+                "alias": "svc-16",
+                "service": "mod-16/api-16",
+                "port": 8096,
+                "podLabels": {"app": "api-16"},
+            }
+        ]
+        self.assertTrue(list(inst_validator.iter_errors(doc17)))
+
+        # Negative matrix covering every field constraint.
+        valid_entry = {
+            "alias": "catalog-api",
+            "service": "platform-mod/catalog-svc",
+            "port": 8443,
+            "podLabels": {"app": "catalog-svc"},
+            "streams": ["alpha"],
+            "workloadNamespace": "apps",
+            "audience": "mod-catalog-api",
+        }
+        bad_cases: list[tuple[str, Any]] = [
+            ("explicit-null", lambda c: c.__setitem__("hostServices", None)),
+            ("not-array", lambda c: c.__setitem__("hostServices", {})),
+            ("unknown-key", lambda c: c.__setitem__("hostServices", [{**valid_entry, "extra": 1}])),
+            ("missing-alias", lambda c: c.__setitem__("hostServices", [{k: v for k, v in valid_entry.items() if k != "alias"}])),
+            ("missing-service", lambda c: c.__setitem__("hostServices", [{k: v for k, v in valid_entry.items() if k != "service"}])),
+            ("missing-port", lambda c: c.__setitem__("hostServices", [{k: v for k, v in valid_entry.items() if k != "port"}])),
+            ("missing-podLabels", lambda c: c.__setitem__("hostServices", [{k: v for k, v in valid_entry.items() if k != "podLabels"}])),
+            ("alias-reserved-gateway", lambda c: c.__setitem__("hostServices", [{**valid_entry, "alias": "gateway"}])),
+            ("alias-reserved-telemetry", lambda c: c.__setitem__("hostServices", [{**valid_entry, "alias": "telemetry"}])),
+            ("alias-reserved-kernel", lambda c: c.__setitem__("hostServices", [{**valid_entry, "alias": "kernel"}])),
+            ("alias-leading-digit", lambda c: c.__setitem__("hostServices", [{**valid_entry, "alias": "1svc"}])),
+            ("alias-uppercase", lambda c: c.__setitem__("hostServices", [{**valid_entry, "alias": "Catalog"}])),
+            ("alias-33-chars", lambda c: c.__setitem__("hostServices", [{**valid_entry, "alias": "a" * 33}])),
+            ("service-no-slash", lambda c: c.__setitem__("hostServices", [{**valid_entry, "service": "catalog-svc"}])),
+            ("service-leading-digit-name", lambda c: c.__setitem__("hostServices", [{**valid_entry, "service": "platform-mod/1catalog"}])),
+            ("service-default", lambda c: c.__setitem__("hostServices", [{**valid_entry, "service": "default/kubernetes"}])),
+            ("service-kube-system", lambda c: c.__setitem__("hostServices", [{**valid_entry, "service": "kube-system/kube-dns"}])),
+            ("service-kube-public", lambda c: c.__setitem__("hostServices", [{**valid_entry, "service": "kube-public/svc"}])),
+            ("service-kube-node-lease", lambda c: c.__setitem__("hostServices", [{**valid_entry, "service": "kube-node-lease/svc"}])),
+            ("service-stream-prefix", lambda c: c.__setitem__("hostServices", [{**valid_entry, "service": "stream-alpha/app-ui"}])),
+            ("service-adapter-prefix", lambda c: c.__setitem__("hostServices", [{**valid_entry, "service": "adapter-erp/proxy"}])),
+            ("service-scheduler-prefix", lambda c: c.__setitem__("hostServices", [{**valid_entry, "service": "scheduler-main/worker"}])),
+            ("port-zero", lambda c: c.__setitem__("hostServices", [{**valid_entry, "port": 0}])),
+            ("port-65536", lambda c: c.__setitem__("hostServices", [{**valid_entry, "port": 65536}])),
+            ("port-string", lambda c: c.__setitem__("hostServices", [{**valid_entry, "port": "8443"}])),
+            ("podLabels-empty", lambda c: c.__setitem__("hostServices", [{**valid_entry, "podLabels": {}}])),
+            ("streams-empty", lambda c: c.__setitem__("hostServices", [{**valid_entry, "streams": []}])),
+            ("streams-duplicate", lambda c: c.__setitem__("hostServices", [{**valid_entry, "streams": ["alpha", "alpha"]}])),
+            ("streams-invalid-name", lambda c: c.__setitem__("hostServices", [{**valid_entry, "streams": ["1bad"]}])),
+            ("workloadNamespace-uppercase", lambda c: c.__setitem__("hostServices", [{**valid_entry, "workloadNamespace": "Apps"}])),
+            ("workloadNamespace-empty", lambda c: c.__setitem__("hostServices", [{**valid_entry, "workloadNamespace": ""}])),
+            ("audience-empty", lambda c: c.__setitem__("hostServices", [{**valid_entry, "audience": ""}])),
+            ("audience-space", lambda c: c.__setitem__("hostServices", [{**valid_entry, "audience": "mod api"}])),
+            ("audience-257-chars", lambda c: c.__setitem__("hostServices", [{**valid_entry, "audience": "a" * 257}])),
+            ("audience-stream-prefix", lambda c: c.__setitem__("hostServices", [{**valid_entry, "audience": "stream-alpha"}])),
+            ("audience-forgejo", lambda c: c.__setitem__("hostServices", [{**valid_entry, "audience": "forgejo"}])),
+            ("audience-kc-account", lambda c: c.__setitem__("hostServices", [{**valid_entry, "audience": "account"}])),
+            ("audience-kc-account-console", lambda c: c.__setitem__("hostServices", [{**valid_entry, "audience": "account-console"}])),
+            ("audience-kc-admin-cli", lambda c: c.__setitem__("hostServices", [{**valid_entry, "audience": "admin-cli"}])),
+            ("audience-kc-broker", lambda c: c.__setitem__("hostServices", [{**valid_entry, "audience": "broker"}])),
+            ("audience-kc-realm-management", lambda c: c.__setitem__("hostServices", [{**valid_entry, "audience": "realm-management"}])),
+            ("audience-kc-security-admin-console", lambda c: c.__setitem__("hostServices", [{**valid_entry, "audience": "security-admin-console"}])),
+        ]
+        for label, mutate in bad_cases:
+            with self.subTest(bad_host_service=label):
+                bad = copy.deepcopy(nw)
+                mutate(bad["installation"]["core"])
+                self.assertTrue(
+                    list(inst_validator.iter_errors(bad)),
+                    f"accepted invalid installation.core.hostServices case {label}",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
