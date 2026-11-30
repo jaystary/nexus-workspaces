@@ -351,7 +351,7 @@ def people(cfg):
         for role in ("admin", "gitops", "lead"):
             groups[f"/{cfg['factory']}/{stream}/{role}"] = group(tok, base, stream_id, role)
     conn = cfg["connect"]
-    status, value = call("POST", f"{base}/clients", tok, {
+    connect_client = {
         "clientId": conn["clientId"], "enabled": True, "publicClient": False, "secret": conn["secret"],
         "standardFlowEnabled": True, "implicitFlowEnabled": False, "directAccessGrantsEnabled": False,
         "serviceAccountsEnabled": False, "fullScopeAllowed": False, "redirectUris": [conn["redirectUri"]],
@@ -361,7 +361,10 @@ def people(cfg):
             "config": {"claim.name": cfg["groupClaim"], "full.path": "true", "id.token.claim": "true",
                        "access.token.claim": "false", "userinfo.token.claim": "true"},
         }],
-    })
+    }
+    if conn.get("baseUrl"):
+        connect_client["baseUrl"] = conn["baseUrl"]
+    status, value = call("POST", f"{base}/clients", tok, connect_client)
     need(status, (201, 409), "create connect client", value)
     members = {}
     for person in cfg["people"]:

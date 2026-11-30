@@ -128,6 +128,7 @@
   {{- $dnsNames = append $dnsNames (printf "app-%s.%s.svc.cluster.local" $termSvc $ns) -}}
 {{- end -}}
 {{- $proxyLabels := dict "app.kubernetes.io/name" "apps-login" "app.kubernetes.io/instance" $release (printf "%s/component" $prefix) "apps-login" -}}
+{{- $oauth2ErrorHtml := required "charts/boundary/files/oauth2-proxy-error.html must be present and non-empty" (.Files.Get "files/oauth2-proxy-error.html") -}}
 {{- if $hasCa }}
 ---
 apiVersion: v1
@@ -142,6 +143,18 @@ data:
   ca.crt: |
     {{- trim (index $inst.identity "certificateAuthority" | replace "\r\n" "\n") | nindent 4 }}
 {{- end }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: apps-login-templates
+  namespace: {{ $ns | quote }}
+  labels:
+    {{- include "boundary.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/name: apps-login
+data:
+  error.html: |
+    {{- $oauth2ErrorHtml | nindent 4 }}
 ---
 # The Stream's login proxy (SPEC.md section 5.9): oauth2-proxy against identity.issuer with the public
 # client stream-<name>-apps, one upstream per declared application, and a cookie key drawn at each start.
@@ -162,6 +175,8 @@ spec:
       {{- toYaml $proxyLabels | nindent 6 }}
   template:
     metadata:
+      annotations:
+        checksum/oauth2-proxy-templates: {{ sha256sum $oauth2ErrorHtml | quote }}
       labels:
         {{- include "boundary.commonLabels" . | nindent 8 }}
         {{- toYaml $proxyLabels | nindent 8 }}
@@ -249,6 +264,9 @@ spec:
             - --set-xauthrequest=false
             - --reverse-proxy=true
             - --skip-provider-button=true
+            # Measured on pinned oauth2-proxy v7.15.6: empty --approval-prompt falls back to "force", while "auto" stops emitting approval_prompt=force.
+            - --approval-prompt=auto
+            - --custom-templates-dir=/etc/oauth2-proxy/templates
             - --cookie-name=__Host-ws_app
             - --cookie-path=/
             - --cookie-secure=true
@@ -256,7 +274,7 @@ spec:
             - --cookie-samesite=lax
             - --cookie-csrf-per-request=true
             - --cookie-csrf-per-request-limit=5
-            - --cookie-csrf-expire=5m
+            - --cookie-csrf-expire=15m
             - --cookie-expire=15m
             - {{ printf "--http-address=0.0.0.0:%d" $proxyPort | quote }}
             - --ping-path=/oauth2/ping
@@ -325,6 +343,9 @@ spec:
             - name: cookie-key
               mountPath: /var/run/apps-login
               readOnly: true
+            - name: oauth2-templates
+              mountPath: /etc/oauth2-proxy/templates
+              readOnly: true
             {{- if $hasCa }}
             - name: identity-ca
               mountPath: /var/run/apps-login-ca
@@ -335,6 +356,11 @@ spec:
           emptyDir:
             medium: Memory
             sizeLimit: 1Mi
+        - name: oauth2-templates
+          configMap:
+            name: apps-login-templates
+            # 0444 (read-only custom error template)
+            defaultMode: 292
         {{- if $hasCa }}
         - name: identity-ca
           configMap:
@@ -444,6 +470,28 @@ spec:
         - name: apps-login
           port: {{ $proxyPort }}
     {{- end }}
+    {{- end }}
+    {{- $hasRootPath := or (hasKey $paths "/") (and $hasTerminal (eq $termPath "/")) (and $hasDesktop (eq $desktopPath "/")) }}
+    {{- $rootRedirectTarget := $termPath }}
+    {{- if gt (len $apps) 0 }}
+      {{- $rootRedirectTarget = toString (index $apps 0).path }}
+    {{- else if $hasDesktop }}
+      {{- $rootRedirectTarget = $desktopPath }}
+    {{- end }}
+    {{- if and (not $hasRootPath) (ne $rootRedirectTarget "/") }}
+    # Sub-path-only and non-root terminal-only Streams have no `/` backend: redirect Exact `/` to the primary
+    # declared path so client.baseUrl, error.html `href="/"`, and post-sign-in redirects never hit 404 (SPEC.md section 5.9).
+    - matches:
+        - path:
+            type: Exact
+            value: /
+      filters:
+        - type: RequestRedirect
+          requestRedirect:
+            path:
+              type: ReplaceFullPath
+              replaceFullPath: {{ $rootRedirectTarget | quote }}
+            statusCode: 302
     {{- end }}
 ---
 # Entry data plane -> login proxy port only.

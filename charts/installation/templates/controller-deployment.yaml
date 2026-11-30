@@ -56,8 +56,10 @@ monthly epic budget enforcement env wiring when `installation.budgets` is presen
 {{- $connectClientId := "" -}}
 {{- $connectRedirectUrl := "" -}}
 {{- $connectLogoutWhitelist := "" -}}
+{{- $connectTemplatesHtml := "" -}}
 {{- if $hasConnect -}}
   {{- include "installation.validateConnectChartValues" . -}}
+  {{- $connectTemplatesHtml = required "charts/installation/files/oauth2-proxy-error.html must be present and non-empty" (.Files.Get "files/oauth2-proxy-error.html") -}}
   {{- $connVals := .Values.connect | default dict -}}
   {{- $proxyCfg := $connVals.proxy | default dict -}}
   {{- $credCfg := $connVals.credentialsSecret | default dict -}}
@@ -414,7 +416,7 @@ native RFC 7523 OIDC Bearer JWT exchange (with optional controller.oidcScope tar
   {{- end -}}
   {{- $keyListMount = include "installation.validateAbsPath" (dict "name" "controller.kernelKeyList.mountPath" "value" ($klCfg.mountPath | default "/var/run/nexus/kernel-keys")) -}}
   {{- /* The runtime cannot create a mount point inside a read-only mount (#133): no configurable path may nest with another mount of the pod. */ -}}
-  {{- $mountPaths := dict "controller.spire.mountPath" $spireMount "controller.kernelKeyList.mountPath" $keyListMount "the webhook-secrets mount" "/var/run/nexus/webhook-secrets" "the oidc-sa-token mount" "/var/run/secrets/tokens" "the git-token mount" "/var/run/nexus/git-token" "the git-ca-bundle mount" "/var/run/nexus/ca/git" "the identity-ca-bundle mount" "/var/run/nexus/ca/identity" "the metrics-ca-bundle mount" "/var/run/nexus/ca/metrics" "the spiffe-helper-config mount" "/etc/spiffe-helper" "the service-account token the cluster mounts" "/var/run/secrets/kubernetes.io/serviceaccount" -}}
+  {{- $mountPaths := dict "controller.spire.mountPath" $spireMount "controller.kernelKeyList.mountPath" $keyListMount "the webhook-secrets mount" "/var/run/nexus/webhook-secrets" "the oidc-sa-token mount" "/var/run/secrets/tokens" "the git-token mount" "/var/run/nexus/git-token" "the git-ca-bundle mount" "/var/run/nexus/ca/git" "the identity-ca-bundle mount" "/var/run/nexus/ca/identity" "the metrics-ca-bundle mount" "/var/run/nexus/ca/metrics" "the spiffe-helper-config mount" "/etc/spiffe-helper" "the oauth2-proxy-templates mount" "/etc/oauth2-proxy/templates" "the service-account token the cluster mounts" "/var/run/secrets/kubernetes.io/serviceaccount" -}}
   {{- if eq $spireMode "spiffe-helper" -}}
     {{- $_ := set $mountPaths "controller.spire.socketDir" $spireSocketDir -}}
   {{- end -}}
@@ -463,6 +465,20 @@ data:
   ca.crt: |
     {{- $inlineIdCaClean | nindent 4 }}
 {{- end }}
+{{- if $hasConnect }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: workspace-connect-oauth2-templates
+  namespace: {{ $ctrlNs | quote }}
+  labels:
+    {{- include "installation.labels" . | nindent 4 }}
+    app.kubernetes.io/component: workspace-controller
+data:
+  error.html: |
+    {{- $connectTemplatesHtml | nindent 4 }}
+{{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -484,9 +500,14 @@ spec:
       {{- include "installation.effectiveControllerSelectorYaml" . | nindent 6 }}
   template:
     metadata:
-      {{- if $renderInlineIdCaCm }}
+      {{- if or $renderInlineIdCaCm $hasConnect }}
       annotations:
+        {{- if $renderInlineIdCaCm }}
         checksum/identity-ca: {{ sha256sum $inlineIdCaClean | quote }}
+        {{- end }}
+        {{- if $hasConnect }}
+        checksum/oauth2-proxy-templates: {{ sha256sum $connectTemplatesHtml | quote }}
+        {{- end }}
       {{- end }}
       labels:
         {{- include "installation.controllerPodLabelsYaml" . | nindent 8 }}
@@ -871,6 +892,9 @@ spec:
             - --disable-keep-alives=true
             - --reverse-proxy=true
             - --skip-provider-button=true
+            # Measured on pinned oauth2-proxy v7.15.6: empty --approval-prompt falls back to "force", while "auto" stops emitting approval_prompt=force.
+            - --approval-prompt=auto
+            - --custom-templates-dir=/etc/oauth2-proxy/templates
             - --cookie-name=__Host-ws_connect
             - --cookie-path=/
             - --cookie-secure=true
@@ -878,7 +902,7 @@ spec:
             - --cookie-samesite=lax
             - --cookie-csrf-per-request=true
             - --cookie-csrf-per-request-limit=5
-            - --cookie-csrf-expire=5m
+            - --cookie-csrf-expire=15m
             - {{ printf "--cookie-expire=%s" $cookieExpire | quote }}
             - {{ printf "--http-address=0.0.0.0:%d" $proxyPort | quote }}
             - --ping-path=/ping
@@ -921,6 +945,9 @@ spec:
           volumeMounts:
             - name: oauth2-secrets
               mountPath: /var/run/oauth2-proxy/secrets
+              readOnly: true
+            - name: oauth2-templates
+              mountPath: /etc/oauth2-proxy/templates
               readOnly: true
             {{- if not (empty $effectiveIdCaCm) }}
             - name: identity-ca-bundle
@@ -1001,6 +1028,11 @@ spec:
                 path: client-secret
               - key: {{ $cookieSecretKey | quote }}
                 path: cookie-secret
+        - name: oauth2-templates
+          configMap:
+            name: workspace-connect-oauth2-templates
+            # 0444 (read-only custom error template; mounted ONLY on oauth2-proxy sidecar)
+            defaultMode: 292
         {{- end }}
 {{- if ge $replicas 2 }}
 ---

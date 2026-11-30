@@ -681,9 +681,11 @@ class Probe:
         h = self.h
         ns = h.ns_ctrl
         name = f"{h.prefix}-identity-controller"
+        error_html = (REPO_ROOT / "charts" / "installation" / "files" / "oauth2-proxy-error.html").read_text(encoding="utf-8")
         docs: list[dict[str, Any]] = [
             {"apiVersion": "v1", "kind": "ServiceAccount", "metadata": {"name": CONTROLLER_SA, "namespace": ns, "labels": self.marker()}},
             {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "identity-ca", "namespace": ns, "labels": self.marker()}, "data": {"ca.crt": self.ca_pem.decode()}},
+            {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "workspace-connect-oauth2-templates", "namespace": ns, "labels": self.marker()}, "data": {"error.html": error_html}},
             {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRole", "metadata": {"name": name, "labels": self.marker()}, "rules": [{"apiGroups": [""], "resources": ["namespaces", "pods"], "verbs": ["get", "list", "watch"]}]},
             {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRoleBinding", "metadata": {"name": name, "labels": self.marker()}, "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": name}, "subjects": [{"kind": "ServiceAccount", "name": CONTROLLER_SA, "namespace": ns}]},
             {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role", "metadata": {"name": "identity-controller-lease", "namespace": ns, "labels": self.marker()}, "rules": [{"apiGroups": ["coordination.k8s.io"], "resources": ["leases"], "verbs": ["get", "list", "watch", "create", "update", "patch"]}]},
@@ -749,6 +751,7 @@ class Probe:
                             {"name": "oidc-sa-token", "projected": {"sources": [{"serviceAccountToken": {"audience": h.issuer, "expirationSeconds": TOKEN_SECONDS, "path": "controller-jwt"}}]}},
                             {"name": "identity-ca", "configMap": {"name": "identity-ca"}},
                             {"name": "oauth2-secrets", "secret": {"secretName": CONNECT_SECRET, "defaultMode": 288}},
+                            {"name": "oauth2-templates", "configMap": {"name": "workspace-connect-oauth2-templates", "defaultMode": 292}},
                         ],
                     },
                 },
@@ -774,9 +777,9 @@ class Probe:
             "--scope=openid profile email", "--email-domain=*", "--code-challenge-method=S256", "--insecure-oidc-skip-nonce=false",
             "--pass-user-headers=true", "--skip-auth-strip-headers=true", "--pass-basic-auth=false", "--pass-access-token=false",
             "--pass-authorization-header=false", "--set-xauthrequest=false", "--session-cookie-minimal=true", "--proxy-websockets=false",
-            "--disable-keep-alives=true", "--reverse-proxy=true", "--skip-provider-button=true", "--cookie-name=__Host-ws_connect",
+            "--disable-keep-alives=true", "--reverse-proxy=true", "--skip-provider-button=true", "--approval-prompt=auto", "--custom-templates-dir=/etc/oauth2-proxy/templates", "--cookie-name=__Host-ws_connect",
             "--cookie-path=/", "--cookie-secure=true", "--cookie-httponly=true", "--cookie-samesite=lax", "--cookie-csrf-per-request=true",
-            "--cookie-csrf-per-request-limit=5", "--cookie-csrf-expire=5m", "--cookie-expire=15m", f"--http-address=0.0.0.0:{CONNECT_PROXY_PORT}",
+            "--cookie-csrf-per-request-limit=5", "--cookie-csrf-expire=15m", "--cookie-expire=15m", f"--http-address=0.0.0.0:{CONNECT_PROXY_PORT}",
             "--ping-path=/ping", "--ready-path=/ready", f"--upstream=http://127.0.0.1:{CONNECT_PORT}",
             "--provider-ca-file=/var/run/oauth2-proxy/ca/identity/ca.crt", "--use-system-trust-store=false",
         ]
@@ -790,6 +793,7 @@ class Probe:
             "resources": {"requests": {"cpu": "10m", "memory": "32Mi"}, "limits": {"cpu": "200m", "memory": "128Mi"}},
             "volumeMounts": [
                 {"name": "oauth2-secrets", "mountPath": "/var/run/oauth2-proxy/secrets", "readOnly": True},
+                {"name": "oauth2-templates", "mountPath": "/etc/oauth2-proxy/templates", "readOnly": True},
                 {"name": "identity-ca", "mountPath": "/var/run/oauth2-proxy/ca/identity", "readOnly": True},
             ],
         }
@@ -951,6 +955,7 @@ class Probe:
             "connect": {
                 "clientId": CONNECT_CLIENT_ID,
                 "secret": base64.b64decode(kubectl("get", "secret", CONNECT_SECRET, "-n", h.ns_ctrl, "-o", "jsonpath={.data.client-secret}")).decode(),
+                "baseUrl": f"https://connect.{h.entry_domain}/",
                 "redirectUri": f"https://connect.{h.entry_domain}/oauth2/callback",
             },
             "people": [{"name": member, "password": passwords[member], "groups": [group]}, {"name": outsider, "password": passwords[outsider], "groups": []}],
@@ -978,6 +983,7 @@ class Probe:
             "a person in the Stream's access group gets a kubeconfig from the connect page and lists the Stream's namespaces",
             c["page"] == 200 and c["pageNamesStream"] and c["kubeconfig"] == 200 and c["attachment"]
             and c["kubeconfigLoginClient"] and c["kubeconfigIssuer"] and c["kubeconfigNoToken"]
+            and c["errorPageStatus"] == 403 and c["errorPageCustom"]
             and group in (inside["token"]["groups"] or []) and f"stream-{a}" in audience(inside) and "default" in inside["namespaces"]["names"],
             groupsMade=made["groups"], members=made["members"], result=inside,
         )

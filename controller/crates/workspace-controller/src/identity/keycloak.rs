@@ -403,6 +403,10 @@ const FORBIDDEN_KERNEL_EXCHANGE_GRANT_ATTRS: [&str; 3] = [
 /// drifted backchannel/admin URLs cannot redirect callbacks.
 const EMPTY_CLIENT_URL_FIELDS: [&str; 3] = ["rootUrl", "baseUrl", "adminUrl"];
 
+/// Non-base top-level client URL fields that always stay empty/absent even on browser OIDC clients
+/// (`stream-<name>-apps`) carrying an explicit canonical `baseUrl` (`SPEC.md` §§5.7, 5.9).
+const EMPTY_NON_BASE_CLIENT_URL_FIELDS: [&str; 2] = ["rootUrl", "adminUrl"];
+
 /// One validated optional `installation.core.hostServices[]` target JWT audience rule reconciled as
 /// a dedicated confidential RFC 8693 exchange client `stream-<name>-host-<alias>` (`SPEC.md`
 /// §§4.2, 5.7, 7.1, `D19`).
@@ -1564,6 +1568,7 @@ impl KeycloakIdentityAdapter {
         existing: Option<Map<String, Value>>,
         client_id: &str,
         redirect_uris: &[String],
+        base_url: Option<&str>,
         post_logout_redirect_uri: Option<&str>,
         role: &'static str,
         desired_mappers: &[DesiredProtocolMapper],
@@ -1578,6 +1583,7 @@ impl KeycloakIdentityAdapter {
                     &mut obj,
                     client_id,
                     redirect_uris,
+                    base_url,
                     post_logout_redirect_uri,
                     role,
                     stream,
@@ -1615,6 +1621,7 @@ impl KeycloakIdentityAdapter {
                     &obj,
                     client_id,
                     redirect_uris,
+                    base_url,
                     post_logout_redirect_uri,
                     role,
                     stream,
@@ -1644,6 +1651,7 @@ impl KeycloakIdentityAdapter {
                             &mut obj,
                             client_id,
                             redirect_uris,
+                            base_url,
                             post_logout_redirect_uri,
                             role,
                             stream,
@@ -2872,7 +2880,10 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
             // Target `/oauth2/sign_in` (always routed by HTTPRoute/apps-login even for sub-path
             // apps without a root `/` route; SPEC.md §5.9).
             let post_logout_uri = format!("{app_origin}/oauth2/sign_in");
-            Some((vec![redirect], post_logout_uri))
+            // Canonical client `baseUrl` so Keycloak `error.ftl` / `info.ftl` always carries a
+            // verified return link back to the Stream's application origin (`SPEC.md` §§5.7, 5.9).
+            let base_url = format!("{app_origin}/");
+            Some((vec![redirect], base_url, post_logout_uri))
         } else {
             None
         };
@@ -3024,6 +3035,7 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
                 &login_name,
                 &self.login_redirect_uris,
                 None,
+                None,
                 CLIENT_ROLE_HUMAN_LOGIN,
                 &desired_mappers,
                 &[],
@@ -3039,7 +3051,7 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
             .map(|(rule, cid)| (rule.alias.as_str(), cid.as_str()))
             .collect();
         let apps_outcome = match (desired_apps_uris, reg.apps_client) {
-            (Some((redirect_uris, post_logout_uri)), existing) => {
+            (Some((redirect_uris, base_url, post_logout_uri)), existing) => {
                 let desired_app_mappers = desired_app_protocol_mappers(
                     &self.group_claim,
                     desired_kernel_audience.map(|_| kernel_exchange_name.as_str()),
@@ -3050,6 +3062,7 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
                     existing,
                     &apps_name,
                     &redirect_uris,
+                    Some(&base_url),
                     Some(&post_logout_uri),
                     CLIENT_ROLE_APP_LOGIN,
                     &desired_app_mappers,
@@ -3208,6 +3221,7 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
                     &mcp_name,
                     &loopback_redirects,
                     None,
+                    None,
                     CLIENT_ROLE_MCP_PUBLIC,
                     &desired_mcp_public_mappers,
                     &mcp_reg.allowed_scopes,
@@ -3346,6 +3360,7 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
                         existing,
                         &cid,
                         &cc.redirect_uris,
+                        None,
                         None,
                         CLIENT_ROLE_MCP_CLOUD,
                         &desired_cloud_mappers,
@@ -4460,6 +4475,7 @@ fn apply_managed_login_client_fields(
     obj: &mut Map<String, Value>,
     login_client_id: &str,
     redirect_uris: &[String],
+    base_url: Option<&str>,
     post_logout_redirect_uri: Option<&str>,
     role: &'static str,
     stream: &StreamName,
@@ -4481,9 +4497,13 @@ fn apply_managed_login_client_fields(
         ),
     );
     obj.insert("webOrigins".to_owned(), Value::Array(Vec::new()));
-    for url_key in EMPTY_CLIENT_URL_FIELDS {
+    for url_key in EMPTY_NON_BASE_CLIENT_URL_FIELDS {
         obj.insert(url_key.to_owned(), Value::String(String::new()));
     }
+    obj.insert(
+        "baseUrl".to_owned(),
+        Value::String(base_url.unwrap_or_default().to_owned()),
+    );
     let mut attrs = match obj.remove("attributes") {
         Some(Value::Object(existing)) => existing,
         _ => Map::new(),
@@ -4866,13 +4886,27 @@ fn managed_mcp_client_matches_desired(
 }
 
 fn client_urls_empty(obj: &Map<String, Value>) -> bool {
-    EMPTY_CLIENT_URL_FIELDS
+    client_urls_match_desired(obj, None)
+}
+
+fn client_urls_match_desired(obj: &Map<String, Value>, desired_base_url: Option<&str>) -> bool {
+    let non_base_empty = EMPTY_NON_BASE_CLIENT_URL_FIELDS
         .iter()
         .all(|key| match obj.get(*key) {
             None | Some(Value::Null) => true,
             Some(Value::String(v)) => v.is_empty(),
             Some(_) => false,
-        })
+        });
+    if !non_base_empty {
+        return false;
+    }
+    match (desired_base_url, obj.get("baseUrl")) {
+        (Some(expected), Some(Value::String(actual))) => actual == expected,
+        (Some(_), _) => false,
+        (None, None | Some(Value::Null)) => true,
+        (None, Some(Value::String(actual))) => actual.is_empty(),
+        (None, Some(_)) => false,
+    }
 }
 
 /// Checks `defaultClientScopes == ["basic"]` and `optionalClientScopes == desired_optional_scopes`
@@ -4910,6 +4944,7 @@ fn login_client_matches_desired(
     obj: &Map<String, Value>,
     login_client_id: &str,
     desired_redirect_uris: &[String],
+    desired_base_url: Option<&str>,
     post_logout_redirect_uri: Option<&str>,
     role: &'static str,
     stream: &StreamName,
@@ -4941,7 +4976,7 @@ fn login_client_matches_desired(
     if !post_logout_ok {
         return false;
     }
-    if !forbidden_grants_disabled(attrs) || !client_urls_empty(obj) {
+    if !forbidden_grants_disabled(attrs) || !client_urls_match_desired(obj, desired_base_url) {
         return false;
     }
 

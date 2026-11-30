@@ -88,6 +88,8 @@ def connect_page(cfg, password):
     keep_cookies(jar, hdrs)
     page_status, _, page = fetch(f"{base}/", cookies=jar)
     kc_status, kc_hdrs, kubeconfig = fetch(f"{base}/kubeconfig/{cfg['stream']}", cookies=jar)
+    err_status, _, err_body = fetch(f"{base}/oauth2/callback?code=probe-missing-csrf&state=probe-state")
+    err_text = err_body.decode(errors="replace")
     text = kubeconfig.decode(errors="replace") if kc_status == 200 else ""
     ca = re.search(r"certificate-authority-data:\s*(\S+)", text)
     return {
@@ -99,6 +101,13 @@ def connect_page(cfg, password):
         "kubeconfigIssuer": f"--oidc-issuer-url={cfg['issuer']}" in text,
         "kubeconfigNoToken": "token:" not in text and "client-key-data" not in text,
         "attachment": "attachment" in (kc_hdrs.get("content-disposition") or [""])[0],
+        "errorPageStatus": err_status,
+        "errorPageCustom": (
+            'href="/">Continue / Sign in again</a>' in err_text
+            and "#0b101b" in err_text
+            and "<script" not in err_text.lower()
+            and "bulma" not in err_text.lower()
+        ),
     }, (base64.b64decode(ca.group(1)).decode() if ca else None)
 
 

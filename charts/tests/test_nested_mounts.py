@@ -203,6 +203,7 @@ class NestedMountTests(unittest.TestCase):
             ("controller.kernelKeyList.mountPath", "/var/run/nexus/ca", "/var/run/nexus/ca/git"),
             ("controller.kernelKeyList.mountPath", "/var/run/secrets/kubernetes.io", "/var/run/secrets/kubernetes.io/serviceaccount"),
             ("controller.kernelKeyList.mountPath", "/var/run/secrets/kubernetes.io/serviceaccount", "/var/run/secrets/kubernetes.io/serviceaccount"),
+            ("controller.kernelKeyList.mountPath", "/etc/oauth2-proxy/templates/sub", "/etc/oauth2-proxy/templates"),
             # Formerly its own check ("must be distinct directories"): the socket and the SVID files never share a directory.
             ("controller.spire.socketDir", "/var/run/spire/svid", "/var/run/spire/svid"),
         ):

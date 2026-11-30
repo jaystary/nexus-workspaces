@@ -1,0 +1,252 @@
+{{define "error.html"}}<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src 'none'; base-uri 'none'; form-action 'none'">
+<title>{{.StatusCode}}{{if .Title}} · {{.Title}}{{end}} · Nexus</title>
+<style>
+:root {
+  --nx-bg: #0b101b;
+  --nx-surface: #131b2b;
+  --nx-surface-raised: #1a2438;
+  --nx-border: #28354d;
+  --nx-border-strong: #677a9b;
+  --nx-ink: #f4f7fb;
+  --nx-ink-muted: #b4bfd2;
+  --nx-ink-subtle: #8b98ae;
+  --nx-accent: #dc0015;
+  --nx-accent-hover: #b80011;
+  --nx-font: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --nx-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+  color-scheme: dark;
+}
+*, *::before, *::after { box-sizing: border-box; }
+html, body { min-height: 100%; }
+body {
+  margin: 0;
+  background: var(--nx-bg);
+  color: var(--nx-ink);
+  font: 400 1rem/1.55 var(--nx-font);
+  -webkit-font-smoothing: antialiased;
+}
+.nx-page {
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+}
+.nx-header {
+  padding: clamp(1.25rem, 4vw, 2.5rem) clamp(1.25rem, 5vw, 3.5rem) 0;
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+}
+.nx-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.625rem;
+  color: var(--nx-ink);
+  font-size: 1.125rem;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.nx-mark {
+  width: 1.5rem;
+  height: 1.5rem;
+  flex: none;
+  display: block;
+}
+.nx-main {
+  width: 100%;
+  max-width: 38rem;
+  margin: 0 auto;
+  padding: clamp(2rem, 8vh, 4.5rem) clamp(1.25rem, 5vw, 2rem);
+  align-self: center;
+}
+.nx-card {
+  background: var(--nx-surface);
+  border: 1px solid var(--nx-border);
+  border-top: 3px solid var(--nx-accent);
+  padding: clamp(1.5rem, 4vw, 2.5rem);
+}
+.nx-status {
+  display: inline-block;
+  margin: 0 0 1rem;
+  padding: 0.2rem 0.6rem;
+  background: var(--nx-surface-raised);
+  border: 1px solid var(--nx-border);
+  color: var(--nx-ink-muted);
+  font: 600 0.8125rem/1.3 var(--nx-mono);
+  letter-spacing: 0.02em;
+}
+h1 {
+  margin: 0 0 0.875rem;
+  font-size: clamp(1.5rem, 1.15rem + 1.4vw, 2rem);
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: -0.015em;
+  color: var(--nx-ink);
+}
+.nx-lead {
+  margin: 0 0 1.75rem;
+  color: var(--nx-ink-muted);
+  font-size: 1rem;
+  line-height: 1.6;
+}
+.nx-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+}
+.nx-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 3rem;
+  padding: 0.75rem 1.375rem;
+  border: 1px solid transparent;
+  font: 700 0.96875rem/1.25 var(--nx-font);
+  text-decoration: none;
+  cursor: pointer;
+  text-align: center;
+}
+.nx-btn-primary {
+  background: var(--nx-accent);
+  color: #ffffff;
+}
+.nx-btn-primary:hover {
+  background: var(--nx-accent-hover);
+}
+.nx-btn-secondary {
+  background: transparent;
+  border-color: var(--nx-border-strong);
+  color: var(--nx-ink);
+}
+.nx-btn-secondary:hover {
+  background: var(--nx-surface-raised);
+  border-color: var(--nx-ink-muted);
+}
+.nx-btn:focus-visible,
+summary:focus-visible {
+  outline: 2px solid #ffffff;
+  outline-offset: 2px;
+}
+.nx-details {
+  margin-top: 1.75rem;
+  padding-top: 1.25rem;
+  border-top: 1px solid var(--nx-border);
+}
+.nx-details summary {
+  color: var(--nx-ink-muted);
+  font-size: 0.875rem;
+  font-weight: 600;
+  cursor: pointer;
+  list-style: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+.nx-details summary::-webkit-details-marker { display: none; }
+.nx-details summary::before {
+  content: "+";
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.125rem;
+  height: 1.125rem;
+  border: 1px solid var(--nx-border-strong);
+  font: 700 0.8125rem/1 var(--nx-mono);
+  color: var(--nx-ink);
+}
+.nx-details[open] summary::before { content: "\2212"; }
+.nx-detail-body {
+  margin-top: 0.875rem;
+  padding: 0.875rem 1rem;
+  background: var(--nx-bg);
+  border: 1px solid var(--nx-border);
+  font-size: 0.875rem;
+  color: var(--nx-ink-muted);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.nx-detail-body p { margin: 0; }
+.nx-detail-body p + p { margin-top: 0.5rem; }
+.nx-detail-body code {
+  font-family: var(--nx-mono);
+  font-size: 0.8125rem;
+  color: var(--nx-ink);
+}
+.nx-footer {
+  padding: 0 clamp(1.25rem, 5vw, 3.5rem) clamp(1.25rem, 4vw, 2rem);
+  color: var(--nx-ink-subtle);
+  font-size: 0.8125rem;
+}
+@media (max-width: 480px) {
+  .nx-actions { flex-direction: column; }
+  .nx-btn { width: 100%; }
+}
+@media (forced-colors: active) {
+  .nx-card, .nx-btn, .nx-status, .nx-detail-body { border: 1px solid CanvasText; }
+}
+</style>
+</head>
+<body>
+<div class="nx-page">
+  <header class="nx-header">
+    <span class="nx-brand">
+      <svg class="nx-mark" viewBox="0 0 100 100" aria-hidden="true" focusable="false">
+        <g fill="#FFFFFF">
+          <rect x="0" y="0" width="20" height="14" rx="2"/>
+          <rect x="80" y="0" width="20" height="14" rx="2"/>
+          <rect x="0" y="21.5" width="20" height="14" rx="2"/>
+          <rect x="80" y="21.5" width="20" height="14" rx="2"/>
+          <rect x="0" y="43" width="20" height="14" rx="2"/>
+          <rect x="80" y="43" width="20" height="14" rx="2"/>
+          <rect x="0" y="64.5" width="20" height="14" rx="2"/>
+          <rect x="80" y="64.5" width="20" height="14" rx="2"/>
+          <rect x="0" y="86" width="20" height="14" rx="2"/>
+          <rect x="80" y="86" width="20" height="14" rx="2"/>
+        </g>
+        <g fill="#EC0016">
+          <rect x="24" y="0" width="24" height="14" rx="2"/>
+          <rect x="31" y="21.5" width="24" height="14" rx="2"/>
+          <rect x="38" y="43" width="24" height="14" rx="2"/>
+          <rect x="45" y="64.5" width="24" height="14" rx="2"/>
+          <rect x="52" y="86" width="24" height="14" rx="2"/>
+        </g>
+      </svg>
+      <span>Nexus</span>
+    </span>
+  </header>
+  <main class="nx-main">
+    <section class="nx-card" aria-labelledby="nx-error-heading">
+      <p class="nx-status">HTTP {{.StatusCode}}{{if .Title}} · {{.Title}}{{end}}</p>
+      <h1 id="nx-error-heading">{{if eq .StatusCode 403}}Sign-in expired or access could not be verified{{else if eq .StatusCode 401}}Sign-in required{{else if or (eq .StatusCode 502) (eq .StatusCode 503) (eq .StatusCode 504)}}Service temporarily unavailable{{else}}Unable to complete request{{end}}</h1>
+      {{if or (eq .StatusCode 401) (eq .StatusCode 403)}}
+      <p class="nx-lead">This usually happens when a sign-in tab expired, another tab already completed sign-in, or your account does not have access to this workspace. Select Continue to resume with your active session or sign in again.</p>
+      {{else}}
+      <p class="nx-lead">The workspace service did not respond or returned an unexpected error. Wait a moment and select Continue to try again.</p>
+      {{end}}
+      <div class="nx-actions">
+        <a class="nx-btn nx-btn-primary" href="/">Continue / Sign in again</a>
+        {{if .ProxyPrefix}}<a class="nx-btn nx-btn-secondary" href="{{.ProxyPrefix}}/sign_in">Start fresh sign-in</a>{{end}}
+      </div>
+      {{if or .Message .RequestID}}
+      <details class="nx-details">
+        <summary>Technical details</summary>
+        <div class="nx-detail-body">
+          {{if .Message}}<p>{{.Message}}</p>{{end}}
+          {{if .RequestID}}<p>Request ID: <code>{{.RequestID}}</code></p>{{end}}
+        </div>
+      </details>
+      {{end}}
+    </section>
+  </main>
+  <footer class="nx-footer">Nexus Workspace Authentication</footer>
+</div>
+</body>
+</html>
+{{end}}

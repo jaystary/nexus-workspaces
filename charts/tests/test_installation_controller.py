@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 from datetime import datetime, timedelta, timezone
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -2088,6 +2089,11 @@ class InstallationControllerChartTests(unittest.TestCase):
                 self.assertEqual([p["name"] for p in c["ports"]], ["webhook", "probes"])
                 vols = {v["name"] for v in dep["spec"]["template"]["spec"]["volumes"]}
                 self.assertNotIn("oauth2-secrets", vols)
+                self.assertNotIn("oauth2-templates", vols)
+                self.assertNotIn(
+                    "checksum/oauth2-proxy-templates",
+                    dep["spec"]["template"]["metadata"].get("annotations", {}),
+                )
 
     def test_connect_enabled_renders_hardened_sidecar_route_policies_and_envs_in_standalone_and_kernel(self) -> None:
         deps_entries, dep_findings = CHECK_RULES.parse_deps_ledger(REPO_ROOT, datetime.now(timezone.utc).date())
@@ -2237,8 +2243,10 @@ class InstallationControllerChartTests(unittest.TestCase):
                 else:
                     self.assertNotIn("WORKSPACE_CONTROLLER_CONNECT_COMPONENTS_JSON", ctrl_envs)
                 self.assertEqual([p["name"] for p in ctrl_c["ports"]], ["webhook", "probes"])
-                # Controller container MUST NOT mount oauth2-proxy's client/cookie secrets!
-                self.assertNotIn("oauth2-secrets", {vm["name"] for vm in ctrl_c["volumeMounts"]})
+                # Controller container MUST NOT mount oauth2-proxy's client/cookie secrets or error templates!
+                ctrl_mounts = {vm["name"] for vm in ctrl_c["volumeMounts"]}
+                self.assertNotIn("oauth2-secrets", ctrl_mounts)
+                self.assertNotIn("oauth2-templates", ctrl_mounts)
 
                 # Standalone vs kernel invariants preserved on controller Deployment.
                 if not has_core:
@@ -2321,12 +2329,16 @@ class InstallationControllerChartTests(unittest.TestCase):
                     "--cookie-samesite=lax",
                     "--cookie-csrf-per-request=true",
                     "--cookie-csrf-per-request-limit=5",
+                    "--cookie-csrf-expire=15m",
+                    "--approval-prompt=auto",
+                    "--custom-templates-dir=/etc/oauth2-proxy/templates",
                     "--reverse-proxy=true",
                     "--http-address=0.0.0.0:4180",
                     "--upstream=http://127.0.0.1:8082",
                 ):
                     self.assertIn(required_arg, args, f"{label}: missing oauth2-proxy flag {required_arg}")
-                # Credentials mounted read-only mode 0440 (288) ONLY on oauth2-proxy sidecar.
+                self.assertNotIn("--cookie-csrf-expire=5m", args)
+                # Credentials mounted read-only mode 0440 (288) and custom error.html templates mounted read-only mode 0444 (292) ONLY on oauth2-proxy sidecar.
                 pod_vols = {v["name"]: v for v in pod_spec["volumes"]}
                 self.assertEqual(pod_vols["oauth2-secrets"]["secret"]["defaultMode"], 288)
                 self.assertEqual(
@@ -2334,6 +2346,40 @@ class InstallationControllerChartTests(unittest.TestCase):
                     "workspace-connect-oauth2",
                 )
                 self.assertIn("oauth2-secrets", {vm["name"] for vm in pc["volumeMounts"]})
+                self.assertEqual(
+                    pod_vols["oauth2-templates"]["configMap"],
+                    {"name": "workspace-connect-oauth2-templates", "defaultMode": 0o444},
+                )
+                self.assertIn(
+                    {"name": "oauth2-templates", "mountPath": "/etc/oauth2-proxy/templates", "readOnly": True},
+                    pc["volumeMounts"],
+                )
+                cms = {cm["metadata"]["name"]: cm for cm in by_kind(docs, "ConfigMap")}
+                self.assertIn("workspace-connect-oauth2-templates", cms)
+                connect_error_html = cms["workspace-connect-oauth2-templates"]["data"]["error.html"]
+                self.assertEqual(
+                    ctrl_dep["spec"]["template"]["metadata"]["annotations"]["checksum/oauth2-proxy-templates"],
+                    hashlib.sha256(connect_error_html.encode("utf-8")).hexdigest(),
+                )
+                self.assertNotRegex(
+                    connect_error_html,
+                    r"(?i)<script|javascript:|\bon[a-z]+\s*=|https?://|//|url\s*\(|@import|<link\b|<form\b|user-scalable\s*=\s*no|\{\{\s*\.(?:Redirect|Version|Footer)\b",
+                )
+                self.assertIn(
+                    '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src \'none\'; base-uri \'none\'; form-action \'none\'">',
+                    connect_error_html,
+                )
+                self.assertIn("#0b101b", connect_error_html)
+                self.assertIn('href="/">Continue / Sign in again</a>', connect_error_html)
+                self.assertIn('href="{{.ProxyPrefix}}/sign_in">Start fresh sign-in</a>', connect_error_html)
+                self.assertIn("Service temporarily unavailable", connect_error_html)
+                self.assertIn("{{.StatusCode}}", connect_error_html)
+                self.assertTrue(connect_error_html.startswith('{{define "error.html"}}'))
+                self.assertEqual(
+                    len(re.findall(r"\{\{\s*(?:define|if)\b", connect_error_html)),
+                    len(re.findall(r"\{\{\s*end\s*\}\}", connect_error_html)),
+                    "Go template define/if blocks must balance end markers",
+                )
                 if has_inline_ca:
                     self.assertIn("--provider-ca-file=/var/run/oauth2-proxy/ca/identity/ca.crt", args)
                     self.assertIn("--use-system-trust-store=false", args)
