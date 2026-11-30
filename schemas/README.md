@@ -9,6 +9,7 @@ Strict JSON Schemas (Draft 2020-12, `additionalProperties: false` on every objec
 - `tombstones.schema.json`: `tombstones.yaml` (`SPEC.md` §§4.1, 4.6, W2).
 - `budgets.schema.json`: `budgets.yaml` (`SPEC.md` §§4.1, 4.3, 9.8, `#137`, `WS-COST-6`).
 - `adapter.schema.json`: `adapters/<adapter>/adapter.yaml` (`SPEC.md` §8.5, `WS-ENT-1`).
+- `scheduler.schema.json`: dedicated non-stream scheduler declarations (`SPEC.md` §8.6, `WS-ENT-3`).
 
 ## Zentrale service contract schemas
 

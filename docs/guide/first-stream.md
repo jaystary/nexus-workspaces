@@ -4,12 +4,12 @@ This guide brings up one Stream without the kernel on a single-node test host, r
 
 ## What you need
 
-- **A single-node Kubernetes 1.35 cluster** that you may wipe, with cluster-admin in `KUBECONFIG`. Providing it is yours; this repository has no command that creates one. The walkthrough was run on k3s `v1.35.10+k3s1` with 10 vCPU, 24 GiB memory and 100 GiB disk.
+- **A single-node Kubernetes 1.35 cluster** that you may wipe, with cluster-admin in `KUBECONFIG`, provisioned without Flannel or embedded `kube-router` (`--flannel-backend=none --disable-network-policy` on k3s; `make throwaway-base-up` installs Cilium `1.20.5` and refuses an active Flannel backend — see [`deploy/throwaway-host/README.md`](../../deploy/throwaway-host/README.md)). Providing the cluster is yours; this repository has no command that creates one. The prior recorded walkthrough ran on k3s `v1.35.10+k3s1` with 10 vCPU, 24 GiB memory and 100 GiB disk (on Flannel before `#123`; re-running this manual first-Stream path end-to-end on Cilium `1.20.5` is *(unverified)*).
 - **Tools:** `make`, `kubectl` 1.35, `helm` 3.22.1, `vcluster` 0.38.0 (or `0.37.7` for ring 1), `openssl` 3, `python3` with PyYAML, `base64`, `sed`. No Docker and no Rust toolchain.
 - **Internet access** from the node and your machine: the base and the Stream pull pinned upstream images, and `vcluster create` fetches its chart.
 - This repository; every command runs from its root, in `bash` or `zsh`.
 
-The example declarations are in [`examples/first-stream/`](examples/first-stream): `installation.yaml` (the installation, without the kernel), `streams/sandbox.yaml` (the Stream), `tombstones.yaml` (empty), and `throwaway-images.yaml`, an overlay that points the Stream's images at their upstream addresses, because on this host the node cannot pull from the registry inside the cluster.
+The example declarations are in [`examples/first-stream/`](examples/first-stream): `installation.yaml` (the installation, without the kernel, already declaring `host.apiServerEgress: cniEntity` and `host.cniPolicyKind: CiliumNetworkPolicy`), `streams/sandbox.yaml` (the Stream), `tombstones.yaml` (empty), and `throwaway-images.yaml`, an overlay that points the Stream's images at their upstream addresses, because on this host the node cannot pull from the registry inside the cluster.
 
 ```sh
 export KUBECONFIG=/path/to/test-host.kubeconfig
@@ -17,7 +17,7 @@ EX=docs/guide/examples/first-stream
 drop() { python3 -c 'import sys, yaml; skip = set(sys.argv[1:]); docs = [d for d in yaml.safe_load_all(sys.stdin) if isinstance(d, dict) and d.get("kind") not in skip]; yaml.safe_dump_all(docs, sys.stdout, sort_keys=False)' "$@"; }
 ```
 
-`drop` removes objects of the named kinds from a rendered chart; steps 4 and 5 use it.
+`drop` removes objects of the named kinds from a rendered chart; step 3 uses it to omit the controller `Deployment`.
 
 ## 1. The base
 
@@ -28,7 +28,7 @@ make throwaway-base-up
 kubectl get pods -A
 ```
 
-This installs, on the one node: the pinned CRDs (Argo CD, Gateway API, Prometheus rules, SPIRE), a StorageClass `local-path-retain`, an OCI registry, PostgreSQL, SPIRE, Forgejo, Keycloak, Argo CD (namespace `argocd-sys`) and Prometheus. Images are pinned by digest; passwords and certificates are generated in the cluster, and running it again keeps them.
+This installs, on the one node: pinned Cilium `1.20.5` CNI (including `CiliumNetworkPolicy` CRDs; refuses nodes running Flannel), the pinned CRDs (Argo CD, Gateway API, Prometheus rules, SPIRE), a StorageClass `local-path-retain`, an OCI registry, PostgreSQL, SPIRE, Forgejo, Keycloak, Argo CD (namespace `argocd-sys`) and Prometheus. Images are pinned by digest; passwords and certificates are generated in the cluster, and running it again keeps them.
 
 ## 2. Pools on one node
 
@@ -41,57 +41,38 @@ kubectl label node "$NODE_NAME" \
   ws.throwaway.example.invalid/shared-pool=true --overwrite
 ```
 
-## 3. The host's API server address
+## 3. The installation chart
 
-The example declares `host.apiServerEgress: cniEntity`, a rule that needs the Cilium network plugin. k3s ships Flannel, so write an overlay that uses plain network policies with this host's addresses instead:
-
-```sh
-API_SVC_IP=$(kubectl get svc kubernetes -n default -o jsonpath='{.spec.clusterIP}')
-API_EP_IP=$(kubectl get endpoints kubernetes -n default -o jsonpath='{.subsets[0].addresses[0].ip}')
-API_EP_PORT=$(kubectl get endpoints kubernetes -n default -o jsonpath='{.subsets[0].ports[0].port}')
-cat > host-overlay.yaml <<EOF
-installation:
-  host:
-    apiServerEgress: cidrs
-    apiServerCidrs: ["${API_EP_IP}/32", "${API_SVC_IP}/32"]
-    apiServerPort: ${API_EP_PORT}
-EOF
-```
-
-Without Cilium the `CiliumNetworkPolicy` objects cannot be applied either, so the next steps drop them. That also drops the rule that limits the control plane's DNS lookups to the identity service: a known gap of a host without Cilium.
-
-## 4. The installation chart
-
-`charts/installation` writes the objects all Streams share: the eight admission rules, the priority classes, the syncers' API priority level, the ApplicationSet, and the controller.
+`charts/installation` writes the objects all Streams share: the cluster-wide CEL admission rules (`a1`–`a8`, delivery Secret guard, and conditional adapter/scheduler/budget policies when configured), the priority classes, the syncers' API priority level, the ApplicationSet, and the controller.
 
 ```sh
 kubectl create ns ws-ctrl-standalone --dry-run=client -o yaml | kubectl apply -f -
 helm template standalone-inst charts/installation \
-  -f $EX/installation.yaml -f host-overlay.yaml \
+  -f $EX/installation.yaml \
   --set controller.replicas=1 \
   --set controller.image.digest="sha256:0000000000000000000000000000000000000000000000000000000000000001" \
-  | drop CiliumNetworkPolicy Deployment | kubectl apply -f -
+  | drop Deployment | kubectl apply -f -
 kubectl get validatingadmissionpolicies
 kubectl get priorityclasses workspace-control-plane workspace-workload
 ```
 
 The chart refuses to render without a controller image digest; the one above is a placeholder, and `drop Deployment` leaves out the controller's Deployment, so nothing pulls it. The ApplicationSet creates no Application here, because the declaration repository it reads does not exist on this host.
 
-## 5. The Stream's boundary
+## 4. The Stream's boundary
 
 ```sh
 helm template sandbox-boundary charts/boundary \
-  -f $EX/installation.yaml -f $EX/throwaway-images.yaml -f host-overlay.yaml -f $EX/streams/sandbox.yaml \
-  | drop CiliumNetworkPolicy | kubectl apply -f -
+  -f $EX/installation.yaml -f $EX/throwaway-images.yaml -f $EX/streams/sandbox.yaml \
+  | kubectl apply -f -
 ```
 
-This creates the namespace `stream-sandbox` (Pod Security `restricted`), three ResourceQuotas, a LimitRange, the network policies, the host-side DNS for the virtual cluster, a FlowSchema, the identity configuration of its API server, the controller's Role, and the Stream's project in Argo CD.
+This creates the namespace `stream-sandbox` (Pod Security `restricted`), three ResourceQuotas, a LimitRange, the network policies (including `CiliumNetworkPolicy` DNS and API-server egress rules), the host-side DNS for the virtual cluster, a FlowSchema, the identity configuration of its API server, the controller's Role, and the Stream's project in Argo CD.
 
-## 6. The control plane
+## 5. The control plane
 
 ```sh
 helm template sandbox-vc charts/vcluster-values \
-  -f $EX/installation.yaml -f $EX/throwaway-images.yaml -f host-overlay.yaml -f $EX/streams/sandbox.yaml \
+  -f $EX/installation.yaml -f $EX/throwaway-images.yaml -f $EX/streams/sandbox.yaml \
   > vc-values.yaml
 vcluster create vc-sandbox -n stream-sandbox \
   --connect=false --create-namespace=false -f vc-values.yaml
@@ -100,7 +81,7 @@ kubectl -n stream-sandbox get pods,pvc,secrets
 
 You should see the pod `vc-sandbox-0`, its volume `data-vc-sandbox-0`, the CoreDNS pod, and three kubeconfig Secrets: `vc-vc-sandbox` (vCluster's own, an administrator kubeconfig for `localhost:8443`), `vc-sandbox-access` and `vc-sandbox-coredns` (for the layer, pointing at the in-cluster Service).
 
-## 7. Run a pod in the Stream
+## 6. Run a pod in the Stream
 
 ```sh
 kubectl -n stream-sandbox get secret vc-vc-sandbox -o jsonpath='{.data.config}' | base64 -d \
@@ -142,7 +123,7 @@ kubectl -n stream-sandbox get pods -l vcluster.loft.sh/managed-by=vc-sandbox
 
 The second command lists the same pod on the host, as `hello-x-default-x-vc-sandbox`. The host refuses a synced pod whose node selector does not match the Stream's pool, whose grace period is over 30 seconds, or that lacks the settings of the `restricted` profile; this manifest sets all three explicitly. The pod needs no CPU or memory values; the LimitRange fills them in.
 
-## 8. Delete the Stream
+## 7. Delete the Stream
 
 A Stream's namespace is guarded: the host refuses to delete it until it carries the deletion label.
 
@@ -157,7 +138,7 @@ kubectl delete appproject -n argocd-sys stream-sandbox --ignore-not-found
 
 In a real installation deletion is a pull request that removes the Stream file of a `detached` Stream and adds its name to `tombstones.yaml`; the name is never used again.
 
-## 9. Remove the base
+## 8. Remove the base
 
 ```sh
 make throwaway-base-down
@@ -179,4 +160,4 @@ The controller needs an image the node can pull. On this throwaway host the node
 
 ## Reference
 
-`SPEC.md` section 4.4 (what a Stream is rendered into), section 4.6 (lifecycle and deletion) and section 5 (the boundary).
+[`SPEC.md`](../../SPEC.md): [section 4.4](../../SPEC.md#44-what-a-stream-is-rendered-into) (what a Stream is rendered into), [section 4.6](../../SPEC.md#46-lifecycle) (lifecycle and deletion), and [section 5](../../SPEC.md#5-the-boundary) (the boundary).

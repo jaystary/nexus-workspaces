@@ -1,14 +1,15 @@
 # Interactive per-person terminal and hybrid desktop workbench
 
-Each eligible Stream can expose a multi-person interactive TUI workspace at `https://<stream>.<entry.appDomain>/terminal/` and an opt-in **Hybrid Unkernel Desktop** at `https://<stream>.<entry.appDomain>/desktop/` — both fronted by the unified upfront **Connect Portal** (`https://connect.<entry.domain>/`, `SPEC.md` §§5.8, 5.10). Multiple people in the same Stream work concurrently inside strictly isolated per-person Kata microVM pods with zero shared PID namespace, PTY, or credentials, fast throwaway resets from a standing zero-credential warm pool (or optional per-person persistent `/work` PVCs), and optional native terminal attach via `nexus-attach`.
+Each eligible Stream can expose a multi-person interactive TUI workspace at `https://<stream>.<entry.appDomain>/terminal/` and an opt-in **Hybrid Unkernel Desktop** at `https://<stream>.<entry.appDomain>/desktop/` — both fronted by the unified upfront **Connect Portal** (`https://connect.<entry.domain>/`, [`SPEC.md` §§5.8](../../SPEC.md#58-self-service-stream-connect-page-ws-ux-1), [5.9](../../SPEC.md#59-applications-opened-in-a-browser-122), [5.10](../../SPEC.md#510-per-stream-interactive-per-person-tui--warm-pool-sessions-ws-ux-3); see also [`authentication.md`](authentication.md)). Multiple people in the same Stream work concurrently inside strictly isolated per-person Kata microVM pods with zero shared PID namespace, PTY, or credentials, fast throwaway resets from a standing zero-credential warm pool (or optional per-person persistent `/work` PVCs), and optional native terminal attach via `nexus-attach`.
 
 ## Unified upfront login flow (`connect.<entry.domain>`)
 
-1. Open `https://connect.<entry.domain>/`. Unauthenticated visitors are redirected (`302`) immediately to Keycloak's upfront sign-in screen (`workspace-connect`, PKCE `S256`).
+1. Open `https://connect.<entry.domain>/`. Unauthenticated visitors are redirected (`302`) immediately to Keycloak's upfront sign-in screen (the `installation.connect.clientId` client, PKCE `S256`, canonical `baseUrl` `https://<connect.hostname>[:<entryPort>]/`). Both the Connect Portal sidecar and each Stream's `apps-login` proxy serve the identical dark-mode, zero-JavaScript, CSP-hardened `error.html` (`--custom-templates-dir=/etc/oauth2-proxy/templates`, `--cookie-csrf-expire=15m`, `--approval-prompt=auto`) so expired login tabs and multi-tab sign-ins recover cleanly in one click.
 2. After signing in once, the zero-JavaScript **Connect Portal** (`CSP: default-src 'none'`, native `popover="auto"` identity menu that light-dismisses on outside click or `Escape`, and a zero-JS collapsible left Nexus Sidebar rail with a **Workspace Picker**) renders **only** the non-detached Streams granted by your verified `X-Forwarded-Groups` (zero cluster-wide Namespace listing, zero secrets, zero unauthorized Stream leakage):
    - **Open Desktop (`/desktop/`)** — primary launch CTA when `stream.terminal.desktop.enabled: true` and you hold a role in `stream.terminal.roles`.
    - **Open Terminal (`/terminal/`)** — lightweight dark-mode Split Cockpit / Pure TUI workspace onto the exact same per-person Kata pod and shared `/work` folder.
    - **Open `<service>` (`<path>`)** — declared Stream web applications when you hold a role in `stream.applicationRoles`.
+   - **Installation Components** — optional links declared under `installation.connect.components[]`, shown strictly when you hold at least one authorized Stream group in the installation.
    - **Developer access (`<details>`)** — collapsible kubeconfig download and `kubectl` command shown only when you hold `stream.access` (`admin` or `gitops`).
 3. Clicking **Open Desktop** or **Open Terminal** enters `https://<stream>.<entry.appDomain>/desktop/` or `/terminal/` through the Stream's isolated `apps-login` proxy via **Silent SSO** (reusing your existing Keycloak SSO session with zero second login prompt). Both `/desktop/` and `/terminal/` share the same collapsible left Nexus Sidebar rail (default collapsed on `/desktop/` for maximum Unkernel viewport; optionally linked back to the Connect Portal via Helm `connectUrl` / `--connect-url`). Sleeping or budget-suspended Streams degrade fail-closed to non-clickable `paused (sleeping)` / `suspended (budget)` badges.
 
@@ -27,7 +28,9 @@ Each eligible Stream can expose a multi-person interactive TUI workspace at `htt
   ┌─────────────────────────────────────────────────────────────────────────┐
   │ stream-<name>/Deployment/apps-login (oauth2-proxy v7.15.6 -> Keycloak)  │
   │   --skip-auth-strip-headers=true, --proxy-websockets=true,              │
-  │   --cookie-expire=15m, --skip-auth-route for /ws/attach/<session_id>    │
+  │   --cookie-expire=15m, --cookie-csrf-expire=15m, --approval-prompt=auto │
+  │   dark zero-JS error.html templates, Exact / 302 redirect (non-root),   │
+  │   --skip-auth-route for /ws/attach/<session_id>                         │
   └──────────────────────────────────┬──────────────────────────────────────┘
                                      ▼ (vCluster toHost Service app-terminal-broker)
   ┌─────────────────────────────────────────────────────────────────────────┐
@@ -72,7 +75,7 @@ controller/target/debug/workspace-controller check \
   --format text
 ```
 
-Once the pull request passes the Gate and Argo CD reconciles the Stream, `charts/boundary` renders `apps-login` (with WebSocket proxying and `RequestHeaderModifier` header stripping), host-CNI terminal policies, and `toHost` Service replication for `workbench/terminal-broker`, while `workspace-controller` reconciles the Stream's `stream-<name>-apps` OIDC client and adds the role-gated **Open Terminal** launch link to the Connect Portal.
+Once the pull request passes the Gate and Argo CD reconciles the Stream, `charts/boundary` renders `apps-login` (with WebSocket proxying, `RequestHeaderModifier` header stripping, dark zero-JS `error.html`, `15m` CSRF expiry, `--approval-prompt=auto`, and a loop-free `Exact /` `302` `RequestRedirect` when no app/terminal/desktop mounts at `/`), host-CNI terminal policies, and `toHost` Service replication for `workbench/terminal-broker`, while `workspace-controller` reconciles the Stream's `stream-<name>-apps` OIDC client (with canonical `baseUrl`) and adds the role-gated **Open Terminal** (and **Open Desktop**) launch link to the Connect Portal.
 
 ## 2. Build and push the multi-arch image and chart
 
@@ -139,7 +142,7 @@ helm upgrade --install terminal-workbench \
   --set image.digest=sha256:<digest-printed-in-step-2>
 ```
 
-Keep every `terminal.*` and `desktop.*` field (`namespace`, `service`, `port`, `path`, `roles`, `warmPoolSize`, `maxSessionsPerUser`, `maxTotalSessions`, `idleTimeoutMinutes`, `allowNativeAttach`, `cockpitSplitPane`, `desktop.enabled`, `desktop.path`, `desktop.codexMode`, `desktop.storageMode`, `desktop.routingJudge`, `desktop.workVolume`) aligned with `streams/<name>.yaml`. Optionally pass `--set connectUrl=https://connect.<entry.domain>/` to enable the **Switch Workspace** / **All Workspaces** links in the collapsible left Nexus Sidebar on `/desktop/` and `/terminal/` (omitted cleanly when unset). For `usesKernel: true` Streams, keep a non-`betrieb` `taskLabel` (default `terminal`) so both broker and session pods satisfy host admission rule `A5`.
+Keep every `terminal.*` and `desktop.*` field (`namespace`, `service`, `port`, `path`, `roles`, `warmPoolSize`, `maxSessionsPerUser`, `maxTotalSessions`, `idleTimeoutMinutes`, `allowNativeAttach`, `cockpitSplitPane`, `desktop.enabled`, `desktop.path`, `desktop.codexMode`, `desktop.storageMode`, `desktop.routingJudge`, `desktop.workVolume`) aligned with `streams/<name>.yaml`. Optionally pass `--set connectUrl=https://connect.<entry.domain>/` to enable the **Switch Workspace** / **All Workspaces** links in the collapsible left Nexus Sidebar on `/desktop/` and `/terminal/` (omitted cleanly when unset). For `usesKernel: true` Streams, keep a non-`betrieb` `taskLabel` (the sample values set `terminal`; the chart default is empty) so both broker and session pods satisfy host admission rule `A5`.
 
 ## 4. Day-to-day usage
 

@@ -1,6 +1,6 @@
 # Authentication
 
-How people and programs prove who they are in an installation. For the rules behind this, see `SPEC.md`, sections 5.7, 6 and 7.1.
+How people and programs prove who they are in an installation. For the rules behind this, see [`SPEC.md` §5.7](../../SPEC.md#57-identity-per-stream), [`§5.8`](../../SPEC.md#58-self-service-stream-connect-page-ws-ux-1), [`§5.9`](../../SPEC.md#59-applications-opened-in-a-browser-122), [`§6`](../../SPEC.md#6-a-stream-without-the-kernel-and-with-it), and [`§7.1`](../../SPEC.md#71-identity).
 
 ## The picture
 
@@ -46,9 +46,14 @@ users:
           - --oidc-client-id=stream-alpha-login
 ```
 
-**Self-service Stream connect page (optional, `SPEC.md` §5.8).** When `installation.connect` is configured, `charts/installation` runs `oauth2-proxy` as a sidecar container inside `Deployment/workspace-controller` forwarding over pod loopback (`127.0.0.1`) to a strictly read-only connect listener on `workspace-controller` (default `https://connect.<entry.domain>`). After browser login, a person sees only the non-detached Streams their verified groups grant access to, with a copy-ready `kubectl` command, a downloadable zero-secret `kubectl oidc-login` kubeconfig targeting `stream-<stream>-login`, and read-only links to the Stream's group in the identity service and its rights file at `main` of `git.declarationRepo`. The page lists no members and never serves tokens, private keys, or client certificates.
+**Workspace-first Connect Portal (optional, [`SPEC.md` §5.8](../../SPEC.md#58-self-service-stream-connect-page-ws-ux-1)).** When `installation.connect` is configured, `charts/installation` runs `oauth2-proxy` `v7.15.6` as a hardened sidecar container inside `Deployment/workspace-controller` forwarding over pod loopback (`127.0.0.1`) to a strictly read-only connect listener on `workspace-controller` (default `https://connect.<entry.domain>/`). The installation base provisions confidential client `installation.connect.clientId` with canonical `baseUrl` `https://<connect.hostname>[:<entryPort>]/`, redirect URI `/oauth2/callback`, post-logout redirect URI `/`, and PKCE `S256`. After upfront sign-in, the strictly zero-JavaScript portal (`CSP: default-src 'none'`, collapsible left Nexus Sidebar rail with Workspace Picker, native `popover="auto"` identity menu, and RP-Initiated Logout) renders **only** the non-detached Streams the caller's verified `X-Forwarded-Groups` grant access to — promoting **Open Desktop** (`/desktop/`), **Open Terminal** (`/terminal/`), and declared browser app links, showing optional **Installation Components** (`installation.connect.components[]`, solely when the caller holds at least one authorized Stream group in the installation), displaying read-only epic budget status when `installation.budgets` is active, and collapsing the downloadable zero-secret `kubectl oidc-login` kubeconfig (`stream-<stream>-login`) and read-only group/rights links inside a `<details>` drawer strictly for `admin`/`gitops` callers. The portal lists no members and never serves tokens, private keys, or client certificates.
 
-**With the kernel**, a person needs a second token from the same identity service, with `aud` set to `core.kernelAudience`, for the kernel's API. The boundary chart refuses to render a Stream whose audience equals the kernel's.
+**Browser applications, hardened `oauth2-proxy` error recovery, and RFC 8693 token exchange ([`SPEC.md` §§5.7, 5.9](../../SPEC.md#59-applications-opened-in-a-browser-122)).** For Streams declaring `stream.applications` or `stream.terminal`, `charts/boundary` renders an isolated per-Stream `Deployment/apps-login` (`oauth2-proxy` `v7.15.6`, cookie `__Host-ws_app`, `--cookie-expire=15m`) and `workspace-controller` reconciles public PKCE client `stream-<stream>-apps` with canonical `baseUrl` `https://<stream>.<entry.appDomain>[:<entryPort>]/` (keeping `rootUrl`/`adminUrl` empty and keeping `baseUrl` empty on all non-browser clients, with idempotent drift repair). Both `charts/installation` (Connect Portal) and `charts/boundary` (`apps-login`) bundle an identical dark-mode, zero-JavaScript, zero-external-URL, CSP-hardened `error.html` (`files/oauth2-proxy-error.html`), mounted read-only (`0444`) at `/etc/oauth2-proxy/templates` via `--custom-templates-dir=/etc/oauth2-proxy/templates` (rolled via `checksum/oauth2-proxy-templates`), paired with `--cookie-csrf-expire=15m` (matching the `15m` session cookie lifetime), `--cookie-csrf-per-request=true`, and `--approval-prompt=auto` (measured on pinned `v7.15.6`). When no declared application, terminal, or desktop mounts at `/`, `HTTPRoute/apps-login` adds a loop-free Gateway API `Exact /` `302` `RequestRedirect` to the first application/desktop/terminal path so `baseUrl` and `error.html`'s primary **"Continue / Sign in again"** button (`/`) recover cleanly in one click.
+
+**With the kernel (`core.kernelAudience`), `core.hostServices[]`, and MCP/CLI (`stream.mcp`).**
+- A person calling the kernel API directly needs a token with `aud: core.kernelAudience`; the boundary chart refuses a Stream whose audience equals the kernel's.
+- For `usesKernel: true` Streams, `workspace-controller` reconciles dedicated confidential `federated-jwt` RFC 8693 token-exchange client `stream-<stream>-kernel` (`identity.kernelExchangeSubject`, emitting `aud: <core.kernelAudience>`, `roles`, `human: true`, and `nexus_channel: "first-party"` when `stream.isolatedConfirmationOrigin: true`), plus one dedicated `stream-<stream>-host-<alias>` client per matching `installation.core.hostServices[]` entry carrying `audience` (strictly single-audience, never carrying `core.kernelAudience` or `nexus_channel`).
+- For Streams declaring `stream.mcp`, the controller reconciles distinct OAuth 2.1 trust-tier clients (`stream-<stream>-mcp`, optional mTLS `stream-<stream>-mcp-managed`, optional `stream-<stream>-mcp-cloud-<vendor>`, and `stream-<stream>-mcp-kernel` bound to `identity.mcpExchangeSubject`) with optional operation scopes (`nexus:mcp:read`, `nexus:mcp:draft`, `nexus:upload`) and Stream-scoped `applicationRoles` (zero foreign-Stream group paths). See [`SPEC.md` §5.7](../../SPEC.md#57-identity-per-stream).
 
 ## Workloads at the identity service
 
@@ -75,11 +80,11 @@ These are the calls the host proof's workload makes (`harness/probes/identity_ho
 
 - **The fresh token** has `iss` `https://sa.<stream>.<entry.domain>`, `sub` `system:serviceaccount:default:workload`, `aud` `[identity.issuer]` and a lifetime of 600 s.
 - **The answer** is a token of the identity service with `iss` `identity.issuer` and `azp` `stream-alpha`.
-- **The token endpoint:** in an installation, the pod reaches it through `core.gateway` at `identity.tokenProxyPath`. That gateway route is still being chosen. The host proof calls Keycloak's endpoint, `<identity.issuer>/protocol/openid-connect/token`, directly.
+- **The token endpoint:** in an installation with `core.gateway` (`agentgateway` `v1.7.0`, [`../gateway-selection.md`](../gateway-selection.md)), the pod reaches it over SPIFFE mTLS through `core.gateway` at `identity.tokenProxyPath` (verified live in `docs/gateway-selection.md` §8). The standalone identity host proof (`make probe-identity-host`) calls Keycloak's endpoint, `<identity.issuer>/protocol/openid-connect/token`, directly.
 
 Only the service account named by `identity.workloadSubject` (default `system:serviceaccount:default:workload`) can exchange, and only as its own Stream's client. A token is accepted again until it is 600 s old, so a retry within that time can reuse it.
 
-**Why the mounted token is not enough.** On vCluster 0.37.7 the token mounted into a pod is issued for ten years and never refreshed. The identity service refuses any assertion older than 600 s, so the mounted token works only in the pod's first ten minutes.
+**Why the mounted token is not enough.** On vCluster (observed on `0.37.7`, default ring `0.38.0`), the token mounted into a pod is issued for ten years and never refreshed. The identity service refuses any assertion older than 600 s, so the mounted token works only in the pod's first ten minutes.
 
 **The rule that allows step 1** is a Role in the pod's namespace inside the Stream, bound to the pod's service account. Without it the API answers 403:
 
@@ -108,7 +113,7 @@ volumes:
     csi: {driver: csi.spiffe.io, readOnly: true}
 ```
 
-The pod uses it for mTLS to the gateway and the kernel. A pod without the volume is to be known at the gateway by its source address; that path belongs to the gateway that is still being chosen. The Stream's control plane and its DNS pod never get the identity.
+The pod uses it for strict SPIFFE X.509-SVID mTLS to `core.gateway` (`agentgateway` `v1.7.0`, `D22`) and the kernel. Non-SPIFFE pod-IP fallback on `core.gateway` is retired: connections without a verified SPIFFE X.509-SVID fail closed at the TLS handshake. The Stream's control plane and its DNS pod never get the identity.
 
 ## What an administrator sets up
 
@@ -120,18 +125,19 @@ In `installation.yaml`:
 | `identity.adminUrl` | the admin API where the controller registers each Stream |
 | `identity.groupClaim`, `identity.groupScheme` | the claim with a person's groups, and how a Stream's group is named |
 | `identity.tokenProxyPath` | the path on `core.gateway` that leads workloads to the token endpoint |
-| `identity.workloadSubject` | the one service account per Stream that may exchange |
+| `identity.workloadSubject`, `identity.kernelExchangeSubject`, `identity.mcpExchangeSubject` | pairwise-distinct virtual ServiceAccount subjects for workload assertions, first-party kernel exchange, and MCP kernel exchange |
 | `identity.certificateAuthority` | optional inline PEM X.509 CA bundle trusted by Stream virtual API servers and `workspace-controller` for private-CA issuers |
 | `identity.loginRedirectUris` | optional OAuth 2.0 redirect URIs (`https://` or loopback `http://`) for each Stream's `stream-<stream>-login` PKCE client |
-| `connect` | optional self-service Stream connect page behind `oauth2-proxy` (`clientId`, optional `hostname`, `entryPort`, `rightsFile`, `identityGroupUrlTemplate`, `components`; `SPEC.md` §5.8) |
+| `entry.appDomain` | optional wildcard app domain serving `<stream>.<entry.appDomain>` browser apps, `/terminal/`, `/desktop/`, and `<stream>-mcp.<entry.appDomain>` |
+| `connect` | optional zero-JS Connect Portal behind `oauth2-proxy` (`clientId`, optional `hostname`, `entryPort`, `rightsFile`, `identityGroupUrlTemplate`, `components`; [`SPEC.md` §5.8](../../SPEC.md#58-self-service-stream-connect-page-ws-ux-1)) |
 | `controller.identityClientId` | the controller's own client at the identity service |
-| `core.kernelAudience`, `core.trustDomain` | the kernel's token audience and the SPIFFE trust domain |
+| `core.kernelAudience`, `core.trustDomain`, `core.hostServices` | the kernel's token audience, SPIFFE trust domain, and optional host-service bridges with per-service RFC 8693 exchange audiences |
 
-In a Stream's declaration, `access` (`admin` or `gitops`) chooses the role, and `usesKernel` whether the kernel takes part. The installation chart's `controller.identityResyncSeconds` (default 3600) sets how often the controller re-reads every Stream.
+In a Stream's declaration, `access` (`admin` or `gitops`) chooses the role, `usesKernel` whether the kernel takes part, and optional `applications`/`applicationRoles`, `terminal`, `isolatedConfirmationOrigin`, and `mcp` declare browser, terminal, and MCP/CLI authentication surfaces. The installation chart's `controller.identityResyncSeconds` (default 3600) sets how often the controller re-reads every Stream.
 
 The controller then works on its own:
 
-- **Registration.** For each awake Stream it reads the public keys at `/openid/v1/jwks` and registers them at the identity service, with a confidential workload client `stream-<stream>` bound to the Stream's issuer and a public PKCE login client `stream-<stream>-login` scoped to `aud: stream-<stream>`. It never reads a private key. On Keycloak 26.8+, set the realm attribute `allowedProtocolMapperTypesForClientAdministrators` to `oidc-audience-mapper,oidc-group-membership-mapper,oidc-hardcoded-claim-mapper` so the controller reconciles `stream-<stream>-login`'s protocol mappers with least-privilege `manage-clients` + `manage-identity-providers` (no `manage-realm` role).
+- **Registration.** For each awake Stream it reads the public keys at `/openid/v1/jwks` and registers them at the identity service, reconciling `stream-<stream>` (workload client), `stream-<stream>-login` (virtual-API PKCE client), and as declared `stream-<stream>-apps` (with canonical `baseUrl`), `stream-<stream>-kernel`, `stream-<stream>-host-<alias>`, and `stream-<stream>-mcp*`. It never reads a private key. On Keycloak 26.8+, set the realm attribute `allowedProtocolMapperTypesForClientAdministrators` to `oidc-audience-mapper,oidc-group-membership-mapper,oidc-hardcoded-claim-mapper,oidc-usermodel-client-role-mapper` so the controller reconciles protocol mappers with least-privilege `manage-clients` + `manage-identity-providers` (no `manage-realm` role).
 - **Re-reading.** It re-reads within about 10 s when a Stream wakes or detaches, its access Secret changes, or its control plane restarts. A sleeping Stream keeps its registration; detaching removes it.
 - **Its own identity.** The controller uses its own service-account token as a client assertion, so it holds no password for the identity service.
 
@@ -155,10 +161,10 @@ The Stream declaration has no field for a second key yet. The host proof applies
 | Fresh token by TokenRequest: 403 without the Role, accepted with it; mounted token refused after 600 s | live, `make probe-identity-host` |
 | Registration, re-reading, sleep, detach, rotation in three steps, and the refusal after a two-step rotation | live, `make probe-identity-host` |
 | The controller's own identity (Git token without admin rights, admin token with them) | live, `make probe-identity-host` |
-| The identity adapter's calls against a real Keycloak | live, `make verify-identity-live` |
-| A workload's exchange through `core.gateway` | open: the gateway route is still being chosen |
+| The identity adapter's calls against a real Keycloak (including canonical `baseUrl`, `stream-<stream>-apps`, `stream-<stream>-kernel`, `stream-<stream>-host-<alias>`, and `stream-<stream>-mcp*`) | live, `make verify-identity-live` |
+| A workload's exchange through `core.gateway` (`agentgateway` `v1.7.0`, SPIFFE mTLS, cross-Stream refusal) | live, `U21` verified on throwaway host ([`../gateway-selection.md`](../gateway-selection.md)) |
 | People logging in to a Stream's API | live, PKCE S256 login on Keycloak 26.8.2 (`stream-<stream>-login`) + vCluster `AuthenticationConfiguration` (`issuer.certificateAuthority`) verified on the throwaway host |
 | A Stream's group bound to its role inside | written by the controller and tested offline |
-| A person in the access group gets a kubeconfig from the connect page and lists the Stream's namespaces; a person outside gets 404 for it and 403 at the Stream's API | a step of `make probe-identity-host`, not yet run on a host |
+| Connect Portal kubeconfig + dark `oauth2-proxy` `error.html` recovery + `baseUrl` | chart, controller, and probe offline tests in `make pre-ci`; live host step in `make probe-identity-host` (`U27`, *(unverified)* live) |
 | The kernel's second token for people | the boundary chart checks that the two audiences differ; not proven live here |
-| The SPIFFE identity per Stream | rendered by the boundary chart and tested offline; not proven live |
+| The SPIFFE identity per Stream | rendered by `charts/boundary`, tested offline, and verified live against `agentgateway` in `U21` ([`../gateway-selection.md`](../gateway-selection.md)) |
