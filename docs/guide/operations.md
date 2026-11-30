@@ -16,7 +16,7 @@ On sleep, delivery scales the control plane and the host-side DNS to zero and dr
 
 A Stream with `usesKernel: true` goes `active` → `draining` → `sleeping`; the step out of `draining` passes the Gate only once the kernel reports it quiesced with no open run, Hold or timer. Without the kernel, `active` → `sleeping` is allowed directly.
 
-On the test host of [`first-stream.md`](first-stream.md), set `lifecycle: sleeping` in your copy of `streams/sandbox.yaml`, re-render and apply `charts/boundary` (step 5), re-render `vc-values.yaml` (step 6), and upgrade the release in place:
+On the test host of [`first-stream.md`](first-stream.md), set `lifecycle: sleeping` in your copy of `streams/sandbox.yaml`, re-render and apply `charts/boundary` (step 4), re-render `vc-values.yaml` (step 5), and upgrade the release in place:
 
 ```sh
 vcluster create vc-sandbox -n stream-sandbox --upgrade \
@@ -89,4 +89,4 @@ When a shared service is down, running workloads keep running: without identity 
 
 ## Reference
 
-`SPEC.md` section 4.6 (lifecycle and deletion), section 10.1 (snapshots and restore), section 10.2 (outages), section 7.1 and 7.2 (rotation intervals) and section 5.5 (admission rules).
+[`SPEC.md`](../../SPEC.md): [section 4.6](../../SPEC.md#46-lifecycle) (lifecycle and deletion), [section 10.1](../../SPEC.md#101-failure-and-restore-of-a-workspaces-state) (snapshots and restore), [section 10.2](../../SPEC.md#102-when-a-zentrale-service-or-the-core-is-down) (outages), [sections 7.1](../../SPEC.md#71-identity) and [7.2](../../SPEC.md#72-git) (rotation intervals), and [section 5.5](../../SPEC.md#55-admission-rules-on-the-host) (admission rules).

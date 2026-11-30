@@ -49,7 +49,7 @@ People who call the kernel's Client API use a token from the same identity servi
 
 ## Try it on the test host
 
-This runs the kernel and the controller on the test host's base from [`first-stream.md`](first-stream.md) (steps 1 to 3 done). It needs three things this repository does not contain:
+This runs the kernel and the controller on the test host's Cilium base from [`first-stream.md`](first-stream.md) (steps 1 and 2 done; see [`../../deploy/throwaway-host/README.md`](../../deploy/throwaway-host/README.md) for the required k3s `--flannel-backend=none --disable-network-policy` flags and registry mirror). It needs three things this repository does not contain:
 
 - **The kernel's handed-over build.** The kernel repository `nexus_v2`, built at the commit pinned in [`../../fixtures/kernel-contract/kernel-pin.json`](../../fixtures/kernel-contract/kernel-pin.json), hands over two directories on a Linux x86_64 machine: `/opt/nexus-kernel/<commit>/` (overridable via `KERNEL_HANDOVER_DIR`) with the binaries `kernel-node`, `kernel-worker`, `key-stand-in` (a stand-in signing service for the test host) and `decl`, and `/opt/nexus-kernel-image/<commit>/kernel.tar` (overridable via `KERNEL_IMAGE_DIR`), the kernel's multi-arch OCI image archive. The pin file holds the checksum of every binary and the archive's digest. How the kernel repository builds them is documented there.
 - **A checkout of `nexus_v2`** for its Helm chart in `kernel/deploy`.
@@ -95,17 +95,17 @@ kubectl -n ws-core get pods
 kubectl -n ws-ctrl get pods,lease
 ```
 
-This pushes the kernel chart to the in-cluster OCI registry, reconciles `Application/kernel` in `argocd-sys` (layering `$declaration/kernel/enterprise.generated.yaml` beneath installation `valuesObject`) into `ws-core`, runs a pull-through proxy on node port 30500 (the node pulls `localhost:30500/nexus/...` from it), and deploys the controller into `ws-ctrl`, using [`../../deploy/throwaway-host/installation-kernel.yaml`](../../deploy/throwaway-host/installation-kernel.yaml). To bring up the complete four-layer acceptance stack (base, `throwaway-snapshots` CSI, `throwaway-gateway`, and core/controller — parameterized for `throwaway` or `harbor`), run `make throwaway-acceptance-up` as documented in [`../../deploy/throwaway-host/README.md`](../../deploy/throwaway-host/README.md). A Stream then comes up with steps 5 to 7 of `first-stream.md`, rendered with that file and [`../../deploy/throwaway-host/stream-kernel.yaml`](../../deploy/throwaway-host/stream-kernel.yaml) instead of the example files, plus `throwaway-images.yaml` and your `host-overlay.yaml`; its pods need the Task label. `make throwaway-core-down` removes the kernel and the controller and keeps the base.
+This pushes the kernel chart to the in-cluster OCI registry, reconciles `Application/kernel` in `argocd-sys` (layering `$declaration/kernel/enterprise.generated.yaml` beneath installation `valuesObject`) into `ws-core`, runs a pull-through proxy on node port 30500 (the node pulls `localhost:30500/nexus/...` from it), and deploys the controller into `ws-ctrl`, using [`../../deploy/throwaway-host/installation-kernel.yaml`](../../deploy/throwaway-host/installation-kernel.yaml). To bring up the complete four-layer acceptance stack (base, `throwaway-snapshots` CSI, `throwaway-gateway`, and core/controller — parameterized for `throwaway` or `harbor`), run `make throwaway-acceptance-up` as documented in [`../../deploy/throwaway-host/README.md`](../../deploy/throwaway-host/README.md). A Stream then comes up with steps 4 to 6 of `first-stream.md`, rendered with that file and [`../../deploy/throwaway-host/stream-kernel.yaml`](../../deploy/throwaway-host/stream-kernel.yaml) instead of the example files, plus `throwaway-images.yaml`; its pods need the Task label. `make throwaway-core-down` removes the kernel and the controller and keeps the base.
 
 Two checks need no test host: `make verify-kernel-live` runs the controller's five kernel calls against the pinned kernel binaries, and `make e2e-sandbox` runs both tracks, with and without the kernel, in a sandbox namespace of an existing cluster.
 
-## Not built yet
+## Without the core gateway
 
 The core gateway is `agentgateway` `v1.7.0` (`SPEC.md` D22, [`../gateway-selection.md`](../gateway-selection.md)). On the test host it runs only after `make throwaway-gateway-up`; without it the Task budget handed to the gateway as a grant per step, the daily token caps and the data-class check are declared but nothing enforces them, and `installation-kernel.yaml` names a gateway Service that is not there.
 
 ## Reference
 
-`SPEC.md` section 6 (a Stream with and without the kernel), section 8 (the kernel boundary), section 4.6 (draining and sleep) and rule A5 in section 5.5.
+[`SPEC.md`](../../SPEC.md): [section 6](../../SPEC.md#6-a-stream-without-the-kernel-and-with-it) (a Stream with and without the kernel), [section 8](../../SPEC.md#8-the-kernel-boundary) (the kernel boundary), [section 4.6](../../SPEC.md#46-lifecycle) (draining and sleep), and rule A5 in [section 5.5](../../SPEC.md#55-admission-rules-on-the-host).
 
 ## Related
 

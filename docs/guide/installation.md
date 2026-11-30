@@ -14,7 +14,7 @@ Before the layer is installed, the host cluster must offer: Kubernetes with CEL 
 installation:
   name: throwaway-host          # the installation's name
   factory: throwaway            # the one Factory: 1 to 30 characters, no dots
-  modelTokensPerDay: 10000000   # the daily token cap all Streams share (not enforced yet)
+  modelTokensPerDay: 10000000   # the daily token cap all Streams share at core.gateway (W11)
   capacity: {cpu: "10", memory: 24Gi}   # cap on the sum of the Streams' workload quotas, checked by `check`
   labelPrefix: ws.throwaway.example.invalid   # prefix of the layer's labels
 ```
@@ -38,7 +38,7 @@ installation:
     groupScheme: /{factory}/{stream}/{role}   # must contain all three placeholders
 ```
 
-Exactly one of `service` with `podSelector`, or `egressCidrs`, is set: it opens the control planes' path to the issuer. `adminUrl` is the identity service's admin API, where the controller registers each Stream's public keys and client. `workloadSubject` (optional, default `system:serviceaccount:default:workload`) is the one service account inside a Stream whose token the identity service accepts. The address is that of the installation's own identity service; Keycloak is the product of the reference setup, and what another product must offer is in [`concepts.md`](concepts.md#shared-services-core-and-the-core-block).
+Exactly one of `service` with `podSelector`, or `egressCidrs`, is set: it opens the control planes' path to the issuer. `adminUrl` is the identity service's admin API, where the controller registers each Stream's public keys and clients. Optional fields under `identity` include `workloadSubject` (default `system:serviceaccount:default:workload`), `kernelExchangeSubject`, `mcpExchangeSubject`, `certificateAuthority` (inline PEM CA bundle for private-CA issuers), and `loginRedirectUris` (PKCE redirect URIs for `stream-<stream>-login`). Keycloak is the reference identity product; what another product must offer is in [`concepts.md`](concepts.md#shared-services-core-and-the-core-block).
 
 ## Git
 
@@ -95,11 +95,13 @@ The controller reads the issue with its Git credential (either mode), so that ac
 - `storage.controlPlaneClass` (a StorageClass with `Retain`) and `storage.volumeSnapshotClass` (with `deletionPolicy: Delete`). On the test host the example's `csi-hostpath-snapclass` exists only after `make throwaway-snapshots-up` (see [`operations.md`](operations.md)); a `gitops` Stream never uses it.
 - `pools.controlPlane` (`nodeSelector` plus optional `tolerations`, `1..=8` distinct entries `{key, operator, value?, effect}` applied exclusively to layer-owned control-plane pods — vCluster StatefulSet, host-side CoreDNS Deployment, and `admin` snapshot CronJob/`PreSync` Job — so they schedule onto tainted control-plane nodes without ever being added to synced workload pods), `pools.shared.nodeSelector`, and `pools.own` (`provisioner: karpenter`, `nodeClass`, `sandboxedNodeClass`, plus optional `sandboxedInstanceFamilies` and `sandboxedNestedVirtualization`, defaulting to omitted/`false` and applying only to `runtime: sandboxed` `pool: own` `NodePool`s) for Streams with a node pool of their own, created by Karpenter (a Kubernetes node autoscaler).
 - `runtimes.allowed` (runtime classes pods may name) and `runtimes.sandboxed`.
-- `entry`: the Gateway API Gateway (`namespace/name`), its data-plane namespace and pod selector, and `domain`: each Stream's API is served at `<name>.<domain>`.
+- `entry`: the Gateway API Gateway (`namespace/name`), its data-plane namespace and pod selector, `domain` (each Stream's API is served at `<name>.<domain>`), and optional `appDomain` (wildcard app domain for `<name>.<appDomain>` browser apps, `/terminal/`, `/desktop/`, and `<name>-mcp.<appDomain>`).
+- `connect` (optional, [`SPEC.md` §5.8](../../SPEC.md#58-self-service-stream-connect-page-ws-ux-1)): enables the zero-JS Connect Portal sidecar (`oauth2-proxy` `v7.15.6` with dark zero-JS `error.html`, `15m` CSRF expiry, `--approval-prompt=auto`, and canonical `baseUrl` on `connect.clientId`) with optional `hostname`, `entryPort`, `rightsFile`, `identityGroupUrlTemplate`, and `components[]` (up to 16 declared installation component launch links).
+- `budgets` (optional, [`SPEC.md` §9.8](../../SPEC.md#98-monthly-epic-budgets-and-enforcement-137-d27)): wires `budgets.yaml` monthly epic caps and read-only MTD spend `ConfigMap` (`spendConfigMap`) into controller enforcement.
 
 ## The `core` block (only with the kernel)
 
-`core` is left out entirely in an installation without the kernel; then every Stream must set `usesKernel: false`. With the kernel it names the kernel, model gateway and telemetry Services (each `service`, `port`, `podSelector`), `kernelAudience` (the audience of people's tokens for the kernel), the SPIFFE `trustDomain`, `kernelSpiffeId`, `controllerSpiffeId`, `spiffeTrustBundleConfigMap`, `metricsQuery` (a Prometheus query URL), and `usageKinds` with fixed units `mcpu-s`, `mib-s`, `gib-h` and `node-s`. See [`with-the-kernel.md`](with-the-kernel.md).
+`core` is left out entirely in an installation without the kernel; then every Stream must set `usesKernel: false`. With the kernel it names the kernel, model gateway (`agentgateway` `v1.7.0` CRD coordinates, [`../gateway-selection.md`](../gateway-selection.md)) and telemetry Services (each `service`, `port`, `podSelector`), `kernelAudience` (the audience of people's tokens for the kernel), the SPIFFE `trustDomain`, `kernelSpiffeId`, `controllerSpiffeId`, `spiffeTrustBundleConfigMap`, `metricsQuery` (a Prometheus query URL), `usageKinds` with fixed units `mcpu-s`, `mib-s`, `gib-h` and `node-s`, and optional `adapters` (W1 isolated binding adapters, [`SPEC.md` §8.5](../../SPEC.md#85-isolated-runtime-placement-for-enterprise-binding-adapters-w1-104-nw-1-149-and-nexus_iac49)), `schedulerRuntime`/`schedulers` (non-stream schedulers, [`SPEC.md` §8.6](../../SPEC.md#86-dedicated-non-stream-schedulers-and-layer-2-start-authority-150-ws-ent-3)), and `hostServices[]` (up to 16 host Services replicated into `usesKernel: true` Streams under `workspace/<alias>` with optional per-service RFC 8693 exchange audiences). See [`with-the-kernel.md`](with-the-kernel.md).
 
 ## Bringing an installation up
 
@@ -115,4 +117,4 @@ Argo CD applying one Stream's Application, with its snapshot hook, has run on th
 
 ## Reference
 
-`SPEC.md` section 4.2 (every field), section 7 (the contracts each service must meet) and section 15 (what is not in scope).
+[`SPEC.md`](../../SPEC.md): [section 4.2](../../SPEC.md#42-the-installation-configuration) (every field), [section 7](../../SPEC.md#7-the-contracts-of-the-zentrale-services) (the contracts each service must meet), and [section 15](../../SPEC.md#15-not-in-scope-and-not-checked) (what is not in scope).

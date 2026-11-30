@@ -1,6 +1,6 @@
 # How the layer is tested
 
-This document explains how `nexus-workspaces` is checked, what each method can and cannot prove, where it runs, and what remains unproven. The harness internals stay in [`harness/README.md`](../../harness/README.md); requirement and proof matrices stay in [`SPEC.md`](../../SPEC.md).
+This document explains how `nexus-workspaces` is checked, what each method can and cannot prove, where it runs, and what remains unproven. All repository docs are indexed in [`docs/README.md`](../README.md); harness internals stay in [`harness/README.md`](../../harness/README.md); requirement and proof matrices stay in [`SPEC.md`](../../SPEC.md).
 
 Nothing runs on a developer's laptop. `make pre-ci`, path-filtered `kani.yml` (`make kani-proofs`), `kernel-contract.yml` (calling `kernel-live.yml` with `run_e2e_sandbox: false` for `make verify-kernel-live`), `controller-image.yml` (two-build OCI digest comparison via `make controller-image`), and manual `kernel-live.yml` (`workflow_dispatch`, with optional `e2e-sandbox`) run on the CI runner `nexus-workspaces-runner`. Manual slot runs (`harness/README.md`) run on the build server, live host probes run on a throwaway host, and cloud probes run on AWS from `nexus_iac`.
 
@@ -47,7 +47,7 @@ This file groups checks into offline checks (kept offline by [`AGENTS.md`](../..
 
 ## Offline checks
 
-Fixtures under `fixtures/` separate valid declarations (`nordwerk`, `suedlicht`, `standalone`, plus `private-ca` and `kernel-contract`) from negative counter-examples (`invalid`, `standalone-invalid`, `snapshot-image-invalid`) that schemas, charts and `workspace-controller check` must refuse.
+Fixtures under `fixtures/` separate valid declaration sets (`nordwerk`, `suedlicht`, `standalone`, `private-ca`, `nc5-synthesis`) from negative counter-examples (`invalid`, `standalone-invalid`, `snapshot-image-invalid`) that schemas, charts and `workspace-controller check` must refuse, alongside `kernel-contract` (pinned `nexus_v2` handover checksums, Tier-1 `kernel.ttl`, and RFC 8785 test vectors).
 
 | Method | Claim | Where | Command | CI job | Runs on |
 |---|---|---|---|---|---|
@@ -72,7 +72,7 @@ Live runs need more than the repository: handed-over kernel binaries pinned in `
 | Dual-plane e2e | Tested: standalone track and 9-phase kernel track, Phase F Gate on real Forgejo | `harness/probes/e2e_kernel` | `make e2e-sandbox` | `verify-kernel-live` (manual `workflow_dispatch` with `run_e2e_sandbox: true`; requires an explicit `e2e-*` k3s sandbox namespace) | `nexus-workspaces-runner` (`e2e-*` ns) or build-server slot (`agent1..4` ns) |
 | Identity, live | Tested: Keycloak register, rotate, remove, foreign assertion refused | `controller/crates/workspace-controller/tests/identity_tests.rs` | `make verify-identity-live` | none | throwaway Keycloak container |
 | Git OIDC Bearer JWT, live | Tested: native Forgejo `AuthorizedIntegration` + Keycloak RFC 7523 Bearer JWT PR/tree/board reads, status posts, and 6 remote + 1 local negative controls (zero static PATs, `U24`) | `controller/crates/workspace-controller/tests/git_gate_tests.rs`, `harness/verify-git-jwt-live.sh` | `make verify-git-jwt-live` | none | throwaway Keycloak + Forgejo containers |
-| Identity host probe | Tested: own Keycloak realm, two Streams, planted faults (`reuse-off`, `two-step-rotation`) caught; the person step (connect page kubeconfig and namespaces for a member, 404 and 403 for an outsider) added, not yet run | `harness/probes/identity_host` | `make probe-identity-host` | none | throwaway host |
+| Identity host probe | Tested: own Keycloak realm, two Streams, planted faults (`reuse-off`, `two-step-rotation`) caught; person step (connect page kubeconfig, namespaces for a member, 404/403 for an outsider, plus canonical `baseUrl` and dark zero-JS `oauth2-proxy` `error.html` recovery) added, *(unverified)* on a live host (`U27`) | `harness/probes/identity_host` | `make probe-identity-host` | none | throwaway host |
 | Live host probe (WS8a–c) | Tested: Gate via webhook, quiesce cycle with open Hold, metering, planted faults caught | `harness/probes/live_host` | `python3 -m harness.probes.live_host --host <file>` | none | throwaway host |
 | Early and full probes, outage drill, teardown audit | Tested: SPEC 14.1 empirical checks, W41 4-service outage drill, zero-leak teardown | `harness/probes/early`, `harness/probes/full` | `python3 -m harness.probes.early.cli`, `python3 -m harness.probes.full.cli` | none | throwaway host |
 | Snapshot drill | Tested: snapshot and restore of an `admin` Stream | `harness/probes/snapshots` | `python3 harness/probes/snapshots/snapshot_drill.py` | none | throwaway host |

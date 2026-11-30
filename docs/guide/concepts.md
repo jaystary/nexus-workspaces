@@ -14,7 +14,7 @@ A **Stream** is a team's unit of work: exactly one virtual cluster (open-source 
 
 ## Declaration
 
-Everything about a Stream is in its **declaration**, `streams/<name>.yaml`; the installation is described once in `installation.yaml`; `tombstones.yaml` lists every deleted Stream name, which is never used again. The three files live in the installation's **declaration repository** and are checked against the JSON Schemas in [`schemas/`](../../schemas).
+Everything about a Stream is in its **declaration**, `streams/<name>.yaml`; the installation is described once in `installation.yaml`; `tombstones.yaml` lists every deleted Stream name, which is never used again. Installations may also carry `budgets.yaml`, `adapters/<adapter>/adapter.yaml`, and `kernel/enterprise.generated.yaml`. All declaration files live in the installation's **declaration repository** and are checked against the JSON Schemas in [`schemas/`](../../schemas) (and the Tier-2 Platform Ontology in [`ontology/`](../../ontology)).
 
 A change is a pull request. The controller's `check` compares the files before and after the change and refuses what the rules forbid. After the merge, Argo CD renders the files into one Application per Stream, through an ApplicationSet that `charts/installation` writes and that reads `git.declarationRepo`. Argo CD applying one Stream's Application has run on the test host; the ApplicationSet generating them from the declaration repository has not yet been tried live.
 
@@ -30,7 +30,7 @@ The host writes a boundary around every Stream that nothing inside can change:
 - **Network.** Denied by default. A workload reaches the pods of its own Stream, its control plane's API port, its own DNS, another Stream only where that Stream `offers` what this one `reaches`, and, in an installation with the `core` block, the model gateway, telemetry and (with `usesKernel: true`) the kernel. Never the host API server, the registry, Git or the identity service directly. Network policies written inside a virtual cluster are never copied to the host.
 - **Pod security.** The namespace enforces the Kubernetes `restricted` profile.
 - **Placement.** `pool: shared` or `own` (a node pool of its own, which **Karpenter**, a Kubernetes node autoscaler, creates), and `runtime: default` or `sandboxed` (a micro-VM runtime class). Control planes run on their own node pool.
-- **Admission rules.** Eight rules written in **CEL** (the expression language of Kubernetes' built-in ValidatingAdmissionPolicy), named `workspace-admission-a1-…` to `a8-…`: pool placement, runtime class, priority class, Service types, the Task label of kernel Streams, the namespace deletion guard, the termination grace period, and the `restricted` profile on every synced pod.
+- **Admission rules.** Cluster-wide rules written in **CEL** (the expression language of Kubernetes' built-in `ValidatingAdmissionPolicy`), rendered by [`charts/installation`](../../charts/installation): `workspace-admission-a1`–`a8` for Stream boundaries (pool placement, runtime class, priority class, Service types, kernel Task label, namespace deletion guard, termination grace period, and `restricted` Pod Security + `csi.spiffe.io`), `workspace-admission-delivery-secrets` guarding delivery cluster Secrets, plus conditional `a9` (4 W1 binding-adapter policies), `scheduler` (3 non-stream scheduler policies), and `gateway-budget-policies` (monthly epic budget overrides) when those optional blocks are configured.
 
 ## Access level and members
 
@@ -63,13 +63,13 @@ What the identity service must offer, beyond OIDC login: tokens with a per-Strea
 
 ## Three names that sound alike
 
-- **Model gateway** (`core.gateway`): the core service for model calls and egress, the one place where credentials are set. No product is chosen yet, so the token caps and the data-class check it is to enforce are declared but not enforced.
-- **Entry** (`entry.gateway`): a Gateway API Gateway with TLS passthrough that serves each Stream's API at `<name>.<entry.domain>`; the operator runs its controller.
+- **Model gateway** (`core.gateway`): the core service (`agentgateway` `v1.7.0`, `D22`, [`../gateway-selection.md`](../gateway-selection.md)) for model calls, identity token proxying, and egress — the one place where credentials are set and where SPIFFE-authenticated `dataClass` clearance (`W10`), daily token caps (`W11`), and monthly epic budget overrides (`D27`) are enforced.
+- **Entry** (`entry.gateway`): a Gateway API Gateway serving each Stream's API (`TLSRoute` passthrough at `<name>.<entry.domain>`) and HTTPS routes for the Connect Portal (`connect.<entry.domain>`) and Stream browser/terminal/MCP origins (`<name>.<entry.appDomain>`, `<name>-mcp.<entry.appDomain>`); the operator runs its controller.
 - **Gate**: the kernel's call that judges a change against declared rules and records the decision.
 
 ## Identity, in short
 
-People log in at the installation's identity service; a Stream has no local accounts. A person's token for a Stream carries the audience `stream-<name>`, and the person's groups, named by `identity.groupScheme` (for example `/{factory}/{stream}/{role}` with the role `admin` or `gitops`), map to the access level. The identity service's administrators create those groups and their members; the layer does not. Workloads present their virtual service-account token to the identity service through the model gateway's route at `identity.tokenProxyPath`, so that path needs the `core` block and a model gateway; in an installation with the `core` block they can also use the Stream's **SPIFFE** identity `spiffe://<trust domain>/stream/<name>` (SPIFFE is a standard for workload identities as X.509 certificates; **SPIRE** is the server that issues them). The full picture is in `authentication.md`, which arrives with its own pull request.
+People log in at the installation's identity service; a Stream has no local accounts. A person's token for a Stream's virtual API carries the audience `stream-<name>`, and the person's groups, named by `identity.groupScheme` (for example `/{factory}/{stream}/{role}` with the role `admin` or `gitops`), map to the access level. The identity service's administrators (or the installation base's identity unit) create those groups and their members; the controller does not. Browser applications and `/terminal/` / `/desktop/` enter through per-Stream `apps-login` (`oauth2-proxy` `v7.15.6` with dark zero-JS `error.html`, `15m` CSRF expiry, and canonical `baseUrl` on `stream-<name>-apps`). Workloads present their virtual service-account token to the identity service through `core.gateway` at `identity.tokenProxyPath` and authenticate to the core with their Stream's **SPIFFE** identity `spiffe://<trust domain>/stream/<name>` (issued by **SPIRE** over read-only `csi.spiffe.io`). The full picture is in [`authentication.md`](authentication.md).
 
 ## Factory
 
@@ -81,4 +81,4 @@ The Nexus Kernel (repository `nexus_v2`) is optional and runs as part of the cor
 
 ## Reference
 
-`SPEC.md` section 1 (what the layer is), section 2 (terms), section 3.1 (decisions, D3 on installations, D6 on core and Zentrale), section 4 (the model), section 5 (the boundary) and section 7 (the contracts).
+[`SPEC.md`](../../SPEC.md): [section 1](../../SPEC.md#1-what-the-layer-is) (what the layer is), [section 2](../../SPEC.md#2-terms) (terms), [section 3.1](../../SPEC.md#31-decided) (decisions, D3 on installations, D6 on core and Zentrale, D22 on `agentgateway`), [section 4](../../SPEC.md#4-the-model) (the model), [section 5](../../SPEC.md#5-the-boundary) (the boundary), and [section 7](../../SPEC.md#7-the-contracts-of-the-zentrale-services) (the contracts).
