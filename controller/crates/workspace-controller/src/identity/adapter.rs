@@ -220,8 +220,10 @@ impl Default for StreamClientIdTemplate {
 /// Desired MCP/CLI OAuth 2.1 registration inputs for one Stream (`SPEC.md` §§5.7, 5.9, `UX-1a`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamMcpRegistration {
-    /// Stream-scoped `stream.applicationRoles` mapped onto per-Stream client roles on
-    /// `stream-<name>` and emitted via `oidc-usermodel-client-role-mapper` into `applicationRoles`.
+    /// Stream-scoped `stream.applicationRoles` reconciled as canonical `/{factory}/{stream}/{role}`
+    /// Realm Groups (skipping OpenTofu-owned platform bootstrap roles `admin`/`gitops`/`lead`) and
+    /// emitted via `oidc-group-membership-mapper` into `applicationRoles` (unified with Web
+    /// `stream-<name>-apps`, `#209`).
     pub application_roles: Vec<String>,
     /// Stream's declared `stream.dataClass` (upper clearance for managed corporate mTLS clients).
     pub data_class: String,
@@ -284,6 +286,7 @@ pub trait IdentityAdapter: Send + Sync {
         uses_kernel: bool,
         applications: bool,
         isolated_confirmation_origin: bool,
+        application_roles: &[String],
         mcp: Option<&StreamMcpRegistration>,
     ) -> impl Future<Output = Result<UpsertOutcome, IdentityError>> + Send;
 

@@ -875,6 +875,107 @@
         }
       }
     },
+    "mcpHumanTokenClaims": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Normalized adapter projection of MCP/CLI frontend OIDC access token claims (UX-1a, #209, SPEC.md sections 5.7, 5.9). Enforced by Stream MCP gateways (e.g. apps/mcp) and workspace-controller's check_mcp_admission: applicationRoles represents the normalized Stream-matched canonical /{factory}/{stream}/{role} Realm Group projection (unrelated raw groups from stock oidc-group-membership-mapper are discarded at the gateway boundary, and groups/roles stay absent).",
+      "required": [
+        "iss",
+        "aud",
+        "sub",
+        "azp",
+        "exp",
+        "nbf",
+        "scope",
+        "human",
+        "nexus_channel",
+        "client_trust_tier",
+        "destination_clearance",
+        "applicationRoles"
+      ],
+      "properties": {
+        "iss": {
+          "$ref": "#/$defs/httpsUrl"
+        },
+        "aud": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/httpsUrl"
+            },
+            {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 2,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256
+              }
+            }
+          ]
+        },
+        "sub": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "azp": {
+          "type": "string",
+          "pattern": "^stream-[a-z](?:[a-z0-9-]{0,33}[a-z0-9])?-mcp(?:-(?:managed|cloud-[a-z](?:[a-z0-9-]{0,18}[a-z0-9])?))?$"
+        },
+        "exp": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "nbf": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "iat": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "scope": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "human": {
+          "type": "boolean",
+          "const": true
+        },
+        "nexus_channel": {
+          "type": "string",
+          "enum": [
+            "mcp-public",
+            "mcp-managed",
+            "mcp-cloud"
+          ]
+        },
+        "client_trust_tier": {
+          "type": "string",
+          "enum": [
+            "public-loopback",
+            "managed-mtls",
+            "cloud-connector"
+          ]
+        },
+        "destination_clearance": {
+          "type": "string",
+          "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+        },
+        "applicationRoles": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+          }
+        }
+      }
+    },
     "workloadClientAssertionClaims": {
       "type": "object",
       "additionalProperties": false,

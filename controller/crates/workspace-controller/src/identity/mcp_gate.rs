@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 
 use serde_json::Value;
 
+use crate::identity::groups::{is_valid_canonical_stream_prefix, match_canonical_stream_role};
 use crate::identity::keycloak::{
     CHANNEL_FIRST_PARTY, CHANNEL_MCP_CLOUD, CHANNEL_MCP_MANAGED, CHANNEL_MCP_PUBLIC,
     MCP_SCOPE_DRAFT, MCP_SCOPE_READ, MCP_SCOPE_UPLOAD, TRUST_TIER_CLOUD_CONNECTOR,
@@ -218,18 +219,23 @@ impl DecodedJwtClaims {
     }
 }
 
-/// Verifies Stream-scoped MCP/CLI admission (`UX-1a`, `SPEC.md` §§5.7, 5.9):
+/// Verifies Stream-scoped MCP/CLI admission (`UX-1a`, `SPEC.md` §§5.7, 5.9, `#209`):
 /// - `aud` must contain the Stream's exact MCP resource URI (`https://<stream>-mcp.<appDomain>[:<port>]/mcp`),
 /// - `human` must be `true`,
 /// - `(nexus_channel, client_trust_tier)` must match one of the three declared MCP OAuth tiers:
 ///   `("mcp-public", "public-loopback")`, `("mcp-managed", "managed-mtls")`, or
 ///   `("mcp-cloud", "cloud-connector")`,
-/// - `groups` and `roles` must be absent/empty (zero foreign-Stream group-path leakage),
-/// - `applicationRoles` must have a non-empty intersection with `stream_application_roles` (`403`
-///   otherwise).
+/// - `groups` and `roles` must be absent/empty on the MCP frontend access token,
+/// - `expected_group_prefix` must be a valid canonical 2-segment Stream prefix `/{factory}/{stream}/`,
+/// - `applicationRoles` (populated via `oidc-group-membership-mapper` from canonical
+///   `/{factory}/{stream}/{role}` Realm Groups) must contain at least one canonical path under
+///   `expected_group_prefix` whose leaf `<role>` matches `stream_application_roles` (`403`
+///   otherwise; foreign-Stream paths, `/forgejo`, nested paths, and unscoped bare strings are
+///   refused).
 pub fn check_mcp_admission(
     claims: &DecodedJwtClaims,
     expected_resource_aud: &str,
+    expected_group_prefix: &str,
     stream_application_roles: &[String],
 ) -> Result<(), GateRejection> {
     if !claims.aud.iter().any(|a| a == expected_resource_aud) {
@@ -262,20 +268,24 @@ pub fn check_mcp_admission(
             status: 403,
             error: "access_denied",
             www_authenticate: None,
-            reason: "MCP access token must never carry raw cross-Stream groups or realm roles claims",
+            reason: "MCP access token must never carry raw groups or realm roles claims",
         });
     }
-    let admitted = !stream_application_roles.is_empty()
-        && claims
-            .application_roles
-            .iter()
-            .any(|r| stream_application_roles.iter().any(|allowed| allowed == r));
+    let admitted = is_valid_canonical_stream_prefix(expected_group_prefix)
+        && !stream_application_roles.is_empty()
+        && claims.application_roles.iter().any(|path| {
+            match_canonical_stream_role(path, expected_group_prefix).is_some_and(|role| {
+                stream_application_roles
+                    .iter()
+                    .any(|allowed| allowed == role)
+            })
+        });
     if !admitted {
         return Err(GateRejection {
             status: 403,
             error: "insufficient_role",
             www_authenticate: None,
-            reason: "caller holds no declared Stream applicationRoles membership",
+            reason: "caller holds no declared canonical Stream applicationRoles Realm Group membership",
         });
     }
     Ok(())
@@ -476,8 +486,10 @@ mod tests {
     #[test]
     fn mcp_admission_scope_presenter_binding_and_first_party_channel_gate() {
         let resource = "https://alpha-mcp.apps.example.org/mcp";
+        let prefix = "/werkhof/alpha/";
         let roles = vec!["admin".to_owned(), "operator".to_owned()];
 
+        // Multi-Stream caller holding both alpha and beta Realm Groups is admitted strictly via alpha's canonical path.
         let admitted = DecodedJwtClaims::from_json_value(&json!({
             "aud": ["stream-alpha-mcp-kernel", resource],
             "sub": "alice",
@@ -486,10 +498,10 @@ mod tests {
             "client_trust_tier": "public-loopback",
             "destination_clearance": "normal",
             "scope": "openid nexus:mcp:read",
-            "applicationRoles": ["admin"],
+            "applicationRoles": ["/werkhof/alpha/admin", "/werkhof/beta/admin"],
         }))
         .unwrap();
-        assert!(check_mcp_admission(&admitted, resource, &roles).is_ok());
+        assert!(check_mcp_admission(&admitted, resource, prefix, &roles).is_ok());
         assert!(check_mcp_operation_scope(&admitted, McpOperation::Read).is_ok());
         assert!(check_managed_presenter_binding(&admitted, None).is_ok());
         let draft_err = check_mcp_operation_scope(&admitted, McpOperation::Draft).unwrap_err();
@@ -501,18 +513,34 @@ mod tests {
         let upload_err = check_mcp_operation_scope(&admitted, McpOperation::Upload).unwrap_err();
         assert_eq!(upload_err.status, 403);
 
-        // Foreign-Stream user (no applicationRoles) rejected 403.
-        let foreign = DecodedJwtClaims::from_json_value(&json!({
-            "aud": [resource],
-            "sub": "bob",
-            "human": true,
-            "nexus_channel": "mcp-public",
-            "client_trust_tier": "public-loopback",
-            "scope": "openid nexus:mcp:read",
-        }))
-        .unwrap();
+        // Foreign-Stream, denied-root, nested, bare, and empty applicationRoles rejected 403.
+        for rejected_roles in [
+            json!([]),
+            json!(["/werkhof/beta/admin"]),
+            json!(["/other/alpha/admin"]),
+            json!(["/forgejo"]),
+            json!(["/werkhof/alpha/admin/nested"]),
+            json!(["admin"]),
+            json!(["/werkhof/alpha/undeclared"]),
+        ] {
+            let foreign = DecodedJwtClaims::from_json_value(&json!({
+                "aud": [resource],
+                "sub": "bob",
+                "human": true,
+                "nexus_channel": "mcp-public",
+                "client_trust_tier": "public-loopback",
+                "scope": "openid nexus:mcp:read",
+                "applicationRoles": rejected_roles,
+            }))
+            .unwrap();
+            let err = check_mcp_admission(&foreign, resource, prefix, &roles).unwrap_err();
+            assert_eq!(err.status, 403);
+            assert_eq!(err.error, "insufficient_role");
+        }
+
+        // Denied or invalid expected_group_prefix fails closed even with matching text.
         assert_eq!(
-            check_mcp_admission(&foreign, resource, &roles)
+            check_mcp_admission(&admitted, resource, "/forgejo/alpha/", &roles)
                 .unwrap_err()
                 .status,
             403
@@ -525,11 +553,11 @@ mod tests {
             "human": true,
             "nexus_channel": "mcp-public",
             "client_trust_tier": "managed-mtls",
-            "applicationRoles": ["admin"],
+            "applicationRoles": ["/werkhof/alpha/admin"],
         }))
         .unwrap();
         assert_eq!(
-            check_mcp_admission(&mismatched, resource, &roles)
+            check_mcp_admission(&mismatched, resource, prefix, &roles)
                 .unwrap_err()
                 .status,
             403
@@ -543,8 +571,8 @@ mod tests {
                 "human": true,
                 "nexus_channel": "mcp-public",
                 "client_trust_tier": "public-loopback",
-                "groups": ["/factory/beta/admin"],
-                "applicationRoles": ["admin"],
+                "groups": ["/werkhof/beta/admin"],
+                "applicationRoles": ["/werkhof/alpha/admin"],
             }),
             json!({
                 "aud": [resource],
@@ -552,13 +580,13 @@ mod tests {
                 "human": true,
                 "nexus_channel": "mcp-public",
                 "client_trust_tier": "public-loopback",
-                "roles": ["/factory/beta/admin"],
-                "applicationRoles": ["admin"],
+                "roles": ["/werkhof/beta/admin"],
+                "applicationRoles": ["/werkhof/alpha/admin"],
             }),
         ] {
             let leaky = DecodedJwtClaims::from_json_value(&leaky_val).unwrap();
             assert_eq!(
-                check_mcp_admission(&leaky, resource, &roles)
+                check_mcp_admission(&leaky, resource, prefix, &roles)
                     .unwrap_err()
                     .status,
                 403
@@ -574,10 +602,10 @@ mod tests {
             "client_trust_tier": "managed-mtls",
             "destination_clearance": "confidential",
             "cnf": {"x5t#S256": "abc123thumbprint"},
-            "applicationRoles": ["admin"],
+            "applicationRoles": ["/werkhof/alpha/admin"],
         }))
         .unwrap();
-        assert!(check_mcp_admission(&managed, resource, &roles).is_ok());
+        assert!(check_mcp_admission(&managed, resource, prefix, &roles).is_ok());
         assert!(check_managed_presenter_binding(&managed, Some("abc123thumbprint")).is_ok());
         assert_eq!(
             check_managed_presenter_binding(&managed, Some("wrong"))
@@ -660,14 +688,13 @@ mod tests {
         }
 
         // Universal first-party channel provenance gate: rejects MCP channel (including tokens
-        // carrying Stream-scoped `roles` emitted by `mcp-kernel-scoped-roles`) and untagged tokens
+        // carrying canonical `roles` emitted by `mcp-kernel-roles`) and untagged tokens
         // on protected write paths, accepts `nexus_channel == "first-party"`.
         let mcp_exchanged = DecodedJwtClaims::from_json_value(&json!({
             "aud": "nexus-kernel",
             "sub": "alice",
             "human": true,
             "nexus_channel": "mcp",
-            "applicationRoles": ["admin"],
             "roles": ["/werkhof/alpha/admin"],
         }))
         .unwrap();

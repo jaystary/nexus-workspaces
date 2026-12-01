@@ -2302,6 +2302,84 @@ class AdapterAndInstallationW1ChartTest(unittest.TestCase):
         rc_nd, _, _ = _helm_template(ADAPTER_CHART_DIR, spg_no_decl)
         self.assertNotEqual(rc_nd, 0, "charts/adapter schema MUST require installation.core.adapters.declared")
 
+    def test_catalog_bundle_omitted_key_renders_sync_bundles_and_blocks_smuggling(self) -> None:
+        """Sealing charts/adapter (#209): omitting catalogBundleConfigMap.key renders single-container
+        `sync-bundles /etc/adapter-schema/<schemaKey> /etc/adapter-catalog`, keeping `key`-set
+        `catalog-sync` 100% backward-compatible and blocking `binding.json` key smuggling."""
+        # 1. Both `schema-pg` and `schema-pg-rds` support directory-mounted `sync-bundles`.
+        for kind_label, vals in (
+            ("schema-pg", _schema_pg_values("nordwerk")),
+            ("schema-pg-rds", _schema_pg_rds_values("suedlicht", hooks_enabled=True)),
+        ):
+            with self.subTest(kind=kind_label):
+                vals["adapter"]["catalogBundleConfigMap"] = {"name": f"{vals['adapter']['name']}-catalog-bundles"}
+                rc, docs, err = _helm_template(ADAPTER_CHART_DIR, vals)
+                self.assertEqual(rc, 0, f"{kind_label} sync-bundles render failed: {err}")
+                kn = {(d["kind"], d["metadata"]["name"]): d for d in docs}
+                cat_job = kn[("Job", "catalog-sync")]
+                containers = cat_job["spec"]["template"]["spec"]["containers"]
+                self.assertEqual(len(containers), 1, "sync-bundles must stay single-container")
+                self.assertEqual(
+                    containers[0]["args"],
+                    ["sync-bundles", "/etc/adapter-schema/schema-bundle.json", "/etc/adapter-catalog"],
+                )
+                mounts = {m["name"]: m["mountPath"] for m in containers[0]["volumeMounts"]}
+                self.assertEqual(mounts["catalog-bundle"], "/etc/adapter-catalog")
+                vols = {v["name"]: v for v in cat_job["spec"]["template"]["spec"]["volumes"]}
+                self.assertEqual(
+                    vols["catalog-bundle"]["configMap"]["name"],
+                    f"{vals['adapter']['name']}-catalog-bundles",
+                )
+
+        # 2. Invalid explicit `key` (null, empty, path traversal) fails closed even under
+        #    `--skip-schema-validation`.
+        for bad_label, bad_key in (("null", None), ("empty", ""), ("traversal", "../evil.json")):
+            with self.subTest(bad_catalog_key=bad_label):
+                bad_v = _schema_pg_values("nordwerk")
+                bad_v["adapter"]["catalogBundleConfigMap"] = {
+                    "name": "records-pg-catalog-bundles",
+                    "key": bad_key,
+                }
+                rc_b, _, err_b = _helm_template(
+                    ADAPTER_CHART_DIR, bad_v, extra_args=["--skip-schema-validation"]
+                )
+                self.assertNotEqual(rc_b, 0, f"bad catalogBundleConfigMap.key `{bad_label}` must fail closed")
+
+        # 3. `adapters-applicationset.yaml` emits top-level `_pinnedCatalogBundleKey: false` when
+        #    `key` is omitted and `true` when set; smuggling `catalogBundleConfigMap.key` via
+        #    `binding.json` fails closed even under `--skip-schema-validation`, while legacy
+        #    valuesObject omitting `_pinnedCatalogBundleKey` remains backward-compatible.
+        spg_sync = _schema_pg_values("nordwerk")
+        spg_sync["adapter"]["catalogBundleConfigMap"] = {"name": "records-pg-catalog-bundles"}
+        spg_sync["_pinnedCatalogBundleKey"] = False
+        rc_ok, _, err_ok = _helm_template(ADAPTER_CHART_DIR, spg_sync)
+        self.assertEqual(rc_ok, 0, f"_pinnedCatalogBundleKey=false with omitted key must pass: {err_ok}")
+
+        smug_v = copy.deepcopy(spg_sync)
+        smug_v["adapter"]["catalogBundleConfigMap"]["key"] = "smuggled.json"
+        rc_smug, _, err_smug = _helm_template(
+            ADAPTER_CHART_DIR, smug_v, extra_args=["--skip-schema-validation"]
+        )
+        self.assertNotEqual(rc_smug, 0, "smuggling catalogBundleConfigMap.key when _pinnedCatalogBundleKey=false must fail")
+        self.assertIn("valueFile smuggling forbidden", err_smug)
+
+        # Verify ApplicationSet template emits `_pinnedCatalogBundleKey` for omitted vs explicit key.
+        inst_vals = _with_core_adapters("nordwerk")
+        inst_vals["installation"]["core"]["adapters"]["declared"] = [
+            {"name": "records-pg", "port": 8444, "kind": "schema-pg"}
+        ]
+        ci_vals = _load_yaml(INSTALLATION_CHART_DIR / "ci" / "default-values.yaml")
+        ci_vals["controller"]["image"]["digest"] = TEST_CTRL_DIGEST
+        ci_vals["controller"].setdefault("spire", {}).setdefault("helperImage", {})["digest"] = (
+            TEST_HELPER_DIGEST
+        )
+        merged_inst = {**ci_vals, **inst_vals}
+        rc_inst, inst_docs, err_inst = _helm_template(INSTALLATION_CHART_DIR, merged_inst)
+        self.assertEqual(rc_inst, 0, f"installation chart render failed: {err_inst}")
+        app_set = {(d["kind"], d["metadata"]["name"]): d for d in inst_docs}[("ApplicationSet", "workspace-adapters")]
+        patch_src = app_set["spec"]["templatePatch"]
+        self.assertIn("_pinnedCatalogBundleKey", patch_src)
+
 
 if __name__ == "__main__":
     unittest.main()

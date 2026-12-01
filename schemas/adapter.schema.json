@@ -126,8 +126,8 @@
           "description": "Host- or release-provisioned ConfigMap in adapter-<name> supplying schema-bundle.json (kinds schema-pg and schema-pg-rds only)."
         },
         "catalogBundleConfigMap": {
-          "$ref": "#/$defs/bundleConfigMap",
-          "description": "Optional ConfigMap in adapter-<name> supplying catalog.json for catalog-sync hook Job (kinds schema-pg and schema-pg-rds only)."
+          "$ref": "#/$defs/catalogBundleConfigMap",
+          "description": "Optional ConfigMap in adapter-<name> supplying either a single catalog JSON file (when key is set, invoking catalog-sync) or a multi-bundle directory mounted at /etc/adapter-catalog (when key is omitted, invoking sync-bundles) for the catalog-sync hook Job (kinds schema-pg and schema-pg-rds only)."
         },
         "sealSecret": {
           "$ref": "#/$defs/sealSecret",
@@ -786,6 +786,21 @@
       "required": [
         "name",
         "key"
+      ],
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/reservedConfigMapName"
+        },
+        "key": {
+          "$ref": "#/$defs/secretKey"
+        }
+      }
+    },
+    "catalogBundleConfigMap": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name"
       ],
       "properties": {
         "name": {

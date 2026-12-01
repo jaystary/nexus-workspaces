@@ -1820,6 +1820,17 @@ fn validate_applications(
             for (idx, item) in arr.iter().enumerate() {
                 let item_ptr = join_index(rptr, idx);
                 match item.as_str() {
+                    Some(r) if matches!(r, "forgejo" | "realm-management") => {
+                        ctx.err_val(
+                            &item_ptr,
+                            "schema-reserved-role",
+                            "W15",
+                            format!(
+                                "`{item_ptr}` must not name reserved identity group segment `{r}` (`SPEC.md` §5.7)"
+                            ),
+                        );
+                        ok = false;
+                    }
                     Some(r) if is_dns_label(r) && !roles.iter().any(|x: &String| x == r) => {
                         roles.push(r.to_owned());
                     }
@@ -2429,6 +2440,24 @@ fn validate_stream_terminal(ctx: &mut ValidatorCtx<'_>, val: &Value) -> Option<S
                 "schema",
                 format!("`{rp}` may contain at most {MAX_TERMINAL_ROLES} roles"),
             );
+            return None;
+        }
+        let mut roles_ok = true;
+        for (idx, role) in items.iter().enumerate() {
+            if matches!(role.as_str(), "forgejo" | "realm-management") {
+                ctx.err_val(
+                    &join_index(&rp, idx),
+                    "schema-reserved-role",
+                    "W15",
+                    format!(
+                        "`{}` must not name reserved identity group segment `{role}` (`SPEC.md` §5.7)",
+                        join_index(&rp, idx)
+                    ),
+                );
+                roles_ok = false;
+            }
+        }
+        if !roles_ok {
             return None;
         }
         Some(items)

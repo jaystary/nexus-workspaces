@@ -479,6 +479,7 @@ spec:
                     ephemeralStorage: {{ .adapter.resources.limits.ephemeralStorage | quote }}
                 {{- $hasDbStorageSc := false }}
                 {{- $hasCatCm := false }}
+                {{- $hasCatCmKey := false }}
                 {{- $hasCatSec := false }}
                 {{- $hasMigSec := false }}
                 {{- $hasHooks := false }}
@@ -524,11 +525,18 @@ spec:
                 assertionKeysSecret: {{- (index $ad "assertionKeysSecret") | toYaml | nindent 18 }}
                 migrationSecret: {{- (index $ad "migrationSecret") | toYaml | nindent 18 }}
                 {{- if hasKey $ad "catalogBundleConfigMap" }}
-                  {{- if eq (index $ad "catalogBundleConfigMap") nil }}
-                    {{- fail "adapter.catalogBundleConfigMap must not be null" }}
+                  {{- $catCmVal := index $ad "catalogBundleConfigMap" }}
+                  {{- if or (eq $catCmVal nil) (not (regexMatch "^map\\[" (printf "%T" $catCmVal))) }}
+                    {{- fail "adapter.catalogBundleConfigMap must be a non-null object" }}
+                  {{- end }}
+                  {{- if hasKey $catCmVal "key" }}
+                    {{- if ne (printf "%T" (index $catCmVal "key")) "string" }}
+                      {{- fail "adapter.catalogBundleConfigMap.key must be a non-null string" }}
+                    {{- end }}
+                    {{- $hasCatCmKey = true }}
                   {{- end }}
                   {{- $hasCatCm = true }}
-                catalogBundleConfigMap: {{- (index $ad "catalogBundleConfigMap") | toYaml | nindent 18 }}
+                catalogBundleConfigMap: {{- $catCmVal | toYaml | nindent 18 }}
                 {{- end }}
                 {{- if hasKey $ad "catalogSecret" }}
                   {{- if eq (index $ad "catalogSecret") nil }}
@@ -617,11 +625,18 @@ spec:
                 migrationSecret: {{- (index $ad "migrationSecret") | toYaml | nindent 18 }}
                 {{- end }}
                 {{- if hasKey $ad "catalogBundleConfigMap" }}
-                  {{- if eq (index $ad "catalogBundleConfigMap") nil }}
-                    {{- fail "adapter.catalogBundleConfigMap must not be null" }}
+                  {{- $catCmVal := index $ad "catalogBundleConfigMap" }}
+                  {{- if or (eq $catCmVal nil) (not (regexMatch "^map\\[" (printf "%T" $catCmVal))) }}
+                    {{- fail "adapter.catalogBundleConfigMap must be a non-null object" }}
+                  {{- end }}
+                  {{- if hasKey $catCmVal "key" }}
+                    {{- if ne (printf "%T" (index $catCmVal "key")) "string" }}
+                      {{- fail "adapter.catalogBundleConfigMap.key must be a non-null string" }}
+                    {{- end }}
+                    {{- $hasCatCmKey = true }}
                   {{- end }}
                   {{- $hasCatCm = true }}
-                catalogBundleConfigMap: {{- (index $ad "catalogBundleConfigMap") | toYaml | nindent 18 }}
+                catalogBundleConfigMap: {{- $catCmVal | toYaml | nindent 18 }}
                 {{- end }}
                 {{- if hasKey $ad "catalogSecret" }}
                   {{- if eq (index $ad "catalogSecret") nil }}
@@ -776,5 +791,6 @@ spec:
               {{- else }}
               _pinnedCoreSchedulers: []
               {{- end }}
+              _pinnedCatalogBundleKey: {{ if $hasCatCmKey }}true{{ else }}false{{ end }}
 `}}
 {{- end }}

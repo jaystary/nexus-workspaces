@@ -175,9 +175,15 @@ spec:
           image: {{ $ad.image | quote }}
           imagePullPolicy: IfNotPresent
           args:
+            {{- if hasKey $ad.catalogBundleConfigMap "key" }}
             - catalog-sync
             - {{ printf "/etc/adapter-schema/%s" $ad.schemaBundleConfigMap.key | quote }}
             - {{ printf "/etc/adapter-catalog/%s" $ad.catalogBundleConfigMap.key | quote }}
+            {{- else }}
+            - sync-bundles
+            - {{ printf "/etc/adapter-schema/%s" $ad.schemaBundleConfigMap.key | quote }}
+            - /etc/adapter-catalog
+            {{- end }}
           env:
             - name: ADAPTER_PG
               valueFrom:

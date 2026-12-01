@@ -10,6 +10,7 @@
 //! RFC 7523 (zero static secrets).
 
 pub mod adapter;
+pub mod groups;
 pub mod jwks;
 pub mod keycloak;
 pub mod mcp_gate;
@@ -25,6 +26,13 @@ pub use adapter::{
     KERNEL_EXCHANGE_CLIENT_SUFFIX, LOGIN_CLIENT_SUFFIX, MCP_CLIENT_SUFFIX, MCP_CLOUD_CLIENT_PREFIX,
     MCP_KERNEL_EXCHANGE_CLIENT_SUFFIX, MCP_MANAGED_CLIENT_SUFFIX, StreamClientIdTemplate,
     StreamMcpRegistration, UpsertOutcome,
+};
+pub use groups::{
+    CANONICAL_REALM_GROUP_SCHEME, CanonicalRealmGroup, DENIED_REALM_GROUP_SEGMENTS,
+    PLATFORM_BOOTSTRAP_ROLES, RealmGroupReconcilePlan, assert_group_mutation_allowed,
+    assert_raw_group_path_not_denied, derive_canonical_realm_group, is_denied_realm_group_segment,
+    is_platform_bootstrap_role, is_valid_canonical_stream_prefix, match_canonical_stream_role,
+    plan_stream_realm_groups, stream_canonical_group_prefix, validate_canonical_group_scheme,
 };
 pub use jwks::{
     FORBIDDEN_PRIVATE_JWK_FIELDS, JwkKeyMaterial, KubeVirtualJwksFetcher, MAX_JWKS_BODY_BYTES,
@@ -52,14 +60,14 @@ pub use keycloak::{
     MAPPER_HOST_SERVICE_AUDIENCE, MAPPER_HOST_SERVICE_HUMAN, MAPPER_HOST_SERVICE_ROLES,
     MAPPER_KERNEL_AUDIENCE, MAPPER_KERNEL_CHANNEL, MAPPER_KERNEL_HUMAN, MAPPER_KERNEL_ROLES,
     MAPPER_MCP_APPLICATION_ROLES, MAPPER_MCP_CHANNEL, MAPPER_MCP_DESTINATION_CLEARANCE,
-    MAPPER_MCP_HUMAN, MAPPER_MCP_KERNEL_APPLICATION_ROLES, MAPPER_MCP_KERNEL_AUDIENCE,
-    MAPPER_MCP_KERNEL_CHANNEL, MAPPER_MCP_KERNEL_EXCHANGE_AUDIENCE, MAPPER_MCP_KERNEL_HUMAN,
-    MAPPER_MCP_KERNEL_ROLES, MAPPER_MCP_RESOURCE_AUDIENCE, MAPPER_MCP_TRUST_TIER,
-    MAPPER_STREAM_AUDIENCE, MAPPER_STREAM_GROUPS, MAPPER_STREAM_HUMAN, MCP_ALL_SCOPES,
-    MCP_LOOPBACK_REDIRECT_URI, MCP_SCOPE_DRAFT, MCP_SCOPE_READ, MCP_SCOPE_UPLOAD,
-    RFC7523_JWT_BEARER_ASSERTION_TYPE, RFC8693_ACCESS_TOKEN_TYPE,
-    RFC8693_TOKEN_EXCHANGE_GRANT_TYPE, STREAM_KERNEL_EXCHANGE_SUBJECT, STREAM_MCP_EXCHANGE_SUBJECT,
-    TRUST_TIER_CLOUD_CONNECTOR, TRUST_TIER_MANAGED_MTLS, TRUST_TIER_PUBLIC_LOOPBACK,
+    MAPPER_MCP_HUMAN, MAPPER_MCP_KERNEL_AUDIENCE, MAPPER_MCP_KERNEL_CHANNEL,
+    MAPPER_MCP_KERNEL_EXCHANGE_AUDIENCE, MAPPER_MCP_KERNEL_HUMAN, MAPPER_MCP_KERNEL_ROLES,
+    MAPPER_MCP_RESOURCE_AUDIENCE, MAPPER_MCP_TRUST_TIER, MAPPER_STREAM_AUDIENCE,
+    MAPPER_STREAM_GROUPS, MAPPER_STREAM_HUMAN, MCP_ALL_SCOPES, MCP_LOOPBACK_REDIRECT_URI,
+    MCP_SCOPE_DRAFT, MCP_SCOPE_READ, MCP_SCOPE_UPLOAD, RFC7523_JWT_BEARER_ASSERTION_TYPE,
+    RFC8693_ACCESS_TOKEN_TYPE, RFC8693_TOKEN_EXCHANGE_GRANT_TYPE, STREAM_KERNEL_EXCHANGE_SUBJECT,
+    STREAM_MCP_EXCHANGE_SUBJECT, TRUST_TIER_CLOUD_CONNECTOR, TRUST_TIER_MANAGED_MTLS,
+    TRUST_TIER_PUBLIC_LOOPBACK,
 };
 pub use mcp_gate::{
     DecodedJwtClaims, GateRejection, McpOperation, check_first_party_channel_write,
@@ -191,6 +199,12 @@ pub enum IdentityError {
     },
     /// Target client in the identity service is owned by another Stream or operator.
     OwnershipConflict { stream: String },
+    /// Refused Realm Group target matching the client-side defense-in-depth denylist (`/forgejo`,
+    /// `realm-management`, OpenTofu-owned platform bootstrap roles, or traversal; `#209`).
+    ForbiddenRealmGroup {
+        target: String,
+        reason: &'static str,
+    },
     /// Host Stream inventory (the Stream namespaces or the control-plane pods) could not be listed.
     StreamInventoryFailed { status_code: Option<u16> },
     /// Deterministic serialization error.
@@ -214,6 +228,7 @@ impl IdentityError {
             Self::TokenExchangeFailed { .. } => "identity-token-exchange-failed",
             Self::AdminApiFailed { .. } => "identity-admin-api-failed",
             Self::OwnershipConflict { .. } => "identity-ownership-conflict",
+            Self::ForbiddenRealmGroup { .. } => "identity-forbidden-realm-group",
             Self::StreamInventoryFailed { .. } => "identity-stream-inventory-failed",
             Self::SerializationFailed { .. } => "identity-serialization-failed",
         }
@@ -230,6 +245,7 @@ impl IdentityError {
             | Self::ResponseTooLarge { .. }
             | Self::VirtualAccessSecretInvalid { .. }
             | Self::OwnershipConflict { .. }
+            | Self::ForbiddenRealmGroup { .. }
             | Self::SerializationFailed { .. } => ErrorClass::Invalid,
             Self::AdminApiFailed {
                 retryable: false, ..
@@ -330,6 +346,10 @@ impl fmt::Display for IdentityError {
             Self::OwnershipConflict { stream } => write!(
                 f,
                 "identity client for stream `{stream}` is not owned by workspace-controller for that stream"
+            ),
+            Self::ForbiddenRealmGroup { target, reason } => write!(
+                f,
+                "refused forbidden Keycloak realm group `{target}`: {reason}"
             ),
             Self::StreamInventoryFailed {
                 status_code: Some(code),

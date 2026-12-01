@@ -2309,3 +2309,54 @@ fn binding_json_act_batch_max_parity_and_bounds() {
         );
     }
 }
+
+#[test]
+fn catalog_bundle_config_map_omitted_key_accepted_and_invalid_key_rejected() {
+    let nw_base = std::fs::read_to_string(repo_root().join("fixtures/nordwerk/installation.yaml"))
+        .expect("read nordwerk installation.yaml");
+    let nw_empty_inst = inject_core_adapters(
+        &nw_base,
+        &nordwerk_core_adapters_block("      declared: []\n", ""),
+    );
+    let spg_decl = "      declared:\n        - name: records-pg\n          port: 8444\n          kind: schema-pg\n";
+    let spg_inst = inject_core_adapters(&nw_base, &nordwerk_core_adapters_block(spg_decl, ""));
+    let spg_yaml_with_key = valid_nordwerk_schema_pg_yaml("records-pg", 8444, "active");
+    let spg_yaml_dir_mount = spg_yaml_with_key.replace("    key: catalog.json\n", "");
+    let binding_ok = valid_binding_json("records-pg", 1);
+    let keys_ok = valid_keys_json(VALID_ED25519_PUB);
+
+    // Omitting `catalogBundleConfigMap.key` (directory-mounted `sync-bundles`) passes `check` + webhook!
+    let fx_ok = W1Fixture::from_vocab("nordwerk");
+    fx_ok.write_base("installation.yaml", &nw_empty_inst);
+    fx_ok.write_head("installation.yaml", &spg_inst);
+    fx_ok.write_head("adapters/records-pg/adapter.yaml", &spg_yaml_dir_mount);
+    fx_ok.write_head("adapters/records-pg/binding.json", &binding_ok);
+    fx_ok.write_head("adapters/records-pg/keys.json", &keys_ok);
+    let res_ok = fx_ok.run_with_webhook_parity();
+    assert_eq!(
+        res_ok.status,
+        CheckStatus::Ok,
+        "omitting catalogBundleConfigMap.key must pass check: {:?}",
+        res_ok.findings
+    );
+
+    // Invalid `key` (path traversal or explicit null) still fails closed.
+    for (label, replacement) in [
+        ("traversal", "    key: \"../evil.json\"\n"),
+        ("null", "    key: null\n"),
+    ] {
+        let bad_yaml = spg_yaml_with_key.replace("    key: catalog.json\n", replacement);
+        let fx_bad = W1Fixture::from_vocab("nordwerk");
+        fx_bad.write_base("installation.yaml", &nw_empty_inst);
+        fx_bad.write_head("installation.yaml", &spg_inst);
+        fx_bad.write_head("adapters/records-pg/adapter.yaml", &bad_yaml);
+        fx_bad.write_head("adapters/records-pg/binding.json", &binding_ok);
+        fx_bad.write_head("adapters/records-pg/keys.json", &keys_ok);
+        let res_bad = fx_bad.run_with_webhook_parity();
+        assert_eq!(
+            res_bad.status,
+            CheckStatus::Failed,
+            "invalid catalogBundleConfigMap.key `{label}` must fail closed"
+        );
+    }
+}

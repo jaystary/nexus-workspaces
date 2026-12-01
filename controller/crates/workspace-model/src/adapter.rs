@@ -245,6 +245,14 @@ pub struct ConfigMapKeyRefSpec {
     pub key: String,
 }
 
+/// Reference to a catalog/bundle ConfigMap for `catalog-sync` (when `key` is `Some`) or
+/// directory-wide `sync-bundles` (when `key` is `None`; `SPEC.md` §8.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogBundleConfigMapSpec {
+    pub name: String,
+    pub key: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdapterHooksSpec {
     pub enabled: Option<bool>,
@@ -273,7 +281,7 @@ pub struct AdapterSpec {
     pub database_tls_secret: Option<DatabaseTlsSecretSpec>,
     pub database_ca_config_map: Option<DatabaseCaConfigMapSpec>,
     pub schema_bundle_config_map: Option<ConfigMapKeyRefSpec>,
-    pub catalog_bundle_config_map: Option<ConfigMapKeyRefSpec>,
+    pub catalog_bundle_config_map: Option<CatalogBundleConfigMapSpec>,
     pub seal_secret: Option<SecretKeyRefSpec>,
     pub assertion_keys_secret: Option<SecretKeyRefSpec>,
     pub migration_secret: Option<DatabaseSecretSpec>,
@@ -1635,10 +1643,79 @@ fn validate_bundle_config_map(
     })
 }
 
+fn validate_catalog_bundle_config_map(
+    ctx: &mut AdapterCtx<'_>,
+    val: &Value,
+    ptr: &str,
+) -> Option<CatalogBundleConfigMapSpec> {
+    let obj = ctx.require_object(val, ptr)?;
+    ctx.check_closed_keys(obj, ptr, &["name", "key"]);
+    let name = ctx.require_string(obj, ptr, "name").and_then(|s| {
+        let np = join_pointer(ptr, "name");
+        if !is_dns_subdomain(&s) {
+            ctx.err_val(
+                &np,
+                "schema-invalid-format",
+                "schema",
+                format!("`{np}` must be a valid DNS subdomain (1..=253)"),
+            );
+            return None;
+        }
+        if RESERVED_ADAPTER_CONFIGMAPS.contains(&s.as_str()) {
+            ctx.err_val(
+                &np,
+                "adapter-configmap-collision",
+                "W6",
+                format!(
+                    "`{np}` (`{s}`) collides with a chart-owned or system ConfigMap (`SPEC.md` §8.5, `W6`)"
+                ),
+            );
+            return None;
+        }
+        Some(s)
+    });
+    let mut key_ok = true;
+    let key = match obj.get("key") {
+        None => None,
+        Some(v) => {
+            let kp = join_pointer(ptr, "key");
+            match v.as_str() {
+                Some(s) if is_k8s_secret_key(s) => Some(s.to_owned()),
+                Some(_) => {
+                    ctx.err_val(
+                        &kp,
+                        "schema-invalid-format",
+                        "schema",
+                        format!(
+                            "`{kp}` must match `^[A-Za-z0-9._-]+$` (1..=253, not `.` or starting with `..`)"
+                        ),
+                    );
+                    key_ok = false;
+                    None
+                }
+                None => {
+                    ctx.err_val(
+                        &kp,
+                        "schema-invalid-type",
+                        "schema",
+                        format!("`{kp}` must be a string"),
+                    );
+                    key_ok = false;
+                    None
+                }
+            }
+        }
+    };
+    if !key_ok {
+        return None;
+    }
+    Some(CatalogBundleConfigMapSpec { name: name?, key })
+}
+
 fn validate_optional_catalog_pair(
     ctx: &mut AdapterCtx<'_>,
     ad: &Map<String, Value>,
-) -> (Option<ConfigMapKeyRefSpec>, Option<SecretKeyRefSpec>) {
+) -> (Option<CatalogBundleConfigMapSpec>, Option<SecretKeyRefSpec>) {
     let has_cm = ad.contains_key("catalogBundleConfigMap");
     let has_sec = ad.contains_key("catalogSecret");
     if has_cm && !has_sec {
@@ -1656,9 +1733,9 @@ fn validate_optional_catalog_pair(
             "`/adapter/catalogBundleConfigMap` is required when `/adapter/catalogSecret` is set",
         );
     }
-    let cm = ad
-        .get("catalogBundleConfigMap")
-        .and_then(|v| validate_bundle_config_map(ctx, v, "/adapter/catalogBundleConfigMap"));
+    let cm = ad.get("catalogBundleConfigMap").and_then(|v| {
+        validate_catalog_bundle_config_map(ctx, v, "/adapter/catalogBundleConfigMap")
+    });
     let sec = ad
         .get("catalogSecret")
         .and_then(|v| validate_secret_key_ref(ctx, v, "/adapter/catalogSecret"));

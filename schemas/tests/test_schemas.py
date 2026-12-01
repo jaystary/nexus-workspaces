@@ -1395,6 +1395,68 @@ class SchemaSuiteTest(unittest.TestCase):
             {("oneOf", ("human",))},
         )
 
+        # #209: MCP frontend token wire contract (`mcpHumanTokenClaims`) enforces canonical
+        # `/{factory}/{stream}/{role}` Realm Group paths and forbids bare roles or extra `groups`.
+        valid_mcp_tok = {
+            "iss": "https://id.nordwerk.example.org/realms/nordwerk",
+            "aud": ["https://lagerplanung-mcp.apps.nordwerk.example.org/mcp", "stream-lagerplanung-mcp-kernel"],
+            "sub": "person-42",
+            "azp": "stream-lagerplanung-mcp",
+            "exp": 1900000900,
+            "nbf": 1900000000,
+            "scope": "openid nexus:mcp:read",
+            "human": True,
+            "nexus_channel": "mcp-public",
+            "client_trust_tier": "public-loopback",
+            "destination_clearance": "public",
+            "applicationRoles": ["/nordwerk/lagerplanung/admin", "/nordwerk/lagerplanung/bearbeiter"],
+        }
+        self.assertEqual(
+            list(self._validate_def("contracts/identity.schema.json", "mcpHumanTokenClaims", valid_mcp_tok)),
+            [],
+        )
+        bad_mcp_bare = copy.deepcopy(valid_mcp_tok)
+        bad_mcp_bare["applicationRoles"] = ["admin"]
+        self.assertEqual(
+            {(e.validator, tuple(e.absolute_path)) for e in self._validate_def(
+                "contracts/identity.schema.json", "mcpHumanTokenClaims", bad_mcp_bare
+            )},
+            {("pattern", ("applicationRoles", 0))},
+        )
+        bad_mcp_extra = copy.deepcopy(valid_mcp_tok)
+        bad_mcp_extra["groups"] = ["/nordwerk/lagerplanung/admin"]
+        self.assertEqual(
+            {(e.validator, tuple(e.absolute_path)) for e in self._validate_def(
+                "contracts/identity.schema.json", "mcpHumanTokenClaims", bad_mcp_extra
+            )},
+            {("additionalProperties", ())},
+        )
+
+        # #209 (P2-1): Reserved Keycloak segments `forgejo` and `realm-management` are refused at
+        # schema time in BOTH `stream.applicationRoles` and `stream.terminal.roles`.
+        nw_stream = load_yaml(FIXTURES_DIR / "nordwerk" / "streams" / "lagerplanung.yaml")
+        for reserved_role in ("forgejo", "realm-management"):
+            bad_app_role = copy.deepcopy(nw_stream)
+            bad_app_role["stream"]["applications"] = [{"namespace": "app", "service": "web", "port": 8080, "path": "/"}]
+            bad_app_role["stream"]["applicationRoles"] = ["admin", reserved_role]
+            errs = list(self.validators["stream.schema.json"].iter_errors(bad_app_role))
+            self.assertTrue(
+                any(e.validator == "not" and tuple(e.absolute_path) == ("stream", "applicationRoles", 1) for e in errs),
+                f"stream.schema.json must reject reserved applicationRoles entry {reserved_role!r}: {errs}",
+            )
+            bad_term_role = copy.deepcopy(nw_stream)
+            bad_term_role["stream"]["terminal"] = {
+                "namespace": "term",
+                "service": "term-broker",
+                "port": 7681,
+                "roles": ["admin", reserved_role],
+            }
+            terrs = list(self.validators["stream.schema.json"].iter_errors(bad_term_role))
+            self.assertTrue(
+                any(e.validator == "not" and tuple(e.absolute_path) == ("stream", "terminal", "roles", 1) for e in terrs),
+                f"stream.schema.json must reject reserved terminal.roles entry {reserved_role!r}: {terrs}",
+            )
+
         # W5: optional installation.identity.kernelExchangeSubject validates like workloadSubject,
         # is forbidden in standalone mode (installation.core omitted), and core.kernelAudience
         # forbids stream-* prefix (D19).
@@ -2468,6 +2530,35 @@ class SchemaSuiteTest(unittest.TestCase):
                     "hooks": {"enabled": True, "migrationDeadlineSeconds": 240, "catalogSyncDeadlineSeconds": 240, "rolesPrebootstrapped": True},
                 },
             },
+            "suedlicht-schema-pg-rds-sync-bundles": {
+                "schema": "workspaces/v1",
+                "adapter": {
+                    "name": "records-rds-bundles",
+                    "kind": "schema-pg-rds",
+                    "lifecycle": "active",
+                    "image": "mirror.suedlicht.example.net/library/schema-pg-adapter:1.0.0@sha256:7777777777777777777777777777777777777777777777777777777777777777",
+                    "port": 8445,
+                    "replicas": 2,
+                    "resources": {
+                        "requests": {"cpu": "50m", "memory": "64Mi", "ephemeralStorage": "64Mi"},
+                        "limits": {"cpu": "250m", "memory": "256Mi", "ephemeralStorage": "256Mi"},
+                    },
+                    "rdsTarget": {
+                        "host": "db.rds.suedlicht.example.net",
+                        "port": 5432,
+                        "cidrs": ["10.77.0.0/16"],
+                    },
+                    "databaseSecret": {"name": "records-api-db", "key": "url"},
+                    "databaseCaConfigMap": {"name": "records-rds-ca", "key": "ca.pem"},
+                    "schemaBundleConfigMap": {"name": "records-schema-bundle", "key": "schema-bundle.json"},
+                    "catalogBundleConfigMap": {"name": "records-catalog-bundles"},
+                    "sealSecret": {"name": "records-seal-key", "key": "key"},
+                    "assertionKeysSecret": {"name": "records-assertion-keys", "key": "keys.json"},
+                    "migrationSecret": {"name": "records-migration-db", "key": "url"},
+                    "catalogSecret": {"name": "catalog-writer-db", "key": "url"},
+                    "hooks": {"enabled": True, "migrationDeadlineSeconds": 240, "catalogSyncDeadlineSeconds": 240, "rolesPrebootstrapped": True},
+                },
+            },
             "nordwerk-gateway": {
                 "schema": "workspaces/v1",
                 "adapter": {
@@ -2530,6 +2621,9 @@ class SchemaSuiteTest(unittest.TestCase):
             ("spg-missing-assertionKeysSecret", ad_spg, lambda d: d["adapter"].pop("assertionKeysSecret")),
             ("spg-missing-migrationSecret", ad_spg, lambda d: d["adapter"].pop("migrationSecret")),
             ("spg-unpaired-catalogBundle", ad_spg, lambda d: d["adapter"].pop("catalogSecret")),
+            ("spg-catalogBundle-key-null", ad_spg, lambda d: d["adapter"]["catalogBundleConfigMap"].__setitem__("key", None)),
+            ("spg-catalogBundle-key-traversal", ad_spg, lambda d: d["adapter"]["catalogBundleConfigMap"].__setitem__("key", "../evil.json")),
+            ("spg-catalogBundle-key-empty", ad_spg, lambda d: d["adapter"]["catalogBundleConfigMap"].__setitem__("key", "")),
             ("spg-forbids-schema", ad_spg, lambda d: d["adapter"].__setitem__("schema", "legacy")),
             ("spg-forbids-rdsTarget", ad_spg, lambda d: d["adapter"].__setitem__("rdsTarget", {"host": "a.b.c", "port": 5432, "cidrs": ["10.0.0.0/16"]})),
             ("spg-databaseSecret-passwordKey-forbidden", ad_spg, lambda d: d["adapter"]["databaseSecret"].__setitem__("passwordKey", "password")),

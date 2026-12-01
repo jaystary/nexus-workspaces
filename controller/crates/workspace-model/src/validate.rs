@@ -7312,6 +7312,37 @@ stream:
             "33 terminal.roles entries must fail closed"
         );
 
+        // #209 (P2-1): Reserved Keycloak group segments (`forgejo`, `realm-management`) are
+        // rejected at declaration validation time in BOTH `terminal.roles` and `applicationRoles`.
+        for reserved in ["forgejo", "realm-management"] {
+            let bad_term_yaml =
+                minimal_yaml.replace("roles: [dev, ops]", &format!("roles: [dev, {reserved}]"));
+            let (bt_val, bt_spans) = parse_strict_yaml_with_spans(&bad_term_yaml).unwrap();
+            let (bt_doc, bt_findings) =
+                validate_stream_value(&bt_val, &bt_spans, "streams/alpha.yaml", TreeSide::Head);
+            assert!(
+                bt_doc.is_none()
+                    && bt_findings
+                        .iter()
+                        .any(|f| f.code == "schema-reserved-role" && f.rule_ref == "W15"),
+                "reserved terminal.roles `{reserved}` must fail with schema-reserved-role: {bt_findings:?}"
+            );
+
+            let bad_app_yaml = format!(
+                "{minimal_yaml}  applications:\n    - namespace: app\n      service: web\n      port: 8080\n      path: /\n  applicationRoles: [admin, {reserved}]\n"
+            );
+            let (ba_val, ba_spans) = parse_strict_yaml_with_spans(&bad_app_yaml).unwrap();
+            let (ba_doc, ba_findings) =
+                validate_stream_value(&ba_val, &ba_spans, "streams/alpha.yaml", TreeSide::Head);
+            assert!(
+                ba_doc.is_none()
+                    && ba_findings
+                        .iter()
+                        .any(|f| f.code == "schema-reserved-role" && f.rule_ref == "W15"),
+                "reserved applicationRoles `{reserved}` must fail with schema-reserved-role: {ba_findings:?}"
+            );
+        }
+
         // 3. Cross-file PR validation: valid terminal-only & root-app+terminal (with terminal.roles ⊆ applicationRoles) pass cleanly.
         let opts = ValidationOptions::default();
         let base = make_set(&[], &[]);
