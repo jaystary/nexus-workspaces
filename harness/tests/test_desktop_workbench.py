@@ -1285,6 +1285,8 @@ export NEXUS_EXEC_BIN={str(mock_exec)!r}
 . {str(zshrc)!r}
 
 printf 'DEC_LS=%s\\n' "$(nexus_route_decide ls)"
+printf 'DEC_PI=%s\\n' "$(nexus_route_decide pi)"
+printf 'DEC_CODEX=%s\\n' "$(nexus_route_decide codex)"
 printf 'DEC_GIT=%s\\n' "$(nexus_route_decide git)"
 printf 'DEC_CARGO=%s\\n' "$(nexus_route_decide cargo)"
 printf 'DEC_UNKNOWN=%s\\n' "$(nexus_route_decide totally-unknown-binary-4c)"
@@ -1311,6 +1313,8 @@ printf 'DEC_SLEEP_AFTER=%s\\n' "$(nexus_route_decide sleep)"
             self.assertEqual(res.returncode, 0, f"routing-zshrc failed under {shell_bin}: {res.stderr}")
             kv = dict(line.split("=", 1) for line in res.stdout.strip().splitlines() if "=" in line)
             self.assertEqual(kv["DEC_LS"], "tab", shell_bin)
+            self.assertEqual(kv["DEC_PI"], "pod", shell_bin)
+            self.assertEqual(kv["DEC_CODEX"], "pod", shell_bin)
             self.assertEqual(kv["DEC_GIT"], "pod", shell_bin)
             self.assertEqual(kv["DEC_CARGO"], "pod", shell_bin)
             self.assertEqual(kv["DEC_UNKNOWN"], "pod", shell_bin)
@@ -3512,7 +3516,7 @@ process.stdout.write(JSON.stringify(mod.exports));
         self.assertTrue(dispatcher.is_file())
         self.assertNotIn("eval ", dispatcher.read_text(encoding="utf-8"))
         self.assertFalse(stale_link.exists() or stale_link.is_symlink(), "stale symlink in $SHIM_DIR must be cleared")
-        for expected_shim in ("pi", "python3", "git", "rg", "make", "cargo", "g++", "custom-agent-cli"):
+        for expected_shim in ("pi", "codex", "python3", "git", "rg", "make", "cargo", "g++", "custom-agent-cli"):
             self.assertTrue((shim_dir / expected_shim).is_symlink(), f"missing auto-route shim for {expected_shim}")
         for forbidden_shim in (
             "*",

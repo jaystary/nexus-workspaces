@@ -12,6 +12,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -989,15 +990,24 @@ class TestTerminalWorkbenchChart(unittest.TestCase):
                 if bx_chk.returncode != 0 and "Cannot connect to the Docker daemon" not in bx_chk.stderr and "Is the docker daemon running" not in bx_chk.stderr and "failed to connect to the docker API" not in bx_chk.stderr:
                     self.fail(f"docker buildx build --check failed for Containerfile.harness:\n{bx_chk.stdout}\n{bx_chk.stderr}")
 
-        # Verify build-image.sh --harness --verify-bundle-only and push script --flavor harness --dry-run.
+        # Verify build-image.sh --harness --verify-bundle-only (clean env) and push script --flavor harness --dry-run.
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith("EXTRA_AGENT_")
+            and not k.startswith("HARNESS_")
+            and not k.startswith("TERMINAL_WORKBENCH_")
+        }
         verify_res = subprocess.run(
             ["sh", str(WORKBENCH_DIR / "build-image.sh"), "--harness", "--verify-bundle-only"],
+            env=clean_env,
             capture_output=True,
             text=True,
             timeout=15,
             check=False,
         )
         self.assertEqual(verify_res.returncode, 0, verify_res.stderr)
+        self.assertIn("verified extra agent pin codex", verify_res.stdout)
         push_res = subprocess.run(
             [
                 "bash",
@@ -1010,6 +1020,7 @@ class TestTerminalWorkbenchChart(unittest.TestCase):
                 "3.15.2-alpine3.24-deadbeef0001",
                 "--dry-run",
             ],
+            env=clean_env,
             capture_output=True,
             text=True,
             timeout=15,
@@ -1018,6 +1029,467 @@ class TestTerminalWorkbenchChart(unittest.TestCase):
         self.assertEqual(push_res.returncode, 0, push_res.stderr)
         self.assertIn("dry-run: flavor=harness", push_res.stdout)
         self.assertIn("TERMINAL_WORKBENCH_FLAVOR=harness", push_res.stdout)
+
+    def test_codex_agent_env_pin_validation_and_build_image_wiring(self) -> None:
+        from unittest import mock
+
+        import install_extra_agent as extra_mod  # noqa: E402
+
+        codex_env = WORKBENCH_DIR / "codex-agent.env"
+        self.assertTrue(codex_env.is_file() and not codex_env.is_symlink(), "codex-agent.env must be a tracked regular file")
+
+        # 1. Tracked codex-agent.env parses cleanly, validates for both linux/amd64 and linux/arm64,
+        #    and stays synced with the deps.txt maintenance-gate entry.
+        parsed = extra_mod.parse_agent_env_file(codex_env)
+        validated = extra_mod.validate_extra_agent_config(
+            parsed, platforms="linux/amd64,linux/arm64", require_configured=True
+        )
+        self.assertEqual(validated["EXTRA_AGENT_BIN"], "codex")
+        self.assertRegex(
+            validated["EXTRA_AGENT_TARBALL_URL_AMD64"],
+            r"^https://github\.com/openai/codex/releases/download/rust-v[0-9]+\.[0-9]+\.[0-9]+/codex-x86_64-unknown-linux-musl\.tar\.gz$",
+        )
+        self.assertRegex(
+            validated["EXTRA_AGENT_TARBALL_URL_ARM64"],
+            r"^https://github\.com/openai/codex/releases/download/rust-v[0-9]+\.[0-9]+\.[0-9]+/codex-aarch64-unknown-linux-musl\.tar\.gz$",
+        )
+        self.assertRegex(validated["EXTRA_AGENT_TARBALL_SHA256_AMD64"], r"^[0-9a-f]{64}$")
+        self.assertRegex(validated["EXTRA_AGENT_TARBALL_SHA256_ARM64"], r"^[0-9a-f]{64}$")
+        self.assertNotEqual(validated["EXTRA_AGENT_TARBALL_SHA256_AMD64"], validated["EXTRA_AGENT_TARBALL_SHA256_ARM64"])
+        self.assertEqual(extra_mod.MAX_EXTRA_AGENT_BYTES, 512 * 1024 * 1024)
+
+        m_ver = re.search(r"/download/rust-v([0-9]+\.[0-9]+\.[0-9]+)/", validated["EXTRA_AGENT_TARBALL_URL_AMD64"])
+        self.assertIsNotNone(m_ver)
+        assert m_ver is not None
+        pinned_ver = m_ver.group(1)
+        self.assertIn(f"/download/rust-v{pinned_ver}/", validated["EXTRA_AGENT_TARBALL_URL_ARM64"])
+        deps_text = DEPS_PATH.read_text(encoding="utf-8")
+        self.assertIn(f"tool | openai/codex | {pinned_ver} |", deps_text)
+        self.assertIn(f"https://github.com/openai/codex/releases/tag/rust-v{pinned_ver}", deps_text)
+
+        # 2. Containerfile.harness stage-2 extra-bin verification snippet actually fails closed
+        #    inside a POSIX `sh -eu && ... && true` chain on non-executable or missing binaries (M1, L5).
+        harness_cf_text = (WORKBENCH_DIR / "Containerfile.harness").read_text(encoding="utf-8")
+        self.assertIn('ln -s "$extra" "/usr/local/bin/$bname" || exit 1', harness_cf_text)
+        self.assertIn('test -x "/usr/local/bin/$bname" || exit 1', harness_cf_text)
+        self.assertIn('test "$found_extra" -eq 1 || exit 1', harness_cf_text)
+        self.assertIn('test -x "/usr/local/bin/${EXTRA_AGENT_BIN}" || exit 1', harness_cf_text)
+        self.assertIn('/usr/local/bin/codex --version || exit 1', harness_cf_text)
+        self.assertIn('smoke_home="$(mktemp -d)"', harness_cf_text)
+
+        def _elf64_header(e_machine: int) -> bytes:
+            hdr = bytearray(64)
+            hdr[0:4] = b"\x7fELF"
+            hdr[4] = 2  # ELFCLASS64
+            hdr[5] = 1  # ELFDATA2LSB
+            hdr[6] = 1  # EV_CURRENT
+            hdr[16:18] = (2).to_bytes(2, "little")  # ET_EXEC
+            hdr[18:20] = e_machine.to_bytes(2, "little")
+            return bytes(hdr)
+
+        def _make_tar_bytes(member_name: str, payload: bytes, mode: int = 0o755) -> tuple[bytes, str]:
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+                ti = tarfile.TarInfo(member_name)
+                ti.mode = mode
+                ti.size = len(payload)
+                tf.addfile(ti, io.BytesIO(payload))
+            raw = buf.getvalue()
+            return raw, hashlib.sha256(raw).hexdigest()
+
+        with tempfile.TemporaryDirectory(prefix="nexus-codex-env-test-") as td:
+            td_path = Path(td)
+
+            # Behavioral check for Containerfile.harness stage-2 shell guards inside `&& ... && true` (M1).
+            stage2_guard_tpl = (
+                "set -eu && found_extra=0 "
+                '&& for extra in "{extra_dir}"/*; do '
+                '  [ -f "$extra" ] || continue; '
+                '  bname="$(basename -- "$extra")" || exit 1; '
+                '  ln -s "$extra" "{bin_dir}/$bname" || exit 1; '
+                '  test -x "{bin_dir}/$bname" || exit 1; '
+                "  found_extra=1; "
+                "done "
+                '&& if [ -n "{expected_bin}" ]; then '
+                '  test "$found_extra" -eq 1 || exit 1; '
+                '  test -x "{bin_dir}/{expected_bin}" || exit 1; '
+                '  if [ "{expected_bin}" = "codex" ]; then true; fi; '
+                "fi && true"
+            )
+            nonexec_extra = td_path / "stage2-nonexec-extra"
+            nonexec_bin = td_path / "stage2-nonexec-bin"
+            nonexec_extra.mkdir()
+            nonexec_bin.mkdir()
+            bad_file = nonexec_extra / "custom-cli"
+            bad_file.write_bytes(b"#!/bin/sh\necho hi\n")
+            os.chmod(bad_file, 0o644)
+            nonexec_res = subprocess.run(
+                [
+                    "sh",
+                    "-c",
+                    stage2_guard_tpl.format(
+                        extra_dir=nonexec_extra, bin_dir=nonexec_bin, expected_bin="custom-cli"
+                    ),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            self.assertNotEqual(nonexec_res.returncode, 0, "non-executable extra binary must fail stage-2 check")
+
+            missing_extra = td_path / "stage2-missing-extra"
+            missing_bin = td_path / "stage2-missing-bin"
+            missing_extra.mkdir()
+            missing_bin.mkdir()
+            missing_res = subprocess.run(
+                [
+                    "sh",
+                    "-c",
+                    stage2_guard_tpl.format(
+                        extra_dir=missing_extra, bin_dir=missing_bin, expected_bin="custom-cli"
+                    ),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            self.assertNotEqual(missing_res.returncode, 0, "missing expected extra binary must fail stage-2 check")
+
+            ok_extra = td_path / "stage2-ok-extra"
+            ok_bin = td_path / "stage2-ok-bin"
+            ok_extra.mkdir()
+            ok_bin.mkdir()
+            good_file = ok_extra / "custom-cli"
+            good_file.write_bytes(b"#!/bin/sh\necho hi\n")
+            os.chmod(good_file, 0o755)
+            ok_stage2 = subprocess.run(
+                [
+                    "sh",
+                    "-c",
+                    stage2_guard_tpl.format(extra_dir=ok_extra, bin_dir=ok_bin, expected_bin="custom-cli"),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            self.assertEqual(ok_stage2.returncode, 0, ok_stage2.stderr)
+
+            # 3. End-to-end `install_extra_agent.main()` test for BOTH amd64 and arm64 (M4):
+            #    verifies arch URL/SHA selection, single-member rename `codex-<arch>-unknown-linux-musl` -> `codex`,
+            #    and fail-closed ELF64 `e_machine` mismatch refusal.
+            amd64_tar, amd64_sha = _make_tar_bytes("codex-x86_64-unknown-linux-musl", _elf64_header(0x3E))
+            arm64_tar, arm64_sha = _make_tar_bytes("codex-aarch64-unknown-linux-musl", _elf64_header(0xB7))
+            fake_urls = {
+                "https://example.invalid/codex-amd64.tar.gz": amd64_tar,
+                "https://example.invalid/codex-arm64.tar.gz": arm64_tar,
+            }
+            fetched_urls: list[str] = []
+
+            def _fake_curl(cmd: list[str], check: bool = True) -> subprocess.CompletedProcess[str]:
+                self.assertEqual(cmd[0], "curl")
+                self.assertIn("--proto", cmd)
+                self.assertIn("=https", cmd)
+                out_idx = cmd.index("-o") + 1
+                url = cmd[-1]
+                fetched_urls.append(url)
+                Path(cmd[out_idx]).write_bytes(fake_urls[url])
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with mock.patch.object(extra_mod.subprocess, "run", side_effect=_fake_curl):
+                for arch_name, expected_url, expected_hdr in (
+                    ("amd64", "https://example.invalid/codex-amd64.tar.gz", _elf64_header(0x3E)),
+                    ("arm64", "https://example.invalid/codex-arm64.tar.gz", _elf64_header(0xB7)),
+                ):
+                    arch_dest = td_path / f"install-{arch_name}"
+                    arch_existing = td_path / f"existing-{arch_name}"
+                    arch_existing.mkdir()
+                    rc = extra_mod.main(
+                        [
+                            "--target-arch",
+                            arch_name,
+                            "--dest-dir",
+                            str(arch_dest),
+                            "--existing-bin-dir",
+                            str(arch_existing),
+                            "--bin-name",
+                            "codex",
+                            "--url-amd64",
+                            "https://example.invalid/codex-amd64.tar.gz",
+                            "--url-arm64",
+                            "https://example.invalid/codex-arm64.tar.gz",
+                            "--sha256-amd64",
+                            amd64_sha,
+                            "--sha256-arm64",
+                            arm64_sha,
+                        ]
+                    )
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(fetched_urls[-1], expected_url)
+                    installed_bin = arch_dest / "codex"
+                    self.assertTrue(installed_bin.is_file())
+                    self.assertEqual(installed_bin.stat().st_mode & 0o777, 0o755)
+                    self.assertEqual(installed_bin.read_bytes(), expected_hdr)
+
+                # Swapped ELF architecture (arm64 binary fed to amd64 target) MUST fail closed!
+                swapped_dest = td_path / "install-swapped"
+                swapped_existing = td_path / "existing-swapped"
+                swapped_existing.mkdir()
+                with self.assertRaises(ValueError):
+                    extra_mod.main(
+                        [
+                            "--target-arch",
+                            "amd64",
+                            "--dest-dir",
+                            str(swapped_dest),
+                            "--existing-bin-dir",
+                            str(swapped_existing),
+                            "--bin-name",
+                            "codex",
+                            "--url-amd64",
+                            "https://example.invalid/codex-arm64.tar.gz",
+                            "--sha256-amd64",
+                            arm64_sha,
+                        ]
+                    )
+
+            # 4. Fail-closed parser & validator guards for malformed/unsafe .env files (including globs & non-ASCII, L1).
+            sym_env = td_path / "sym.env"
+            sym_env.symlink_to(codex_env)
+            with self.assertRaises(ValueError):
+                extra_mod.parse_agent_env_file(sym_env)
+
+            for bad_name, bad_body in (
+                ("empty.env", "# only comments\n"),
+                ("unknown-key.env", "FOO=bar\n"),
+                ("shell-inject.env", "EXTRA_AGENT_BIN=$(id)\n"),
+                ("quoted-val.env", 'EXTRA_AGENT_BIN="codex"\n'),
+                ("glob-val.env", "EXTRA_AGENT_TARBALL_URL=https://example.invalid/*.tar.gz\n"),
+                ("non-ascii.env", "EXTRA_AGENT_BIN=cod\u00e9x\n"),
+                (
+                    "dup-key.env",
+                    "EXTRA_AGENT_BIN=codex\nEXTRA_AGENT_BIN=other\n",
+                ),
+            ):
+                p = td_path / bad_name
+                p.write_text(bad_body, encoding="utf-8")
+                with self.assertRaises(ValueError, msg=f"expected parse failure for {bad_name}"):
+                    extra_mod.parse_agent_env_file(p)
+
+            base_valid = dict(validated)
+            for label, mutated in (
+                ("http-url", {**base_valid, "EXTRA_AGENT_TARBALL_URL_AMD64": "http://example.invalid/a.tar.gz"}),
+                ("zero-sha", {**base_valid, "EXTRA_AGENT_TARBALL_SHA256_ARM64": "0" * 64}),
+                ("missing-arm64", {k: v for k, v in base_valid.items() if not k.endswith("_ARM64")}),
+                ("bad-bin", {**base_valid, "EXTRA_AGENT_BIN": "../evil"}),
+            ):
+                with self.assertRaises(ValueError, msg=f"expected validation failure for {label}"):
+                    extra_mod.validate_extra_agent_config(mutated, platforms="linux/amd64,linux/arm64", require_configured=True)
+            with self.assertRaises(FileExistsError):
+                extra_mod.validate_extra_agent_config(
+                    {**base_valid, "EXTRA_AGENT_BIN": "pi"}, platforms="linux/amd64,linux/arm64", require_configured=True
+                )
+
+            # 5. build-image.sh CLI flags, HARNESS_* env vars, relative paths, narrowed platforms,
+            #    non-harness flavor isolation (L2), fail-closed errors, and stub-docker build-arg forwarding.
+            build_sh = WORKBENCH_DIR / "build-image.sh"
+            base_env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("EXTRA_AGENT_")
+                and not k.startswith("HARNESS_")
+                and not k.startswith("TERMINAL_WORKBENCH_")
+            }
+
+            for ok_args in (
+                ["--harness", "--with-codex", "--verify-bundle-only"],
+                ["--with-codex", "--verify-bundle-only"],
+                ["--harness", "--no-extra-agent", "--verify-bundle-only"],
+                ["--harness", "--agent-env", str(codex_env), "--verify-bundle-only"],
+            ):
+                res = subprocess.run(
+                    ["sh", str(build_sh), *ok_args],
+                    env=base_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, f"failed for {ok_args}: {res.stderr}")
+
+            # Relative `--agent-env` resolved against caller working directory (M3, L7).
+            rel_env_file = td_path / "local-agent.env"
+            rel_env_file.write_text(
+                "EXTRA_AGENT_BIN=rel-cli\n"
+                "EXTRA_AGENT_TARBALL_URL_AMD64=https://example.invalid/rel-amd64.tar.gz\n"
+                f"EXTRA_AGENT_TARBALL_SHA256_AMD64={'b' * 64}\n",
+                encoding="utf-8",
+            )
+            res_rel_narrow = subprocess.run(
+                ["sh", str(build_sh), "--harness", "--agent-env", "local-agent.env", "--verify-bundle-only"],
+                cwd=str(td_path),
+                env={**base_env, "TERMINAL_WORKBENCH_PLATFORMS": "linux/amd64"},
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(res_rel_narrow.returncode, 0, res_rel_narrow.stderr)
+            self.assertIn("verified extra agent pin rel-cli", res_rel_narrow.stdout)
+            # Same amd64-only env fails closed for multi-arch default platforms.
+            res_rel_multi = subprocess.run(
+                ["sh", str(build_sh), "--harness", "--agent-env", "local-agent.env", "--verify-bundle-only"],
+                cwd=str(td_path),
+                env=base_env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            self.assertNotEqual(res_rel_multi.returncode, 0, "amd64-only pin must fail multi-arch validation")
+
+            # HARNESS_AGENT_ENV_FILE and HARNESS_NO_EXTRA_AGENT env forms, invalid value, and L2 non-harness ignore.
+            res_env_file = subprocess.run(
+                ["sh", str(build_sh), "--harness", "--verify-bundle-only"],
+                env={**base_env, "HARNESS_AGENT_ENV_FILE": str(codex_env)},
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(res_env_file.returncode, 0, res_env_file.stderr)
+            res_env_no_extra = subprocess.run(
+                ["sh", str(build_sh), "--harness", "--verify-bundle-only"],
+                env={**base_env, "HARNESS_NO_EXTRA_AGENT": "1"},
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(res_env_no_extra.returncode, 0, res_env_no_extra.stderr)
+            self.assertNotIn("verified extra agent pin", res_env_no_extra.stdout)
+            res_env_bad = subprocess.run(
+                ["sh", str(build_sh), "--harness", "--verify-bundle-only"],
+                env={**base_env, "HARNESS_NO_EXTRA_AGENT": "yes"},
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            self.assertNotEqual(res_env_bad.returncode, 0, "invalid HARNESS_NO_EXTRA_AGENT=yes must fail closed")
+
+            # L2: ambient HARNESS_* env vars must NOT break --desktop builds.
+            res_desktop_ambient = subprocess.run(
+                ["sh", str(build_sh), "--desktop", "--verify-bundle-only"],
+                env={**base_env, "HARNESS_NO_EXTRA_AGENT": "1", "HARNESS_AGENT_ENV_FILE": str(codex_env)},
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(res_desktop_ambient.returncode, 0, res_desktop_ambient.stderr)
+
+            for bad_args in (
+                ["--desktop", "--with-codex", "--verify-bundle-only"],
+                ["--with-codex", "--no-extra-agent", "--verify-bundle-only"],
+                ["--harness", "--agent-env", str(codex_env), "--no-extra-agent", "--verify-bundle-only"],
+                ["--desktop", "--no-extra-agent", "--verify-bundle-only"],
+                ["--desktop", "--agent-env", str(codex_env), "--verify-bundle-only"],
+                ["--harness", "--agent-env", str(sym_env), "--verify-bundle-only"],
+            ):
+                res = subprocess.run(
+                    ["sh", str(build_sh), *bad_args],
+                    env=base_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                self.assertNotEqual(res.returncode, 0, f"expected failure for {bad_args}")
+
+            # Broken partial ambient EXTRA_AGENT_BIN without URL/SHA fails closed.
+            bad_ambient = {**base_env, "EXTRA_AGENT_BIN": "partial-agent"}
+            res_partial = subprocess.run(
+                ["sh", str(build_sh), "--harness", "--verify-bundle-only"],
+                env=bad_ambient,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            self.assertNotEqual(res_partial.returncode, 0, "partial ambient EXTRA_AGENT_BIN must fail closed")
+
+            # Stub `docker` proving exact `--build-arg` forwarding for default `--harness`, `--no-extra-agent`,
+            # and explicit caller ambient override.
+            stub_bin = td_path / "stub-bin"
+            stub_bin.mkdir()
+            args_log = td_path / "docker-args.log"
+            stub_docker = stub_bin / "docker"
+            stub_docker.write_text(
+                "#!/bin/sh\n"
+                f'printf "%s\\n" "$@" > "{args_log}"\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            os.chmod(stub_docker, 0o755)
+
+            stub_env = {
+                **base_env,
+                "PATH": f"{stub_bin}:{base_env.get('PATH', '/usr/bin:/bin')}",
+                "TERMINAL_WORKBENCH_IMAGE_OUT": str(td_path / "out.oci.tar"),
+            }
+            res_default = subprocess.run(
+                ["sh", str(build_sh), "--harness"],
+                env=stub_env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(res_default.returncode, 0, res_default.stderr)
+            default_argv = args_log.read_text(encoding="utf-8").splitlines()
+            self.assertIn("EXTRA_AGENT_BIN=codex", default_argv)
+            self.assertIn(f"EXTRA_AGENT_TARBALL_URL_AMD64={validated['EXTRA_AGENT_TARBALL_URL_AMD64']}", default_argv)
+            self.assertIn(f"EXTRA_AGENT_TARBALL_URL_ARM64={validated['EXTRA_AGENT_TARBALL_URL_ARM64']}", default_argv)
+            self.assertIn(f"EXTRA_AGENT_TARBALL_SHA256_AMD64={validated['EXTRA_AGENT_TARBALL_SHA256_AMD64']}", default_argv)
+            self.assertIn(f"EXTRA_AGENT_TARBALL_SHA256_ARM64={validated['EXTRA_AGENT_TARBALL_SHA256_ARM64']}", default_argv)
+
+            # `--no-extra-agent` omits all EXTRA_AGENT_* build-args even when ambient env vars exist.
+            res_no_extra = subprocess.run(
+                ["sh", str(build_sh), "--harness", "--no-extra-agent"],
+                env={**stub_env, "EXTRA_AGENT_BIN": "should-be-cleared"},
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(res_no_extra.returncode, 0, res_no_extra.stderr)
+            no_extra_argv = args_log.read_text(encoding="utf-8").splitlines()
+            self.assertFalse(any(a.startswith("EXTRA_AGENT_") for a in no_extra_argv), no_extra_argv)
+
+            # Explicit ambient EXTRA_AGENT_* overrides default codex-agent.env without mixing pins.
+            custom_sha = "a" * 64
+            res_ambient = subprocess.run(
+                ["sh", str(build_sh), "--harness"],
+                env={
+                    **stub_env,
+                    "EXTRA_AGENT_BIN": "custom-cli",
+                    "EXTRA_AGENT_TARBALL_URL": "https://example.invalid/custom-cli.tar.gz",
+                    "EXTRA_AGENT_TARBALL_SHA256": custom_sha,
+                },
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(res_ambient.returncode, 0, res_ambient.stderr)
+            ambient_argv = args_log.read_text(encoding="utf-8").splitlines()
+            self.assertIn("EXTRA_AGENT_BIN=custom-cli", ambient_argv)
+            self.assertIn(f"EXTRA_AGENT_TARBALL_SHA256={custom_sha}", ambient_argv)
+            self.assertNotIn("EXTRA_AGENT_BIN=codex", ambient_argv)
+            self.assertFalse(any(a.startswith("EXTRA_AGENT_TARBALL_URL_AMD64=") for a in ambient_argv), ambient_argv)
 
     def test_w7_universality_and_check_rules_clean(self) -> None:
         findings = [

@@ -18,7 +18,7 @@ NEXUS_EXEC_BIN="${NEXUS_EXEC_BIN:-nexus-exec}"
 
 # Deterministic command classification tables (space-delimited for POSIX/zsh portability).
 NEXUS_ROUTE_TAB_CMDS=" ls cat head tail pwd echo printf clear cd export unset alias which type true false wc cut tr sort uniq basename dirname date stat readlink realpath env id uname mkdir rmdir touch cp mv rm ln chmod less more jq fd vim vi nano "
-NEXUS_ROUTE_POD_CMDS=" pi rg tmux git cargo rustc go python python3 pytest node npm pnpm yarn make cmake ninja gcc g++ clang cc ld docker podman kubectl helm tofu terraform curl wget ssh rsync tar gzip zstd xz find grep awk sed diff patch strace perf valgrind gdb lldb "
+NEXUS_ROUTE_POD_CMDS=" pi codex rg tmux git cargo rustc go python python3 pytest node npm pnpm yarn make cmake ninja gcc g++ clang cc ld docker podman kubectl helm tofu terraform curl wget ssh rsync tar gzip zstd xz find grep awk sed diff patch strace perf valgrind gdb lldb "
 
 _nexus_now_ms() {
   if [ -n "${EPOCHREALTIME:-}" ]; then
