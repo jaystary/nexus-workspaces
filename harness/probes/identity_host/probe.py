@@ -1180,19 +1180,22 @@ class Probe:
             client == {
                 "publicClient": True, "standardFlowEnabled": True, "directAccessGrantsEnabled": False,
                 "redirectUris": [redirect], "role": "app-login", "pkceMethod": "S256",
-                "mappers": ["app-groups", "app-human"],
+                "mappers": ["app-groups", "app-human", "app-preferred-username"],
             },
             client=client,
         )
+        person_username = f"{h.prefix}-person-{secrets.token_hex(3)}"
         login = self.admin("person_login", {
             "realm": h.realm, "clientId": client_id, "redirectUri": redirect, "group": group,
-            "groupClaim": GROUP_CLAIM, "username": f"{h.prefix}-person-{secrets.token_hex(3)}",
+            "groupClaim": GROUP_CLAIM, "username": person_username,
         })
         claims = login.get("claims") or {}
         self.record(
-            "applications: a person logs in through the client with the proxy's fixed non-secret value; the ID token names the person's group, the access token no group, human, 900 s, and no Stream audience",
+            "applications: a person logs in through the client with the proxy's fixed non-secret value; the ID token names the person's group, both tokens carry preferred_username, the access token no group, human, 900 s, and no Stream audience",
             login.get("ok") is True and login.get("tokenStatus") == 200 and claims.get("azp") == client_id
             and group in (claims.get("idTokenGroups") or []) and claims.get("groups") is None
+            and claims.get("preferredUsername") == person_username
+            and claims.get("idTokenPreferredUsername") == person_username
             and claims.get("human") is True and claims.get("lifetime") == 900
             and Host.client_id(stream) not in claims.get("aud", []),
             result=login,
