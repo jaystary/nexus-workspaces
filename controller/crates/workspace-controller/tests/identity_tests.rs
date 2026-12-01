@@ -55,34 +55,34 @@ use workspace_controller::identity::{
     ATTR_STANDARD_TOKEN_EXCHANGE_ENABLED, ATTR_STANDARD_TOKEN_EXCHANGE_REFRESH_ENABLED,
     ATTR_TLS_CLIENT_CERT_BOUND_ACCESS_TOKENS, ATTR_USE_LIGHTWEIGHT_ACCESS_TOKEN,
     ATTR_USE_REFRESH_TOKENS, ATTR_WORKSPACE_CLIENT_ROLE, ATTR_X509_ALLOW_REGEX,
-    ATTR_X509_SUBJECTDN, CHANNEL_FIRST_PARTY, CHANNEL_MCP, CHANNEL_MCP_CLOUD, CHANNEL_MCP_MANAGED,
-    CHANNEL_MCP_PUBLIC, CLIENT_AUTH_X509, CLIENT_ROLE_APP_LOGIN, CLIENT_ROLE_HOST_SERVICE_EXCHANGE,
-    CLIENT_ROLE_HUMAN_LOGIN, CLIENT_ROLE_KERNEL_EXCHANGE, CLIENT_ROLE_MCP_CLOUD,
-    CLIENT_ROLE_MCP_KERNEL_EXCHANGE, CLIENT_ROLE_MCP_MANAGED, CLIENT_ROLE_MCP_PUBLIC,
-    DEFAULT_GROUP_CLAIM, DEFAULT_HOSTED_MODEL_CLEARANCE, DEFAULT_LOGIN_REDIRECT_URIS,
-    DEFAULT_LOWEST_DATA_CLASS, DecodedJwtClaims, HostServiceAudienceRule, IdentityAdapter,
-    IdentityError, IdentityLeaderWorker, IdentityReconciler, IdentityReconcilerConfig,
-    IdentityRuntimeConfig, IdentityTrigger, KERNEL_EXCHANGE_ACCESS_TOKEN_LIFESPAN_SECS,
-    KeycloakAdapterConfig, KeycloakIdentityAdapter, LOGIN_ACCESS_TOKEN_LIFESPAN_SECS,
-    LOGIN_DEFAULT_CLIENT_SCOPE, LOGIN_PKCE_METHOD, MAPPER_APP_CHANNEL, MAPPER_APP_GROUPS,
+    ATTR_X509_SUBJECTDN, CANONICAL_REALM_GROUP_SCHEME, CHANNEL_FIRST_PARTY, CHANNEL_MCP,
+    CHANNEL_MCP_CLOUD, CHANNEL_MCP_MANAGED, CHANNEL_MCP_PUBLIC, CLIENT_AUTH_X509,
+    CLIENT_ROLE_APP_LOGIN, CLIENT_ROLE_HOST_SERVICE_EXCHANGE, CLIENT_ROLE_HUMAN_LOGIN,
+    CLIENT_ROLE_KERNEL_EXCHANGE, CLIENT_ROLE_MCP_CLOUD, CLIENT_ROLE_MCP_KERNEL_EXCHANGE,
+    CLIENT_ROLE_MCP_MANAGED, CLIENT_ROLE_MCP_PUBLIC, DEFAULT_GROUP_CLAIM,
+    DEFAULT_HOSTED_MODEL_CLEARANCE, DEFAULT_LOGIN_REDIRECT_URIS, DEFAULT_LOWEST_DATA_CLASS,
+    DecodedJwtClaims, HostServiceAudienceRule, IdentityAdapter, IdentityError,
+    IdentityLeaderWorker, IdentityReconciler, IdentityReconcilerConfig, IdentityRuntimeConfig,
+    IdentityTrigger, KERNEL_EXCHANGE_ACCESS_TOKEN_LIFESPAN_SECS, KeycloakAdapterConfig,
+    KeycloakIdentityAdapter, LOGIN_ACCESS_TOKEN_LIFESPAN_SECS, LOGIN_DEFAULT_CLIENT_SCOPE,
+    LOGIN_PKCE_METHOD, MAPPER_APP_CHANNEL, MAPPER_APP_GROUPS,
     MAPPER_APP_HOST_SERVICE_EXCHANGE_AUDIENCE_PREFIX, MAPPER_APP_HUMAN,
     MAPPER_APP_KERNEL_EXCHANGE_AUDIENCE, MAPPER_APP_PREFERRED_USERNAME,
     MAPPER_HOST_SERVICE_AUDIENCE, MAPPER_HOST_SERVICE_HUMAN, MAPPER_HOST_SERVICE_ROLES,
     MAPPER_KERNEL_AUDIENCE, MAPPER_KERNEL_CHANNEL, MAPPER_KERNEL_HUMAN, MAPPER_KERNEL_ROLES,
     MAPPER_MCP_APPLICATION_ROLES, MAPPER_MCP_CHANNEL, MAPPER_MCP_DESTINATION_CLEARANCE,
-    MAPPER_MCP_HUMAN, MAPPER_MCP_KERNEL_APPLICATION_ROLES, MAPPER_MCP_KERNEL_AUDIENCE,
-    MAPPER_MCP_KERNEL_CHANNEL, MAPPER_MCP_KERNEL_EXCHANGE_AUDIENCE, MAPPER_MCP_KERNEL_HUMAN,
-    MAPPER_MCP_KERNEL_ROLES, MAPPER_MCP_RESOURCE_AUDIENCE, MAPPER_MCP_TRUST_TIER,
-    MAPPER_STREAM_AUDIENCE, MAPPER_STREAM_GROUPS, MAPPER_STREAM_HUMAN, MCP_LOOPBACK_REDIRECT_URI,
-    MCP_SCOPE_DRAFT, MCP_SCOPE_READ, MCP_SCOPE_UPLOAD, McpOperation, PublicJwks,
-    RFC7523_JWT_BEARER_ASSERTION_TYPE, RFC8693_ACCESS_TOKEN_TYPE,
-    RFC8693_TOKEN_EXCHANGE_GRANT_TYPE, ReconcileAction, STREAM_KERNEL_EXCHANGE_SUBJECT,
-    STREAM_MCP_EXCHANGE_SUBJECT, StreamClientIdTemplate, StreamIdentitySource,
-    StreamIdentityTarget, StreamMcpRegistration, StreamSaIssuer, TRUST_TIER_CLOUD_CONNECTOR,
-    TRUST_TIER_MANAGED_MTLS, TRUST_TIER_PUBLIC_LOOPBACK, UpsertOutcome, VirtualClusterTlsPolicy,
-    VirtualJwksFetcher, check_first_party_channel_write, check_managed_presenter_binding,
-    check_mcp_admission, check_mcp_operation_scope, fetch_jwks_from_kubeconfig_yaml, seed_access,
-    send_access_changes,
+    MAPPER_MCP_HUMAN, MAPPER_MCP_KERNEL_AUDIENCE, MAPPER_MCP_KERNEL_CHANNEL,
+    MAPPER_MCP_KERNEL_EXCHANGE_AUDIENCE, MAPPER_MCP_KERNEL_HUMAN, MAPPER_MCP_KERNEL_ROLES,
+    MAPPER_MCP_RESOURCE_AUDIENCE, MAPPER_MCP_TRUST_TIER, MAPPER_STREAM_AUDIENCE,
+    MAPPER_STREAM_GROUPS, MAPPER_STREAM_HUMAN, MCP_LOOPBACK_REDIRECT_URI, MCP_SCOPE_DRAFT,
+    MCP_SCOPE_READ, MCP_SCOPE_UPLOAD, McpOperation, PublicJwks, RFC7523_JWT_BEARER_ASSERTION_TYPE,
+    RFC8693_ACCESS_TOKEN_TYPE, RFC8693_TOKEN_EXCHANGE_GRANT_TYPE, ReconcileAction,
+    STREAM_KERNEL_EXCHANGE_SUBJECT, STREAM_MCP_EXCHANGE_SUBJECT, StreamClientIdTemplate,
+    StreamIdentitySource, StreamIdentityTarget, StreamMcpRegistration, StreamSaIssuer,
+    TRUST_TIER_CLOUD_CONNECTOR, TRUST_TIER_MANAGED_MTLS, TRUST_TIER_PUBLIC_LOOPBACK, UpsertOutcome,
+    VirtualClusterTlsPolicy, VirtualJwksFetcher, check_first_party_channel_write,
+    check_managed_presenter_binding, check_mcp_admission, check_mcp_operation_scope,
+    fetch_jwks_from_kubeconfig_yaml, seed_access, send_access_changes,
 };
 use workspace_controller::leader::{LeaseStore, LeaseStoreError};
 use workspace_controller::logging::build_json_subscriber;
@@ -793,6 +793,8 @@ struct MockKeycloakMetrics {
     idp_creates: usize,
     idp_updates: usize,
     idp_deletes: usize,
+    group_lookups: usize,
+    group_creates: usize,
     saw_client_secret_param: bool,
     saw_secret_field_in_client_write: bool,
 }
@@ -813,17 +815,27 @@ struct MockKeycloakState {
     /// When `true`, omits `protocolMappers` from `GET /clients?clientId=...` list responses so
     /// tests verify the adapter falls back to `GET /clients/{id}/protocol-mappers/models`.
     omit_mappers_in_client_list: bool,
+    /// When `true`, simulates Keycloak 26.8.2 FGAP v2 where `view` on `ebene2` does not cascade
+    /// to child groups: `GET /groups/{id}/children` returns `200 []` while `POST` returns `409`
+    /// when the child already exists.
+    fgap_v2_hide_children: bool,
+    /// Optional forced HTTP status returned by `POST /groups/{id}/children` (e.g. `403`, `500`).
+    force_group_create_status: Option<&'static str>,
+    /// Optional override payload returned for `GET /group-by-path/{path}` (tests mismatched path/name/parentId).
+    override_group_by_path: Option<Value>,
     valid_admin_tokens: Vec<String>,
     next_token_seq: u64,
     next_client_uuid_seq: u64,
     next_mapper_uuid_seq: u64,
     next_scope_uuid_seq: u64,
     next_role_uuid_seq: u64,
+    next_group_uuid_seq: u64,
     clients: BTreeMap<String, Map<String, Value>>,
     realm_scopes: Vec<Map<String, Value>>,
     default_realm_scopes: Vec<String>,
     client_roles: BTreeMap<String, Vec<Map<String, Value>>>,
     scope_mappings: BTreeMap<(String, String), Vec<Map<String, Value>>>,
+    groups: BTreeMap<String, Map<String, Value>>,
     idps: BTreeMap<String, Map<String, Value>>,
     used_jtis: BTreeSet<String>,
     metrics: MockKeycloakMetrics,
@@ -865,12 +877,16 @@ impl MockKeycloakServer {
             global_issuer_fault,
             force_next_admin_401: false,
             omit_mappers_in_client_list: false,
+            fgap_v2_hide_children: false,
+            force_group_create_status: None,
+            override_group_by_path: None,
             valid_admin_tokens: Vec::new(),
             next_token_seq: 1,
             next_client_uuid_seq: 1,
             next_mapper_uuid_seq: 1,
             next_scope_uuid_seq: 1,
             next_role_uuid_seq: 1,
+            next_group_uuid_seq: 1,
             clients: BTreeMap::new(),
             realm_scopes: MOCK_REALM_SCOPES
                 .iter()
@@ -894,6 +910,7 @@ impl MockKeycloakServer {
             ],
             client_roles: BTreeMap::new(),
             scope_mappings: BTreeMap::new(),
+            groups: BTreeMap::new(),
             idps: BTreeMap::new(),
             used_jtis: BTreeSet::new(),
             metrics: MockKeycloakMetrics::default(),
@@ -1040,6 +1057,106 @@ impl MockKeycloakServer {
             .find(|c| c.get("clientId").and_then(Value::as_str) == Some(client_id))
             .expect("expected client in mock state");
         mutator(client);
+    }
+
+    fn seed_realm_group(&self, full_path: &str) -> String {
+        let mut st = self.state.lock().unwrap();
+        if let Some(existing) = st.groups.get(full_path) {
+            return existing["id"].as_str().unwrap().to_owned();
+        }
+        let parent_id = full_path
+            .rsplit_once('/')
+            .and_then(|(parent_path, _)| {
+                (!parent_path.is_empty()).then(|| {
+                    st.groups
+                        .get(parent_path)
+                        .and_then(|g| g.get("id"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+            })
+            .flatten();
+        let gid = format!("kc-group-uuid-{}", st.next_group_uuid_seq);
+        st.next_group_uuid_seq += 1;
+        let name = full_path.rsplit('/').next().unwrap_or(full_path).to_owned();
+        let mut obj = Map::new();
+        obj.insert("id".to_owned(), Value::String(gid.clone()));
+        obj.insert("name".to_owned(), Value::String(name));
+        obj.insert("path".to_owned(), Value::String(full_path.to_owned()));
+        if let Some(pid) = parent_id {
+            obj.insert("parentId".to_owned(), Value::String(pid));
+        }
+        st.groups.insert(full_path.to_owned(), obj);
+        gid
+    }
+
+    fn seed_stream_realm_group_parent(&self, factory: &str, stream: &str) -> String {
+        self.seed_realm_group(&format!("/{factory}"));
+        let parent = self.seed_realm_group(&format!("/{factory}/{stream}"));
+        for platform_role in ["admin", "gitops", "lead"] {
+            self.seed_realm_group(&format!("/{factory}/{stream}/{platform_role}"));
+        }
+        parent
+    }
+
+    fn get_child_group_names(&self, factory: &str, stream: &str) -> BTreeSet<String> {
+        let prefix = format!("/{factory}/{stream}/");
+        let st = self.state.lock().unwrap();
+        st.groups
+            .keys()
+            .filter_map(|path| {
+                let tail = path.strip_prefix(&prefix)?;
+                (!tail.contains('/') && !tail.is_empty()).then(|| tail.to_owned())
+            })
+            .collect()
+    }
+
+    fn set_fgap_v2_hide_children(&self, hide: bool) {
+        self.state.lock().unwrap().fgap_v2_hide_children = hide;
+    }
+
+    fn insert_legacy_client_role(&self, client_id: &str, role_name: &str) -> Map<String, Value> {
+        let mut st = self.state.lock().unwrap();
+        let uuid = st
+            .clients
+            .iter()
+            .find(|(_, c)| c.get("clientId").and_then(Value::as_str) == Some(client_id))
+            .map(|(id, _)| id.clone())
+            .expect("expected client in mock state");
+        let rid = format!("kc-legacy-role-{}", st.next_role_uuid_seq);
+        st.next_role_uuid_seq += 1;
+        let mut role = Map::new();
+        role.insert("id".to_owned(), Value::String(rid));
+        role.insert("name".to_owned(), Value::String(role_name.to_owned()));
+        role.insert("clientRole".to_owned(), Value::Bool(true));
+        role.insert("containerId".to_owned(), Value::String(uuid.clone()));
+        st.client_roles.entry(uuid).or_default().push(role.clone());
+        role
+    }
+
+    fn insert_legacy_scope_mapping(
+        &self,
+        src_client_id: &str,
+        target_client_id: &str,
+        role: Map<String, Value>,
+    ) {
+        let mut st = self.state.lock().unwrap();
+        let src_uuid = st
+            .clients
+            .iter()
+            .find(|(_, c)| c.get("clientId").and_then(Value::as_str) == Some(src_client_id))
+            .map(|(id, _)| id.clone())
+            .expect("expected source client in mock state");
+        let target_uuid = st
+            .clients
+            .iter()
+            .find(|(_, c)| c.get("clientId").and_then(Value::as_str) == Some(target_client_id))
+            .map(|(id, _)| id.clone())
+            .expect("expected target client in mock state");
+        st.scope_mappings
+            .entry((src_uuid, target_uuid))
+            .or_default()
+            .push(role);
     }
 
     async fn present_workload_assertion(&self, client_id: &str, jwt: &str) -> (u16, String) {
@@ -1495,6 +1612,105 @@ fn route_mock_keycloak(
 
     if path == idps_prefix || path.starts_with(&format!("{idps_prefix}/")) {
         return route_mock_idps(&mut st, method, path, &idps_prefix, body);
+    }
+
+    let group_by_path_prefix = format!("{admin_prefix}group-by-path/");
+    if method == "GET"
+        && let Some(raw_group_path) = path.strip_prefix(&group_by_path_prefix)
+    {
+        st.metrics.group_lookups += 1;
+        if let Some(override_val) = st.override_group_by_path.clone() {
+            return ("200 OK", override_val.to_string());
+        }
+        let decoded_path = format!(
+            "/{}",
+            raw_group_path
+                .split('/')
+                .map(url_decode)
+                .collect::<Vec<_>>()
+                .join("/")
+        );
+        return match st.groups.get(&decoded_path) {
+            Some(group_obj) => ("200 OK", Value::Object(group_obj.clone()).to_string()),
+            None => (
+                "404 Not Found",
+                json!({"error": "Could not find group by path"}).to_string(),
+            ),
+        };
+    }
+
+    let groups_prefix = format!("{admin_prefix}groups/");
+    if let Some(rest) = path.strip_prefix(&groups_prefix)
+        && let Some((raw_gid, sub)) = rest.split_once('/')
+        && sub == "children"
+    {
+        let gid = url_decode(raw_gid);
+        let Some(parent_path) = st
+            .groups
+            .values()
+            .find(|g| g.get("id").and_then(Value::as_str) == Some(gid.as_str()))
+            .and_then(|g| g.get("path").and_then(Value::as_str))
+            .map(str::to_owned)
+        else {
+            return (
+                "404 Not Found",
+                json!({"error": "Could not find group"}).to_string(),
+            );
+        };
+        if method == "GET" {
+            st.metrics.group_lookups += 1;
+            if st.fgap_v2_hide_children {
+                return ("200 OK", "[]".to_owned());
+            }
+            let prefix = format!("{parent_path}/");
+            let children: Vec<Value> = st
+                .groups
+                .iter()
+                .filter_map(|(full_path, obj)| {
+                    let tail = full_path.strip_prefix(&prefix)?;
+                    (!tail.contains('/') && !tail.is_empty()).then(|| Value::Object(obj.clone()))
+                })
+                .collect();
+            return ("200 OK", Value::Array(children).to_string());
+        }
+        if method == "POST" {
+            if let Some(forced) = st.force_group_create_status {
+                return (forced, json!({"error": "forced_group_error"}).to_string());
+            }
+            let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(body) else {
+                return (
+                    "400 Bad Request",
+                    json!({"error": "invalid_json"}).to_string(),
+                );
+            };
+            let Some(name) = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                return (
+                    "400 Bad Request",
+                    json!({"error": "missing_group_name"}).to_string(),
+                );
+            };
+            let child_path = format!("{parent_path}/{name}");
+            if st.groups.contains_key(&child_path) {
+                return (
+                    "409 Conflict",
+                    json!({"errorMessage": format!("Sibling group named '{name}' already exists.")})
+                        .to_string(),
+                );
+            }
+            let child_gid = format!("kc-group-uuid-{}", st.next_group_uuid_seq);
+            st.next_group_uuid_seq += 1;
+            let mut child = Map::new();
+            child.insert("id".to_owned(), Value::String(child_gid));
+            child.insert("name".to_owned(), Value::String(name.to_owned()));
+            child.insert("path".to_owned(), Value::String(child_path.clone()));
+            st.groups.insert(child_path, child.clone());
+            st.metrics.group_creates += 1;
+            return ("201 Created", Value::Object(child).to_string());
+        }
     }
 
     let default_realm_scopes_path =
@@ -4322,9 +4538,9 @@ async fn leader_gated_serve_starts_rotates_stops_on_leader_loss_and_shuts_down_c
     // Rotate zeta's keys and fire an immediate event-driven trigger!
     fetcher.set_keys("zeta", &[&key_zeta_v2]);
     trigger_tx
-        .send(IdentityTrigger::Stream(
+        .send(IdentityTrigger::Stream(Box::new(
             StreamIdentityTarget::new(zeta.clone(), Lifecycle::Active).with_access_revision("rv-2"),
-        ))
+        )))
         .await
         .unwrap();
     let rotated = wait_until(Duration::from_secs(3), || server.metrics().idp_updates >= 1).await;
@@ -4416,7 +4632,7 @@ async fn access_secret_or_lifecycle_change_triggers_a_re_read_of_that_stream_onl
     source.set(vec![active(&zeta, "rv-2"), active(&eta, "rv-7")]);
     assert_eq!(
         next_trigger(&mut trigger_rx).await,
-        Some(IdentityTrigger::Stream(active(&zeta, "rv-2")))
+        Some(IdentityTrigger::Stream(Box::new(active(&zeta, "rv-2"))))
     );
 
     // A lifecycle change (here detach) is sent at once as well.
@@ -4424,14 +4640,14 @@ async fn access_secret_or_lifecycle_change_triggers_a_re_read_of_that_stream_onl
     source.set(vec![active(&zeta, "rv-2"), detached.clone()]);
     assert_eq!(
         next_trigger(&mut trigger_rx).await,
-        Some(IdentityTrigger::Stream(detached))
+        Some(IdentityTrigger::Stream(Box::new(detached)))
     );
 
     // A new Stream is sent, a Stream no longer listed is one removal.
     source.set(vec![active(&theta, "rv-1"), active(&zeta, "rv-2")]);
     assert_eq!(
         next_trigger(&mut trigger_rx).await,
-        Some(IdentityTrigger::Stream(active(&theta, "rv-1")))
+        Some(IdentityTrigger::Stream(Box::new(active(&theta, "rv-1"))))
     );
     assert_eq!(
         next_trigger(&mut trigger_rx).await,
@@ -5773,14 +5989,14 @@ async fn reconciles_kernel_token_exchange_client_repairs_drift_enforces_d19_and_
     wake_source.set(vec![flipped.clone()]);
     assert_eq!(
         next_trigger(&mut rx).await,
-        Some(IdentityTrigger::Stream(flipped.clone())),
+        Some(IdentityTrigger::Stream(Box::new(flipped.clone()))),
         "usesKernel flip must trigger immediate identity reconciliation"
     );
     let flipped_iso = flipped.with_isolated_confirmation_origin(true);
     wake_source.set(vec![flipped_iso.clone()]);
     assert_eq!(
         next_trigger(&mut rx).await,
-        Some(IdentityTrigger::Stream(flipped_iso)),
+        Some(IdentityTrigger::Stream(Box::new(flipped_iso))),
         "isolatedConfirmationOrigin flip must trigger immediate identity reconciliation"
     );
     let _ = cancel_tx.send(true);
@@ -5954,14 +6170,14 @@ async fn live_vcluster_jwks_sandbox_verifier() {
     let issuer = StreamSaIssuer::for_stream(&stream, "streams.sandbox.example.org").unwrap();
     assert_eq!(
         adapter
-            .upsert_stream_client_jwks(&stream, &issuer, &jwks, false, false, false, None)
+            .upsert_stream_client_jwks(&stream, &issuer, &jwks, false, false, false, &[], None)
             .await
             .unwrap(),
         UpsertOutcome::Created
     );
     assert_eq!(
         adapter
-            .upsert_stream_client_jwks(&stream, &issuer, &jwks, false, false, false, None)
+            .upsert_stream_client_jwks(&stream, &issuer, &jwks, false, false, false, &[], None)
             .await
             .unwrap(),
         UpsertOutcome::Unchanged
@@ -7920,6 +8136,10 @@ async fn ux1a_mcp_clients_lifecycle_drift_repair_scopes_roles_isolation_and_remo
         false,
     )
     .await;
+    // OpenTofu bootstraps `/nordwerk`, `/nordwerk/alpha`, and platform roles `admin`/`gitops`/`lead`;
+    // `bearbeiter` is absent so `workspace-controller` must reconcile `/nordwerk/alpha/bearbeiter`.
+    server.seed_stream_realm_group_parent("nordwerk", "alpha");
+    server.seed_realm_group("/forgejo");
     let ctrl_jwt =
         make_controller_sa_jwt(&ctrl_key, host_issuer, &server.realm_issuer(), "ux1a-001");
     let sa_path = write_temp_sa_token("ux1a-mcp-mock", &ctrl_jwt);
@@ -8088,11 +8308,15 @@ async fn ux1a_mcp_clients_lifecycle_drift_repair_scopes_roles_isolation_and_remo
     );
     assert_eq!(
         find_mapper(&pub_mcp, MAPPER_MCP_APPLICATION_ROLES)["protocolMapper"],
-        "oidc-usermodel-client-role-mapper"
+        "oidc-group-membership-mapper"
     );
     assert_eq!(
-        find_mapper(&pub_mcp, MAPPER_MCP_APPLICATION_ROLES)["config"]["usermodel.clientRoleMapping.clientId"],
-        "stream-alpha"
+        find_mapper(&pub_mcp, MAPPER_MCP_APPLICATION_ROLES)["config"]["claim.name"],
+        "applicationRoles"
+    );
+    assert_eq!(
+        find_mapper(&pub_mcp, MAPPER_MCP_APPLICATION_ROLES)["config"]["full.path"],
+        "true"
     );
 
     // Managed corporate client-x509 MCP client (`stream-alpha-mcp-managed`, Phase-1 exact DN,
@@ -8157,7 +8381,8 @@ async fn ux1a_mcp_clients_lifecycle_drift_repair_scopes_roles_isolation_and_remo
     }
 
     // Dedicated MCP kernel-exchange client (`stream-alpha-mcp-kernel`):
-    // carries `applicationRoles`, `aud`, `nexus_channel: "mcp"`, `human: true`, and ZERO realm `roles`!
+    // carries canonical Realm Group `roles`, `aud`, `nexus_channel: "mcp"`, and `human: true`
+    // (mirroring `stream-alpha-kernel`, unified onto canonical `/{factory}/{stream}/{role}` groups).
     let mcp_ke = server
         .get_client_by_client_id("stream-alpha-mcp-kernel")
         .expect("stream-alpha-mcp-kernel must exist");
@@ -8179,7 +8404,6 @@ async fn ux1a_mcp_clients_lifecycle_drift_repair_scopes_roles_isolation_and_remo
     assert_eq!(
         mapper_names(&mcp_ke),
         BTreeSet::from([
-            MAPPER_MCP_KERNEL_APPLICATION_ROLES.to_owned(),
             MAPPER_MCP_KERNEL_AUDIENCE.to_owned(),
             MAPPER_MCP_KERNEL_CHANNEL.to_owned(),
             MAPPER_MCP_KERNEL_HUMAN.to_owned(),
@@ -8197,25 +8421,10 @@ async fn ux1a_mcp_clients_lifecycle_drift_repair_scopes_roles_isolation_and_remo
     let scoped_roles_mapper = find_mapper(&mcp_ke, MAPPER_MCP_KERNEL_ROLES);
     assert_eq!(
         scoped_roles_mapper["protocolMapper"],
-        "oidc-usermodel-client-role-mapper"
+        "oidc-group-membership-mapper"
     );
-    assert_eq!(
-        scoped_roles_mapper["config"]["usermodel.clientRoleMapping.clientId"],
-        "stream-alpha"
-    );
-    assert_eq!(
-        scoped_roles_mapper["config"]["usermodel.clientRoleMapping.rolePrefix"],
-        "/nordwerk/alpha/"
-    );
+    assert_eq!(scoped_roles_mapper["config"]["full.path"], "true");
     assert_eq!(scoped_roles_mapper["config"]["claim.name"], "roles");
-    assert!(
-        !mcp_ke["protocolMappers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|m| m["protocolMapper"] == "oidc-group-membership-mapper"),
-        "stream-alpha-mcp-kernel must NEVER attach oidc-group-membership-mapper"
-    );
 
     // Realm-level MCP client scopes carry `display.on.consent.screen: "false"`,
     // `include.in.token.scope: "true"`, and zero protocol mappers.
@@ -8234,9 +8443,26 @@ async fn ux1a_mcp_clients_lifecycle_drift_repair_scopes_roles_isolation_and_remo
         }
     }
 
-    // Per-Stream client roles on `stream-alpha` and exact scope-mappings on every MCP client.
-    let expected_roles = BTreeSet::from(["admin".to_owned(), "bearbeiter".to_owned()]);
-    assert_eq!(server.get_client_role_names("stream-alpha"), expected_roles);
+    // Canonical Realm Groups reconciled declaratively (`bearbeiter` created; platform `admin`
+    // untouched; ZERO duplicate `stream-alpha` client roles or client-role `scope-mappings`, #209).
+    assert_eq!(
+        server.get_child_group_names("nordwerk", "alpha"),
+        BTreeSet::from([
+            "admin".to_owned(),
+            "bearbeiter".to_owned(),
+            "gitops".to_owned(),
+            "lead".to_owned(),
+        ])
+    );
+    assert_eq!(
+        server.metrics().group_creates,
+        1,
+        "controller must create only non-platform group `bearbeiter`, never OpenTofu bootstrap roles"
+    );
+    assert!(
+        server.get_client_role_names("stream-alpha").is_empty(),
+        "duplicate stream-alpha client roles must stay retired (#209)"
+    );
     for cid in [
         "stream-alpha-mcp",
         "stream-alpha-mcp-managed",
@@ -8244,10 +8470,11 @@ async fn ux1a_mcp_clients_lifecycle_drift_repair_scopes_roles_isolation_and_remo
         "stream-alpha-mcp-cloud-second",
         "stream-alpha-mcp-kernel",
     ] {
-        assert_eq!(
-            server.get_scope_mapping_role_names(cid, "stream-alpha"),
-            expected_roles,
-            "scope-mappings mismatch for {cid}"
+        assert!(
+            server
+                .get_scope_mapping_role_names(cid, "stream-alpha")
+                .is_empty(),
+            "legacy client-role scope-mappings must be absent for {cid}"
         );
     }
 
@@ -8272,6 +8499,7 @@ async fn ux1a_mcp_clients_lifecycle_drift_repair_scopes_roles_isolation_and_remo
             after.mapper_deletes,
             after.scope_adds,
             after.scope_deletes,
+            after.group_creates,
         ),
         (
             before.admin_creates,
@@ -8282,6 +8510,7 @@ async fn ux1a_mcp_clients_lifecycle_drift_repair_scopes_roles_isolation_and_remo
             before.mapper_deletes,
             before.scope_adds,
             before.scope_deletes,
+            before.group_creates,
         )
     );
 
@@ -8446,13 +8675,19 @@ async fn ux1a_mcp_clients_lifecycle_drift_repair_scopes_roles_isolation_and_remo
             .unwrap()["attributes"][ATTR_X509_SUBJECTDN],
         "CN=managed-desktop-v2.nordwerk.example.org"
     );
-    assert_eq!(
-        server.get_client_role_names("stream-alpha"),
-        BTreeSet::from(["admin".to_owned()])
+    // Group reconciliation is strictly additive create-only (`bearbeiter` is never deleted),
+    // and legacy `stream-alpha` client roles / scope-mappings stay empty (#209).
+    assert!(
+        server
+            .get_child_group_names("nordwerk", "alpha")
+            .contains("bearbeiter"),
+        "controller must never destructively delete canonical Realm Groups"
     );
-    assert_eq!(
-        server.get_scope_mapping_role_names("stream-alpha-mcp", "stream-alpha"),
-        BTreeSet::from(["admin".to_owned()])
+    assert!(server.get_client_role_names("stream-alpha").is_empty());
+    assert!(
+        server
+            .get_scope_mapping_role_names("stream-alpha-mcp", "stream-alpha")
+            .is_empty()
     );
     assert_eq!(
         reconciler
@@ -8556,7 +8791,7 @@ async fn ux1a_mcp_clients_lifecycle_drift_repair_scopes_roles_isolation_and_remo
     wake_iso_source.set(vec![with_iso.clone()]);
     assert_eq!(
         next_trigger(&mut iso_rx).await,
-        Some(IdentityTrigger::Stream(with_iso.clone()))
+        Some(IdentityTrigger::Stream(Box::new(with_iso.clone())))
     );
     assert_eq!(
         reconciler.reconcile_stream(&with_iso).await.unwrap().action,
@@ -8581,7 +8816,7 @@ async fn ux1a_mcp_clients_lifecycle_drift_repair_scopes_roles_isolation_and_remo
     wake_iso_source.set(vec![base_no_iso.clone()]);
     assert_eq!(
         next_trigger(&mut iso_rx).await,
-        Some(IdentityTrigger::Stream(base_no_iso.clone()))
+        Some(IdentityTrigger::Stream(Box::new(base_no_iso.clone())))
     );
     assert_eq!(
         reconciler
@@ -8938,6 +9173,35 @@ fn ux1a_runtime_config_wires_mcp_exchange_subject_and_clearances_fail_closed() {
         cfg.keycloak().group_scheme,
         "/org/{factory}/ws/{stream}/role/{role}"
     );
+    assert!(
+        cfg.keycloak().reconcile_realm_groups,
+        "canonical Realm Group reconciliation must default to enabled"
+    );
+
+    // Explicit `WORKSPACE_CONTROLLER_IDENTITY_RECONCILE_GROUPS=false` disables group writes;
+    // any non-boolean value fails closed.
+    let disabled_groups_env =
+        base_env(&[("WORKSPACE_CONTROLLER_IDENTITY_RECONCILE_GROUPS", "false")]);
+    let disabled_cfg = IdentityRuntimeConfig::from_controller_config_and_env(&ctrl_cfg, |k| {
+        disabled_groups_env.get(k).map(|v| (*v).to_owned())
+    })
+    .unwrap()
+    .expect("identity runtime config must be enabled");
+    assert!(!disabled_cfg.keycloak().reconcile_realm_groups);
+
+    let bad_groups_flag_env =
+        base_env(&[("WORKSPACE_CONTROLLER_IDENTITY_RECONCILE_GROUPS", "maybe")]);
+    let err_groups_flag = IdentityRuntimeConfig::from_controller_config_and_env(&ctrl_cfg, |k| {
+        bad_groups_flag_env.get(k).map(|v| (*v).to_owned())
+    })
+    .unwrap_err();
+    assert!(matches!(
+        err_groups_flag,
+        IdentityError::InvalidConfig {
+            field: "reconcileRealmGroups",
+            ..
+        }
+    ));
 
     // Invalid WORKSPACE_CONTROLLER_GROUP_SCHEME fails closed.
     let bad_scheme_env = base_env(&[("WORKSPACE_CONTROLLER_GROUP_SCHEME", "/{factory}/{stream}")]);
@@ -8992,6 +9256,474 @@ fn ux1a_runtime_config_wires_mcp_exchange_subject_and_clearances_fail_closed() {
 }
 
 #[tokio::test]
+async fn canonical_realm_groups_reconcile_web_only_fgap_v2_409_idempotency_and_denylist() {
+    let ctrl_key = TestRsaKeypair::from_prime_offsets("ctrl-grp-1", KEY_PAIR_CONTROLLER);
+    let key_a = TestRsaKeypair::from_prime_offsets("grp-alpha-k1", KEY_PAIR_STREAM_A_V1);
+    let key_b = TestRsaKeypair::from_prime_offsets("grp-beta-k1", KEY_PAIR_STREAM_B_V1);
+    let host_issuer = "https://kubernetes.default.svc.cluster.local";
+    let entry_domain = "streams.werkhof.example.org";
+    let app_domain = "apps.werkhof.example.org";
+
+    let server = MockKeycloakServer::start(
+        "werkhof-groups",
+        "workspace-controller-groups",
+        &ctrl_key,
+        host_issuer,
+        false,
+    )
+    .await;
+    // Simulate exact Keycloak 26.8.2 FGAP v2 behavior: `GET /groups/{ebene2}/children` returns
+    // `200 []` (non-cascading `view`), while duplicate `POST /children` returns `409 Conflict`.
+    server.set_fgap_v2_hide_children(true);
+    server.seed_stream_realm_group_parent("werkhof", "alpha");
+    server.seed_realm_group("/forgejo");
+
+    let ctrl_jwt =
+        make_controller_sa_jwt(&ctrl_key, host_issuer, &server.realm_issuer(), "grp-001");
+    let sa_path = write_temp_sa_token("ws-groups-mock", &ctrl_jwt);
+    let mut cfg = server.adapter_config(sa_path.clone(), StreamClientIdTemplate::default());
+    cfg.app_domain = Some(app_domain.to_owned());
+    cfg.factory_name = Some("werkhof".to_owned());
+    cfg.group_scheme = CANONICAL_REALM_GROUP_SCHEME.to_owned();
+
+    let fetcher = MapJwksFetcher::default();
+    fetcher.set_keys("alpha", &[&key_a]);
+    fetcher.set_keys("beta", &[&key_b]);
+    let reconciler = IdentityReconciler::new(
+        IdentityReconcilerConfig::new(entry_domain).unwrap(),
+        fetcher.clone(),
+        KeycloakIdentityAdapter::new(cfg.clone()).unwrap(),
+    );
+
+    // 1. Web-only Stream (`applications: true`, `mcp: None`) with platform + enterprise roles:
+    //    controller creates ONLY non-platform groups (`analyst`, `reviewer`) and leaves
+    //    OpenTofu-owned `admin`/`gitops`/`lead` untouched.
+    let alpha = StreamName::parse("alpha").unwrap();
+    let web_only_target = StreamIdentityTarget::new(alpha.clone(), Lifecycle::Active)
+        .with_applications(true)
+        .with_application_roles(vec![
+            "admin".to_owned(),
+            "analyst".to_owned(),
+            "gitops".to_owned(),
+            "lead".to_owned(),
+            "reviewer".to_owned(),
+        ]);
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&web_only_target)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Created
+    );
+    assert_eq!(
+        server.get_child_group_names("werkhof", "alpha"),
+        BTreeSet::from([
+            "admin".to_owned(),
+            "analyst".to_owned(),
+            "gitops".to_owned(),
+            "lead".to_owned(),
+            "reviewer".to_owned(),
+        ])
+    );
+    assert_eq!(
+        server.metrics().group_creates,
+        2,
+        "only non-platform enterprise roles (`analyst`, `reviewer`) may be created"
+    );
+
+    // 2. Second pass under FGAP v2 (`GET /children -> []`, `POST -> 409 Conflict`) MUST be
+    //    strictly idempotent (`ReconcileAction::Unchanged`, zero new creations).
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&web_only_target)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Unchanged
+    );
+    assert_eq!(server.metrics().group_creates, 2);
+
+    // 3. Defense-in-depth client-side denylist refuses `/forgejo`, `realm-management`, and
+    //    free-string traversal paths BEFORE any Keycloak `/groups` HTTP call!
+    let lookups_before_deny = server.metrics().group_lookups;
+    let creates_before_deny = server.metrics().group_creates;
+    for forbidden_role in ["forgejo", "realm-management"] {
+        let bad_target = StreamIdentityTarget::new(alpha.clone(), Lifecycle::Active)
+            .with_applications(true)
+            .with_application_roles(vec!["admin".to_owned(), forbidden_role.to_owned()]);
+        let err = reconciler.reconcile_stream(&bad_target).await.unwrap_err();
+        assert_eq!(
+            err.code(),
+            "identity-forbidden-realm-group",
+            "forbidden role {forbidden_role:?} must fail closed"
+        );
+        assert_eq!(err.class(), ErrorClass::Invalid);
+    }
+    for traversal_role in ["../forgejo", "/werkhof/alpha/analyst", "role/nested"] {
+        let bad_target = StreamIdentityTarget::new(alpha.clone(), Lifecycle::Active)
+            .with_applications(true)
+            .with_application_roles(vec!["admin".to_owned(), traversal_role.to_owned()]);
+        let err = reconciler.reconcile_stream(&bad_target).await.unwrap_err();
+        assert_eq!(
+            err.code(),
+            "identity-config-invalid",
+            "free-string path {traversal_role:?} must fail closed"
+        );
+        assert_eq!(err.class(), ErrorClass::Invalid);
+    }
+    assert_eq!(server.metrics().group_lookups, lookups_before_deny);
+    assert_eq!(server.metrics().group_creates, creates_before_deny);
+
+    // 4. Missing Stream parent group (404 while installation base bootstraps a new Stream) MUST
+    //    NOT block IdP JWKS registration/rotation (P1-1), while still returning retryable 404!
+    let beta = StreamName::parse("beta").unwrap();
+    let beta_target = StreamIdentityTarget::new(beta.clone(), Lifecycle::Active)
+        .with_applications(true)
+        .with_application_roles(vec!["admin".to_owned(), "inspector".to_owned()]);
+    let idp_creates_before_beta = server.metrics().idp_creates;
+    let missing_parent_err = reconciler.reconcile_stream(&beta_target).await.unwrap_err();
+    assert!(
+        matches!(
+            missing_parent_err,
+            IdentityError::AdminApiFailed {
+                operation: "lookup_stream_realm_group",
+                status_code: Some(404),
+                retryable: true,
+            }
+        ),
+        "missing Stream parent must be retryable 404, got: {missing_parent_err:?}"
+    );
+    assert_eq!(
+        server.metrics().idp_creates,
+        idp_creates_before_beta + 1,
+        "missing parent group MUST NOT block Stream IdP JWKS registration"
+    );
+    // Rotate beta's keys while parent is STILL missing -> IdP JWKS rotation MUST STILL land!
+    let key_b2 = TestRsaKeypair::from_prime_offsets("grp-beta-k2", KEY_PAIR_STREAM_A_V2);
+    fetcher.set_keys("beta", &[&key_b2]);
+    let idp_updates_before_rot = server.metrics().idp_updates;
+    let _ = reconciler.reconcile_stream(&beta_target).await.unwrap_err();
+    assert_eq!(
+        server.metrics().idp_updates,
+        idp_updates_before_rot + 1,
+        "group lookup failure MUST NEVER stall vCluster JWKS key rotation"
+    );
+    // Once installation base creates `/werkhof/beta`, retry succeeds and creates `/werkhof/beta/inspector`.
+    server.seed_stream_realm_group_parent("werkhof", "beta");
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&beta_target)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Updated
+    );
+    assert!(
+        server
+            .get_child_group_names("werkhof", "beta")
+            .contains("inspector")
+    );
+
+    // 4b. Malformed or mismatched `group-by-path` response (`path`, `name`, or missing `parentId`)
+    //     fails closed with `identity-forbidden-realm-group` and ZERO `POST /children` writes (P2-3),
+    //     while `403`/`500` on `POST /children` return exact retryable classification!
+    let creates_before_mismatch = server.metrics().group_creates;
+    for (desc, bad_payload) in [
+        (
+            "wrong-path",
+            json!({"id": "g-bad-1", "name": "alpha", "path": "/forgejo", "parentId": "root-1"}),
+        ),
+        (
+            "wrong-name",
+            json!({"id": "g-bad-2", "name": "other", "path": "/werkhof/alpha", "parentId": "root-1"}),
+        ),
+        (
+            "missing-parent-id",
+            json!({"id": "g-bad-3", "name": "alpha", "path": "/werkhof/alpha"}),
+        ),
+    ] {
+        server.state.lock().unwrap().override_group_by_path = Some(bad_payload);
+        let err = reconciler
+            .reconcile_stream(&web_only_target)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code(),
+            "identity-forbidden-realm-group",
+            "group-by-path `{desc}` must fail closed"
+        );
+    }
+    server.state.lock().unwrap().override_group_by_path = None;
+    assert_eq!(server.metrics().group_creates, creates_before_mismatch);
+
+    let new_role_target = StreamIdentityTarget::new(alpha.clone(), Lifecycle::Active)
+        .with_applications(true)
+        .with_application_roles(vec!["admin".to_owned(), "auditor".to_owned()]);
+    for (forced_status, expected_code, expected_retryable) in [
+        ("403 Forbidden", 403u16, false),
+        ("500 Internal Server Error", 500u16, true),
+    ] {
+        server.state.lock().unwrap().force_group_create_status = Some(forced_status);
+        let err = reconciler
+            .reconcile_stream(&new_role_target)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                IdentityError::AdminApiFailed {
+                    operation: "create_stream_realm_group",
+                    status_code: Some(code),
+                    retryable,
+                } if code == expected_code && retryable == expected_retryable
+            ),
+            "POST /children {forced_status} expected ({expected_code}, retryable={expected_retryable}), got {err:?}"
+        );
+    }
+    server.state.lock().unwrap().force_group_create_status = None;
+
+    // 5. Non-canonical `groupScheme` treats Realm Group reconciliation as not applicable (`Ok`,
+    //    ZERO `/groups` calls, never stalls JWKS, P1-1), and `reconcile_realm_groups = false`
+    //    skips group calls cleanly.
+    let lookups_before_scheme = server.metrics().group_lookups;
+    let mut non_canon_cfg = cfg.clone();
+    non_canon_cfg.group_scheme = "{factory}-{stream}-{role}".to_owned();
+    let non_canon_reconciler = IdentityReconciler::new(
+        IdentityReconcilerConfig::new(entry_domain).unwrap(),
+        fetcher.clone(),
+        KeycloakIdentityAdapter::new(non_canon_cfg).unwrap(),
+    );
+    assert_eq!(
+        non_canon_reconciler
+            .reconcile_stream(&web_only_target)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Unchanged
+    );
+    assert_eq!(server.metrics().group_lookups, lookups_before_scheme);
+
+    let mut disabled_cfg = cfg;
+    disabled_cfg.reconcile_realm_groups = false;
+    let disabled_reconciler = IdentityReconciler::new(
+        IdentityReconcilerConfig::new(entry_domain).unwrap(),
+        fetcher,
+        KeycloakIdentityAdapter::new(disabled_cfg).unwrap(),
+    );
+    let extra_role_target = StreamIdentityTarget::new(alpha.clone(), Lifecycle::Active)
+        .with_applications(true)
+        .with_application_roles(vec!["admin".to_owned(), "not-reconciled".to_owned()]);
+    assert_eq!(
+        disabled_reconciler
+            .reconcile_stream(&extra_role_target)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Unchanged
+    );
+    assert_eq!(server.metrics().group_lookups, lookups_before_scheme);
+    assert!(
+        !server
+            .get_child_group_names("werkhof", "alpha")
+            .contains("not-reconciled")
+    );
+
+    let _ = fs::remove_dir_all(sa_path.parent().unwrap());
+}
+
+#[tokio::test]
+async fn canonical_realm_groups_zero_lockout_pre_209_upgrade_migration() {
+    let ctrl_key = TestRsaKeypair::from_prime_offsets("ctrl-mig-209", KEY_PAIR_CONTROLLER);
+    let key_a = TestRsaKeypair::from_prime_offsets("mig-alpha-k1", KEY_PAIR_STREAM_A_V1);
+    let host_issuer = "https://kubernetes.default.svc.cluster.local";
+    let entry_domain = "streams.werkhof.example.org";
+    let app_domain = "apps.werkhof.example.org";
+    let kernel_audience = "werkhof-kernel-api";
+
+    let server = MockKeycloakServer::start(
+        "werkhof-mig209",
+        "workspace-controller-mig209",
+        &ctrl_key,
+        host_issuer,
+        false,
+    )
+    .await;
+    server.seed_stream_realm_group_parent("werkhof", "alpha");
+
+    let ctrl_jwt =
+        make_controller_sa_jwt(&ctrl_key, host_issuer, &server.realm_issuer(), "mig-001");
+    let sa_path = write_temp_sa_token("ws-mig209-mock", &ctrl_jwt);
+    let mut cfg = server.adapter_config(sa_path.clone(), StreamClientIdTemplate::default());
+    cfg.app_domain = Some(app_domain.to_owned());
+    cfg.kernel_audience = Some(kernel_audience.to_owned());
+    cfg.factory_name = Some("werkhof".to_owned());
+    cfg.lowest_data_class = DEFAULT_LOWEST_DATA_CLASS.to_owned();
+    cfg.hosted_model_clearance = DEFAULT_HOSTED_MODEL_CLEARANCE.to_owned();
+
+    let fetcher = MapJwksFetcher::default();
+    fetcher.set_keys("alpha", &[&key_a]);
+    let reconciler = IdentityReconciler::new(
+        IdentityReconcilerConfig::new(entry_domain).unwrap(),
+        fetcher,
+        KeycloakIdentityAdapter::new(cfg).unwrap(),
+    );
+
+    let alpha = StreamName::parse("alpha").unwrap();
+    let mcp_reg = StreamMcpRegistration {
+        application_roles: vec!["admin".to_owned(), "sachbearbeiter".to_owned()],
+        data_class: "normal".to_owned(),
+        allowed_scopes: vec![MCP_SCOPE_READ.to_owned()],
+        managed_client: None,
+        cloud_connectors: Vec::new(),
+    };
+    let target = StreamIdentityTarget::new(alpha.clone(), Lifecycle::Active)
+        .with_uses_kernel(true)
+        .with_applications(true)
+        .with_isolated_confirmation_origin(true)
+        .with_application_roles(vec!["admin".to_owned(), "sachbearbeiter".to_owned()])
+        .with_mcp(Some(mcp_reg));
+
+    // Seed initial state, then mutate mock Keycloak back into the exact pre-#209 state:
+    // - legacy client roles on `stream-alpha`
+    // - legacy `oidc-usermodel-client-role-mapper` on `stream-alpha-mcp` & `stream-alpha-mcp-kernel`
+    // - legacy `scope-mappings` on `stream-alpha-mcp` & `stream-alpha-mcp-kernel`
+    // - remove `/werkhof/alpha/sachbearbeiter` so upgrade must recreate it first.
+    reconciler.reconcile_stream(&target).await.unwrap();
+    server
+        .state
+        .lock()
+        .unwrap()
+        .groups
+        .remove("/werkhof/alpha/sachbearbeiter");
+
+    let legacy_admin = server.insert_legacy_client_role("stream-alpha", "admin");
+    let legacy_sb = server.insert_legacy_client_role("stream-alpha", "sachbearbeiter");
+    for mcp_cid in ["stream-alpha-mcp", "stream-alpha-mcp-kernel"] {
+        server.insert_legacy_scope_mapping(mcp_cid, "stream-alpha", legacy_admin.clone());
+        server.insert_legacy_scope_mapping(mcp_cid, "stream-alpha", legacy_sb.clone());
+    }
+    server.mutate_client_by_client_id("stream-alpha-mcp", |c| {
+        let mappers = c["protocolMappers"].as_array_mut().unwrap();
+        mappers.retain(|m| m["name"] != MAPPER_MCP_APPLICATION_ROLES);
+        mappers.push(json!({
+            "id": "legacy-mcp-app-roles",
+            "name": MAPPER_MCP_APPLICATION_ROLES,
+            "protocol": "openid-connect",
+            "protocolMapper": "oidc-usermodel-client-role-mapper",
+            "consentRequired": false,
+            "config": {
+                "usermodel.clientRoleMapping.clientId": "stream-alpha",
+                "claim.name": "applicationRoles",
+                "jsonType.label": "String",
+                "multivalued": "true",
+                "access.token.claim": "true",
+            }
+        }));
+    });
+    server.mutate_client_by_client_id("stream-alpha-mcp-kernel", |c| {
+        let mappers = c["protocolMappers"].as_array_mut().unwrap();
+        mappers.retain(|m| m["name"] != MAPPER_MCP_KERNEL_ROLES);
+        mappers.push(json!({
+            "id": "legacy-mcp-ke-app-roles",
+            "name": "mcp-kernel-application-roles",
+            "protocol": "openid-connect",
+            "protocolMapper": "oidc-usermodel-client-role-mapper",
+            "consentRequired": false,
+            "config": {
+                "usermodel.clientRoleMapping.clientId": "stream-alpha",
+                "claim.name": "applicationRoles",
+                "jsonType.label": "String",
+                "multivalued": "true",
+                "access.token.claim": "true",
+            }
+        }));
+        mappers.push(json!({
+            "id": "legacy-mcp-ke-scoped-roles",
+            "name": "mcp-kernel-scoped-roles",
+            "protocol": "openid-connect",
+            "protocolMapper": "oidc-usermodel-client-role-mapper",
+            "consentRequired": false,
+            "config": {
+                "usermodel.clientRoleMapping.clientId": "stream-alpha",
+                "usermodel.clientRoleMapping.rolePrefix": "/werkhof/alpha/",
+                "claim.name": "roles",
+                "jsonType.label": "String",
+                "multivalued": "true",
+                "access.token.claim": "true",
+            }
+        }));
+    });
+
+    // Run rolling-upgrade reconciliation pass.
+    assert_eq!(
+        reconciler.reconcile_stream(&target).await.unwrap().action,
+        ReconcileAction::Updated
+    );
+    // 1. Canonical Realm Group created.
+    assert!(
+        server
+            .get_child_group_names("werkhof", "alpha")
+            .contains("sachbearbeiter")
+    );
+    // 2. Both MCP clients switched to `oidc-group-membership-mapper` (`full.path: "true"`),
+    //    legacy client-role mappers removed.
+    let migrated_mcp = server.get_client_by_client_id("stream-alpha-mcp").unwrap();
+    let app_roles_m = migrated_mcp["protocolMappers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == MAPPER_MCP_APPLICATION_ROLES)
+        .unwrap();
+    assert_eq!(
+        app_roles_m["protocolMapper"],
+        "oidc-group-membership-mapper"
+    );
+    assert_eq!(app_roles_m["config"]["full.path"], "true");
+
+    let migrated_ke = server
+        .get_client_by_client_id("stream-alpha-mcp-kernel")
+        .unwrap();
+    let ke_mappers = migrated_ke["protocolMappers"].as_array().unwrap();
+    assert!(
+        !ke_mappers
+            .iter()
+            .any(|m| m["protocolMapper"] == "oidc-usermodel-client-role-mapper"),
+        "all legacy client-role mappers must be retired on stream-alpha-mcp-kernel"
+    );
+    let ke_roles_m = ke_mappers
+        .iter()
+        .find(|m| m["name"] == MAPPER_MCP_KERNEL_ROLES)
+        .unwrap();
+    assert_eq!(ke_roles_m["protocolMapper"], "oidc-group-membership-mapper");
+    assert_eq!(ke_roles_m["config"]["claim.name"], "roles");
+    assert_eq!(ke_roles_m["config"]["full.path"], "true");
+
+    // 3. Pre-existing legacy `stream-alpha` client roles and `scope-mappings` are left inert
+    //    (NOT destructively deleted) so binary rollback stays 100% lossless (P1-2).
+    assert_eq!(
+        server.get_client_role_names("stream-alpha"),
+        BTreeSet::from(["admin".to_owned(), "sachbearbeiter".to_owned()])
+    );
+    assert_eq!(
+        server.get_scope_mapping_role_names("stream-alpha-mcp", "stream-alpha"),
+        BTreeSet::from(["admin".to_owned(), "sachbearbeiter".to_owned()])
+    );
+    assert_eq!(
+        server.get_scope_mapping_role_names("stream-alpha-mcp-kernel", "stream-alpha"),
+        BTreeSet::from(["admin".to_owned(), "sachbearbeiter".to_owned()])
+    );
+
+    // 4. Subsequent pass is strictly idempotent (`Unchanged`).
+    assert_eq!(
+        reconciler.reconcile_stream(&target).await.unwrap().action,
+        ReconcileAction::Unchanged
+    );
+
+    let _ = fs::remove_dir_all(sa_path.parent().unwrap());
+}
+
+#[tokio::test]
 #[ignore = "requires the Keycloak container started by `make verify-identity-live`"]
 async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isolation() {
     let env = |key: &str| std::env::var(key).unwrap_or_else(|_| panic!("{key} must be set"));
@@ -9009,9 +9741,9 @@ async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isola
     let key_a1 = TestRsaKeypair::from_prime_offsets("ux1a-alpha-k1", KEY_PAIR_STREAM_A_V1);
     let key_b1 = TestRsaKeypair::from_prime_offsets("ux1a-beta-k1", KEY_PAIR_STREAM_B_V1);
 
-    // 1. Bootstrap realm with `allowedProtocolMapperTypesForClientAdministrators` including
-    //    `oidc-usermodel-client-role-mapper` and `oidc-usermodel-property-mapper`, zero
-    //    `manage-realm` granted to controller.
+    // 1. Bootstrap realm with FGAP v2 (`adminPermissionsEnabled: true`) and
+    //    `allowedProtocolMapperTypesForClientAdministrators` (ZERO `oidc-usermodel-client-role-mapper`,
+    //    ZERO `manage-realm` / `manage-users` granted to controller, #209).
     let admin = kc.master_token().await;
     let post = http::Method::POST;
     let (status, body) = kc
@@ -9023,9 +9755,10 @@ async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isola
             serde_json::to_vec(&json!({
                 "realm": realm,
                 "enabled": true,
+                "adminPermissionsEnabled": true,
                 "sslRequired": "none",
                 "attributes": {
-                    "allowedProtocolMapperTypesForClientAdministrators": "oidc-audience-mapper,oidc-group-membership-mapper,oidc-hardcoded-claim-mapper,oidc-usermodel-client-role-mapper,oidc-usermodel-property-mapper",
+                    "allowedProtocolMapperTypesForClientAdministrators": "oidc-audience-mapper,oidc-group-membership-mapper,oidc-hardcoded-claim-mapper,oidc-usermodel-property-mapper",
                 },
             }))
             .unwrap(),
@@ -9033,7 +9766,8 @@ async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isola
         .await;
     assert_eq!(status, 201, "create UX-1a live realm failed: {body}");
 
-    // Host IdP + least-privilege controller client (`manage-clients` + `manage-identity-providers` ONLY).
+    // Host IdP + least-privilege controller client (`manage-clients`, `manage-identity-providers`,
+    // `query-groups` ONLY — zero `manage-groups`, zero `manage-users`, zero `manage-realm`).
     let ctrl_jwks = json!({ "keys": [ctrl_key.public_jwk_value()] }).to_string();
     let (status, body) = kc
         .admin(
@@ -9071,7 +9805,11 @@ async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isola
     let ctrl_uuid = kc.client_uuid(&admin, ctrl_client_id).await;
     let rm_uuid = kc.client_uuid(&admin, "realm-management").await;
     let mut ctrl_roles = Vec::new();
-    for role in ["manage-clients", "manage-identity-providers"] {
+    for role in [
+        "manage-clients",
+        "manage-identity-providers",
+        "query-groups",
+    ] {
         let path = format!("/clients/{rm_uuid}/roles/{role}");
         ctrl_roles.push(kc.admin(http::Method::GET, &path, &admin, None).await.1);
     }
@@ -9083,13 +9821,11 @@ async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isola
             None,
         )
         .await;
+    let sa_user_id = sa_user["id"].as_str().unwrap().to_owned();
     let (status, _) = kc
         .admin(
             post.clone(),
-            &format!(
-                "/users/{}/role-mappings/clients/{rm_uuid}",
-                sa_user["id"].as_str().unwrap()
-            ),
+            &format!("/users/{sa_user_id}/role-mappings/clients/{rm_uuid}"),
             &admin,
             Some(Value::Array(ctrl_roles.clone())),
         )
@@ -9124,6 +9860,178 @@ async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isola
         )
         .await;
     assert_eq!(status, 204);
+
+    // 1b. Bootstrap OpenTofu-owned Realm Groups (`/forgejo`, `/werkhof`, `/werkhof/alpha/{admin,gitops,lead}`,
+    //     `/werkhof/beta/{admin,gitops,lead}`) — deliberately omitting enterprise roles `mitarbeit`
+    //     and `beta-only` so `workspace-controller` must create them under Keycloak 26.8.2 FGAP v2!
+    for top_name in ["forgejo", "werkhof"] {
+        let (st, b) = kc
+            .admin(
+                post.clone(),
+                "/groups",
+                &admin,
+                Some(json!({"name": top_name})),
+            )
+            .await;
+        assert_eq!(st, 201, "create top group /{top_name}: {b}");
+    }
+    let (_, root_groups) = kc.admin(http::Method::GET, "/groups", &admin, None).await;
+    let forgejo_gid = root_groups
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["name"] == "forgejo")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let root_gid = root_groups
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["name"] == "werkhof")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (st, alpha_g) = kc
+        .admin(
+            post.clone(),
+            &format!("/groups/{root_gid}/children"),
+            &admin,
+            Some(json!({"name": "alpha"})),
+        )
+        .await;
+    assert_eq!(st, 201, "create /werkhof/alpha: {alpha_g}");
+    let alpha_gid = alpha_g["id"].as_str().unwrap().to_owned();
+    let mut alpha_admin_gid = String::new();
+    for platform_role in ["admin", "gitops", "lead"] {
+        let (st, g) = kc
+            .admin(
+                post.clone(),
+                &format!("/groups/{alpha_gid}/children"),
+                &admin,
+                Some(json!({"name": platform_role})),
+            )
+            .await;
+        assert_eq!(st, 201, "create /werkhof/alpha/{platform_role}: {g}");
+        if platform_role == "admin" {
+            alpha_admin_gid = g["id"].as_str().unwrap().to_owned();
+        }
+    }
+    let (st, beta_g) = kc
+        .admin(
+            post.clone(),
+            &format!("/groups/{root_gid}/children"),
+            &admin,
+            Some(json!({"name": "beta"})),
+        )
+        .await;
+    assert_eq!(st, 201, "create /werkhof/beta: {beta_g}");
+    let beta_gid = beta_g["id"].as_str().unwrap().to_owned();
+    let mut beta_admin_gid = String::new();
+    for platform_role in ["admin", "gitops", "lead"] {
+        let (st, g) = kc
+            .admin(
+                post.clone(),
+                &format!("/groups/{beta_gid}/children"),
+                &admin,
+                Some(json!({"name": platform_role})),
+            )
+            .await;
+        assert_eq!(st, 201, "create /werkhof/beta/{platform_role}: {g}");
+        if platform_role == "admin" {
+            beta_admin_gid = g["id"].as_str().unwrap().to_owned();
+        }
+    }
+
+    // 1c. Wire Keycloak 26.8.2 FGAP v2 least-privilege permissions on `admin-permissions`:
+    //     - `view` on `/werkhof` (`ebene1`)
+    //     - `view` + `manage` strictly on `/werkhof/alpha` and `/werkhof/beta` (`ebene2`)
+    //     - ZERO permissions on `/forgejo`, platform `blatt` groups (`admin`/`gitops`/`lead`),
+    //       `manage-members`/`view-members`, or `users`.
+    let ap_uuid = kc.client_uuid(&admin, "admin-permissions").await;
+    let (_, ap_scopes) = kc
+        .admin(
+            http::Method::GET,
+            &format!("/clients/{ap_uuid}/authz/resource-server/scope"),
+            &admin,
+            None,
+        )
+        .await;
+    let ap_scope_id = |name: &str| -> String {
+        ap_scopes
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("missing admin-permissions scope {name}: {ap_scopes}"))["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let view_scope_id = ap_scope_id("view");
+    let manage_scope_id = ap_scope_id("manage");
+    let (st, ctrl_pol) = kc
+        .admin(
+            post.clone(),
+            &format!("/clients/{ap_uuid}/authz/resource-server/policy/user"),
+            &admin,
+            Some(json!({
+                "name": "workspace-controller-sa",
+                "type": "user",
+                "logic": "POSITIVE",
+                "users": [sa_user_id],
+            })),
+        )
+        .await;
+    assert_eq!(
+        st, 201,
+        "create FGAP v2 controller SA user policy: {ctrl_pol}"
+    );
+    let ctrl_pol_id = ctrl_pol["id"].as_str().unwrap().to_owned();
+    let (st, perm_ebene1) = kc
+        .admin(
+            post.clone(),
+            &format!("/clients/{ap_uuid}/authz/resource-server/permission/scope"),
+            &admin,
+            Some(json!({
+                "name": "ctrl-view-werkhof",
+                "type": "scope",
+                "logic": "POSITIVE",
+                "decisionStrategy": "UNANIMOUS",
+                "resourceType": "Groups",
+                "resources": [root_gid],
+                "scopes": [view_scope_id],
+                "policies": [ctrl_pol_id],
+            })),
+        )
+        .await;
+    assert_eq!(
+        st, 201,
+        "create FGAP v2 ebene1 view permission: {perm_ebene1}"
+    );
+    let (st, perm_ebene2) = kc
+        .admin(
+            post.clone(),
+            &format!("/clients/{ap_uuid}/authz/resource-server/permission/scope"),
+            &admin,
+            Some(json!({
+                "name": "ctrl-manage-streams",
+                "type": "scope",
+                "logic": "POSITIVE",
+                "decisionStrategy": "UNANIMOUS",
+                "resourceType": "Groups",
+                "resources": [alpha_gid, beta_gid],
+                "scopes": [view_scope_id, manage_scope_id],
+                "policies": [ctrl_pol_id],
+            })),
+        )
+        .await;
+    assert_eq!(
+        st, 201,
+        "create FGAP v2 ebene2 view+manage permission: {perm_ebene2}"
+    );
 
     // Kernel audience target client (`werkhof-kernel-api`), Stream-scoped host-service audience
     // client (`mod-catalog-api`, scoped strictly to Stream `alpha`), and an undeclared target
@@ -9187,7 +10095,7 @@ async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isola
     let beta_issuer = StreamSaIssuer::for_stream(&beta, entry_domain).unwrap();
 
     let alpha_mcp = StreamMcpRegistration {
-        application_roles: vec!["admin".to_owned()],
+        application_roles: vec!["admin".to_owned(), "mitarbeit".to_owned()],
         data_class: "vertraulich".to_owned(),
         allowed_scopes: vec![
             MCP_SCOPE_READ.to_owned(),
@@ -9208,6 +10116,7 @@ async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isola
         .with_uses_kernel(true)
         .with_applications(true)
         .with_isolated_confirmation_origin(true)
+        .with_application_roles(vec!["admin".to_owned(), "mitarbeit".to_owned()])
         .with_mcp(Some(alpha_mcp));
     let beta_mcp = StreamMcpRegistration {
         application_roles: vec!["admin".to_owned(), "beta-only".to_owned()],
@@ -9221,6 +10130,7 @@ async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isola
     let beta_target = StreamIdentityTarget::new(beta.clone(), Lifecycle::Active)
         .with_uses_kernel(true)
         .with_applications(true)
+        .with_application_roles(vec!["admin".to_owned(), "beta-only".to_owned()])
         .with_mcp(Some(beta_mcp));
 
     assert_eq!(
@@ -9239,7 +10149,8 @@ async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isola
             .action,
         ReconcileAction::Created
     );
-    // Strict idempotency against live Keycloak 26.8.2 representation.
+    // Strict idempotency against live Keycloak 26.8.2 representation INCLUDING FGAP v2
+    // `409 Conflict` child-group handling on BOTH Streams!
     assert_eq!(
         reconciler
             .reconcile_stream(&alpha_target)
@@ -9248,6 +10159,148 @@ async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isola
             .action,
         ReconcileAction::Unchanged
     );
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&beta_target)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Unchanged
+    );
+
+    // 2a. Live proof of #209:
+    //     - controller created `/werkhof/alpha/mitarbeit` and `/werkhof/beta/beta-only` under FGAP v2
+    //     - ZERO legacy client roles on `stream-alpha` and `stream-beta`
+    //     - controller's own RFC 7523 admin token receives `403 Forbidden` on `/forgejo`,
+    //       top-level `POST /groups`, deleting platform `admin`, reading `/members`, and `/users`!
+    let admin = kc.master_token().await;
+    let (st, alpha_mitarbeit_g) = kc
+        .admin(
+            http::Method::GET,
+            "/group-by-path/werkhof/alpha/mitarbeit",
+            &admin,
+            None,
+        )
+        .await;
+    assert_eq!(
+        st, 200,
+        "controller must have created /werkhof/alpha/mitarbeit under FGAP v2: {alpha_mitarbeit_g}"
+    );
+    let alpha_mitarbeit_gid = alpha_mitarbeit_g["id"].as_str().unwrap().to_owned();
+    let (st, beta_only_g) = kc
+        .admin(
+            http::Method::GET,
+            "/group-by-path/werkhof/beta/beta-only",
+            &admin,
+            None,
+        )
+        .await;
+    assert_eq!(
+        st, 200,
+        "controller must have created /werkhof/beta/beta-only under FGAP v2: {beta_only_g}"
+    );
+    let beta_only_gid = beta_only_g["id"].as_str().unwrap().to_owned();
+
+    for wl_cid in ["stream-alpha", "stream-beta"] {
+        let wl_uuid = kc.client_uuid(&admin, wl_cid).await;
+        let (st, wl_roles) = kc
+            .admin(
+                http::Method::GET,
+                &format!("/clients/{wl_uuid}/roles"),
+                &admin,
+                None,
+            )
+            .await;
+        assert_eq!(st, 200);
+        assert!(
+            wl_roles.as_array().unwrap().is_empty(),
+            "live {wl_cid} must have ZERO legacy client roles (#209): {wl_roles}"
+        );
+    }
+
+    let ctrl_neg_jwt =
+        make_controller_sa_jwt(&ctrl_key, host_issuer, &realm_issuer, "ux1a-fgap-neg-1");
+    let (st, ctrl_tok_val) = kc
+        .token(
+            realm,
+            &[
+                ("grant_type", "client_credentials"),
+                ("client_id", ctrl_client_id),
+                ("client_assertion_type", RFC7523_JWT_BEARER_ASSERTION_TYPE),
+                ("client_assertion", &ctrl_neg_jwt),
+                ("scope", ADMIN_API_SCOPE),
+            ],
+        )
+        .await;
+    assert_eq!(
+        st, 200,
+        "controller RFC 7523 admin token failed: {ctrl_tok_val}"
+    );
+    let ctrl_bearer = ctrl_tok_val["access_token"].as_str().unwrap().to_owned();
+    // Keycloak 26.8.2 FGAP v2 hides unpermitted paths on `group-by-path` (403/404, zero existence leak),
+    // and enforces strict HTTP 403 Forbidden on every direct group/child/member/user operation.
+    let (forgejo_path_st, forgejo_path_body) = kc
+        .admin(
+            http::Method::GET,
+            "/group-by-path/forgejo",
+            &ctrl_bearer,
+            None,
+        )
+        .await;
+    assert!(
+        matches!(forgejo_path_st, 403 | 404),
+        "FGAP v2 must hide or deny /group-by-path/forgejo, got {forgejo_path_st}: {forgejo_path_body}"
+    );
+    for (method, path, payload, desc) in [
+        (
+            http::Method::GET,
+            format!("/groups/{forgejo_gid}"),
+            None,
+            "read /forgejo by id",
+        ),
+        (
+            http::Method::POST,
+            format!("/groups/{forgejo_gid}/children"),
+            Some(json!({"name": "rogue-child"})),
+            "create child under /forgejo",
+        ),
+        (
+            http::Method::DELETE,
+            format!("/groups/{forgejo_gid}"),
+            None,
+            "delete /forgejo",
+        ),
+        (
+            http::Method::POST,
+            "/groups".to_owned(),
+            Some(json!({"name": "rogue-root"})),
+            "create top-level group",
+        ),
+        (
+            http::Method::DELETE,
+            format!("/groups/{alpha_admin_gid}"),
+            None,
+            "delete platform /werkhof/alpha/admin",
+        ),
+        (
+            http::Method::GET,
+            format!("/groups/{alpha_gid}/members"),
+            None,
+            "read /werkhof/alpha members",
+        ),
+        (
+            http::Method::GET,
+            "/users".to_owned(),
+            None,
+            "list realm users",
+        ),
+    ] {
+        let (neg_st, neg_body) = kc.admin(method, &path, &ctrl_bearer, payload).await;
+        assert_eq!(
+            neg_st, 403,
+            "FGAP v2 least privilege must deny controller `{desc}` with 403, got {neg_st}: {neg_body}"
+        );
+    }
 
     // 2b. Live Keycloak 26.8.2 verification of canonical `baseUrl` on `stream-<name>-apps`
     //     (creation, non-browser emptiness, and drift repair when cleared or tampered).
@@ -9414,138 +10467,17 @@ async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isola
         "live reconcile after app-preferred-username repair must be idempotent"
     );
 
-    // 3. Wire Keycloak groups (`/werkhof/alpha/admin` -> `stream-alpha` role `admin`,
-    //    `/werkhof/beta/admin` -> `stream-beta` role `admin`,
-    //    `/werkhof/beta/beta-only` -> `stream-beta` role `beta-only`) and two users:
-    //    - `alice`: in `/werkhof/alpha/admin`, `/werkhof/beta/admin`, AND `/werkhof/beta/beta-only`
-    //      (proving distinct foreign-Stream role `beta-only` NEVER leaks into `alpha`'s `applicationRoles`!)
-    //    - `bob`: ONLY in `/werkhof/beta/admin` and `/werkhof/beta/beta-only`
-    let alpha_wl_uuid = kc.client_uuid(&admin, "stream-alpha").await;
-    let beta_wl_uuid = kc.client_uuid(&admin, "stream-beta").await;
-    let (_, alpha_admin_role) = kc
-        .admin(
-            http::Method::GET,
-            &format!("/clients/{alpha_wl_uuid}/roles/admin"),
-            &admin,
-            None,
-        )
-        .await;
-    let (_, beta_admin_role) = kc
-        .admin(
-            http::Method::GET,
-            &format!("/clients/{beta_wl_uuid}/roles/admin"),
-            &admin,
-            None,
-        )
-        .await;
-    let (_, beta_only_role) = kc
-        .admin(
-            http::Method::GET,
-            &format!("/clients/{beta_wl_uuid}/roles/beta-only"),
-            &admin,
-            None,
-        )
-        .await;
-
-    let (status, _) = kc
-        .admin(
-            post.clone(),
-            "/groups",
-            &admin,
-            Some(json!({"name": "werkhof"})),
-        )
-        .await;
-    assert_eq!(status, 201);
-    let (_, groups) = kc.admin(http::Method::GET, "/groups", &admin, None).await;
-    let root_gid = groups
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|g| g["name"] == "werkhof")
-        .unwrap()["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let (_, alpha_g) = kc
-        .admin(
-            post.clone(),
-            &format!("/groups/{root_gid}/children"),
-            &admin,
-            Some(json!({"name": "alpha"})),
-        )
-        .await;
-    let alpha_gid = alpha_g["id"].as_str().unwrap().to_owned();
-    let (_, alpha_admin_g) = kc
-        .admin(
-            post.clone(),
-            &format!("/groups/{alpha_gid}/children"),
-            &admin,
-            Some(json!({"name": "admin"})),
-        )
-        .await;
-    let alpha_admin_gid = alpha_admin_g["id"].as_str().unwrap().to_owned();
-    let (_, beta_g) = kc
-        .admin(
-            post.clone(),
-            &format!("/groups/{root_gid}/children"),
-            &admin,
-            Some(json!({"name": "beta"})),
-        )
-        .await;
-    let beta_gid = beta_g["id"].as_str().unwrap().to_owned();
-    let (_, beta_admin_g) = kc
-        .admin(
-            post.clone(),
-            &format!("/groups/{beta_gid}/children"),
-            &admin,
-            Some(json!({"name": "admin"})),
-        )
-        .await;
-    let beta_admin_gid = beta_admin_g["id"].as_str().unwrap().to_owned();
-    let (_, beta_only_g) = kc
-        .admin(
-            post.clone(),
-            &format!("/groups/{beta_gid}/children"),
-            &admin,
-            Some(json!({"name": "beta-only"})),
-        )
-        .await;
-    let beta_only_gid = beta_only_g["id"].as_str().unwrap().to_owned();
-
-    let (status, _) = kc
-        .admin(
-            post.clone(),
-            &format!("/groups/{alpha_admin_gid}/role-mappings/clients/{alpha_wl_uuid}"),
-            &admin,
-            Some(Value::Array(vec![alpha_admin_role])),
-        )
-        .await;
-    assert_eq!(status, 204);
-    let (status, _) = kc
-        .admin(
-            post.clone(),
-            &format!("/groups/{beta_admin_gid}/role-mappings/clients/{beta_wl_uuid}"),
-            &admin,
-            Some(Value::Array(vec![beta_admin_role])),
-        )
-        .await;
-    assert_eq!(status, 204);
-    let (status, _) = kc
-        .admin(
-            post.clone(),
-            &format!("/groups/{beta_only_gid}/role-mappings/clients/{beta_wl_uuid}"),
-            &admin,
-            Some(Value::Array(vec![beta_only_role])),
-        )
-        .await;
-    assert_eq!(status, 204);
-
+    // 3. Assign users purely to canonical Realm Groups (ZERO client-role mappings, #209!):
+    //    - `alice`: `/werkhof/alpha/admin`, `/werkhof/alpha/mitarbeit` (controller-created!),
+    //      `/werkhof/beta/admin`, and `/werkhof/beta/beta-only` (controller-created!)
+    //    - `bob`: ONLY `/werkhof/beta/admin` and `/werkhof/beta/beta-only`
     for (uname, pass, group_ids) in [
         (
             "alice-ux1a",
             "alice-pass-ux1a",
             vec![
                 alpha_admin_gid.as_str(),
+                alpha_mitarbeit_gid.as_str(),
                 beta_admin_gid.as_str(),
                 beta_only_gid.as_str(),
             ],
@@ -9650,10 +10582,11 @@ async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isola
     assert!(!bare_claims.scope.contains(MCP_SCOPE_UPLOAD));
 
     // 4b. `alice` on a SECOND ephemeral port (`52345`) with `scope="openid nexus:mcp:read"`:
-    //     - `applicationRoles: ["admin"]`
-    //     - `groups` / `roles` absent (ZERO cross-Stream `/werkhof/beta/admin` leak!)
+    //     - `applicationRoles` carries canonical `/{factory}/{stream}/{role}` Realm Groups
+    //       (including controller-created `/werkhof/alpha/mitarbeit`!)
+    //     - `groups` / `roles` absent on MCP frontend access tokens
     //     - `nexus_channel: "mcp-public"`, `client_trust_tier: "public-loopback"`, `destination_clearance: "normal"`
-    //     - `check_mcp_admission` PASSES
+    //     - `check_mcp_admission` PASSES strictly against `/werkhof/alpha/`
     //     - `check_mcp_operation_scope(Read)` PASSES; `Draft` and `Upload` return 403 `insufficient_scope`!
     let (status, alice_mcp_tok) = kc
         .pkce_login_token(
@@ -9673,18 +10606,21 @@ async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isola
     let alice_mcp_json = decode_jwt_part(&alice_mcp_raw, 1).unwrap();
     assert!(
         alice_mcp_json.get("groups").is_none() && alice_mcp_json.get("roles").is_none(),
-        "public MCP token must NEVER carry realm groups/roles (cross-Stream privacy): {alice_mcp_json}"
+        "public MCP token must keep groups/roles absent and map canonical Realm Groups into applicationRoles: {alice_mcp_json}"
     );
     let alice_mcp_claims = DecodedJwtClaims::from_json_value(&alice_mcp_json).unwrap();
-    assert_eq!(alice_mcp_claims.application_roles, vec!["admin".to_owned()]);
+    let alice_app_roles: BTreeSet<&str> = alice_mcp_claims
+        .application_roles
+        .iter()
+        .map(String::as_str)
+        .collect();
     assert!(
-        !alice_mcp_claims
-            .application_roles
-            .iter()
-            .any(|r| r == "beta-only"),
-        "foreign-Stream role beta-only must never leak into stream-alpha-mcp"
+        alice_app_roles.contains("/werkhof/alpha/admin")
+            && alice_app_roles.contains("/werkhof/alpha/mitarbeit"),
+        "stream-alpha-mcp must carry canonical /werkhof/alpha/* Realm Groups (including controller-created mitarbeit): {alice_mcp_json}"
     );
-    // Positive control on `stream-beta-mcp`: `alice` genuinely carries `beta-only` on Stream `beta`.
+    // Positive control on `stream-beta-mcp`: `alice` carries `/werkhof/beta/beta-only`
+    // (created declaratively by `workspace-controller` under FGAP v2).
     let (status, alice_beta_mcp_tok) = kc
         .pkce_login_token(
             "stream-beta-mcp",
@@ -9708,10 +10644,19 @@ async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isola
         .iter()
         .map(String::as_str)
         .collect();
+    assert!(
+        alice_beta_roles.contains("/werkhof/beta/admin")
+            && alice_beta_roles.contains("/werkhof/beta/beta-only"),
+        "positive control: alice must carry canonical /werkhof/beta/{{admin,beta-only}} on stream-beta-mcp"
+    );
     assert_eq!(
-        alice_beta_roles,
-        BTreeSet::from(["admin", "beta-only"]),
-        "positive control: alice must carry beta-only on stream-beta-mcp"
+        check_mcp_admission(
+            &alice_beta_claims,
+            "https://beta-mcp.apps.werkhof.example.org/mcp",
+            "/werkhof/beta/",
+            &["admin".to_owned(), "beta-only".to_owned()],
+        ),
+        Ok(())
     );
     assert_eq!(
         alice_mcp_claims.nexus_channel.as_deref(),
@@ -9725,11 +10670,12 @@ async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isola
         alice_mcp_claims.destination_clearance.as_deref(),
         Some(DEFAULT_LOWEST_DATA_CLASS)
     );
-    let alpha_roles = vec!["admin".to_owned()];
+    let alpha_roles = vec!["admin".to_owned(), "mitarbeit".to_owned()];
     assert_eq!(
         check_mcp_admission(
             &alice_mcp_claims,
             "https://alpha-mcp.apps.werkhof.example.org/mcp",
+            "/werkhof/alpha/",
             &alpha_roles,
         ),
         Ok(())
@@ -9754,8 +10700,8 @@ async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isola
         Some("Bearer error=\"insufficient_scope\", scope=\"nexus:upload\"")
     );
 
-    // 4c. `bob` (ONLY in beta group) receives absent `applicationRoles` on `stream-alpha-mcp` ->
-    //     `check_mcp_admission` returns 403 `insufficient_role`!
+    // 4c. `bob` (ONLY in `/werkhof/beta/*` groups) carries ZERO `/werkhof/alpha/*` groups ->
+    //     `check_mcp_admission` strictly refuses foreign-Stream `/werkhof/beta/admin` with 403 `insufficient_role`!
     let verifier_bob = "ux1a-live-pkce-verifier-bob-beta-only-0000000000003";
     let (status, bob_mcp_tok) = kc
         .pkce_login_token(
@@ -9772,10 +10718,17 @@ async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isola
         &decode_jwt_part(bob_mcp_tok["access_token"].as_str().unwrap(), 1).unwrap(),
     )
     .unwrap();
-    assert!(bob_claims.application_roles.is_empty());
+    assert!(
+        !bob_claims
+            .application_roles
+            .iter()
+            .any(|g| g.starts_with("/werkhof/alpha/")),
+        "bob must not hold any /werkhof/alpha/* group"
+    );
     let bob_rej = check_mcp_admission(
         &bob_claims,
         "https://alpha-mcp.apps.werkhof.example.org/mcp",
+        "/werkhof/alpha/",
         &alpha_roles,
     )
     .unwrap_err();
@@ -9870,18 +10823,28 @@ async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isola
     let mcp_ex_json = decode_jwt_part(mcp_exchanged["access_token"].as_str().unwrap(), 1).unwrap();
     assert!(
         mcp_ex_json.get("groups").is_none(),
-        "stream-alpha-mcp-kernel must NEVER carry realm groups: {mcp_ex_json}"
+        "stream-alpha-mcp-kernel must keep groups absent (maps canonical Realm Groups into roles): {mcp_ex_json}"
     );
-    assert_eq!(
-        mcp_ex_json.get("roles"),
-        Some(&json!(["/werkhof/alpha/admin"])),
-        "stream-alpha-mcp-kernel must carry strictly Stream-scoped roles with zero foreign-Stream leak: {mcp_ex_json}"
+    let mcp_ex_roles: BTreeSet<&str> = mcp_ex_json
+        .get("roles")
+        .and_then(Value::as_array)
+        .expect("stream-alpha-mcp-kernel must emit canonical roles")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        mcp_ex_roles.contains("/werkhof/alpha/admin")
+            && mcp_ex_roles.contains("/werkhof/alpha/mitarbeit"),
+        "stream-alpha-mcp-kernel must carry canonical /werkhof/alpha/{{admin,mitarbeit}} roles matching stream-alpha-kernel: {mcp_ex_json}"
     );
     let mcp_ex_claims = DecodedJwtClaims::from_json_value(&mcp_ex_json).unwrap();
     assert!(mcp_ex_claims.aud.iter().any(|a| a == kernel_audience));
     assert_eq!(mcp_ex_claims.nexus_channel.as_deref(), Some(CHANNEL_MCP));
     assert_eq!(mcp_ex_claims.human, Some(true));
-    assert_eq!(mcp_ex_claims.application_roles, vec!["admin".to_owned()]);
+    assert!(
+        mcp_ex_claims.application_roles.is_empty(),
+        "stream-alpha-mcp-kernel mirrors stream-alpha-kernel (`roles` only, zero duplicate applicationRoles): {mcp_ex_json}"
+    );
     for ep_path in [
         "/v1/actions/confirm",
         "/v1/holds/h1/answer",
@@ -10488,11 +11451,22 @@ async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isola
         managed_claims.destination_clearance.as_deref(),
         Some("vertraulich")
     );
-    assert_eq!(managed_claims.application_roles, vec!["admin".to_owned()]);
+    assert!(
+        managed_claims
+            .application_roles
+            .iter()
+            .any(|r| r == "/werkhof/alpha/admin")
+            && managed_claims
+                .application_roles
+                .iter()
+                .any(|r| r == "/werkhof/alpha/mitarbeit"),
+        "managed MCP token must carry canonical /werkhof/alpha/{{admin,mitarbeit}} Realm Groups: {managed_json}"
+    );
     assert_eq!(
         check_mcp_admission(
             &managed_claims,
             "https://alpha-mcp.apps.werkhof.example.org/mcp",
+            "/werkhof/alpha/",
             &alpha_roles,
         ),
         Ok(())
@@ -10531,10 +11505,17 @@ async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isola
         managed_ex_json.get("groups").is_none(),
         "managed MCP kernel exchange must never leak realm groups: {managed_ex_json}"
     );
-    assert_eq!(
-        managed_ex_json.get("roles"),
-        Some(&json!(["/werkhof/alpha/admin"])),
-        "managed MCP kernel exchange must carry strictly Stream-scoped roles with zero foreign-Stream leak: {managed_ex_json}"
+    let managed_ex_roles: BTreeSet<&str> = managed_ex_json
+        .get("roles")
+        .and_then(Value::as_array)
+        .expect("managed MCP kernel exchange must emit canonical roles")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        managed_ex_roles.contains("/werkhof/alpha/admin")
+            && managed_ex_roles.contains("/werkhof/alpha/mitarbeit"),
+        "managed MCP kernel exchange must carry canonical /werkhof/alpha/{{admin,mitarbeit}} roles: {managed_ex_json}"
     );
     let managed_ex_claims = DecodedJwtClaims::from_json_value(&managed_ex_json).unwrap();
     assert!(managed_ex_claims.aud.iter().any(|a| a == kernel_audience));
@@ -10543,10 +11524,7 @@ async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isola
         Some(CHANNEL_MCP)
     );
     assert_eq!(managed_ex_claims.human, Some(true));
-    assert_eq!(
-        managed_ex_claims.application_roles,
-        vec!["admin".to_owned()]
-    );
+    assert!(managed_ex_claims.application_roles.is_empty());
     let (status, managed_cross_refused) = kc
         .token(
             realm,

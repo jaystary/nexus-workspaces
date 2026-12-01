@@ -37,6 +37,10 @@ use crate::identity::adapter::{
     DeleteOutcome, IdentityAdapter, MAX_CLIENT_ID_LEN, StreamClientIdTemplate,
     StreamMcpRegistration, UpsertOutcome,
 };
+use crate::identity::groups::{
+    CANONICAL_REALM_GROUP_SCHEME, assert_group_mutation_allowed, is_denied_realm_group_segment,
+    is_platform_bootstrap_role, plan_stream_realm_groups,
+};
 use crate::identity::jwks::{PublicJwks, is_valid_base64url};
 use crate::identity::{IdentityError, StreamSaIssuer};
 use crate::rbac::validate_group_scheme;
@@ -362,17 +366,18 @@ pub const MAPPER_MCP_TRUST_TIER: &str = "mcp-trust-tier";
 pub const MAPPER_MCP_DESTINATION_CLEARANCE: &str = "mcp-destination-clearance";
 pub const MAPPER_MCP_APPLICATION_ROLES: &str = "mcp-application-roles";
 
-/// Protocol mapper names for `stream-<name>-mcp-kernel` (`UX-1a`, zero realm group mapper).
+/// Protocol mapper names for `stream-<name>-mcp-kernel` (`UX-1a`, `#209`): unified onto canonical
+/// `/{factory}/{stream}/{role}` Realm Groups via `oidc-group-membership-mapper` mirroring
+/// `stream-<name>-kernel` (`MAPPER_KERNEL_ROLES`).
 pub const MAPPER_MCP_KERNEL_AUDIENCE: &str = "mcp-kernel-audience";
 pub const MAPPER_MCP_KERNEL_HUMAN: &str = "mcp-kernel-human";
 pub const MAPPER_MCP_KERNEL_CHANNEL: &str = "mcp-kernel-channel";
-pub const MAPPER_MCP_KERNEL_APPLICATION_ROLES: &str = "mcp-kernel-application-roles";
-/// Stream-scoped `oidc-usermodel-client-role-mapper` emitting `claims["roles"]` prefixed with
-/// `/<factory>/<stream>/` (derived from `groupScheme`, zero foreign-Stream realm group leakage).
-pub const MAPPER_MCP_KERNEL_ROLES: &str = "mcp-kernel-scoped-roles";
+/// Canonical `oidc-group-membership-mapper` emitting full Realm Group paths under `claims["roles"]`
+/// (`/<factory>/<stream>/<role>`, identical to `stream-<name>-kernel`, `#209`).
+pub const MAPPER_MCP_KERNEL_ROLES: &str = "mcp-kernel-roles";
 
-/// Default `installation.identity.groupScheme` template used to prefix Stream-scoped `roles`
-/// claims on `stream-<name>-mcp-kernel`.
+/// Default `installation.identity.groupScheme` template used to derive canonical
+/// `/{factory}/{stream}/{role}` Keycloak Realm Groups (`#209`).
 pub const DEFAULT_GROUP_SCHEME: &str = "/{factory}/{stream}/{role}";
 
 /// Sole Keycloak default client scope permitted on `stream-<name>-login` and
@@ -506,12 +511,16 @@ pub struct KeycloakAdapterConfig {
     /// Stream's public PKCE login client (`stream-<name>-login`).
     pub group_claim: String,
     /// Optional installation Factory name (`installation.factory`) used together with
-    /// `group_scheme` to derive the Stream-scoped `rolePrefix` (e.g. `/<factory>/<stream>/`) for
-    /// `MAPPER_MCP_KERNEL_ROLES` on `stream-<name>-mcp-kernel` (zero foreign-Stream leakage).
+    /// `group_scheme` to deterministically derive and reconcile canonical
+    /// `/{factory}/{stream}/{role}` Keycloak Realm Groups (`#209`).
     pub factory_name: Option<String>,
     /// Universal group path template (`installation.identity.groupScheme`, default
     /// `"/{factory}/{stream}/{role}"`).
     pub group_scheme: String,
+    /// Whether `workspace-controller` declaratively creates non-platform canonical
+    /// `/{factory}/{stream}/{role}` Keycloak Realm Groups under pre-existing OpenTofu-owned
+    /// `/{factory}/{stream}` parent groups (`true` by default; `WORKSPACE_CONTROLLER_IDENTITY_RECONCILE_GROUPS`).
+    pub reconcile_realm_groups: bool,
     /// OAuth 2.0 redirect URIs configured on each Stream's public PKCE login client
     /// (`installation.identity.loginRedirectUris`, defaulting to [`DEFAULT_LOGIN_REDIRECT_URIS`]).
     pub login_redirect_uris: Vec<String>,
@@ -564,6 +573,7 @@ impl KeycloakAdapterConfig {
             group_claim: DEFAULT_GROUP_CLAIM.to_owned(),
             factory_name: None,
             group_scheme: DEFAULT_GROUP_SCHEME.to_owned(),
+            reconcile_realm_groups: true,
             login_redirect_uris: DEFAULT_LOGIN_REDIRECT_URIS
                 .iter()
                 .map(|uri| (*uri).to_owned())
@@ -662,13 +672,19 @@ impl KeycloakAdapterConfig {
         validate_data_class_label(&self.lowest_data_class, "lowestDataClass")?;
         validate_data_class_label(&self.hosted_model_clearance, "hostedModelClearance")?;
         validate_group_claim(&self.group_claim)?;
-        if let Some(ref factory) = self.factory_name
-            && !is_factory_name(factory)
-        {
-            return Err(IdentityError::InvalidConfig {
-                field: "factoryName",
-                reason: "must be a valid RFC 1123 DNS label of at most 30 characters without dots",
-            });
+        if let Some(ref factory) = self.factory_name {
+            if is_denied_realm_group_segment(factory) {
+                return Err(IdentityError::ForbiddenRealmGroup {
+                    target: format!("/{factory}"),
+                    reason: "factoryName must never target `/forgejo` or `realm-management`",
+                });
+            }
+            if !is_factory_name(factory) {
+                return Err(IdentityError::InvalidConfig {
+                    field: "factoryName",
+                    reason: "must be a valid RFC 1123 DNS label of at most 30 characters without dots",
+                });
+            }
         }
         validate_group_scheme(&self.group_scheme).map_err(|reason| {
             IdentityError::InvalidConfig {
@@ -766,6 +782,7 @@ impl fmt::Debug for KeycloakAdapterConfig {
             .field("lowest_data_class", &self.lowest_data_class)
             .field("hosted_model_clearance", &self.hosted_model_clearance)
             .field("group_claim", &self.group_claim)
+            .field("reconcile_realm_groups", &self.reconcile_realm_groups)
             .field("login_redirect_uris", &self.login_redirect_uris)
             .field("kernel_audience", &self.kernel_audience)
             .field("has_custom_ca", &self.ca_cert_pem.is_some())
@@ -812,6 +829,7 @@ pub struct KeycloakIdentityAdapter {
     group_claim: String,
     factory_name: Option<String>,
     group_scheme: String,
+    reconcile_realm_groups: bool,
     login_redirect_uris: Vec<String>,
     kernel_audience: Option<String>,
     host_service_audiences: Vec<HostServiceAudienceRule>,
@@ -847,13 +865,19 @@ impl KeycloakIdentityAdapter {
         validate_data_class_label(&config.lowest_data_class, "lowestDataClass")?;
         validate_data_class_label(&config.hosted_model_clearance, "hostedModelClearance")?;
         validate_group_claim(&config.group_claim)?;
-        if let Some(ref factory) = config.factory_name
-            && !is_factory_name(factory)
-        {
-            return Err(IdentityError::InvalidConfig {
-                field: "factoryName",
-                reason: "must be a valid RFC 1123 DNS label of at most 30 characters without dots",
-            });
+        if let Some(ref factory) = config.factory_name {
+            if is_denied_realm_group_segment(factory) {
+                return Err(IdentityError::ForbiddenRealmGroup {
+                    target: format!("/{factory}"),
+                    reason: "factoryName must never target `/forgejo` or `realm-management`",
+                });
+            }
+            if !is_factory_name(factory) {
+                return Err(IdentityError::InvalidConfig {
+                    field: "factoryName",
+                    reason: "must be a valid RFC 1123 DNS label of at most 30 characters without dots",
+                });
+            }
         }
         validate_group_scheme(&config.group_scheme).map_err(|reason| {
             IdentityError::InvalidConfig {
@@ -959,6 +983,7 @@ impl KeycloakIdentityAdapter {
             group_claim: config.group_claim,
             factory_name: config.factory_name,
             group_scheme: config.group_scheme,
+            reconcile_realm_groups: config.reconcile_realm_groups,
             login_redirect_uris: config.login_redirect_uris,
             kernel_audience: config.kernel_audience,
             host_service_audiences: config.host_service_audiences,
@@ -975,34 +1000,6 @@ impl KeycloakIdentityAdapter {
     #[must_use]
     pub fn stream_client_id(&self, stream: &StreamName) -> String {
         self.client_id_template.render(stream)
-    }
-
-    /// Renders the Stream-scoped `rolePrefix` (e.g. `"/<factory>/<stream>/"`) for
-    /// `MAPPER_MCP_KERNEL_ROLES` from `factory_name` and `group_scheme` when `factory_name` is
-    /// configured and `group_scheme` ends with a single `{role}` placeholder.
-    fn mcp_kernel_role_prefix(&self, stream: &StreamName) -> Option<String> {
-        let factory = self.factory_name.as_deref()?;
-        let Some(prefix_tpl) = self.group_scheme.strip_suffix("{role}") else {
-            tracing::warn!(
-                stream = %stream.as_str(),
-                group_scheme = %self.group_scheme,
-                "omitting mcp-kernel-scoped-roles mapper: groupScheme must end with a single {{role}} placeholder"
-            );
-            return None;
-        };
-        if prefix_tpl.contains("{role}") {
-            tracing::warn!(
-                stream = %stream.as_str(),
-                group_scheme = %self.group_scheme,
-                "omitting mcp-kernel-scoped-roles mapper: groupScheme contains repeated {{role}} placeholder"
-            );
-            return None;
-        }
-        Some(
-            prefix_tpl
-                .replace("{factory}", factory)
-                .replace("{stream}", stream.as_str()),
-        )
     }
 
     /// Renders the Keycloak public PKCE human login `clientId` (`stream-<name>-login`) bound
@@ -2246,189 +2243,181 @@ impl KeycloakIdentityAdapter {
         Ok(mutated)
     }
 
-    /// Reconciles per-Stream client roles on `stream-<name>` matching `stream.applicationRoles`
-    /// (`UX-1a`), creating missing roles and deleting stale roles removed from the declaration.
-    async fn reconcile_stream_application_roles(
+    /// Declaratively ensures canonical `/{factory}/{stream}/{role}` Keycloak Realm Groups exist
+    /// under the pre-existing installation-base-owned `/{factory}/{stream}` Stream parent group
+    /// for every non-platform role declared on `stream` (`#209`, `SPEC.md` §§5.7, 7.1).
+    ///
+    /// Security & rollout invariants:
+    /// - Validates every declared role as a strict lowercase RFC 1123 slug and enforces the
+    ///   client-side defense-in-depth denylist (`/forgejo`, `realm-management`, and platform
+    ///   bootstrap roles `admin`, `gitops`, `lead`) BEFORE issuing any Admin API request.
+    /// - Treats non-canonical `groupScheme` (`!= "/{factory}/{stream}/{role}"`) or unset
+    ///   `factoryName` as not applicable (`Ok(false)` + warning) so installations using custom
+    ///   schemes keep reconciling JWKS and OIDC clients cleanly.
+    /// - Makes ZERO `/groups` API calls when `declared_roles` contains only platform bootstrap
+    ///   roles (`admin`, `gitops`, `lead`) or is empty, or when `reconcile_realm_groups` is `false`.
+    /// - Strictly additive create-only (`POST /groups/{parent_id}/children {"name": role}`):
+    ///   never creates top-level `/<factory>` or `/<factory>/<stream>` parents, never modifies or
+    ///   deletes groups, and never touches user memberships.
+    /// - Verifies `path == "/{factory}/{stream}"`, `name == stream`, AND non-empty `parentId` on
+    ///   the `group-by-path` lookup response before posting any child group.
+    /// - Treats HTTP `409 Conflict` on child creation as idempotent `AlreadyExists` (`Ok(false)`),
+    ///   matching Keycloak `26.8.2` FGAP v2 where `view` on the Stream parent does not cascade to
+    ///   child groups (`GET /groups/{parent_id}/children` returns `200 []`).
+    async fn reconcile_stream_realm_groups(
         &self,
-        workload_uuid: &str,
-        desired_roles: &[String],
-    ) -> Result<(Vec<Map<String, Value>>, bool), IdentityError> {
-        let roles_path = format!(
-            "{}/clients/{}/roles",
-            self.admin_base_path,
-            percent_encode_component(workload_uuid),
-        );
-        let existing = self
-            .list_admin_objects(&roles_path, "list_stream_client_roles")
-            .await?;
-        let desired_set: BTreeSet<&str> = desired_roles.iter().map(String::as_str).collect();
-        let mut existing_names: BTreeSet<String> = BTreeSet::new();
-        let mut mutated = false;
+        stream: &StreamName,
+        declared_roles: &[String],
+    ) -> Result<bool, IdentityError> {
+        // Always enforce slug validation and denylist even when group reconciliation is disabled
+        // or no non-platform roles remain.
+        validate_declared_stream_roles(stream, declared_roles)?;
 
-        for role_obj in &existing {
-            if let Some(name) = role_obj.get("name").and_then(Value::as_str) {
-                if desired_set.contains(name) {
-                    existing_names.insert(name.to_owned());
-                } else {
-                    let del_path = format!("{roles_path}/{}", percent_encode_component(name));
-                    self.delete_admin_object(&del_path, "delete_stream_client_role")
-                        .await?;
-                    mutated = true;
-                }
-            }
+        if !self.reconcile_realm_groups {
+            return Ok(false);
         }
 
-        for role_name in desired_roles {
-            if !existing_names.contains(role_name.as_str()) {
-                let mut payload = Map::new();
-                payload.insert("name".to_owned(), Value::String(role_name.clone()));
-                self.write_admin_object(
-                    http::Method::POST,
-                    &roles_path,
-                    payload,
-                    "create_stream_client_role",
-                )
-                .await?;
-                mutated = true;
-            }
+        let has_non_platform_role = declared_roles
+            .iter()
+            .any(|role| !is_platform_bootstrap_role(role));
+        if !has_non_platform_role {
+            return Ok(false);
         }
 
-        let final_roles = if mutated {
-            self.list_admin_objects(&roles_path, "list_stream_client_roles")
-                .await?
-        } else {
-            existing
+        if self.group_scheme != CANONICAL_REALM_GROUP_SCHEME {
+            tracing::warn!(
+                event = "identity_realm_group_reconcile_skipped",
+                stream = %stream.as_str(),
+                reason = "non_canonical_group_scheme",
+                "canonical Realm Group reconciliation is only applicable when identity.groupScheme equals `/{{factory}}/{{stream}}/{{role}}`"
+            );
+            return Ok(false);
+        }
+
+        let Some(ref factory) = self.factory_name else {
+            tracing::warn!(
+                event = "identity_realm_group_reconcile_skipped",
+                stream = %stream.as_str(),
+                reason = "missing_factory_name",
+                "canonical Realm Group reconciliation skipped because WORKSPACE_CONTROLLER_FACTORY_NAME is unset"
+            );
+            return Ok(false);
         };
-        let matching: Vec<Map<String, Value>> = final_roles
-            .into_iter()
-            .filter(|r| {
-                r.get("name")
-                    .and_then(Value::as_str)
-                    .is_some_and(|n| desired_set.contains(n))
-            })
-            .collect();
-        if matching.len() != desired_set.len() {
+
+        let plan = plan_stream_realm_groups(&self.group_scheme, factory, stream, declared_roles)?;
+        if plan.controller_groups.is_empty() {
+            return Ok(false);
+        }
+
+        // Resolve the pre-existing installation-base-owned `/{factory}/{stream}` parent group.
+        let lookup_path = format!(
+            "{}/group-by-path/{}/{}",
+            self.admin_base_path,
+            percent_encode_component(&plan.factory),
+            percent_encode_component(&plan.stream),
+        );
+        let (lookup_status, lookup_body) = self
+            .send_admin_request(
+                http::Method::GET,
+                &lookup_path,
+                None,
+                "lookup_stream_realm_group",
+            )
+            .await?;
+        if lookup_status == http::StatusCode::NOT_FOUND {
+            // Installation base may still be bootstrapping the Stream parent group for a newly
+            // declared Stream: retry with bounded backoff rather than parking for an hour.
             return Err(IdentityError::AdminApiFailed {
-                operation: "list_stream_client_roles",
-                status_code: None,
+                operation: "lookup_stream_realm_group",
+                status_code: Some(404),
                 retryable: true,
             });
         }
-        Ok((matching, mutated))
-    }
+        if lookup_status != http::StatusCode::OK {
+            return Err(classify_admin_status(
+                "lookup_stream_realm_group",
+                lookup_status,
+            ));
+        }
+        let parent_obj: Map<String, Value> =
+            serde_json::from_slice(&lookup_body).map_err(|_| IdentityError::AdminApiFailed {
+                operation: "lookup_stream_realm_group",
+                status_code: Some(lookup_status.as_u16()),
+                retryable: false,
+            })?;
+        let returned_path = parent_obj.get("path").and_then(Value::as_str);
+        let returned_name = parent_obj.get("name").and_then(Value::as_str);
+        let returned_parent_id = parent_obj
+            .get("parentId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty());
+        if returned_path != Some(plan.parent_path.as_str())
+            || returned_name != Some(plan.stream.as_str())
+            || returned_parent_id.is_none()
+        {
+            return Err(IdentityError::ForbiddenRealmGroup {
+                target: returned_path.unwrap_or("<missing>").to_owned(),
+                reason: "Keycloak group-by-path returned a group failing canonical `/{factory}/{stream}` path, name, or parentId checks",
+            });
+        }
+        let parent_gid = extract_safe_client_uuid(&parent_obj, "lookup_stream_realm_group")?;
 
-    /// Reconciles exact client role scope-mappings on `client_uuid` for `workload_uuid`'s client
-    /// roles so `oidc-usermodel-client-role-mapper` emits ONLY this Stream's `applicationRoles`
-    /// while `fullScopeAllowed` stays `false` (`UX-1a`).
-    async fn reconcile_client_role_scope_mappings(
-        &self,
-        client_uuid: &str,
-        workload_uuid: &str,
-        desired_roles: &[Map<String, Value>],
-    ) -> Result<bool, IdentityError> {
-        let path = format!(
-            "{}/clients/{}/scope-mappings/clients/{}",
+        // Read visible child groups under the Stream parent. Under Keycloak 26.8.2 FGAP v2,
+        // `view` on the Stream parent does not cascade to child groups, so this returns `200 []`
+        // and idempotency is completed by treating `409 Conflict` on `POST` as already-present.
+        let children_base = format!(
+            "{}/groups/{}/children",
             self.admin_base_path,
-            percent_encode_component(client_uuid),
-            percent_encode_component(workload_uuid),
+            percent_encode_component(&parent_gid),
         );
-        let existing = self
-            .list_admin_objects(&path, "list_client_role_scope_mappings")
+        let list_children_path = format!("{children_base}?max=1000&briefRepresentation=true");
+        let existing_children = self
+            .list_admin_objects(&list_children_path, "list_stream_realm_group_children")
             .await?;
-        let desired_names: BTreeSet<&str> = desired_roles
+        let existing_names: BTreeSet<String> = existing_children
             .iter()
-            .filter_map(|r| r.get("name").and_then(Value::as_str))
-            .collect();
-        let existing_names: BTreeSet<&str> = existing
-            .iter()
-            .filter_map(|r| r.get("name").and_then(Value::as_str))
-            .collect();
-
-        let to_add: Vec<Value> = desired_roles
-            .iter()
-            .filter(|r| {
-                r.get("name")
-                    .and_then(Value::as_str)
-                    .is_some_and(|n| !existing_names.contains(n))
-            })
-            .map(|r| {
-                let mut minimal = Map::new();
-                if let Some(id) = r.get("id") {
-                    minimal.insert("id".to_owned(), id.clone());
-                }
-                if let Some(name) = r.get("name") {
-                    minimal.insert("name".to_owned(), name.clone());
-                }
-                Value::Object(minimal)
-            })
-            .collect();
-        let to_remove: Vec<Value> = existing
-            .iter()
-            .filter(|r| {
-                r.get("name")
-                    .and_then(Value::as_str)
-                    .is_some_and(|n| !desired_names.contains(n))
-            })
-            .map(|r| {
-                let mut minimal = Map::new();
-                if let Some(id) = r.get("id") {
-                    minimal.insert("id".to_owned(), id.clone());
-                }
-                if let Some(name) = r.get("name") {
-                    minimal.insert("name".to_owned(), name.clone());
-                }
-                Value::Object(minimal)
-            })
+            .filter_map(|child| child.get("name").and_then(Value::as_str).map(str::to_owned))
             .collect();
 
         let mut mutated = false;
-        if !to_remove.is_empty() {
-            let body = serde_json::to_vec(&Value::Array(to_remove)).map_err(|_| {
-                IdentityError::SerializationFailed {
-                    context: "Keycloak scope-mappings delete payload",
-                }
-            })?;
-            let (status, _) = self
-                .send_admin_request(
-                    http::Method::DELETE,
-                    &path,
-                    Some(&body),
-                    "delete_client_role_scope_mappings",
-                )
-                .await?;
-            if !matches!(status, http::StatusCode::NO_CONTENT | http::StatusCode::OK) {
-                return Err(classify_admin_status(
-                    "delete_client_role_scope_mappings",
-                    status,
-                ));
+        for group in &plan.controller_groups {
+            // Defense-in-depth client-side guard immediately before every group write.
+            assert_group_mutation_allowed(group)?;
+            if existing_names.contains(group.role()) {
+                continue;
             }
-            mutated = true;
-        }
-        if !to_add.is_empty() {
-            let body = serde_json::to_vec(&Value::Array(to_add)).map_err(|_| {
-                IdentityError::SerializationFailed {
-                    context: "Keycloak scope-mappings add payload",
-                }
-            })?;
+            let mut payload = Map::new();
+            payload.insert("name".to_owned(), Value::String(group.role().to_owned()));
+            let body =
+                serde_json::to_vec(&payload).map_err(|_| IdentityError::SerializationFailed {
+                    context: "Keycloak realm group create payload",
+                })?;
             let (status, _) = self
                 .send_admin_request(
                     http::Method::POST,
-                    &path,
+                    &children_base,
                     Some(&body),
-                    "add_client_role_scope_mappings",
+                    "create_stream_realm_group",
                 )
                 .await?;
-            if !matches!(
-                status,
-                http::StatusCode::NO_CONTENT | http::StatusCode::OK | http::StatusCode::CREATED
-            ) {
-                return Err(classify_admin_status(
-                    "add_client_role_scope_mappings",
-                    status,
-                ));
+            match status {
+                http::StatusCode::CREATED | http::StatusCode::OK | http::StatusCode::NO_CONTENT => {
+                    mutated = true;
+                }
+                http::StatusCode::CONFLICT => {
+                    // Already exists (Keycloak 26.8.2 FGAP v2 hides child groups from `GET /children`).
+                    tracing::debug!(
+                        stream = %stream.as_str(),
+                        group_path = %group.full_path(),
+                        "canonical Stream Realm Group already exists (409 Conflict treated as idempotent)"
+                    );
+                }
+                other => {
+                    return Err(classify_admin_status("create_stream_realm_group", other));
+                }
             }
-            mutated = true;
         }
+
         Ok(mutated)
     }
 
@@ -2831,6 +2820,7 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
         uses_kernel: bool,
         applications: bool,
         isolated_confirmation_origin: bool,
+        application_roles: &[String],
         mcp: Option<&StreamMcpRegistration>,
     ) -> Result<UpsertOutcome, IdentityError> {
         let workload_name = self.stream_client_id(stream);
@@ -2921,6 +2911,21 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
         let want_mcp_managed = mcp.and_then(|m| m.managed_client.as_ref()).is_some();
         let want_mcp_kernel = mcp.is_some() && desired_kernel_audience.is_some();
 
+        // Collect all declared Stream role slugs (union of namespace `application-roles-json` +
+        // optional `terminal-json` + optional `mcp.application_roles`), strictly validated before
+        // any Keycloak Admin API call (`#209`).
+        let mut combined_roles_set: BTreeSet<String> = BTreeSet::new();
+        for role in application_roles {
+            combined_roles_set.insert(role.clone());
+        }
+        if let Some(mcp_reg) = mcp {
+            for role in &mcp_reg.application_roles {
+                combined_roles_set.insert(role.clone());
+            }
+        }
+        let combined_roles: Vec<String> = combined_roles_set.into_iter().collect();
+        validate_declared_stream_roles(stream, &combined_roles)?;
+
         // Defense in depth: re-serialize canonical validated public JWKS.
         let canonical_jwks = jwks.to_canonical_json()?;
         let reg = self
@@ -2947,6 +2952,30 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
             .await?;
 
         let mut outcomes: Vec<UpsertOutcome> = Vec::new();
+
+        // 0. Canonical `/{factory}/{stream}/{role}` Realm Groups FIRST (non-destructive additive
+        //    creation of non-platform roles under the installation-base-owned `/{factory}/{stream}`
+        //    parent group, ensuring target groups exist before Web/MCP OIDC mappers read them;
+        //    `#209`). Never short-circuit Steps 1–6d on a group error (e.g. 404 while the
+        //    installation base bootstraps the parent group or 403 before FGAP v2 rollout) so
+        //    vCluster JWKS rotation and workload federation never stall; surface the error after
+        //    client upsert for bounded retry.
+        let group_reconcile_res = self
+            .reconcile_stream_realm_groups(stream, &combined_roles)
+            .await;
+        match &group_reconcile_res {
+            Ok(true) => outcomes.push(UpsertOutcome::Updated),
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!(
+                    event = "identity_realm_group_reconcile_deferred_error",
+                    stream = %stream.as_str(),
+                    error_code = err.code(),
+                    detail = %err,
+                    "continuing Stream IdP JWKS and OIDC client upsert before surfacing Realm Group reconciliation error"
+                );
+            }
+        }
 
         // 1. Identity Provider
         let idp_outcome = match reg.idp {
@@ -2976,10 +3005,6 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
         outcomes.push(idp_outcome);
 
         // 2. Workload federated-jwt client (`stream-<name>`)
-        let mut workload_uuid_opt: Option<String> = reg
-            .workload_client
-            .as_ref()
-            .and_then(|obj| obj.get("id").and_then(Value::as_str).map(str::to_owned));
         let workload_outcome = match reg.workload_client {
             None => {
                 let mut obj = Map::new();
@@ -3013,7 +3038,6 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
             }
             Some(mut obj) => {
                 let internal_id = extract_safe_client_uuid(&obj, "update_client")?;
-                workload_uuid_opt = Some(internal_id.clone());
                 apply_managed_client_fields(
                     &mut obj,
                     &workload_name,
@@ -3175,33 +3199,18 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
             outcomes.push(UpsertOutcome::Updated);
         }
 
-        // 6. MCP/CLI OAuth 2.1 trust-tier clients, optional scopes, Stream-scoped roles, and
-        //    dedicated MCP RFC 8693 kernel exchange client (`UX-1a`, `SPEC.md` §§5.7, 5.9).
+        // 6. MCP/CLI OAuth 2.1 trust-tier clients, optional scopes, and dedicated MCP RFC 8693
+        //    kernel exchange client (`UX-1a`, `SPEC.md` §§5.7, 5.9, `#209`).
+        //    All MCP clients map canonical `/{factory}/{stream}/{role}` Realm Groups via
+        //    `oidc-group-membership-mapper` (unified with Web `stream-<name>-apps`/`-kernel`);
+        //    no new `stream-<name>` client roles or client-role `scope-mappings` are created,
+        //    while any pre-existing pre-#209 legacy client roles are left inert so binary
+        //    rollback stays lossless.
         if let (Some(mcp_reg), Some(mcp_resource)) = (mcp, desired_mcp_resource.as_deref()) {
             if self
                 .ensure_mcp_realm_client_scopes(stream, &mcp_reg.allowed_scopes)
                 .await?
             {
-                outcomes.push(UpsertOutcome::Updated);
-            }
-
-            let workload_uuid = match workload_uuid_opt {
-                Some(uuid) => uuid,
-                None => {
-                    let fetched = self.find_client_by_id(&workload_name).await?.ok_or(
-                        IdentityError::AdminApiFailed {
-                            operation: "lookup_client",
-                            status_code: Some(404),
-                            retryable: true,
-                        },
-                    )?;
-                    extract_safe_client_uuid(&fetched, "lookup_client")?
-                }
-            };
-            let (stream_roles, roles_mutated) = self
-                .reconcile_stream_application_roles(&workload_uuid, &mcp_reg.application_roles)
-                .await?;
-            if roles_mutated {
                 outcomes.push(UpsertOutcome::Updated);
             }
 
@@ -3215,12 +3224,8 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
                 CHANNEL_MCP_PUBLIC,
                 TRUST_TIER_PUBLIC_LOOPBACK,
                 &self.lowest_data_class,
-                &workload_name,
             );
-            let existing_mcp_uuid = reg
-                .mcp_client
-                .as_ref()
-                .and_then(|o| o.get("id").and_then(Value::as_str).map(str::to_owned));
+            let existing_mcp_present = reg.mcp_client.is_some();
             let mcp_public_outcome = self
                 .upsert_public_client(
                     reg.mcp_client,
@@ -3236,35 +3241,20 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
                 )
                 .await?;
             outcomes.push(mcp_public_outcome);
-            let mcp_public_uuid = match existing_mcp_uuid {
-                Some(id) => id,
-                None => {
-                    let created_obj = self.find_client_by_id(&mcp_name).await?.ok_or(
-                        IdentityError::AdminApiFailed {
-                            operation: "lookup_client",
-                            status_code: Some(404),
-                            retryable: true,
-                        },
-                    )?;
-                    let id = extract_safe_client_uuid(&created_obj, "lookup_client")?;
-                    if client_scopes_match_desired(&created_obj, &mcp_reg.allowed_scopes)
-                        != Some(true)
-                    {
-                        self.reconcile_client_scopes(&id, &mcp_reg.allowed_scopes)
-                            .await?;
-                    }
-                    id
+            if !existing_mcp_present {
+                let created_obj = self.find_client_by_id(&mcp_name).await?.ok_or(
+                    IdentityError::AdminApiFailed {
+                        operation: "lookup_client",
+                        status_code: Some(404),
+                        retryable: true,
+                    },
+                )?;
+                let id = extract_safe_client_uuid(&created_obj, "lookup_client")?;
+                if client_scopes_match_desired(&created_obj, &mcp_reg.allowed_scopes) != Some(true)
+                {
+                    self.reconcile_client_scopes(&id, &mcp_reg.allowed_scopes)
+                        .await?;
                 }
-            };
-            if self
-                .reconcile_client_role_scope_mappings(
-                    &mcp_public_uuid,
-                    &workload_uuid,
-                    &stream_roles,
-                )
-                .await?
-            {
-                outcomes.push(UpsertOutcome::Updated);
             }
 
             // 6b. Optional X.509 mTLS-authenticated managed corporate client (`stream-<name>-mcp-managed`)
@@ -3276,11 +3266,8 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
                         CHANNEL_MCP_MANAGED,
                         TRUST_TIER_MANAGED_MTLS,
                         &mcp_reg.data_class,
-                        &workload_name,
                     );
-                    let existing_managed_uuid = existing
-                        .as_ref()
-                        .and_then(|o| o.get("id").and_then(Value::as_str).map(str::to_owned));
+                    let existing_managed_present = existing.is_some();
                     let managed_outcome = self
                         .upsert_managed_mcp_client(
                             existing,
@@ -3293,36 +3280,21 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
                         )
                         .await?;
                     outcomes.push(managed_outcome);
-                    let managed_uuid = match existing_managed_uuid {
-                        Some(id) => id,
-                        None => {
-                            let created_obj = self
-                                .find_client_by_id(&mcp_managed_name)
-                                .await?
-                                .ok_or(IdentityError::AdminApiFailed {
-                                    operation: "lookup_client",
-                                    status_code: Some(404),
-                                    retryable: true,
-                                })?;
-                            let id = extract_safe_client_uuid(&created_obj, "lookup_client")?;
-                            if client_scopes_match_desired(&created_obj, &mcp_reg.allowed_scopes)
-                                != Some(true)
-                            {
-                                self.reconcile_client_scopes(&id, &mcp_reg.allowed_scopes)
-                                    .await?;
-                            }
-                            id
+                    if !existing_managed_present {
+                        let created_obj = self.find_client_by_id(&mcp_managed_name).await?.ok_or(
+                            IdentityError::AdminApiFailed {
+                                operation: "lookup_client",
+                                status_code: Some(404),
+                                retryable: true,
+                            },
+                        )?;
+                        let id = extract_safe_client_uuid(&created_obj, "lookup_client")?;
+                        if client_scopes_match_desired(&created_obj, &mcp_reg.allowed_scopes)
+                            != Some(true)
+                        {
+                            self.reconcile_client_scopes(&id, &mcp_reg.allowed_scopes)
+                                .await?;
                         }
-                    };
-                    if self
-                        .reconcile_client_role_scope_mappings(
-                            &managed_uuid,
-                            &workload_uuid,
-                            &stream_roles,
-                        )
-                        .await?
-                    {
-                        outcomes.push(UpsertOutcome::Updated);
                     }
                 }
                 (None, Some(obj)) => {
@@ -3353,14 +3325,11 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
                 CHANNEL_MCP_CLOUD,
                 TRUST_TIER_CLOUD_CONNECTOR,
                 &self.hosted_model_clearance,
-                &workload_name,
             );
             for cc in &mcp_reg.cloud_connectors {
                 let cid = self.stream_mcp_cloud_client_id(stream, &cc.vendor);
                 let existing = existing_cloud_by_id.remove(&cid);
-                let existing_cc_uuid = existing
-                    .as_ref()
-                    .and_then(|o| o.get("id").and_then(Value::as_str).map(str::to_owned));
+                let existing_cc_present = existing.is_some();
                 let cc_outcome = self
                     .upsert_public_client(
                         existing,
@@ -3376,31 +3345,21 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
                     )
                     .await?;
                 outcomes.push(cc_outcome);
-                let cc_uuid = match existing_cc_uuid {
-                    Some(id) => id,
-                    None => {
-                        let created_obj = self.find_client_by_id(&cid).await?.ok_or(
-                            IdentityError::AdminApiFailed {
-                                operation: "lookup_client",
-                                status_code: Some(404),
-                                retryable: true,
-                            },
-                        )?;
-                        let id = extract_safe_client_uuid(&created_obj, "lookup_client")?;
-                        if client_scopes_match_desired(&created_obj, &mcp_reg.allowed_scopes)
-                            != Some(true)
-                        {
-                            self.reconcile_client_scopes(&id, &mcp_reg.allowed_scopes)
-                                .await?;
-                        }
-                        id
+                if !existing_cc_present {
+                    let created_obj = self.find_client_by_id(&cid).await?.ok_or(
+                        IdentityError::AdminApiFailed {
+                            operation: "lookup_client",
+                            status_code: Some(404),
+                            retryable: true,
+                        },
+                    )?;
+                    let id = extract_safe_client_uuid(&created_obj, "lookup_client")?;
+                    if client_scopes_match_desired(&created_obj, &mcp_reg.allowed_scopes)
+                        != Some(true)
+                    {
+                        self.reconcile_client_scopes(&id, &mcp_reg.allowed_scopes)
+                            .await?;
                     }
-                };
-                if self
-                    .reconcile_client_role_scope_mappings(&cc_uuid, &workload_uuid, &stream_roles)
-                    .await?
-                {
-                    outcomes.push(UpsertOutcome::Updated);
                 }
             }
             for (_stale_cid, stale_obj) in existing_cloud_by_id {
@@ -3418,15 +3377,8 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
             // 6d. Dedicated MCP RFC 8693 kernel token-exchange client (`stream-<name>-mcp-kernel`)
             match (desired_kernel_audience, reg.mcp_kernel_exchange_client) {
                 (Some(kernel_aud), existing) => {
-                    let mcp_role_prefix = self.mcp_kernel_role_prefix(stream);
-                    let desired_mcp_ke_mappers = desired_mcp_kernel_exchange_protocol_mappers(
-                        kernel_aud,
-                        &workload_name,
-                        mcp_role_prefix.as_deref(),
-                    );
-                    let existing_mcp_ke_uuid = existing
-                        .as_ref()
-                        .and_then(|o| o.get("id").and_then(Value::as_str).map(str::to_owned));
+                    let desired_mcp_ke_mappers =
+                        desired_mcp_kernel_exchange_protocol_mappers(kernel_aud);
                     let mcp_ke_outcome = self
                         .upsert_kernel_exchange_client(
                             existing,
@@ -3440,30 +3392,6 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
                         )
                         .await?;
                     outcomes.push(mcp_ke_outcome);
-                    let mcp_ke_uuid = match existing_mcp_ke_uuid {
-                        Some(id) => id,
-                        None => {
-                            let created_obj = self
-                                .find_client_by_id(&mcp_kernel_exchange_name)
-                                .await?
-                                .ok_or(IdentityError::AdminApiFailed {
-                                    operation: "lookup_client",
-                                    status_code: Some(404),
-                                    retryable: true,
-                                })?;
-                            extract_safe_client_uuid(&created_obj, "lookup_client")?
-                        }
-                    };
-                    if self
-                        .reconcile_client_role_scope_mappings(
-                            &mcp_ke_uuid,
-                            &workload_uuid,
-                            &stream_roles,
-                        )
-                        .await?
-                    {
-                        outcomes.push(UpsertOutcome::Updated);
-                    }
                 }
                 (None, Some(obj)) => {
                     let internal_id =
@@ -3511,15 +3439,11 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
                     .await?;
                 outcomes.push(UpsertOutcome::Updated);
             }
-            if let Some(ref workload_uuid) = workload_uuid_opt {
-                let (_, roles_mutated) = self
-                    .reconcile_stream_application_roles(workload_uuid, &[])
-                    .await?;
-                if roles_mutated {
-                    outcomes.push(UpsertOutcome::Updated);
-                }
-            }
         }
+
+        // Surface any deferred Step-0 Realm Group reconciliation error AFTER IdP JWKS rotation
+        // and all OIDC clients have reconciled cleanly so JWKS never stalls on group errors.
+        let _ = group_reconcile_res?;
 
         Ok(if outcomes.contains(&UpsertOutcome::Created) {
             UpsertOutcome::Created
@@ -3947,20 +3871,21 @@ fn desired_app_protocol_mappers(
 }
 
 /// Desired protocol mappers for `stream-<name>-mcp`, `stream-<name>-mcp-managed`, and
-/// `stream-<name>-mcp-cloud-<vendor>` (`UX-1a`, `SPEC.md` §§5.7, 5.9):
-/// - NEVER maps `oidc-group-membership-mapper` (zero foreign-Stream group-path leakage),
+/// `stream-<name>-mcp-cloud-<vendor>` (`UX-1a`, `SPEC.md` §§5.7, 5.9, `#209`):
 /// - maps `aud: <mcp_resource_uri>` (and `aud: stream-<name>-mcp-kernel` when `usesKernel`),
 /// - stamps `human: true`, tier-specific `nexus_channel` (`"mcp-public"`, `"mcp-managed"`, or
 ///   `"mcp-cloud"`), `client_trust_tier`, and `destination_clearance`,
-/// - maps Stream-scoped bare `applicationRoles` via `oidc-usermodel-client-role-mapper` on
-///   `stream-<name>`.
+/// - maps canonical `/{factory}/{stream}/{role}` Realm Groups via `oidc-group-membership-mapper`
+///   into `applicationRoles` (unified with Web `stream-<name>-apps` onto the single canonical
+///   Realm Group plane, retiring duplicate `stream-<name>` client roles; `groups` and `roles`
+///   remain absent on MCP frontend access tokens, and the MCP admission gate scopes matching
+///   strictly to `/{factory}/{stream}/`).
 fn desired_mcp_protocol_mappers(
     mcp_resource_uri: &str,
     mcp_kernel_exchange_client: Option<&str>,
     channel: &str,
     trust_tier: &str,
     destination_clearance: &str,
-    workload_client_id: &str,
 ) -> Vec<DesiredProtocolMapper> {
     let mut mappers = vec![
         DesiredProtocolMapper {
@@ -4029,15 +3954,10 @@ fn desired_mcp_protocol_mappers(
         DesiredProtocolMapper {
             name: Cow::Borrowed(MAPPER_MCP_APPLICATION_ROLES),
             protocol: "openid-connect",
-            protocol_mapper: "oidc-usermodel-client-role-mapper",
+            protocol_mapper: "oidc-group-membership-mapper",
             config: vec![
-                (
-                    "usermodel.clientRoleMapping.clientId",
-                    workload_client_id.to_owned(),
-                ),
                 ("claim.name", "applicationRoles".to_owned()),
-                ("jsonType.label", "String".to_owned()),
-                ("multivalued", "true".to_owned()),
+                ("full.path", "true".to_owned()),
                 ("id.token.claim", "false".to_owned()),
                 ("access.token.claim", "true".to_owned()),
                 ("userinfo.token.claim", "false".to_owned()),
@@ -4235,18 +4155,17 @@ fn desired_host_service_exchange_protocol_mappers(
     ]
 }
 
-/// Desired protocol mappers for `stream-<name>-mcp-kernel` (`UX-1a`, `W5`, `D19`):
-/// stamps `aud: <core.kernelAudience>`, `human: true`, `nexus_channel: "mcp"` (never
-/// `"first-party"`), Stream-scoped bare `applicationRoles`, and (when `role_prefix` is present)
-/// Stream-scoped `roles` (`/<factory>/<stream>/<role>`) via `oidc-usermodel-client-role-mapper`
-/// so `kernel-node` and `apps/bff` read `claims["roles"]` without EVER attaching
-/// `oidc-group-membership-mapper` (zero foreign-Stream realm group leakage).
+/// Desired protocol mappers for `stream-<name>-mcp-kernel` (`UX-1a`, `W5`, `D19`, `#209`):
+/// mirrors `stream-<name>-kernel` (`desired_kernel_exchange_protocol_mappers`), stamping:
+/// 1. `mcp-kernel-audience`: exact single `aud: <core.kernelAudience>`
+/// 2. `mcp-kernel-roles`: canonical `/{factory}/{stream}/{role}` Realm Group paths into `roles`
+///    via `oidc-group-membership-mapper` (`full.path: "true"`, unified with `stream-<name>-kernel`)
+/// 3. `mcp-kernel-human`: boolean `human: true`
+/// 4. `mcp-kernel-channel`: `nexus_channel: "mcp"` (never `"first-party"`).
 fn desired_mcp_kernel_exchange_protocol_mappers(
     kernel_audience: &str,
-    workload_client_id: &str,
-    role_prefix: Option<&str>,
 ) -> Vec<DesiredProtocolMapper> {
-    let mut mappers = vec![
+    vec![
         DesiredProtocolMapper {
             name: Cow::Borrowed(MAPPER_MCP_KERNEL_AUDIENCE),
             protocol: "openid-connect",
@@ -4256,6 +4175,18 @@ fn desired_mcp_kernel_exchange_protocol_mappers(
                 ("id.token.claim", "false".to_owned()),
                 ("access.token.claim", "true".to_owned()),
                 ("lightweight.claim", "false".to_owned()),
+            ],
+        },
+        DesiredProtocolMapper {
+            name: Cow::Borrowed(MAPPER_MCP_KERNEL_ROLES),
+            protocol: "openid-connect",
+            protocol_mapper: "oidc-group-membership-mapper",
+            config: vec![
+                ("claim.name", "roles".to_owned()),
+                ("full.path", "true".to_owned()),
+                ("id.token.claim", "false".to_owned()),
+                ("access.token.claim", "true".to_owned()),
+                ("userinfo.token.claim", "false".to_owned()),
             ],
         },
         DesiredProtocolMapper {
@@ -4284,45 +4215,7 @@ fn desired_mcp_kernel_exchange_protocol_mappers(
                 ("userinfo.token.claim", "false".to_owned()),
             ],
         },
-        DesiredProtocolMapper {
-            name: Cow::Borrowed(MAPPER_MCP_KERNEL_APPLICATION_ROLES),
-            protocol: "openid-connect",
-            protocol_mapper: "oidc-usermodel-client-role-mapper",
-            config: vec![
-                (
-                    "usermodel.clientRoleMapping.clientId",
-                    workload_client_id.to_owned(),
-                ),
-                ("claim.name", "applicationRoles".to_owned()),
-                ("jsonType.label", "String".to_owned()),
-                ("multivalued", "true".to_owned()),
-                ("id.token.claim", "false".to_owned()),
-                ("access.token.claim", "true".to_owned()),
-                ("userinfo.token.claim", "false".to_owned()),
-            ],
-        },
-    ];
-    if let Some(prefix) = role_prefix {
-        mappers.push(DesiredProtocolMapper {
-            name: Cow::Borrowed(MAPPER_MCP_KERNEL_ROLES),
-            protocol: "openid-connect",
-            protocol_mapper: "oidc-usermodel-client-role-mapper",
-            config: vec![
-                (
-                    "usermodel.clientRoleMapping.clientId",
-                    workload_client_id.to_owned(),
-                ),
-                ("usermodel.clientRoleMapping.rolePrefix", prefix.to_owned()),
-                ("claim.name", "roles".to_owned()),
-                ("jsonType.label", "String".to_owned()),
-                ("multivalued", "true".to_owned()),
-                ("id.token.claim", "false".to_owned()),
-                ("access.token.claim", "true".to_owned()),
-                ("userinfo.token.claim", "false".to_owned()),
-            ],
-        });
-    }
-    mappers
+    ]
 }
 
 fn apply_managed_kernel_exchange_client_fields(
@@ -5325,6 +5218,33 @@ fn mcp_resource_uri(
     }
 }
 
+fn validate_declared_stream_roles(
+    stream: &StreamName,
+    declared_roles: &[String],
+) -> Result<(), IdentityError> {
+    if is_denied_realm_group_segment(stream.as_str()) {
+        return Err(IdentityError::ForbiddenRealmGroup {
+            target: stream.as_str().to_owned(),
+            reason: "stream name must never target `forgejo` or `realm-management`",
+        });
+    }
+    for role in declared_roles {
+        if is_denied_realm_group_segment(role) {
+            return Err(IdentityError::ForbiddenRealmGroup {
+                target: role.clone(),
+                reason: "declared role must never target `forgejo` or `realm-management`",
+            });
+        }
+        if !is_dns_label(role) {
+            return Err(IdentityError::InvalidConfig {
+                field: "applicationRoles",
+                reason: "must contain strict lowercase RFC 1123 DNS labels",
+            });
+        }
+    }
+    Ok(())
+}
+
 fn validate_mcp_registration(reg: &StreamMcpRegistration) -> Result<(), IdentityError> {
     if reg.application_roles.is_empty() {
         return Err(IdentityError::InvalidConfig {
@@ -6002,8 +5922,8 @@ AiBxrNxUCO3Glx6iPwD/3li9HoZ+R75Y24Ijm/G+HCBhoQ==
         assert!(KeycloakIdentityAdapter::new(colliding).is_err());
     }
 
-    #[tokio::test]
-    async fn mcp_kernel_role_prefix_requires_single_trailing_role_and_enforces_30_char_factory() {
+    #[test]
+    fn validates_factory_denylist_length_and_unified_mcp_group_mappers() {
         let mut cfg = KeycloakAdapterConfig::from_installation(
             "https://id.example.org/admin/realms/kestrel",
             "https://id.example.org/realms/kestrel",
@@ -6011,30 +5931,69 @@ AiBxrNxUCO3Glx6iPwD/3li9HoZ+R75Y24Ijm/G+HCBhoQ==
         );
         cfg.factory_name = Some("kestrel".to_owned());
         cfg.group_scheme = "/{factory}/{stream}/{role}".to_owned();
-        let stream = StreamName::parse("orchard").unwrap();
+        assert!(cfg.validate().is_ok());
 
-        // Standard trailing `{role}` derives exact Stream-scoped prefix.
-        let adapter = KeycloakIdentityAdapter::new(cfg.clone()).unwrap();
-        assert_eq!(
-            adapter.mcp_kernel_role_prefix(&stream).as_deref(),
-            Some("/kestrel/orchard/")
-        );
-
-        // Non-trailing `{role}` fails closed (returns None).
-        cfg.group_scheme = "{role}.{stream}.{factory}".to_owned();
-        let non_trailing = KeycloakIdentityAdapter::new(cfg.clone()).unwrap();
-        assert_eq!(non_trailing.mcp_kernel_role_prefix(&stream), None);
-
-        // Repeated `{role}` fails closed (returns None).
-        cfg.group_scheme = "/{factory}/{role}/{stream}/{role}".to_owned();
-        let repeated = KeycloakIdentityAdapter::new(cfg.clone()).unwrap();
-        assert_eq!(repeated.mcp_kernel_role_prefix(&stream), None);
+        // Defense-in-depth denylist: forbidden factory names fail closed in validate() and new().
+        for denied_factory in ["forgejo", "Forgejo", "realm-management"] {
+            let mut bad = cfg.clone();
+            bad.factory_name = Some(denied_factory.to_owned());
+            assert_eq!(
+                bad.validate().unwrap_err().code(),
+                "identity-forbidden-realm-group"
+            );
+            assert_eq!(
+                KeycloakIdentityAdapter::new(bad).unwrap_err().code(),
+                "identity-forbidden-realm-group"
+            );
+        }
 
         // Factory length > 30 (model MAX_FACTORY_NAME_LEN) is rejected fail-closed.
-        cfg.group_scheme = "/{factory}/{stream}/{role}".to_owned();
         cfg.factory_name = Some("a".repeat(31));
         assert!(cfg.validate().is_err());
         assert!(KeycloakIdentityAdapter::new(cfg).is_err());
+
+        // Unified Web + MCP OIDC mappers: ZERO `oidc-usermodel-client-role-mapper` anywhere.
+        let mcp_mappers = desired_mcp_protocol_mappers(
+            "https://orchard-mcp.apps.example.org/mcp",
+            Some("stream-orchard-mcp-kernel"),
+            CHANNEL_MCP_PUBLIC,
+            TRUST_TIER_PUBLIC_LOOPBACK,
+            "normal",
+        );
+        assert!(
+            mcp_mappers
+                .iter()
+                .all(|m| m.protocol_mapper != "oidc-usermodel-client-role-mapper")
+        );
+        let app_roles = mcp_mappers
+            .iter()
+            .find(|m| m.name.as_ref() == MAPPER_MCP_APPLICATION_ROLES)
+            .expect("mcp-application-roles mapper");
+        assert_eq!(app_roles.protocol_mapper, "oidc-group-membership-mapper");
+        assert!(
+            app_roles
+                .config
+                .contains(&("claim.name", "applicationRoles".to_owned()))
+        );
+        assert!(app_roles.config.contains(&("full.path", "true".to_owned())));
+
+        let mcp_ke_mappers = desired_mcp_kernel_exchange_protocol_mappers("kestrel-kernel");
+        assert!(
+            mcp_ke_mappers
+                .iter()
+                .all(|m| m.protocol_mapper != "oidc-usermodel-client-role-mapper")
+        );
+        let ke_roles = mcp_ke_mappers
+            .iter()
+            .find(|m| m.name.as_ref() == MAPPER_MCP_KERNEL_ROLES)
+            .expect("mcp-kernel-roles mapper");
+        assert_eq!(ke_roles.protocol_mapper, "oidc-group-membership-mapper");
+        assert!(
+            ke_roles
+                .config
+                .contains(&("claim.name", "roles".to_owned()))
+        );
+        assert!(ke_roles.config.contains(&("full.path", "true".to_owned())));
     }
 
     #[test]

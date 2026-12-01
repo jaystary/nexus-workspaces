@@ -18,7 +18,7 @@ import urllib.request
 BASE = os.environ["KC_URL"].rstrip("/")
 CTX = ssl.create_default_context(cadata=os.environ["CA_PEM"])
 ADMIN_SCOPE = "kc-admin-api"
-CONTROLLER_ROLES = ("manage-clients", "manage-identity-providers")
+CONTROLLER_ROLES = ("manage-clients", "manage-identity-providers", "query-groups")
 
 
 def call(method, path, token=None, body=None, form=None):
@@ -74,7 +74,7 @@ def client_uuid(tok, realm, client_id):
 
 ALLOWED_CLIENT_ADMIN_MAPPERS = (
     "oidc-audience-mapper,oidc-group-membership-mapper,oidc-hardcoded-claim-mapper,"
-    "oidc-usermodel-client-role-mapper,oidc-usermodel-property-mapper"
+    "oidc-usermodel-property-mapper"
 )
 
 

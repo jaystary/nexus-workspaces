@@ -139,6 +139,10 @@ pub struct StreamIdentityTarget {
     /// (`<labelPrefix>/isolated-confirmation-origin: "true"`), gating `nexus_channel: "first-party"`
     /// on `stream-<name>-apps` and `stream-<name>-kernel` (`W5`, `UX-1a`).
     pub isolated_confirmation_origin: bool,
+    /// Declared Stream role slugs (`<labelPrefix>/application-roles-json`, plus any non-platform
+    /// roles from `<labelPrefix>/terminal-json`) used to reconcile canonical
+    /// `/{factory}/{stream}/{role}` Keycloak Realm Groups (`SPEC.md` §§5.7, 7.1, `#209`).
+    pub application_roles: Vec<String>,
     /// Optional MCP/CLI OAuth 2.1 registration inputs parsed from `<labelPrefix>/mcp`,
     /// `<labelPrefix>/mcp-config-json`, `<labelPrefix>/application-roles-json`, and
     /// `<labelPrefix>/data-class` (`SPEC.md` §§5.7, 5.9, `UX-1a`).
@@ -159,6 +163,7 @@ impl StreamIdentityTarget {
             uses_kernel: false,
             applications: false,
             isolated_confirmation_origin: false,
+            application_roles: Vec::new(),
             mcp: None,
             access_revision: None,
         }
@@ -182,6 +187,13 @@ impl StreamIdentityTarget {
     #[must_use]
     pub const fn with_isolated_confirmation_origin(mut self, isolated: bool) -> Self {
         self.isolated_confirmation_origin = isolated;
+        self
+    }
+
+    /// Attaches declared Stream role slugs (`<labelPrefix>/application-roles-json`, `#209`).
+    #[must_use]
+    pub fn with_application_roles(mut self, roles: Vec<String>) -> Self {
+        self.application_roles = roles;
         self
     }
 
@@ -239,6 +251,7 @@ pub struct KubeStreamNamespaceSource {
     mcp_label_key: String,
     mcp_config_ann_key: String,
     application_roles_ann_key: String,
+    terminal_json_ann_key: String,
     data_class_ann_key: String,
 }
 
@@ -265,6 +278,7 @@ impl KubeStreamNamespaceSource {
             mcp_label_key: format!("{label_prefix}/mcp"),
             mcp_config_ann_key: format!("{label_prefix}/mcp-config-json"),
             application_roles_ann_key: format!("{label_prefix}/application-roles-json"),
+            terminal_json_ann_key: format!("{label_prefix}/terminal-json"),
             data_class_ann_key: format!("{label_prefix}/data-class"),
         })
     }
@@ -334,6 +348,7 @@ impl KubeStreamNamespaceSource {
             &self.mcp_label_key,
             &self.mcp_config_ann_key,
             &self.application_roles_ann_key,
+            &self.terminal_json_ann_key,
             &self.data_class_ann_key,
         )
     }
@@ -355,6 +370,7 @@ fn parse_stream_namespace_target_for_prefix(
         &format!("{label_prefix}/mcp"),
         &format!("{label_prefix}/mcp-config-json"),
         &format!("{label_prefix}/application-roles-json"),
+        &format!("{label_prefix}/terminal-json"),
         &format!("{label_prefix}/data-class"),
     )
 }
@@ -374,6 +390,7 @@ fn parse_stream_namespace_target_with_keys(
     mcp_label_key: &str,
     mcp_config_ann_key: &str,
     application_roles_ann_key: &str,
+    terminal_json_ann_key: &str,
     data_class_ann_key: &str,
 ) -> Option<StreamIdentityTarget> {
     let ns_name = ns.metadata.name.as_deref()?;
@@ -487,89 +504,143 @@ fn parse_stream_namespace_target_with_keys(
         );
         return None;
     }
+    let annotations = ns.metadata.annotations.as_ref();
+    let parsed_app_roles: Option<Vec<String>> =
+        match annotations.and_then(|a| a.get(application_roles_ann_key)) {
+            Some(raw_roles) => match serde_json::from_str::<Vec<String>>(raw_roles) {
+                Ok(parsed_roles) => {
+                    let unique_roles: BTreeSet<&str> =
+                        parsed_roles.iter().map(String::as_str).collect();
+                    if parsed_roles.is_empty()
+                        || unique_roles.len() != parsed_roles.len()
+                        || !parsed_roles.iter().all(|r| {
+                            is_dns_label(r) && !crate::identity::is_denied_realm_group_segment(r)
+                        })
+                    {
+                        tracing::warn!(
+                            event = "identity_stream_roles_ignored",
+                            task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                            reason = "invalid_application_roles_annotation",
+                            namespace = %ns_name,
+                            stream = %stream,
+                        );
+                        None
+                    } else {
+                        Some(parsed_roles)
+                    }
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        event = "identity_stream_roles_ignored",
+                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                        reason = "invalid_application_roles_annotation",
+                        namespace = %ns_name,
+                        stream = %stream,
+                    );
+                    None
+                }
+            },
+            None => None,
+        };
+    let parsed_terminal_roles: Vec<String> = if terminal {
+        match annotations.and_then(|a| a.get(terminal_json_ann_key)) {
+            Some(raw_terminal) => match serde_json::from_str::<serde_json::Value>(raw_terminal) {
+                Ok(val) => match val.get("roles") {
+                    None | Some(serde_json::Value::Null) => Vec::new(),
+                    Some(serde_json::Value::Array(arr)) => {
+                        let mut out = Vec::with_capacity(arr.len());
+                        let mut all_valid = true;
+                        for item in arr {
+                            match item.as_str().filter(|r| {
+                                is_dns_label(r)
+                                    && !crate::identity::is_denied_realm_group_segment(r)
+                            }) {
+                                Some(role) => out.push(role.to_owned()),
+                                None => {
+                                    tracing::warn!(
+                                        event = "identity_stream_roles_ignored",
+                                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                                        reason = "invalid_terminal_roles_annotation",
+                                        namespace = %ns_name,
+                                        stream = %stream,
+                                    );
+                                    all_valid = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if all_valid { out } else { Vec::new() }
+                    }
+                    Some(_) => {
+                        tracing::warn!(
+                            event = "identity_stream_roles_ignored",
+                            task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                            reason = "invalid_terminal_roles_annotation",
+                            namespace = %ns_name,
+                            stream = %stream,
+                        );
+                        Vec::new()
+                    }
+                },
+                Err(_) => {
+                    tracing::warn!(
+                        event = "identity_stream_roles_ignored",
+                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                        reason = "invalid_terminal_annotation",
+                        namespace = %ns_name,
+                        stream = %stream,
+                    );
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
     let mcp = match labels.get(mcp_label_key).map(String::as_str) {
         Some("true") => {
-            let annotations = ns.metadata.annotations.as_ref();
-            let Some(raw_mcp) = annotations.and_then(|a| a.get(mcp_config_ann_key)) else {
+            if let (Some(raw_mcp), Some(parsed_roles), Some(data_class)) = (
+                annotations.and_then(|a| a.get(mcp_config_ann_key)),
+                parsed_app_roles.as_ref(),
+                annotations
+                    .and_then(|a| a.get(data_class_ann_key))
+                    .filter(|dc| is_dns_label(dc)),
+            ) {
+                if let Ok(parsed_mcp) = parse_stream_mcp_json(raw_mcp) {
+                    let allowed_scopes = parsed_mcp.allowed_scopes.unwrap_or_else(|| {
+                        workspace_model::MCP_ALLOWED_SCOPES
+                            .iter()
+                            .map(|s| (*s).to_owned())
+                            .collect()
+                    });
+                    Some(StreamMcpRegistration {
+                        application_roles: parsed_roles.clone(),
+                        data_class: data_class.clone(),
+                        allowed_scopes,
+                        managed_client: parsed_mcp.managed_client,
+                        cloud_connectors: parsed_mcp.cloud_connectors,
+                    })
+                } else {
+                    tracing::warn!(
+                        event = "identity_stream_mcp_disabled_on_invalid_annotation",
+                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                        reason = "invalid_mcp_config_annotation",
+                        namespace = %ns_name,
+                        stream = %stream,
+                    );
+                    None
+                }
+            } else {
                 tracing::warn!(
-                    event = "identity_stream_namespace_skipped",
+                    event = "identity_stream_mcp_disabled_on_invalid_annotation",
                     task_id = LOCAL_OPERATIONAL_TASK_LABEL,
-                    reason = "missing_mcp_config_annotation",
+                    reason = "missing_or_invalid_mcp_annotations",
                     namespace = %ns_name,
                     stream = %stream,
                 );
-                return None;
-            };
-            let Ok(parsed_mcp) = parse_stream_mcp_json(raw_mcp) else {
-                tracing::warn!(
-                    event = "identity_stream_namespace_skipped",
-                    task_id = LOCAL_OPERATIONAL_TASK_LABEL,
-                    reason = "invalid_mcp_config_annotation",
-                    namespace = %ns_name,
-                    stream = %stream,
-                );
-                return None;
-            };
-            let Some(raw_roles) = annotations.and_then(|a| a.get(application_roles_ann_key)) else {
-                tracing::warn!(
-                    event = "identity_stream_namespace_skipped",
-                    task_id = LOCAL_OPERATIONAL_TASK_LABEL,
-                    reason = "missing_application_roles_annotation",
-                    namespace = %ns_name,
-                    stream = %stream,
-                );
-                return None;
-            };
-            let Ok(parsed_roles) = serde_json::from_str::<Vec<String>>(raw_roles) else {
-                tracing::warn!(
-                    event = "identity_stream_namespace_skipped",
-                    task_id = LOCAL_OPERATIONAL_TASK_LABEL,
-                    reason = "invalid_application_roles_annotation",
-                    namespace = %ns_name,
-                    stream = %stream,
-                );
-                return None;
-            };
-            let unique_roles: BTreeSet<&str> = parsed_roles.iter().map(String::as_str).collect();
-            if parsed_roles.is_empty()
-                || unique_roles.len() != parsed_roles.len()
-                || !parsed_roles.iter().all(|r| is_dns_label(r))
-            {
-                tracing::warn!(
-                    event = "identity_stream_namespace_skipped",
-                    task_id = LOCAL_OPERATIONAL_TASK_LABEL,
-                    reason = "invalid_application_roles_annotation",
-                    namespace = %ns_name,
-                    stream = %stream,
-                );
-                return None;
+                None
             }
-            let Some(data_class) = annotations
-                .and_then(|a| a.get(data_class_ann_key))
-                .filter(|dc| is_dns_label(dc))
-            else {
-                tracing::warn!(
-                    event = "identity_stream_namespace_skipped",
-                    task_id = LOCAL_OPERATIONAL_TASK_LABEL,
-                    reason = "invalid_data_class_annotation",
-                    namespace = %ns_name,
-                    stream = %stream,
-                );
-                return None;
-            };
-            let allowed_scopes = parsed_mcp.allowed_scopes.unwrap_or_else(|| {
-                workspace_model::MCP_ALLOWED_SCOPES
-                    .iter()
-                    .map(|s| (*s).to_owned())
-                    .collect()
-            });
-            Some(StreamMcpRegistration {
-                application_roles: parsed_roles,
-                data_class: data_class.clone(),
-                allowed_scopes,
-                managed_client: parsed_mcp.managed_client,
-                cloud_connectors: parsed_mcp.cloud_connectors,
-            })
         }
         Some("false") | None => None,
         Some(_) => {
@@ -583,11 +654,17 @@ fn parse_stream_namespace_target_with_keys(
             return None;
         }
     };
+    let mut combined_roles: BTreeSet<String> = BTreeSet::new();
+    if let Some(roles) = parsed_app_roles {
+        combined_roles.extend(roles);
+    }
+    combined_roles.extend(parsed_terminal_roles);
     Some(
         StreamIdentityTarget::new(stream, lifecycle)
             .with_uses_kernel(uses_kernel)
             .with_applications(applications || terminal)
             .with_isolated_confirmation_origin(isolated_confirmation_origin)
+            .with_application_roles(combined_roles.into_iter().collect())
             .with_mcp(mcp),
     )
 }
@@ -765,7 +842,7 @@ impl ReconcilePassSummary {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IdentityTrigger {
     /// Reconcile a single Stream immediately (e.g., wake transition or `vc-<name>-access` change).
-    Stream(StreamIdentityTarget),
+    Stream(Box<StreamIdentityTarget>),
     /// Reconcile every Stream reported by [`StreamIdentitySource`].
     FullResync,
     /// The Stream is no longer listed: drop its pending retries.
@@ -777,7 +854,8 @@ pub enum IdentityTrigger {
 pub const DEFAULT_ACCESS_POLL_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Last observation per Stream: its lifecycle, `usesKernel` flag, `applications` flag,
-/// `isolatedConfirmationOrigin` flag, optional MCP registration inputs, and access revision.
+/// `isolatedConfirmationOrigin` flag, declared `applicationRoles`, optional MCP registration
+/// inputs, and access revision.
 pub type AccessSeen = BTreeMap<
     StreamName,
     (
@@ -785,6 +863,7 @@ pub type AccessSeen = BTreeMap<
         bool,
         bool,
         bool,
+        Vec<String>,
         Option<StreamMcpRegistration>,
         Option<String>,
     ),
@@ -881,11 +960,12 @@ async fn send_changed_streams<S: StreamIdentitySource>(
             target.uses_kernel,
             target.applications,
             target.isolated_confirmation_origin,
+            target.application_roles.clone(),
             target.mcp.clone(),
             revision,
         );
         if seen.get(&target.stream) != Some(&observation) {
-            triggers.push(IdentityTrigger::Stream(target.clone()));
+            triggers.push(IdentityTrigger::Stream(Box::new(target.clone())));
         }
         next.insert(target.stream, observation);
     }
@@ -1049,6 +1129,7 @@ where
                         target.uses_kernel,
                         target.applications,
                         target.isolated_confirmation_origin,
+                        &target.application_roles,
                         target.mcp.as_ref(),
                     )
                     .await?;
@@ -1620,6 +1701,23 @@ impl IdentityRuntimeConfig {
         if let Some(group_scheme) = non_empty("WORKSPACE_CONTROLLER_GROUP_SCHEME") {
             keycloak.group_scheme = group_scheme;
         }
+        if let Some(raw_reconcile_groups) =
+            non_empty("WORKSPACE_CONTROLLER_IDENTITY_RECONCILE_GROUPS")
+        {
+            keycloak.reconcile_realm_groups = match raw_reconcile_groups
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "true" | "1" => true,
+                "false" | "0" => false,
+                _ => {
+                    return Err(IdentityError::InvalidConfig {
+                        field: "reconcileRealmGroups",
+                        reason: "WORKSPACE_CONTROLLER_IDENTITY_RECONCILE_GROUPS must be a boolean (`true` or `false`)",
+                    });
+                }
+            };
+        }
 
         if let Some(raw_redirect_uris) =
             non_empty("WORKSPACE_CONTROLLER_IDENTITY_LOGIN_REDIRECT_URIS_JSON")
@@ -1791,6 +1889,7 @@ fn identity_error_to_lifecycle_error(err: &IdentityError) -> LifecycleError {
         | IdentityError::VirtualAccessSecretInvalid { .. }
         | IdentityError::ProjectedTokenUnavailable { .. }
         | IdentityError::OwnershipConflict { .. }
+        | IdentityError::ForbiddenRealmGroup { .. }
         | IdentityError::SerializationFailed { .. } => None,
     };
     LifecycleError::IdentityCheckFailed {
@@ -1980,5 +2079,102 @@ mod tests {
         assert!(
             parse_stream_namespace_target_for_prefix("ws.kestrel.example", &conflict_ns).is_none()
         );
+    }
+
+    #[test]
+    fn parses_application_roles_and_terminal_roles_for_realm_group_reconciliation() {
+        let mut labels = BTreeMap::new();
+        labels.insert("ws.kestrel.example/stream".to_owned(), "orchard".to_owned());
+        labels.insert(
+            "ws.kestrel.example/lifecycle".to_owned(),
+            "active".to_owned(),
+        );
+        labels.insert(
+            "ws.kestrel.example/applications".to_owned(),
+            "true".to_owned(),
+        );
+        let mut anns = BTreeMap::new();
+        anns.insert(
+            "ws.kestrel.example/application-roles-json".to_owned(),
+            r#"["admin","reviewer","analyst"]"#.to_owned(),
+        );
+        let ns = Namespace {
+            metadata: ObjectMeta {
+                name: Some("stream-orchard".to_owned()),
+                labels: Some(labels.clone()),
+                annotations: Some(anns),
+                ..ObjectMeta::default()
+            },
+            ..Namespace::default()
+        };
+        let target = parse_stream_namespace_target_for_prefix("ws.kestrel.example", &ns).unwrap();
+        assert!(target.applications);
+        assert!(target.mcp.is_none());
+        assert_eq!(
+            target.application_roles,
+            vec![
+                "admin".to_owned(),
+                "analyst".to_owned(),
+                "reviewer".to_owned()
+            ]
+        );
+
+        // Terminal-only Stream extracts terminal-json roles for canonical Realm Group reconciliation.
+        let mut term_labels = BTreeMap::new();
+        term_labels.insert("ws.kestrel.example/stream".to_owned(), "orchard".to_owned());
+        term_labels.insert(
+            "ws.kestrel.example/lifecycle".to_owned(),
+            "active".to_owned(),
+        );
+        term_labels.insert("ws.kestrel.example/terminal".to_owned(), "true".to_owned());
+        let mut term_anns = BTreeMap::new();
+        term_anns.insert(
+            "ws.kestrel.example/terminal-json".to_owned(),
+            r#"{"service":"shell","roles":["admin","operator"]}"#.to_owned(),
+        );
+        let term_ns = Namespace {
+            metadata: ObjectMeta {
+                name: Some("stream-orchard".to_owned()),
+                labels: Some(term_labels),
+                annotations: Some(term_anns),
+                ..ObjectMeta::default()
+            },
+            ..Namespace::default()
+        };
+        let term_target =
+            parse_stream_namespace_target_for_prefix("ws.kestrel.example", &term_ns).unwrap();
+        assert_eq!(
+            term_target.application_roles,
+            vec!["admin".to_owned(), "operator".to_owned()]
+        );
+
+        // Free-string path, traversal, or denied role in application-roles-json keeps the Stream
+        // in inventory for workload JWKS rotation while failing MCP and role reconciliation closed.
+        for bad_raw in [
+            r#"["../forgejo"]"#,
+            r#"["forgejo"]"#,
+            r#"["realm-management"]"#,
+        ] {
+            let mut bad_anns = BTreeMap::new();
+            bad_anns.insert(
+                "ws.kestrel.example/application-roles-json".to_owned(),
+                bad_raw.to_owned(),
+            );
+            let mut mcp_labels = labels.clone();
+            mcp_labels.insert("ws.kestrel.example/mcp".to_owned(), "true".to_owned());
+            let bad_ns = Namespace {
+                metadata: ObjectMeta {
+                    name: Some("stream-orchard".to_owned()),
+                    labels: Some(mcp_labels),
+                    annotations: Some(bad_anns),
+                    ..ObjectMeta::default()
+                },
+                ..Namespace::default()
+            };
+            let degraded = parse_stream_namespace_target_for_prefix("ws.kestrel.example", &bad_ns)
+                .expect("Stream must remain in identity inventory so JWKS rotation never stalls");
+            assert!(degraded.application_roles.is_empty());
+            assert!(degraded.mcp.is_none());
+        }
     }
 }

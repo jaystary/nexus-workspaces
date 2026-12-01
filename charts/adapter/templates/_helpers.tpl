@@ -547,8 +547,12 @@ EOF
 {{- define "adapter.validateConfigMapKeyRefObj" -}}
 {{- $field := .field -}}
 {{- $obj := .value -}}
+{{- $requireKey := true -}}
+{{- if hasKey . "requireKey" -}}
+  {{- $requireKey = .requireKey -}}
+{{- end -}}
 {{- if or (not (kindIs "map" $obj)) (empty $obj) -}}
-  {{- fail (printf "%s must be an object with name and key" $field) -}}
+  {{- fail (printf "%s must be an object with name%s" $field (ternary " and key" " (and optional key)" $requireKey)) -}}
 {{- end -}}
 {{- range $k, $_ := $obj -}}
   {{- if not (has $k (list "name" "key")) -}}
@@ -559,7 +563,9 @@ EOF
 {{- if has $obj.name (list "adapter-config" "adapter-spiffe-helper" "reference-pg-init" "schema-pg-init" "kube-root-ca.crt") -}}
   {{- fail (printf "%s.name %q collides with a chart-owned or system ConfigMap (W6)" $field $obj.name) -}}
 {{- end -}}
-{{- include "adapter.validateSecretKey" (dict "field" (printf "%s.key" $field) "value" $obj.key) -}}
+{{- if or $requireKey (hasKey $obj "key") -}}
+  {{- include "adapter.validateSecretKey" (dict "field" (printf "%s.key" $field) "value" (index $obj "key")) -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "adapter.requireInputs" -}}
@@ -935,6 +941,16 @@ EOF
     {{- fail "unpinned adapter.extraCallers length mismatch (valueFile smuggling forbidden)" -}}
   {{- end -}}
 {{- end -}}
+{{- /* shortcut: _pinnedCatalogBundleKey is checked only when present to preserve mixed-pair compatibility with older charts/installation releases; upgrade charts/installation before omitting adapter.catalogBundleConfigMap.key in any adapter.yaml (SPEC.md §8.5). */ -}}
+{{- if hasKey .Values "_pinnedCatalogBundleKey" -}}
+  {{- $pinCatKey := index .Values "_pinnedCatalogBundleKey" -}}
+  {{- if not (kindIs "bool" $pinCatKey) -}}
+    {{- fail "_pinnedCatalogBundleKey must be a boolean" -}}
+  {{- end -}}
+  {{- if and (hasKey $ad "catalogBundleConfigMap") (kindIs "map" $ad.catalogBundleConfigMap) (hasKey $ad.catalogBundleConfigMap "key") (not $pinCatKey) -}}
+    {{- fail "unpinned adapter.catalogBundleConfigMap.key detected (valueFile smuggling forbidden)" -}}
+  {{- end -}}
+{{- end -}}
 
 {{- if hasKey $core "schedulers" -}}
   {{- $rawCoreScheds := index $core "schedulers" -}}
@@ -1185,7 +1201,7 @@ EOF
     {{- fail "adapter.catalogBundleConfigMap and adapter.catalogSecret must either both be set or both be omitted" -}}
   {{- end -}}
   {{- if $hasCatCm -}}
-    {{- include "adapter.validateConfigMapKeyRefObj" (dict "field" "adapter.catalogBundleConfigMap" "value" $ad.catalogBundleConfigMap) -}}
+    {{- include "adapter.validateConfigMapKeyRefObj" (dict "field" "adapter.catalogBundleConfigMap" "value" $ad.catalogBundleConfigMap "requireKey" false) -}}
     {{- include "adapter.validateSecretKeyRefObj" (dict "field" "adapter.catalogSecret" "value" $ad.catalogSecret) -}}
     {{- if not (regexMatch "^(catalog-writer-db|[a-z0-9].*-(catalog-writer|catalog)-db)$" $ad.catalogSecret.name) -}}
       {{- fail (printf "adapter.catalogSecret.name %q must equal \"catalog-writer-db\" or end with \"-catalog-writer-db\" / \"-catalog-db\" (SPEC.md section 8.5, A9)" $ad.catalogSecret.name) -}}
@@ -1295,7 +1311,7 @@ EOF
     {{- fail "adapter.catalogBundleConfigMap and adapter.catalogSecret must either both be set or both be omitted" -}}
   {{- end -}}
   {{- if $hasCatCm -}}
-    {{- include "adapter.validateConfigMapKeyRefObj" (dict "field" "adapter.catalogBundleConfigMap" "value" $ad.catalogBundleConfigMap) -}}
+    {{- include "adapter.validateConfigMapKeyRefObj" (dict "field" "adapter.catalogBundleConfigMap" "value" $ad.catalogBundleConfigMap "requireKey" false) -}}
     {{- include "adapter.validateSecretKeyRefObj" (dict "field" "adapter.catalogSecret" "value" $ad.catalogSecret) -}}
     {{- if not (regexMatch "^(catalog-writer-db|[a-z0-9].*-(catalog-writer|catalog)-db)$" $ad.catalogSecret.name) -}}
       {{- fail (printf "adapter.catalogSecret.name %q must equal \"catalog-writer-db\" or end with \"-catalog-writer-db\" / \"-catalog-db\" (SPEC.md section 8.5, A9)" $ad.catalogSecret.name) -}}

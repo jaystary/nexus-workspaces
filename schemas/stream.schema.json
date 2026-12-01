@@ -189,9 +189,21 @@
           "type": "array",
           "minItems": 1,
           "uniqueItems": true,
-          "description": "Roles of this Stream whose groups (identity.groupScheme with this Stream's name) may open its browser applications or MCP/CLI endpoint (SPEC.md sections 5.7, 5.9). Required whenever applications or mcp is declared.",
+          "description": "Roles of this Stream whose groups (identity.groupScheme with this Stream's name) may open its browser applications or MCP/CLI endpoint (SPEC.md sections 5.7, 5.9). Required whenever applications or mcp is declared. Reserved Keycloak root/system segments (`forgejo`, `realm-management`) are forbidden.",
           "items": {
-            "$ref": "#/$defs/dnsLabel"
+            "allOf": [
+              {
+                "$ref": "#/$defs/dnsLabel"
+              },
+              {
+                "not": {
+                  "enum": [
+                    "forgejo",
+                    "realm-management"
+                  ]
+                }
+              }
+            ]
           }
         },
         "isolatedConfirmationOrigin": {
@@ -624,9 +636,21 @@
           "maxItems": 32,
           "uniqueItems": true,
           "items": {
-            "$ref": "#/$defs/dnsLabel"
+            "allOf": [
+              {
+                "$ref": "#/$defs/dnsLabel"
+              },
+              {
+                "not": {
+                  "enum": [
+                    "forgejo",
+                    "realm-management"
+                  ]
+                }
+              }
+            ]
           },
-          "description": "Stream roles (under identity.groupScheme) permitted to open interactive terminal sessions (1..=32 unique DNS labels; must be a subset of stream.applicationRoles whenever stream.applications is non-empty)."
+          "description": "Stream roles (under identity.groupScheme) permitted to open interactive terminal sessions (1..=32 unique DNS labels, forbidding reserved `forgejo` and `realm-management`; must be a subset of stream.applicationRoles whenever stream.applications is non-empty)."
         },
         "maxSessionsPerUser": {
           "type": "integer",
