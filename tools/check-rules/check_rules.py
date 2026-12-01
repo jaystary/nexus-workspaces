@@ -340,6 +340,28 @@ SKIP_DIRS: frozenset[str] = frozenset(
 ROOT_ONLY_SKIP_DIRS: frozenset[str] = frozenset({".ontology-deps", ".python-deps"})
 
 # Assembled without embedding literal banned tokens in this file.
+_HARNESS_CLI_BRAND_TOKEN: str = "".join(("co", "dex"))
+# Exact tracked paths permitted to name the pinned Apache-2.0 harness CLI dependency
+# (following the `HOST_SERVICE_ALLOWED_EXACT_PATHS` pattern). Every other tracked file
+# still rejects standalone mentions, and ALL files — including this allowlist — still
+# reject `Co-Authored-By:` and `generated/written/authored/created/built/assisted/powered`
+# attribution phrases as well as every other brand token.
+HARNESS_CLI_BRAND_ALLOWED_EXACT_PATHS: frozenset[str] = frozenset(
+    {
+        "deps.txt",
+        "SPEC.md",
+        "Makefile",
+        "docs/guide/interactive-terminal.md",
+        "docs/guide/testing.md",
+        f"tools/terminal-workbench/{_HARNESS_CLI_BRAND_TOKEN}-agent.env",
+        "tools/terminal-workbench/Containerfile.harness",
+        "tools/terminal-workbench/build-image.sh",
+        "tools/terminal-workbench/desktop/routing-zshrc",
+        "tools/terminal-workbench/desktop/unkernel-nexus.patch",
+        "charts/tests/test_terminal_workbench.py",
+        "harness/tests/test_desktop_workbench.py",
+    }
+)
 _BRAND_TOKENS: tuple[str, ...] = tuple(
     "".join(parts)
     for parts in (
@@ -420,6 +442,15 @@ ATTRIBUTION_PHRASE_RE = re.compile(
 BRAND_STANDALONE_RE = re.compile(
     r"\b(?:"
     + "|".join(re.escape(tok) for tok in _BRAND_TOKENS + _VENDOR_DOMAINS)
+    + r")\b",
+    re.IGNORECASE,
+)
+BRAND_STANDALONE_NON_HARNESS_CLI_RE = re.compile(
+    r"\b(?:"
+    + "|".join(
+        re.escape(tok)
+        for tok in tuple(t for t in _BRAND_TOKENS if t != _HARNESS_CLI_BRAND_TOKEN) + _VENDOR_DOMAINS
+    )
     + r")\b",
     re.IGNORECASE,
 )
@@ -5318,6 +5349,11 @@ def check_hygiene(root: Path) -> list[Finding]:
         if path == root / ".git" and GIT_WORKTREE_POINTER_RE.fullmatch(text):
             continue
         p_rel = relpath(root, path)
+        brand_re = (
+            BRAND_STANDALONE_NON_HARNESS_CLI_RE
+            if p_rel in HARNESS_CLI_BRAND_ALLOWED_EXACT_PATHS
+            else BRAND_STANDALONE_RE
+        )
         for line_no, line in enumerate(text.splitlines(), start=1):
             loc = f"{p_rel}:{line_no}"
             if HOME_PATH_RE.search(line):
@@ -5335,7 +5371,7 @@ def check_hygiene(root: Path) -> list[Finding]:
             if (
                 CO_AUTHOR_AI_RE.search(line)
                 or ATTRIBUTION_PHRASE_RE.search(line)
-                or BRAND_STANDALONE_RE.search(line)
+                or brand_re.search(line)
             ):
                 findings.append(
                     Finding(

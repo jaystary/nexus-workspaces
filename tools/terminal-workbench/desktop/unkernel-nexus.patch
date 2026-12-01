@@ -809,7 +809,7 @@ index 0000000..52a9650
 +chmod 0755 "$SHIM_DIR/.nexus-route-exec"
 +
 +_RESERVED=" sh ash bash dash zsh env sudo mount umount timeout stty ls cat head tail pwd echo printf clear cd export unset alias which type true false wc cut tr sort uniq basename dirname date stat readlink realpath id uname mkdir rmdir touch cp mv rm ln chmod less more vi git-credential-nexus "
-+_STATIC_CMDS="pi git rg python python3 pytest node npm pnpm yarn make cmake ninja cargo rustc go gcc g++ clang tmux kubectl helm tofu terraform"
++_STATIC_CMDS="pi codex git rg python python3 pytest node npm pnpm yarn make cmake ninja cargo rustc go gcc g++ clang tmux kubectl helm tofu terraform"
 +
 +_install_shim() {
 +	_name="$1"
@@ -865,7 +865,7 @@ index 0000000..52a9650
 +export NEXUS_BASE_PATH PATH
 +
 +NEXUS_ROUTE_TAB_CMDS=" ls cat head tail pwd echo printf clear cd export unset alias which type true false wc cut tr sort uniq basename dirname date stat readlink realpath env id uname mkdir rmdir touch cp mv rm ln chmod less more vi "
-+NEXUS_ROUTE_POD_CMDS=" pi rg tmux git cargo rustc go python python3 pytest node npm pnpm yarn make cmake ninja gcc g++ clang cc ld docker podman kubectl helm tofu terraform curl wget rsync tar gzip zstd xz find grep awk sed diff patch strace perf gdb lldb "
++NEXUS_ROUTE_POD_CMDS=" pi codex rg tmux git cargo rustc go python python3 pytest node npm pnpm yarn make cmake ninja gcc g++ clang cc ld docker podman kubectl helm tofu terraform curl wget rsync tar gzip zstd xz find grep awk sed diff patch strace perf gdb lldb "
 +
 +_nexus_now_ms() {
 +	if [ -r /proc/uptime ]; then
