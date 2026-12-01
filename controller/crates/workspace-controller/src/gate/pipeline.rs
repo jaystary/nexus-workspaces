@@ -73,7 +73,9 @@ use workspace_model::quantities::{is_adapter_name, is_scheduler_name, parse_k8s_
 use workspace_model::scheduler::{
     SCHEDULER_YAML_FILENAME, SCHEDULER_YAML_GATE_OBJECT_KEY, validate_scheduler_yaml_value,
 };
-use workspace_model::strict_yaml::{SpanMap, parse_strict_yaml_with_spans};
+use workspace_model::strict_yaml::{
+    SpanMap, StrictYamlLimits, parse_strict_yaml_with_spans_and_limits,
+};
 use workspace_model::validate::{
     DeclarationSet, LoadedAdapterSlot, LoadedDoc, LoadedSchedulerSlot, StreamEntry,
     ValidationOptions, sort_findings, validate_declaration_pr,
@@ -2947,6 +2949,7 @@ fn load_snapshot_tree(
                     &entry.content,
                     &rel,
                     MAX_KERNEL_GENERATED_FILE_BYTES,
+                    StrictYamlLimits::KERNEL_GENERATED,
                     side,
                     &mut checked,
                     findings,
@@ -3438,6 +3441,7 @@ fn parse_entry_strict(
         content,
         rel,
         MAX_DECLARATION_FILE_BYTES,
+        StrictYamlLimits::DEFAULT,
         side,
         checked,
         findings,
@@ -3448,6 +3452,7 @@ fn parse_entry_strict_bounded(
     content: &TreeEntryContent,
     rel: &str,
     max_bytes: u64,
+    limits: StrictYamlLimits,
     side: TreeSide,
     checked: &mut usize,
     findings: &mut Vec<ValidationFinding>,
@@ -3495,7 +3500,7 @@ fn parse_entry_strict_bounded(
     };
 
     *checked = checked.saturating_add(1);
-    match parse_strict_yaml_with_spans(text) {
+    match parse_strict_yaml_with_spans_and_limits(text, limits) {
         Ok(parsed) => Some(parsed),
         Err(err) => {
             let (line, column) = match &err {

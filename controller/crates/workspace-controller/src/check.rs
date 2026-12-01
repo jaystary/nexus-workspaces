@@ -32,7 +32,9 @@ use workspace_model::enterprise::{
 };
 use workspace_model::error::ModelError;
 use workspace_model::quantities::{is_adapter_name, is_scheduler_name, parse_k8s_minor};
-use workspace_model::strict_yaml::{SpanMap, parse_strict_yaml_with_spans};
+use workspace_model::strict_yaml::{
+    SpanMap, StrictYamlLimits, parse_strict_yaml_with_spans_and_limits,
+};
 use workspace_model::u18::U18Matrix;
 use workspace_model::validate::{
     DeclarationSet, LoadedAdapterSlot, LoadedDoc, LoadedSchedulerSlot, StreamEntry,
@@ -745,6 +747,7 @@ fn load_kernel_dir(
             &path,
             &rel,
             MAX_KERNEL_GENERATED_FILE_BYTES,
+            StrictYamlLimits::KERNEL_GENERATED,
             side,
             checked,
             findings,
@@ -1524,6 +1527,7 @@ fn read_and_parse_strict(
         path,
         rel,
         MAX_DECLARATION_FILE_BYTES,
+        StrictYamlLimits::DEFAULT,
         side,
         checked,
         findings,
@@ -1534,6 +1538,7 @@ fn read_and_parse_strict_bounded(
     path: &Path,
     rel: &str,
     max_bytes: u64,
+    limits: StrictYamlLimits,
     side: TreeSide,
     checked: &mut usize,
     findings: &mut Vec<CheckFinding>,
@@ -1604,7 +1609,7 @@ fn read_and_parse_strict_bounded(
 
     *checked = checked.saturating_add(1);
 
-    match parse_strict_yaml_with_spans(&content) {
+    match parse_strict_yaml_with_spans_and_limits(&content, limits) {
         Ok(parsed) => Some(parsed),
         Err(err) => {
             let (line, column) = match &err {

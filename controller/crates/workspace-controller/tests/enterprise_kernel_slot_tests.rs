@@ -4155,3 +4155,122 @@ fn n63a_bitemporal_account_unit_assignments_admit_and_fail_closed() {
         "authority-unit-tree-limit",
     );
 }
+
+#[test]
+fn kernel_generated_yaml_node_budget_scoped_strictly_to_4mib_kernel_slot() {
+    use std::fmt::Write as _;
+
+    let ent_minimal = "\
+schema: enterprise/v1
+enterprise:
+  capabilities: {invoicing: {stream: versand}}
+  roles: {lead: {stream: versand}}
+";
+
+    // 1. A valid <= 4 MiB indented-JSON `kernel/enterprise.generated.yaml` (matching `bind`'s
+    //    `json.dumps(indent=1, sort_keys=True)` format — one outer YAML flow mapping, shaped like
+    //    `tests/fixtures/harbor-be04939/tree/kernel/enterprise.generated.yaml`) with > 100,000
+    //    YAML AST nodes (6,000 rule_sets objects x 21 nodes = 126,000+ nodes, > 1 MiB, < 4 MiB,
+    //    > 100,000 quoted scalars and commas+colons) MUST pass both offline `check` and webhook
+    //    `PrGatePipeline` parity with zero findings.
+    let mut kgen_large_json = String::with_capacity(1_400_000);
+    kgen_large_json.push_str(
+        "{\n \"declarations\": {\n  \"authority\": {\n   \"capabilities\": [],\n   \"rows\": []\n  },\n  \"rule_sets\": [\n",
+    );
+    for idx in 0..6_000usize {
+        if idx > 0 {
+            kgen_large_json.push_str(",\n");
+        }
+        let _ = writeln!(kgen_large_json, "   {{");
+        let _ = writeln!(kgen_large_json, "    \"id\": \"rs-{idx}\",");
+        for field in 1..9 {
+            let _ = writeln!(kgen_large_json, "    \"k{field}\": \"v{field}\",");
+        }
+        let _ = writeln!(kgen_large_json, "    \"optional\": null");
+        kgen_large_json.push_str("   }");
+    }
+    kgen_large_json.push_str("\n  ]\n }\n}\n");
+    assert!(kgen_large_json.len() > 1024 * 1024);
+    assert!(kgen_large_json.len() < 4 * 1024 * 1024);
+
+    let fx_ok_json = W2Fixture::from_vocab("nordwerk");
+    fx_ok_json.write_head("enterprise/nordwerk-ent.yaml", ent_minimal);
+    fx_ok_json.write_head(KERNEL_GENERATED_REPO_PATH, &kgen_large_json);
+    let ok_json_res = fx_ok_json.run_with_webhook_parity();
+    assert_eq!(
+        ok_json_res.status,
+        CheckStatus::Ok,
+        "valid >100k-node indented-JSON kernel/enterprise.generated.yaml must pass check & webhook parity: {:?}",
+        ok_json_res.findings
+    );
+
+    // 2. Hand-authored <= 1 MiB declarations (e.g. `enterprise/<name>.yaml`) remain pinned to
+    //    the 100,000-node DEFAULT budget and MUST fail closed above 100,000 nodes.
+    let mut ent_over_100k = String::with_capacity(600_000);
+    ent_over_100k.push_str(ent_minimal);
+    ent_over_100k.push_str("  emergency:\n");
+    for _ in 0..100_010usize {
+        ent_over_100k.push_str("    - x\n");
+    }
+    assert!(ent_over_100k.len() < 1024 * 1024);
+
+    let fx_ent_over = W2Fixture::from_vocab("nordwerk");
+    fx_ent_over.write_head("enterprise/nordwerk-ent.yaml", &ent_over_100k);
+    assert_has_code(
+        &fx_ent_over.run_with_webhook_parity(),
+        "yaml-node-limit-exceeded",
+    );
+
+    // 3. `kernel/enterprise.generated.yaml` above 500,000 YAML AST nodes (< 4 MiB) MUST fail
+    //    closed on both offline `check` and webhook `PrGatePipeline`.
+    let mut kgen_over_500k = String::with_capacity(3_000_000);
+    kgen_over_500k.push_str("declarations:\n  rule_sets:\n");
+    for _ in 0..500_010usize {
+        kgen_over_500k.push_str("    - 0\n");
+    }
+    assert!(kgen_over_500k.len() < 4 * 1024 * 1024);
+
+    let fx_kgen_over = W2Fixture::from_vocab("nordwerk");
+    fx_kgen_over.write_head("enterprise/nordwerk-ent.yaml", ent_minimal);
+    fx_kgen_over.write_head(KERNEL_GENERATED_REPO_PATH, &kgen_over_500k);
+    assert_has_code(
+        &fx_kgen_over.run_with_webhook_parity(),
+        "yaml-node-limit-exceeded",
+    );
+
+    // 4. Adversarial <= 4 MiB flow-sequence implicit-map bomb (`[a: 0,a: 0,...]`) and anchor bomb
+    //    (`[&a &a ...]`) in `kernel/enterprise.generated.yaml` MUST fail closed in the `O(n)`
+    //    pre-scan on both offline `check` and webhook `PrGatePipeline`.
+    let mut kgen_flow_bomb = String::with_capacity(250_000);
+    kgen_flow_bomb.push_str("declarations:\n  rule_sets: [");
+    for idx in 0..33_350usize {
+        if idx > 0 {
+            kgen_flow_bomb.push(',');
+        }
+        kgen_flow_bomb.push_str("a: 0");
+    }
+    kgen_flow_bomb.push_str("]\n");
+    assert!(kgen_flow_bomb.len() < 4 * 1024 * 1024);
+
+    let fx_flow_bomb = W2Fixture::from_vocab("nordwerk");
+    fx_flow_bomb.write_head("enterprise/nordwerk-ent.yaml", ent_minimal);
+    fx_flow_bomb.write_head(KERNEL_GENERATED_REPO_PATH, &kgen_flow_bomb);
+    assert_has_code(
+        &fx_flow_bomb.run_with_webhook_parity(),
+        "yaml-node-limit-exceeded",
+    );
+
+    let kgen_anchor_bomb = format!(
+        "declarations:\n  rule_sets: [{}]\n",
+        "&a ".repeat(1_000_000)
+    );
+    assert!(kgen_anchor_bomb.len() < 4 * 1024 * 1024);
+
+    let fx_anchor_bomb = W2Fixture::from_vocab("nordwerk");
+    fx_anchor_bomb.write_head("enterprise/nordwerk-ent.yaml", ent_minimal);
+    fx_anchor_bomb.write_head(KERNEL_GENERATED_REPO_PATH, &kgen_anchor_bomb);
+    assert_has_code(
+        &fx_anchor_bomb.run_with_webhook_parity(),
+        "yaml-node-limit-exceeded",
+    );
+}
