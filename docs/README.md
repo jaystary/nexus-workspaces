@@ -10,8 +10,8 @@ Entry point for all guides, architecture selection records, runbooks, probe evid
 | [First Stream](guide/first-stream.md) | End-to-end single-node test host setup without the kernel (`make throwaway-base-up`) |
 | [Declare a Stream](guide/declare-a-stream.md) | `streams/<name>.yaml` fields, offers/reaches, data classes, and offline `workspace-controller check` |
 | [Describe an installation](guide/installation.md) | `installation.yaml` schema, identity, Git, delivery, rings, pools, `connect`, `budgets`, and `core` |
-| [Authentication](guide/authentication.md) | Human OIDC PKCE, Connect Portal, hardened dark zero-JS `oauth2-proxy`, RFC 8693 kernel/host-service exchange, MCP OAuth 2.1, and SPIFFE mTLS |
-| [Interactive Terminal & Hybrid Desktop](guide/interactive-terminal.md) | Per-Stream Kata microVM TUI (`/terminal/`), Hybrid Unkernel Desktop (`/desktop/`), warm-pool reset, `nexus-attach`, and acceptance probes |
+| [Authentication](guide/authentication.md) | Human OIDC PKCE, canonical `/{factory}/{stream}/{role}` Realm Group reconciliation (FGAP v2), unified Web + MCP `oidc-group-membership-mapper`, `preferred_username` on `stream-<name>-apps`, Connect Portal, hardened dark zero-JS `oauth2-proxy`, RFC 8693 kernel/host-service exchange, MCP OAuth 2.1, and SPIFFE mTLS |
+| [Interactive Terminal & Hybrid Desktop](guide/interactive-terminal.md) | Per-Stream Kata microVM TUI (`/terminal/`), Hybrid Unkernel Desktop (`/desktop/`), multi-arch `Containerfile.harness` (`pi`, pinned coding-agent CLI, pod PATH-shim auto-router), warm-pool reset, `nexus-attach`, and acceptance probes |
 | [Streams with the kernel](guide/with-the-kernel.md) | `usesKernel: true`, Task labels, Gate/quiesce/metering calls, and throwaway core setup (`make throwaway-core-up`) |
 | [Operate Streams](guide/operations.md) | Sleep/wake, `admin` Stream snapshots and restore, ring upgrades, key rotation, deletion, and troubleshooting |
 | [Testing & Verification](guide/testing.md) | Every offline check (`make pre-ci`), Kani harness, live probe, `Makefile` target, CI job, and unproven boundary |
