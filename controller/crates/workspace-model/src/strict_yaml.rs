@@ -28,7 +28,7 @@ pub const MAX_YAML_NESTING_DEPTH: usize = 64;
 pub const MAX_YAML_KEY_BYTES: usize = 1024;
 
 /// Maximum total parsed YAML nodes (containers, mapping keys, and scalar values) permitted in a
-/// single strict-YAML document (`#152`).
+/// standard `<= 1 MiB` strict-YAML document (`#152`, `SPEC.md` D20).
 pub const MAX_YAML_NODES: usize = 100_000;
 
 /// Maximum unquoted flow-collection tokens permitted during the `O(n)` pre-scan before invoking
@@ -40,12 +40,99 @@ pub const MAX_YAML_NODES: usize = 100_000;
 /// `flow_level > 0` token queue before heap allocation.
 const MAX_YAML_FLOW_TOKENS: usize = MAX_YAML_NODES * 3 + 2;
 
-/// Maximum cumulative UTF-8 byte budget for RFC 6901 JSON pointer strings stored in [`SpanMap`]
-/// across a single strict-YAML document (`#152`).
+/// Maximum forbidden flow-context property tokens (`&` anchors, `*` aliases, `!` explicit tags)
+/// permitted during the `O(n)` pre-scan before failing closed.
+///
+/// Strict YAML forbids every anchor, alias, and explicit tag (`SPEC.md` D20); keeping a tiny
+/// headroom lets small invalid documents reach `saphyr-parser` for exact `AnchorForbidden` /
+/// `AliasForbidden` / `TagForbidden` diagnostics while rejecting multi-megabyte `[&a &a ...]` or
+/// `[!t !t ...]` token-buffer bombs in `O(1)` heap memory.
+const MAX_YAML_FLOW_FORBIDDEN_PROPS: usize = 64;
+
+/// Maximum YAML single-pair implicit mappings directly inside `[...]` flow sequences (`[a: 0, ...]`)
+/// permitted during the `O(n)` pre-scan.
+///
+/// Each implicit mapping inside a flow sequence creates 3 YAML nodes (mapping + key + value) and
+/// allocates a separate `serde_json::Map`, so `MAX_YAML_NODES / 3` (`33_333`) can never reject a
+/// valid document under `DEFAULT` (`<= 100_000` nodes) and never occurs in JSON-formatted
+/// `kernel/enterprise.generated.yaml` bundles while capping single-entry flow-map memory.
+const MAX_YAML_FLOW_SEQ_IMPLICIT_MAPS: usize = MAX_YAML_NODES / 3;
+
+/// Conservative per-entry heap overhead (`String` header, `(usize, usize)` value, half-full
+/// `BTreeMap` leaf occupancy, and allocator rounding) charged alongside each pointer's UTF-8 byte
+/// length so [`MAX_YAML_SPAN_BYTES`] and [`MAX_KERNEL_GENERATED_YAML_SPAN_BYTES`] bound total
+/// [`SpanMap`] heap memory.
+const SPAN_ENTRY_OVERHEAD_BYTES: usize = 96;
+
+/// Maximum cumulative [`SpanMap`] memory budget (UTF-8 RFC 6901 pointer bytes plus per-entry
+/// `BTreeMap` overhead) across a standard `<= 1 MiB` strict-YAML document (`#152`, `SPEC.md` D20).
 ///
 /// Caps worst-case pointer-table memory even under adversarial depth-64 x 1 KiB key nesting over
 /// flow sequences.
 pub const MAX_YAML_SPAN_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum total parsed YAML nodes permitted in a `<= 4 MiB` `kernel/enterprise.generated.yaml`
+/// bundle (`#152`, `SPEC.md` D20).
+///
+/// Accommodates valid multi-capability signed rule sets and Stage-3 coexistence bundles while
+/// keeping hand-authored `<= 1 MiB` declarations, budgets, and kubeconfigs pinned to
+/// [`MAX_YAML_NODES`].
+pub const MAX_KERNEL_GENERATED_YAML_NODES: usize = 500_000;
+
+/// Maximum flow-collection elements/containers/quoted scalars permitted in a `<= 4 MiB`
+/// `kernel/enterprise.generated.yaml` bundle (`#152`, `SPEC.md` D20).
+///
+/// `bind` serializes `kernel/enterprise.generated.yaml` as indented JSON (a single outer YAML flow
+/// mapping, ~187k commas+colons and ~180k quoted scalars at 4 MiB); `250_000` gives clean headroom
+/// across the full `<= 4 MiB` file-size cap while bounding `saphyr-parser`'s `VecDeque<Token>`.
+pub const MAX_KERNEL_GENERATED_YAML_FLOW_NODES: usize = 250_000;
+
+/// Maximum unquoted flow-collection tokens permitted in a `<= 4 MiB`
+/// `kernel/enterprise.generated.yaml` bundle (`250_000 * 3 + 2 = 750_002`, covering ~444k flow
+/// tokens in a 4 MiB JSON bundle with headroom).
+pub const MAX_KERNEL_GENERATED_YAML_FLOW_TOKENS: usize =
+    MAX_KERNEL_GENERATED_YAML_FLOW_NODES * 3 + 2;
+
+/// Maximum cumulative [`SpanMap`] memory budget (UTF-8 RFC 6901 pointer bytes plus per-entry
+/// `BTreeMap` overhead) permitted for a `<= 4 MiB` `kernel/enterprise.generated.yaml` bundle
+/// (`#152`, `SPEC.md` D20).
+pub const MAX_KERNEL_GENERATED_YAML_SPAN_BYTES: usize = 64 * 1024 * 1024;
+
+/// Explicit per-document resource budgets enforced by strict-YAML parsing (`SPEC.md` D20).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StrictYamlLimits {
+    /// Maximum total parsed YAML nodes (containers, mapping keys, and scalar values).
+    pub max_nodes: usize,
+    /// Maximum cumulative flow-collection elements/containers/quoted scalars admitted by the
+    /// `O(n)` pre-scan before invoking `saphyr-parser`.
+    pub max_flow_nodes: usize,
+    /// Maximum cumulative unquoted flow-collection tokens admitted by the `O(n)` pre-scan.
+    pub max_flow_tokens: usize,
+    /// Maximum cumulative [`SpanMap`] memory budget (UTF-8 pointer bytes plus per-entry overhead).
+    pub max_span_bytes: usize,
+}
+
+impl StrictYamlLimits {
+    /// Strict default budget for all standard `<= 1 MiB` declarations, budgets, and kubeconfigs
+    /// (`100_000` nodes, `300_002` flow tokens, `16 MiB` span budget).
+    pub const DEFAULT: Self = Self {
+        max_nodes: MAX_YAML_NODES,
+        max_flow_nodes: MAX_YAML_NODES,
+        max_flow_tokens: MAX_YAML_FLOW_TOKENS,
+        max_span_bytes: MAX_YAML_SPAN_BYTES,
+    };
+
+    /// Expanded budget scoped strictly to `<= 4 MiB` `kernel/enterprise.generated.yaml` bundles
+    /// (`500_000` total nodes, `250_000` flow nodes, `750_002` flow tokens, `64 MiB` span budget)
+    /// so JSON-formatted enterprise bundles up to 4 MiB parse cleanly while keeping hand-authored
+    /// `<= 1 MiB` declarations, budgets, and kubeconfigs on [`Self::DEFAULT`].
+    pub const KERNEL_GENERATED: Self = Self {
+        max_nodes: MAX_KERNEL_GENERATED_YAML_NODES,
+        max_flow_nodes: MAX_KERNEL_GENERATED_YAML_FLOW_NODES,
+        max_flow_tokens: MAX_KERNEL_GENERATED_YAML_FLOW_TOKENS,
+        max_span_bytes: MAX_KERNEL_GENERATED_YAML_SPAN_BYTES,
+    };
+}
 
 /// 1-based `(line, column)` source coordinates indexed by RFC 6901 JSON pointer.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -126,16 +213,35 @@ enum Frame {
     },
 }
 
-/// Parses a single strict-YAML document into a [`serde_json::Value`].
+/// Parses a single strict-YAML document into a [`serde_json::Value`] under
+/// [`StrictYamlLimits::DEFAULT`].
 pub fn parse_strict_yaml(input: &str) -> Result<Value, ModelError> {
-    parse_strict_yaml_with_spans(input).map(|(value, _)| value)
+    parse_strict_yaml_with_limits(input, StrictYamlLimits::DEFAULT)
+}
+
+/// Parses a single strict-YAML document into a [`serde_json::Value`] under explicit `limits`.
+pub fn parse_strict_yaml_with_limits(
+    input: &str,
+    limits: StrictYamlLimits,
+) -> Result<Value, ModelError> {
+    parse_strict_yaml_with_spans_and_limits(input, limits).map(|(value, _)| value)
 }
 
 /// Parses a single strict-YAML document into a [`serde_json::Value`] together with a [`SpanMap`]
-/// recording 1-based `(line, column)` coordinates for every key and value path.
+/// recording 1-based `(line, column)` coordinates for every key and value path under
+/// [`StrictYamlLimits::DEFAULT`].
 pub fn parse_strict_yaml_with_spans(input: &str) -> Result<(Value, SpanMap), ModelError> {
+    parse_strict_yaml_with_spans_and_limits(input, StrictYamlLimits::DEFAULT)
+}
+
+/// Parses a single strict-YAML document into a [`serde_json::Value`] together with a [`SpanMap`]
+/// under explicit `limits`.
+pub fn parse_strict_yaml_with_spans_and_limits(
+    input: &str,
+    limits: StrictYamlLimits,
+) -> Result<(Value, SpanMap), ModelError> {
     reject_yaml_directives(input)?;
-    prescan_flow_limits(input)?;
+    prescan_flow_limits(input, limits)?;
 
     let mut parser = Parser::new_from_str(input);
     let mut stack: Vec<Frame> = Vec::new();
@@ -206,9 +312,15 @@ pub fn parse_strict_yaml_with_spans(input: &str) -> Result<(Value, SpanMap), Mod
                 reject_anchor_and_tag(anchor_id, tag.is_some(), line, column)?;
                 ensure_not_mapping_key(&stack, line, column)?;
                 check_nesting_depth(&stack, line, column)?;
-                count_node(&mut node_count, line, column)?;
+                count_node(&mut node_count, limits.max_nodes, line, column)?;
                 let child_path = next_value_path(&stack);
-                record_span_bytes(&mut span_bytes, child_path.len(), line, column)?;
+                record_span_bytes(
+                    &mut span_bytes,
+                    child_path.len(),
+                    limits.max_span_bytes,
+                    line,
+                    column,
+                )?;
                 spans
                     .values
                     .entry(child_path.clone())
@@ -249,9 +361,15 @@ pub fn parse_strict_yaml_with_spans(input: &str) -> Result<(Value, SpanMap), Mod
                 reject_anchor_and_tag(anchor_id, tag.is_some(), line, column)?;
                 ensure_not_mapping_key(&stack, line, column)?;
                 check_nesting_depth(&stack, line, column)?;
-                count_node(&mut node_count, line, column)?;
+                count_node(&mut node_count, limits.max_nodes, line, column)?;
                 let child_path = next_value_path(&stack);
-                record_span_bytes(&mut span_bytes, child_path.len(), line, column)?;
+                record_span_bytes(
+                    &mut span_bytes,
+                    child_path.len(),
+                    limits.max_span_bytes,
+                    line,
+                    column,
+                )?;
                 spans
                     .values
                     .entry(child_path.clone())
@@ -314,15 +432,27 @@ pub fn parse_strict_yaml_with_spans(input: &str) -> Result<(Value, SpanMap), Mod
                         "scalar encountered outside YAML document",
                     ));
                 }
-                count_node(&mut node_count, line, column)?;
+                count_node(&mut node_count, limits.max_nodes, line, column)?;
                 if is_expecting_mapping_key(&stack) {
                     let key = parse_mapping_key(&raw, style, line, column)?;
                     let key_path = set_pending_key(&mut stack, key, line, column)?;
-                    record_span_bytes(&mut span_bytes, key_path.len(), line, column)?;
+                    record_span_bytes(
+                        &mut span_bytes,
+                        key_path.len(),
+                        limits.max_span_bytes,
+                        line,
+                        column,
+                    )?;
                     spans.keys.insert(key_path, (line, column));
                 } else {
                     let val_path = next_value_path(&stack);
-                    record_span_bytes(&mut span_bytes, val_path.len(), line, column)?;
+                    record_span_bytes(
+                        &mut span_bytes,
+                        val_path.len(),
+                        limits.max_span_bytes,
+                        line,
+                        column,
+                    )?;
                     spans.values.insert(val_path, (line, column));
                     let value = parse_scalar_value(&raw, style, line, column)?;
                     attach_value(&mut stack, &mut root, value, line, column)?;
@@ -377,9 +507,9 @@ fn next_value_path(stack: &[Frame]) -> String {
 /// This scan tracks YAML 1.2 line breaks (`\n`, `\r`, `\r\n`), leading UTF-8 BOM (`\u{FEFF}`),
 /// block scalars (`|`/`>` with explicit or auto-detected content indentation), `#` comments,
 /// multi-line plain-scalar continuations, single/double-quoted strings, anchors/tags/aliases, and
-/// flow depth so valid documents up to `MAX_YAML_NODES` always pass while oversized flow
-/// collections fail closed in `O(1)` heap memory.
-fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
+/// flow depth so valid documents within `limits.max_flow_nodes` / `limits.max_flow_tokens` pass
+/// while oversized flow collections fail closed in `O(1)` heap memory.
+fn prescan_flow_limits(input: &str, limits: StrictYamlLimits) -> Result<(), ModelError> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum QuoteState {
         None,
@@ -416,8 +546,14 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
 
     let mut quote = QuoteState::None;
     let mut flow_depth: usize = 0;
+    // Bit `d - 1` is `1` when active flow container at depth `d` (`1..=64`) is `[` (sequence)
+    // and `0` when it is `{` (mapping).
+    let mut flow_is_seq_mask: u64 = 0;
     let mut flow_containers: usize = 0;
     let mut flow_commas: usize = 0;
+    let mut flow_colons: usize = 0;
+    let mut flow_seq_implicit_maps: usize = 0;
+    let mut flow_forbidden_props: usize = 0;
     let mut flow_quoted_scalars: usize = 0;
     let mut flow_tokens: usize = 0;
 
@@ -442,14 +578,42 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
     let mut just_closed_quote = false;
     let mut after_closed_quote = false;
 
+    let flow_budget_detail = || -> String {
+        if limits.max_flow_nodes == limits.max_nodes {
+            format!(
+                "YAML document exceeds maximum node count of {}",
+                limits.max_nodes
+            )
+        } else {
+            format!(
+                "YAML document exceeds maximum flow-collection node budget of {}",
+                limits.max_flow_nodes
+            )
+        }
+    };
+
+    let flow_token_budget_detail = || -> String {
+        if limits.max_flow_nodes == limits.max_nodes {
+            format!(
+                "YAML document exceeds maximum node count of {}",
+                limits.max_nodes
+            )
+        } else {
+            format!(
+                "YAML document exceeds maximum flow-collection token budget of {}",
+                limits.max_flow_tokens
+            )
+        }
+    };
+
     let bump_flow_token = |tokens: &mut usize, line: usize, col: usize| -> Result<(), ModelError> {
         *tokens = tokens.saturating_add(1);
-        if *tokens > MAX_YAML_FLOW_TOKENS {
+        if *tokens > limits.max_flow_tokens {
             return Err(yaml_err(
                 StrictYamlErrorKind::NodeLimitExceeded,
                 line,
                 col,
-                format!("YAML document exceeds maximum node count of {MAX_YAML_NODES}"),
+                flow_token_budget_detail(),
             ));
         }
         Ok(())
@@ -694,12 +858,12 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
         {
             if flow_depth > 0 {
                 flow_quoted_scalars = flow_quoted_scalars.saturating_add(1);
-                if flow_quoted_scalars > MAX_YAML_NODES {
+                if flow_quoted_scalars > limits.max_flow_nodes {
                     return Err(yaml_err(
                         StrictYamlErrorKind::NodeLimitExceeded,
                         line,
                         col,
-                        format!("YAML document exceeds maximum node count of {MAX_YAML_NODES}"),
+                        flow_budget_detail(),
                     ));
                 }
                 bump_flow_token(&mut flow_tokens, line, col)?;
@@ -764,13 +928,19 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
                     format!("YAML nesting exceeds maximum depth of {MAX_YAML_NESTING_DEPTH}"),
                 ));
             }
+            let depth_bit = 1u64 << (flow_depth - 1);
+            if b == b'[' {
+                flow_is_seq_mask |= depth_bit;
+            } else {
+                flow_is_seq_mask &= !depth_bit;
+            }
             flow_containers = flow_containers.saturating_add(1);
-            if flow_containers > MAX_YAML_NODES {
+            if flow_containers > limits.max_flow_nodes {
                 return Err(yaml_err(
                     StrictYamlErrorKind::NodeLimitExceeded,
                     line,
                     col,
-                    format!("YAML document exceeds maximum node count of {MAX_YAML_NODES}"),
+                    flow_budget_detail(),
                 ));
             }
             bump_flow_token(&mut flow_tokens, line, col)?;
@@ -803,12 +973,12 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
                 }
                 b',' => {
                     flow_commas = flow_commas.saturating_add(1);
-                    if flow_commas >= MAX_YAML_NODES {
+                    if flow_commas.saturating_add(flow_colons) >= limits.max_flow_nodes {
                         return Err(yaml_err(
                             StrictYamlErrorKind::NodeLimitExceeded,
                             line,
                             col,
-                            format!("YAML document exceeds maximum node count of {MAX_YAML_NODES}"),
+                            flow_budget_detail(),
                         ));
                     }
                     bump_flow_token(&mut flow_tokens, line, col)?;
@@ -828,6 +998,33 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
                         )
                     });
                     if just_closed_quote || after_closed_quote || next_is_flow_sep {
+                        // In valid flow YAML each value-indicator `:` introduces a key+value pair
+                        // (>= 2 nodes, or 3 in `[a: b]`), so `flow_commas + flow_colons` stays
+                        // strictly below total node count. Additionally, bare `:` directly inside
+                        // `[...]` (single-pair implicit mappings, never valid JSON) is capped at
+                        // `MAX_YAML_FLOW_SEQ_IMPLICIT_MAPS` to bound per-entry `Map` allocation.
+                        flow_colons = flow_colons.saturating_add(1);
+                        if flow_commas.saturating_add(flow_colons) >= limits.max_flow_nodes {
+                            return Err(yaml_err(
+                                StrictYamlErrorKind::NodeLimitExceeded,
+                                line,
+                                col,
+                                flow_budget_detail(),
+                            ));
+                        }
+                        if (flow_is_seq_mask & (1u64 << (flow_depth - 1))) != 0 {
+                            flow_seq_implicit_maps = flow_seq_implicit_maps.saturating_add(1);
+                            if flow_seq_implicit_maps > MAX_YAML_FLOW_SEQ_IMPLICIT_MAPS {
+                                return Err(yaml_err(
+                                    StrictYamlErrorKind::NodeLimitExceeded,
+                                    line,
+                                    col,
+                                    format!(
+                                        "YAML document exceeds maximum flow-sequence implicit mapping budget of {MAX_YAML_FLOW_SEQ_IMPLICIT_MAPS}"
+                                    ),
+                                ));
+                            }
+                        }
                         bump_flow_token(&mut flow_tokens, line, col)?;
                         at_node_start = true;
                     } else {
@@ -861,6 +1058,17 @@ fn prescan_flow_limits(input: &str) -> Result<(), ModelError> {
                     continue;
                 }
                 b'&' | b'*' | b'!' if at_node_start => {
+                    flow_forbidden_props = flow_forbidden_props.saturating_add(1);
+                    if flow_forbidden_props > MAX_YAML_FLOW_FORBIDDEN_PROPS {
+                        return Err(yaml_err(
+                            StrictYamlErrorKind::NodeLimitExceeded,
+                            line,
+                            col,
+                            format!(
+                                "YAML document exceeds maximum forbidden flow-property count of {MAX_YAML_FLOW_FORBIDDEN_PROPS}"
+                            ),
+                        ));
+                    }
                     bump_flow_token(&mut flow_tokens, line, col)?;
                     i += 1;
                     col += 1;
@@ -1223,14 +1431,19 @@ fn check_nesting_depth(stack: &[Frame], line: usize, column: usize) -> Result<()
     Ok(())
 }
 
-fn count_node(node_count: &mut usize, line: usize, column: usize) -> Result<(), ModelError> {
+fn count_node(
+    node_count: &mut usize,
+    max_nodes: usize,
+    line: usize,
+    column: usize,
+) -> Result<(), ModelError> {
     *node_count = node_count.saturating_add(1);
-    if *node_count > MAX_YAML_NODES {
+    if *node_count > max_nodes {
         return Err(yaml_err(
             StrictYamlErrorKind::NodeLimitExceeded,
             line,
             column,
-            format!("YAML document exceeds maximum node count of {MAX_YAML_NODES}"),
+            format!("YAML document exceeds maximum node count of {max_nodes}"),
         ));
     }
     Ok(())
@@ -1239,17 +1452,18 @@ fn count_node(node_count: &mut usize, line: usize, column: usize) -> Result<(), 
 fn record_span_bytes(
     span_bytes: &mut usize,
     added: usize,
+    max_span_bytes: usize,
     line: usize,
     column: usize,
 ) -> Result<(), ModelError> {
-    *span_bytes = span_bytes.saturating_add(added);
-    if *span_bytes > MAX_YAML_SPAN_BYTES {
+    *span_bytes = span_bytes.saturating_add(added.saturating_add(SPAN_ENTRY_OVERHEAD_BYTES));
+    if *span_bytes > max_span_bytes {
         return Err(yaml_err(
             StrictYamlErrorKind::SpanBytesLimitExceeded,
             line,
             column,
             format!(
-                "YAML document exceeds maximum pointer span memory budget of {MAX_YAML_SPAN_BYTES} bytes"
+                "YAML document exceeds maximum pointer span memory budget of {max_span_bytes} bytes"
             ),
         ));
     }
@@ -1964,8 +2178,161 @@ stream:
     }
 
     #[test]
+    fn kernel_generated_limits_admit_above_100k_nodes_and_enforce_500k_ceiling() {
+        use std::fmt::Write as _;
+
+        assert_eq!(MAX_YAML_NODES, 100_000);
+        assert_eq!(MAX_YAML_SPAN_BYTES, 16 * 1024 * 1024);
+        assert_eq!(MAX_KERNEL_GENERATED_YAML_NODES, 500_000);
+        assert_eq!(MAX_KERNEL_GENERATED_YAML_FLOW_NODES, 250_000);
+        assert_eq!(MAX_KERNEL_GENERATED_YAML_FLOW_TOKENS, 750_002);
+        assert_eq!(MAX_KERNEL_GENERATED_YAML_SPAN_BYTES, 64 * 1024 * 1024);
+        assert_eq!(StrictYamlLimits::DEFAULT.max_flow_tokens, 300_002);
+        assert_eq!(
+            StrictYamlLimits::KERNEL_GENERATED.max_flow_nodes,
+            MAX_KERNEL_GENERATED_YAML_FLOW_NODES
+        );
+        assert_eq!(
+            StrictYamlLimits::KERNEL_GENERATED.max_flow_tokens,
+            MAX_KERNEL_GENERATED_YAML_FLOW_TOKENS
+        );
+
+        // Exact inclusive boundary: MAX_YAML_NODES (100,000) nodes passes DEFAULT.
+        let exact_default_block = "- 0\n".repeat(MAX_YAML_NODES - 1);
+        let parsed_default_exact = parse_strict_yaml(&exact_default_block).unwrap();
+        assert_eq!(
+            parsed_default_exact.as_array().unwrap().len(),
+            MAX_YAML_NODES - 1
+        );
+
+        // 1. Block-style document: 5 wrapper nodes + 5_500 * 21 = 115_505 YAML AST nodes.
+        let entries = 5_500usize;
+        let mut yaml = String::with_capacity(entries * 144 + 32);
+        yaml.push_str("declarations:\n  rule_sets:\n");
+        for idx in 0..entries {
+            writeln!(&mut yaml, "    - id: rs-{idx}").unwrap();
+            for field in 1..10 {
+                writeln!(&mut yaml, "      k{field}: v{field}").unwrap();
+            }
+        }
+        assert!(yaml.len() < 4 * 1024 * 1024);
+
+        // Standard default limits MUST still reject > 100,000 nodes fail-closed.
+        let default_err = parse_strict_yaml_with_spans(&yaml).unwrap_err();
+        assert_eq!(default_err.code(), "yaml-node-limit-exceeded");
+        let default_detail =
+            format!("YAML document exceeds maximum node count of {MAX_YAML_NODES}");
+        assert!(matches!(
+            default_err,
+            ModelError::StrictYaml {
+                kind: StrictYamlErrorKind::NodeLimitExceeded,
+                ref detail,
+                ..
+            } if detail == &default_detail
+        ));
+
+        // Scoped KERNEL_GENERATED limits admit the 115,505-node block bundle cleanly with spans.
+        let (parsed, spans) =
+            parse_strict_yaml_with_spans_and_limits(&yaml, StrictYamlLimits::KERNEL_GENERATED)
+                .unwrap();
+        let rule_sets = parsed["declarations"]["rule_sets"].as_array().unwrap();
+        assert_eq!(rule_sets.len(), entries);
+        assert_eq!(rule_sets[0]["id"], json!("rs-0"));
+        assert_eq!(rule_sets[0]["k9"], json!("v9"));
+        assert_eq!(rule_sets[entries - 1]["id"], json!("rs-5499"));
+        assert_eq!(rule_sets[entries - 1]["k9"], json!("v9"));
+        assert_eq!(spans.key_span("/declarations/rule_sets/0/id"), (3, 7));
+        assert_eq!(spans.value_span("/declarations/rule_sets/0/id"), (3, 11));
+        let last_line = 3 + (entries - 1) * 10;
+        assert_eq!(
+            spans.key_span("/declarations/rule_sets/5499/id"),
+            (last_line, 7)
+        );
+        assert_eq!(
+            spans.value_span("/declarations/rule_sets/5499/id"),
+            (last_line, 11)
+        );
+
+        // 2. Indented JSON document (matching `bind`'s `json.dumps(indent=1, sort_keys=True)`
+        //    output, which parses as one outer YAML flow mapping): 5_500 entries x 21 nodes =
+        //    115_505 nodes, ~110k quoted strings, ~110k commas+colons (> 100,000 default flow cap,
+        //    < 4 MiB). MUST fail under DEFAULT and pass cleanly under KERNEL_GENERATED.
+        let mut json_doc = String::with_capacity(entries * 220 + 64);
+        json_doc.push_str("{\n \"declarations\": {\n  \"rule_sets\": [\n");
+        for idx in 0..entries {
+            if idx > 0 {
+                json_doc.push_str(",\n");
+            }
+            writeln!(&mut json_doc, "   {{").unwrap();
+            writeln!(&mut json_doc, "    \"id\": \"rs-{idx}\",").unwrap();
+            for field in 1..10 {
+                let comma = if field < 9 { "," } else { "" };
+                writeln!(&mut json_doc, "    \"k{field}\": \"v{field}\"{comma}").unwrap();
+            }
+            json_doc.push_str("   }");
+        }
+        json_doc.push_str("\n  ]\n }\n}\n");
+        assert!(json_doc.len() < 4 * 1024 * 1024);
+
+        assert_eq!(
+            prescan_flow_limits(&json_doc, StrictYamlLimits::DEFAULT)
+                .unwrap_err()
+                .code(),
+            "yaml-node-limit-exceeded"
+        );
+        prescan_flow_limits(&json_doc, StrictYamlLimits::KERNEL_GENERATED).unwrap();
+        let (parsed_json, json_spans) =
+            parse_strict_yaml_with_spans_and_limits(&json_doc, StrictYamlLimits::KERNEL_GENERATED)
+                .unwrap();
+        let json_rs = parsed_json["declarations"]["rule_sets"].as_array().unwrap();
+        assert_eq!(json_rs.len(), entries);
+        assert_eq!(json_rs[0]["id"], json!("rs-0"));
+        assert_eq!(json_rs[entries - 1]["id"], json!("rs-5499"));
+        assert_eq!(json_spans.key_span("/declarations/rule_sets/0/id"), (5, 5));
+        assert_eq!(
+            json_spans.value_span("/declarations/rule_sets/0/id"),
+            (5, 11)
+        );
+
+        // 3. Exact inclusive boundary: MAX_KERNEL_GENERATED_YAML_NODES (500,000) nodes passes
+        //    KERNEL_GENERATED, while 500,001 fails closed at line 500,000, column 3.
+        let exact_kernel_block = "- 0\n".repeat(MAX_KERNEL_GENERATED_YAML_NODES - 1);
+        let parsed_kernel_exact =
+            parse_strict_yaml_with_limits(&exact_kernel_block, StrictYamlLimits::KERNEL_GENERATED)
+                .unwrap();
+        assert_eq!(
+            parsed_kernel_exact.as_array().unwrap().len(),
+            MAX_KERNEL_GENERATED_YAML_NODES - 1
+        );
+
+        let over_kernel_block = "- 0\n".repeat(MAX_KERNEL_GENERATED_YAML_NODES);
+        let over_kernel_err =
+            parse_strict_yaml_with_limits(&over_kernel_block, StrictYamlLimits::KERNEL_GENERATED)
+                .unwrap_err();
+        assert_eq!(over_kernel_err.code(), "yaml-node-limit-exceeded");
+        let kernel_detail = format!(
+            "YAML document exceeds maximum node count of {MAX_KERNEL_GENERATED_YAML_NODES}"
+        );
+        assert!(matches!(
+            over_kernel_err,
+            ModelError::StrictYaml {
+                kind: StrictYamlErrorKind::NodeLimitExceeded,
+                line,
+                column: 3,
+                ref detail,
+            } if line == MAX_KERNEL_GENERATED_YAML_NODES && detail == &kernel_detail
+        ));
+    }
+
+    #[test]
     fn rejects_excessive_total_node_count_fail_closed() {
+        let expected_detail =
+            format!("YAML document exceeds maximum node count of {MAX_YAML_NODES}");
+
         // Root sequence (1 node) + MAX_YAML_NODES scalar items = MAX_YAML_NODES + 1 total nodes.
+        // With MAX_YAML_NODES - 1 commas, `prescan_flow_limits` admits the flow tokens and the
+        // parser loop's `count_node` guard rejects node `MAX_YAML_NODES + 1` fail-closed at exact
+        // coordinates `(1, MAX_YAML_NODES * 2)`.
         let mut flow = String::with_capacity(MAX_YAML_NODES * 2 + 4);
         flow.push('[');
         for idx in 0..MAX_YAML_NODES {
@@ -1976,18 +2343,52 @@ stream:
         }
         flow.push(']');
 
+        prescan_flow_limits(&flow, StrictYamlLimits::DEFAULT).unwrap();
         let err = parse_strict_yaml(&flow).unwrap_err();
         assert_eq!(err.code(), "yaml-node-limit-exceeded");
         assert!(matches!(
             err,
             ModelError::StrictYaml {
                 kind: StrictYamlErrorKind::NodeLimitExceeded,
-                ..
-            }
+                line: 1,
+                column,
+                ref detail,
+            } if column == MAX_YAML_NODES * 2 && detail == &expected_detail
         ));
 
-        // 4 MiB flow-collection payloads (~2M elements / uncomma'd quoted strings / colons) must
-        // fail closed in the `O(n)` pre-scan before `saphyr-parser` buffers tokens in `VecDeque`.
+        // Block-style sequence: 1 root SequenceStart + MAX_YAML_NODES scalar items =
+        // MAX_YAML_NODES + 1 total nodes, failing closed on the exact `MAX_YAML_NODES + 1` node.
+        let block = "- 0\n".repeat(MAX_YAML_NODES);
+        let block_err = parse_strict_yaml(&block).unwrap_err();
+        assert_eq!(block_err.code(), "yaml-node-limit-exceeded");
+        assert!(matches!(
+            block_err,
+            ModelError::StrictYaml {
+                kind: StrictYamlErrorKind::NodeLimitExceeded,
+                line,
+                column: 3,
+                ref detail,
+            } if line == MAX_YAML_NODES && detail == &expected_detail
+        ));
+
+        // Small flow documents with forbidden `&`/`*`/`!` MUST still reach Saphyr so they report
+        // exact anchor/alias/tag error kinds rather than node-limit-exceeded.
+        assert_eq!(
+            parse_strict_yaml("[&a 1]").unwrap_err().code(),
+            "yaml-anchor-forbidden"
+        );
+        assert_eq!(
+            parse_strict_yaml("[*missing]").unwrap_err().code(),
+            "yaml-alias-forbidden"
+        );
+        assert_eq!(
+            parse_strict_yaml("[!t 1]").unwrap_err().code(),
+            "yaml-tag-forbidden"
+        );
+
+        // <= 4 MiB flow-collection payloads (~2M elements / uncomma'd quoted strings / colons /
+        // anchors / tags / single-entry implicit flow maps) must fail closed in the `O(n)`
+        // pre-scan before `saphyr-parser` buffers tokens in `VecDeque`.
         let mut huge_commas = String::with_capacity(4 * 1024 * 1024 + 4);
         huge_commas.push('[');
         for idx in 0..(2 * 1024 * 1024) {
@@ -1997,34 +2398,114 @@ stream:
             huge_commas.push('0');
         }
         huge_commas.push(']');
-        assert_eq!(
-            parse_strict_yaml(&huge_commas).unwrap_err().code(),
-            "yaml-node-limit-exceeded"
-        );
 
-        let huge_quoted = format!("[{}]", "\"a\" ".repeat(MAX_YAML_NODES + 16));
-        assert_eq!(
-            parse_strict_yaml(&huge_quoted).unwrap_err().code(),
-            "yaml-node-limit-exceeded"
-        );
+        let default_quoted = format!("[{}]", "\"a\" ".repeat(MAX_YAML_NODES + 16));
+        let default_adjacent_quoted = format!("[{}]", "\"a\"".repeat(MAX_YAML_NODES + 16));
+        let default_colons = format!("[{}]", ": ".repeat(MAX_YAML_FLOW_TOKENS + 16));
+        for (label, payload) in [
+            ("default-quoted", &default_quoted),
+            ("default-adjacent-quoted", &default_adjacent_quoted),
+            ("default-colons", &default_colons),
+        ] {
+            assert_eq!(
+                prescan_flow_limits(payload, StrictYamlLimits::DEFAULT)
+                    .unwrap_err()
+                    .code(),
+                "yaml-node-limit-exceeded",
+                "prescan_flow_limits(DEFAULT) MUST reject `{label}`"
+            );
+            assert_eq!(
+                parse_strict_yaml(payload).unwrap_err().code(),
+                "yaml-node-limit-exceeded",
+                "parse_strict_yaml MUST reject `{label}`"
+            );
+        }
 
-        let huge_adjacent_quoted = format!("[{}]", "\"a\"".repeat(MAX_YAML_NODES + 16));
-        assert_eq!(
-            parse_strict_yaml(&huge_adjacent_quoted).unwrap_err().code(),
-            "yaml-node-limit-exceeded"
+        // Kernel-generated flow-node & flow-token ceilings (`250,000` / `750,002`) must reject
+        // oversized payloads with diagnostics naming the exact limit exceeded.
+        let kernel_quoted = format!(
+            "[{}]",
+            "\"a\" ".repeat(MAX_KERNEL_GENERATED_YAML_FLOW_NODES + 16)
         );
+        assert!(kernel_quoted.len() < 4 * 1024 * 1024);
+        let kernel_quoted_err =
+            prescan_flow_limits(&kernel_quoted, StrictYamlLimits::KERNEL_GENERATED).unwrap_err();
+        assert_eq!(kernel_quoted_err.code(), "yaml-node-limit-exceeded");
+        let expected_flow_node_detail = format!(
+            "YAML document exceeds maximum flow-collection node budget of {MAX_KERNEL_GENERATED_YAML_FLOW_NODES}"
+        );
+        assert!(matches!(
+            kernel_quoted_err,
+            ModelError::StrictYaml {
+                kind: StrictYamlErrorKind::NodeLimitExceeded,
+                ref detail,
+                ..
+            } if detail == &expected_flow_node_detail
+        ));
 
-        let huge_colons = format!("[{}]", ": ".repeat(MAX_YAML_FLOW_TOKENS + 16));
-        assert_eq!(
-            parse_strict_yaml(&huge_colons).unwrap_err().code(),
-            "yaml-node-limit-exceeded"
+        let kernel_question_tokens = format!(
+            "[{}]",
+            "? ".repeat(MAX_KERNEL_GENERATED_YAML_FLOW_TOKENS + 16)
         );
+        assert!(kernel_question_tokens.len() < 4 * 1024 * 1024);
+        let kernel_token_err =
+            prescan_flow_limits(&kernel_question_tokens, StrictYamlLimits::KERNEL_GENERATED)
+                .unwrap_err();
+        assert_eq!(kernel_token_err.code(), "yaml-node-limit-exceeded");
+        let expected_flow_token_detail = format!(
+            "YAML document exceeds maximum flow-collection token budget of {MAX_KERNEL_GENERATED_YAML_FLOW_TOKENS}"
+        );
+        assert!(matches!(
+            kernel_token_err,
+            ModelError::StrictYaml {
+                kind: StrictYamlErrorKind::NodeLimitExceeded,
+                ref detail,
+                ..
+            } if detail == &expected_flow_token_detail
+        ));
 
-        let huge_anchors = format!("[{}]", "&a ".repeat(MAX_YAML_FLOW_TOKENS + 16));
-        assert_eq!(
-            parse_strict_yaml(&huge_anchors).unwrap_err().code(),
-            "yaml-node-limit-exceeded"
-        );
+        // Adversarial <= 4 MiB `[&a &a ...]`, `[!t !t ...]`, `[0,0,...]`, and `[a: 0,a: 0,...]`
+        // payloads must be rejected by `prescan_flow_limits` directly under BOTH DEFAULT and
+        // KERNEL_GENERATED limits before Saphyr buffers tokens.
+        let four_mib_anchors = format!("[{}]", "&a ".repeat((4 * 1024 * 1024 - 2) / 3));
+        assert!(four_mib_anchors.len() <= 4 * 1024 * 1024);
+        let four_mib_tags = format!("[{}]", "!t ".repeat((4 * 1024 * 1024 - 2) / 3));
+        assert!(four_mib_tags.len() <= 4 * 1024 * 1024);
+        let mut flow_maps_bomb = String::with_capacity(250_000);
+        flow_maps_bomb.push('[');
+        for idx in 0..(MAX_YAML_FLOW_SEQ_IMPLICIT_MAPS + 16) {
+            if idx > 0 {
+                flow_maps_bomb.push(',');
+            }
+            flow_maps_bomb.push_str("a: 0");
+        }
+        flow_maps_bomb.push(']');
+        assert!(flow_maps_bomb.len() < 4 * 1024 * 1024);
+
+        for (label, payload) in [
+            ("huge-commas", &huge_commas),
+            ("four-mib-anchors", &four_mib_anchors),
+            ("four-mib-tags", &four_mib_tags),
+            ("flow-maps-bomb", &flow_maps_bomb),
+        ] {
+            for limits in [
+                StrictYamlLimits::DEFAULT,
+                StrictYamlLimits::KERNEL_GENERATED,
+            ] {
+                assert_eq!(
+                    prescan_flow_limits(payload, limits).unwrap_err().code(),
+                    "yaml-node-limit-exceeded",
+                    "prescan_flow_limits MUST reject `{label}` under {limits:?}"
+                );
+                assert_eq!(
+                    parse_strict_yaml_with_limits(payload, limits)
+                        .unwrap_err()
+                        .code(),
+                    "yaml-node-limit-exceeded",
+                    "parse_strict_yaml_with_limits MUST reject `{label}` under {limits:?}"
+                );
+            }
+        }
 
         // JSON-style quoted key without space after colon (`"k":[...]`) must also enter flow mode.
         let json_style = format!("\"k\":[{}]", "0,".repeat(MAX_YAML_NODES + 8));
@@ -2080,7 +2561,9 @@ stream:
             ),
         ] {
             assert_eq!(
-                prescan_flow_limits(&payload).unwrap_err().code(),
+                prescan_flow_limits(&payload, StrictYamlLimits::DEFAULT)
+                    .unwrap_err()
+                    .code(),
                 "yaml-node-limit-exceeded",
                 "prescan_flow_limits MUST reject `{label}` directly before Saphyr runs"
             );
@@ -2251,37 +2734,71 @@ stream:
     fn rejects_nested_key_span_memory_amplification_fail_closed() {
         // Craft a valid-depth (32 < 64), valid-key-length (1000 <= MAX_YAML_KEY_BYTES, also within
         // YAML 1.2's 1024-char implicit-key token limit) nested mapping prefix (~32 KiB per
-        // RFC 6901 pointer) over a short flow sequence (~600 items, far below MAX_YAML_NODES) so
-        // cumulative SpanMap pointer bytes exceed MAX_YAML_SPAN_BYTES.
+        // RFC 6901 pointer) over a flow sequence (far below MAX_YAML_NODES): 600 items exceed the
+        // 16 MiB default span budget (rejected under DEFAULT, admitted under KERNEL_GENERATED),
+        // while ~2,100 items exceed MAX_KERNEL_GENERATED_YAML_SPAN_BYTES (64 MiB) and fail closed.
         let key_len = 1000usize;
         let key = "a".repeat(key_len);
         let levels = 32usize;
-        let items = (MAX_YAML_SPAN_BYTES / (levels * (key_len + 1))) + 32;
-        let mut yaml = String::with_capacity(levels * (key_len + 8) + items * 2 + 16);
-        for level in 0..levels {
-            yaml.push_str(&" ".repeat(level * 2));
-            yaml.push('"');
-            yaml.push_str(&key);
-            yaml.push_str("\":\n");
-        }
-        yaml.push_str(&" ".repeat(levels * 2));
-        yaml.push('[');
-        for idx in 0..items {
-            if idx > 0 {
-                yaml.push(',');
+        let build_nested = |items: usize| {
+            let mut yaml = String::with_capacity(levels * (key_len + 8) + items * 2 + 16);
+            for level in 0..levels {
+                yaml.push_str(&" ".repeat(level * 2));
+                yaml.push('"');
+                yaml.push_str(&key);
+                yaml.push_str("\":\n");
             }
-            yaml.push('0');
-        }
-        yaml.push_str("]\n");
+            yaml.push_str(&" ".repeat(levels * 2));
+            yaml.push('[');
+            for idx in 0..items {
+                if idx > 0 {
+                    yaml.push(',');
+                }
+                yaml.push('0');
+            }
+            yaml.push_str("]\n");
+            yaml
+        };
 
-        let err = parse_strict_yaml(&yaml).unwrap_err();
-        assert_eq!(err.code(), "yaml-span-bytes-limit-exceeded");
+        let mid_items = 600usize;
+        let approx_mid_bytes = mid_items * (levels * (key_len + 1) + SPAN_ENTRY_OVERHEAD_BYTES);
+        assert!(approx_mid_bytes > MAX_YAML_SPAN_BYTES);
+        assert!(approx_mid_bytes < MAX_KERNEL_GENERATED_YAML_SPAN_BYTES);
+        let mid_budget = build_nested(mid_items);
+
+        let default_err = parse_strict_yaml(&mid_budget).unwrap_err();
+        assert_eq!(default_err.code(), "yaml-span-bytes-limit-exceeded");
+        let default_detail = format!(
+            "YAML document exceeds maximum pointer span memory budget of {MAX_YAML_SPAN_BYTES} bytes"
+        );
         assert!(matches!(
-            err,
+            default_err,
             ModelError::StrictYaml {
                 kind: StrictYamlErrorKind::SpanBytesLimitExceeded,
+                ref detail,
                 ..
-            }
+            } if detail == &default_detail
+        ));
+
+        parse_strict_yaml_with_spans_and_limits(&mid_budget, StrictYamlLimits::KERNEL_GENERATED)
+            .unwrap();
+
+        let over_items = (MAX_KERNEL_GENERATED_YAML_SPAN_BYTES / (levels * (key_len + 1))) + 32;
+        let over_budget = build_nested(over_items);
+        let kernel_err =
+            parse_strict_yaml_with_limits(&over_budget, StrictYamlLimits::KERNEL_GENERATED)
+                .unwrap_err();
+        assert_eq!(kernel_err.code(), "yaml-span-bytes-limit-exceeded");
+        let kernel_detail = format!(
+            "YAML document exceeds maximum pointer span memory budget of {MAX_KERNEL_GENERATED_YAML_SPAN_BYTES} bytes"
+        );
+        assert!(matches!(
+            kernel_err,
+            ModelError::StrictYaml {
+                kind: StrictYamlErrorKind::SpanBytesLimitExceeded,
+                ref detail,
+                ..
+            } if detail == &kernel_detail
         ));
     }
 
