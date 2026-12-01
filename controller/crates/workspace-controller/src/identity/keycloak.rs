@@ -304,6 +304,12 @@ pub const MAPPER_APP_GROUPS: &str = "app-groups";
 /// Protocol mapper name on `stream-<name>-apps` emitting boolean `human: true`.
 pub const MAPPER_APP_HUMAN: &str = "app-human";
 
+/// Protocol mapper name on `stream-<name>-apps` emitting the user's username into the standard
+/// OIDC `preferred_username` claim on ID token, access token, and userinfo (`SPEC.md` §§5.7, 5.9).
+/// Display identity and Git-author attribution only; authorization remains strictly bound to `sub`
+/// and groups/roles, and the installation base keeps `editUsernameAllowed: false` on the realm.
+pub const MAPPER_APP_PREFERRED_USERNAME: &str = "app-preferred-username";
+
 /// Protocol mapper name on `stream-<name>-apps` emitting `aud: stream-<name>-kernel` on the access
 /// token only, which Keycloak's standard token exchange requires of the `subject_token` that
 /// `stream-<name>-kernel` exchanges (`SPEC.md` §5.9).
@@ -3839,10 +3845,13 @@ fn desired_login_protocol_mappers(
 }
 
 /// Desired protocol mappers for `stream-<name>-apps` (`SPEC.md` §§5.7, 5.9): group paths for the
-/// login proxy's `--allowed-group`, `human: true`, — exclusively when
-/// `isolated_confirmation_origin == true` — `nexus_channel: "first-party"`, and — only while
-/// `stream-<name>-kernel` is reconciled — `aud: stream-<name>-kernel` on the access token so that
-/// client may exchange it. Never `aud: stream-<name>` nor `<core.kernelAudience>` (`D19`).
+/// login proxy's `--allowed-group`, `human: true`, `preferred_username` (standard OIDC display
+/// identity and Git-author attribution mapped from the user's `username` onto ID token, access
+/// token, and userinfo while keeping `defaultClientScopes: ["basic"]` — never used for
+/// authorization), — exclusively when `isolated_confirmation_origin == true` —
+/// `nexus_channel: "first-party"`, and — only while `stream-<name>-kernel` is reconciled —
+/// `aud: stream-<name>-kernel` on the access token so that client may exchange it. Never
+/// `aud: stream-<name>` nor `<core.kernelAudience>` (`D19`).
 fn desired_app_protocol_mappers(
     group_claim: &str,
     kernel_exchange_client: Option<&str>,
@@ -3872,6 +3881,19 @@ fn desired_app_protocol_mappers(
                 ("claim.name", "human".to_owned()),
                 ("claim.value", "true".to_owned()),
                 ("jsonType.label", "boolean".to_owned()),
+                ("id.token.claim", "true".to_owned()),
+                ("access.token.claim", "true".to_owned()),
+                ("userinfo.token.claim", "true".to_owned()),
+            ],
+        },
+        DesiredProtocolMapper {
+            name: Cow::Borrowed(MAPPER_APP_PREFERRED_USERNAME),
+            protocol: "openid-connect",
+            protocol_mapper: "oidc-usermodel-property-mapper",
+            config: vec![
+                ("user.attribute", "username".to_owned()),
+                ("claim.name", "preferred_username".to_owned()),
+                ("jsonType.label", "String".to_owned()),
                 ("id.token.claim", "true".to_owned()),
                 ("access.token.claim", "true".to_owned()),
                 ("userinfo.token.claim", "true".to_owned()),

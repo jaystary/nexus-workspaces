@@ -73,7 +73,8 @@ def client_uuid(tok, realm, client_id):
 
 
 ALLOWED_CLIENT_ADMIN_MAPPERS = (
-    "oidc-audience-mapper,oidc-group-membership-mapper,oidc-hardcoded-claim-mapper"
+    "oidc-audience-mapper,oidc-group-membership-mapper,oidc-hardcoded-claim-mapper,"
+    "oidc-usermodel-client-role-mapper,oidc-usermodel-property-mapper"
 )
 
 
@@ -306,6 +307,8 @@ def person_login(cfg):
         return {"ok": True, "tokenStatus": status, "claims": {
             "azp": claims.get("azp"), "aud": aud if isinstance(aud, list) else ([aud] if aud else []),
             "groups": claims.get(cfg["groupClaim"]), "idTokenGroups": id_claims.get(cfg["groupClaim"]),
+            "preferredUsername": claims.get("preferred_username"),
+            "idTokenPreferredUsername": id_claims.get("preferred_username"),
             "human": claims.get("human"), "lifetime": claims.get("exp", 0) - claims.get("iat", 0),
         }}
     finally:

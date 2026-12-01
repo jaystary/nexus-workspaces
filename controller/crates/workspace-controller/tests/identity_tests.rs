@@ -66,15 +66,16 @@ use workspace_controller::identity::{
     KeycloakAdapterConfig, KeycloakIdentityAdapter, LOGIN_ACCESS_TOKEN_LIFESPAN_SECS,
     LOGIN_DEFAULT_CLIENT_SCOPE, LOGIN_PKCE_METHOD, MAPPER_APP_CHANNEL, MAPPER_APP_GROUPS,
     MAPPER_APP_HOST_SERVICE_EXCHANGE_AUDIENCE_PREFIX, MAPPER_APP_HUMAN,
-    MAPPER_APP_KERNEL_EXCHANGE_AUDIENCE, MAPPER_HOST_SERVICE_AUDIENCE, MAPPER_HOST_SERVICE_HUMAN,
-    MAPPER_HOST_SERVICE_ROLES, MAPPER_KERNEL_AUDIENCE, MAPPER_KERNEL_CHANNEL, MAPPER_KERNEL_HUMAN,
-    MAPPER_KERNEL_ROLES, MAPPER_MCP_APPLICATION_ROLES, MAPPER_MCP_CHANNEL,
-    MAPPER_MCP_DESTINATION_CLEARANCE, MAPPER_MCP_HUMAN, MAPPER_MCP_KERNEL_APPLICATION_ROLES,
-    MAPPER_MCP_KERNEL_AUDIENCE, MAPPER_MCP_KERNEL_CHANNEL, MAPPER_MCP_KERNEL_EXCHANGE_AUDIENCE,
-    MAPPER_MCP_KERNEL_HUMAN, MAPPER_MCP_KERNEL_ROLES, MAPPER_MCP_RESOURCE_AUDIENCE,
-    MAPPER_MCP_TRUST_TIER, MAPPER_STREAM_AUDIENCE, MAPPER_STREAM_GROUPS, MAPPER_STREAM_HUMAN,
-    MCP_LOOPBACK_REDIRECT_URI, MCP_SCOPE_DRAFT, MCP_SCOPE_READ, MCP_SCOPE_UPLOAD, McpOperation,
-    PublicJwks, RFC7523_JWT_BEARER_ASSERTION_TYPE, RFC8693_ACCESS_TOKEN_TYPE,
+    MAPPER_APP_KERNEL_EXCHANGE_AUDIENCE, MAPPER_APP_PREFERRED_USERNAME,
+    MAPPER_HOST_SERVICE_AUDIENCE, MAPPER_HOST_SERVICE_HUMAN, MAPPER_HOST_SERVICE_ROLES,
+    MAPPER_KERNEL_AUDIENCE, MAPPER_KERNEL_CHANNEL, MAPPER_KERNEL_HUMAN, MAPPER_KERNEL_ROLES,
+    MAPPER_MCP_APPLICATION_ROLES, MAPPER_MCP_CHANNEL, MAPPER_MCP_DESTINATION_CLEARANCE,
+    MAPPER_MCP_HUMAN, MAPPER_MCP_KERNEL_APPLICATION_ROLES, MAPPER_MCP_KERNEL_AUDIENCE,
+    MAPPER_MCP_KERNEL_CHANNEL, MAPPER_MCP_KERNEL_EXCHANGE_AUDIENCE, MAPPER_MCP_KERNEL_HUMAN,
+    MAPPER_MCP_KERNEL_ROLES, MAPPER_MCP_RESOURCE_AUDIENCE, MAPPER_MCP_TRUST_TIER,
+    MAPPER_STREAM_AUDIENCE, MAPPER_STREAM_GROUPS, MAPPER_STREAM_HUMAN, MCP_LOOPBACK_REDIRECT_URI,
+    MCP_SCOPE_DRAFT, MCP_SCOPE_READ, MCP_SCOPE_UPLOAD, McpOperation, PublicJwks,
+    RFC7523_JWT_BEARER_ASSERTION_TYPE, RFC8693_ACCESS_TOKEN_TYPE,
     RFC8693_TOKEN_EXCHANGE_GRANT_TYPE, ReconcileAction, STREAM_KERNEL_EXCHANGE_SUBJECT,
     STREAM_MCP_EXCHANGE_SUBJECT, StreamClientIdTemplate, StreamIdentitySource,
     StreamIdentityTarget, StreamMcpRegistration, StreamSaIssuer, TRUST_TIER_CLOUD_CONNECTOR,
@@ -7253,7 +7254,7 @@ async fn app_login_client_created_repaired_removed_and_foreign_refused() {
             .is_none()
     );
 
-    // 2. Declared applications with the kernel: exactly the callback, public, three mappers.
+    // 2. Declared applications with the kernel: exact callback, public, and exact mappers.
     let with_apps = || {
         StreamIdentityTarget::new(alpha.clone(), Lifecycle::Active)
             .with_uses_kernel(true)
@@ -7293,6 +7294,7 @@ async fn app_login_client_created_repaired_removed_and_foreign_refused() {
             MAPPER_APP_GROUPS.to_owned(),
             MAPPER_APP_HUMAN.to_owned(),
             MAPPER_APP_KERNEL_EXCHANGE_AUDIENCE.to_owned(),
+            MAPPER_APP_PREFERRED_USERNAME.to_owned(),
         ])
     );
     let groups_mapper = apps["protocolMappers"]
@@ -7304,6 +7306,42 @@ async fn app_login_client_created_repaired_removed_and_foreign_refused() {
         .clone();
     assert_eq!(groups_mapper["config"]["id.token.claim"], "true");
     assert_eq!(groups_mapper["config"]["access.token.claim"], "false");
+    let preferred_username_mapper = apps["protocolMappers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == MAPPER_APP_PREFERRED_USERNAME)
+        .unwrap()
+        .clone();
+    assert_eq!(preferred_username_mapper["protocol"], "openid-connect");
+    assert_eq!(
+        preferred_username_mapper["protocolMapper"],
+        "oidc-usermodel-property-mapper"
+    );
+    assert_eq!(
+        preferred_username_mapper["config"]["user.attribute"],
+        "username"
+    );
+    assert_eq!(
+        preferred_username_mapper["config"]["claim.name"],
+        "preferred_username"
+    );
+    assert_eq!(
+        preferred_username_mapper["config"]["jsonType.label"],
+        "String"
+    );
+    assert_eq!(
+        preferred_username_mapper["config"]["id.token.claim"],
+        "true"
+    );
+    assert_eq!(
+        preferred_username_mapper["config"]["access.token.claim"],
+        "true"
+    );
+    assert_eq!(
+        preferred_username_mapper["config"]["userinfo.token.claim"],
+        "true"
+    );
     let aud_mapper = apps["protocolMappers"]
         .as_array()
         .unwrap()
@@ -7445,12 +7483,19 @@ async fn app_login_client_created_repaired_removed_and_foreign_refused() {
         ReconcileAction::Updated
     );
 
-    // 4. Without the kernel the exchange audience goes away.
+    // 4. Without the kernel the exchange audience goes away, while display/login mappers stay.
     reconcile(StreamIdentityTarget::new(alpha.clone(), Lifecycle::Active).with_applications(true))
         .await
         .unwrap();
     let no_kernel = server.get_client_by_client_id("stream-alpha-apps").unwrap();
-    assert!(!mapper_names(&no_kernel).contains(MAPPER_APP_KERNEL_EXCHANGE_AUDIENCE));
+    assert_eq!(
+        mapper_names(&no_kernel),
+        BTreeSet::from([
+            MAPPER_APP_GROUPS.to_owned(),
+            MAPPER_APP_HUMAN.to_owned(),
+            MAPPER_APP_PREFERRED_USERNAME.to_owned(),
+        ])
+    );
 
     // 5. Sleeping keeps it; removing the applications removes only `-apps`.
     reconcile(
@@ -7574,6 +7619,227 @@ async fn app_login_client_created_repaired_removed_and_foreign_refused() {
         )
     );
     assert!(server.get_client_by_client_id("stream-foreign").is_none());
+
+    let _ = fs::remove_dir_all(sa_path.parent().unwrap());
+}
+
+/// `SPEC.md` §§5.7, 5.9: `stream-<name>-apps` reconciles `app-preferred-username`
+/// (`oidc-usermodel-property-mapper`, `user.attribute: "username"`, `claim.name: "preferred_username"`,
+/// `jsonType.label: "String"` on ID token, access token, and userinfo) while keeping
+/// `defaultClientScopes: ["basic"]`, repairs missing, config-tampered, wrong-type, or duplicated
+/// mapper drift idempotently, and never widens non-`-apps` clients.
+#[tokio::test]
+async fn app_login_client_preferred_username_mapper_and_drift_repair() {
+    let ctrl_key = TestRsaKeypair::from_prime_offsets("ctrl-apps-pu", KEY_PAIR_CONTROLLER);
+    let key_a = TestRsaKeypair::from_prime_offsets("apps-pu-k1", KEY_PAIR_STREAM_A_V1);
+    let host_issuer = "https://kubernetes.default.svc.cluster.local";
+    let entry_domain = "streams.nordwerk.example.org";
+    let app_domain = "apps.nordwerk.example.org";
+
+    let server = MockKeycloakServer::start(
+        "nordwerk-apps-pu",
+        "workspace-controller-apps-pu",
+        &ctrl_key,
+        host_issuer,
+        false,
+    )
+    .await;
+    let ctrl_jwt =
+        make_controller_sa_jwt(&ctrl_key, host_issuer, &server.realm_issuer(), "apps-pu-01");
+    let sa_path = write_temp_sa_token("ws-apps-pu", &ctrl_jwt);
+
+    let alpha = StreamName::parse("alpha").unwrap();
+    let fetcher = MapJwksFetcher::default();
+    fetcher.set_keys("alpha", &[&key_a]);
+
+    let mut cfg = server.adapter_config(sa_path.clone(), StreamClientIdTemplate::default());
+    cfg.kernel_audience = Some("nordwerk-kernel-api".to_owned());
+    cfg.app_domain = Some(app_domain.to_owned());
+    let reconciler = IdentityReconciler::new(
+        IdentityReconcilerConfig::new(entry_domain).unwrap(),
+        fetcher,
+        KeycloakIdentityAdapter::new(cfg).unwrap(),
+    );
+
+    let target = StreamIdentityTarget::new(alpha.clone(), Lifecycle::Active)
+        .with_uses_kernel(true)
+        .with_applications(true)
+        .with_isolated_confirmation_origin(true);
+
+    let assert_preferred_username_mapper = |client: &Map<String, Value>| {
+        assert_eq!(
+            client["defaultClientScopes"],
+            json!([LOGIN_DEFAULT_CLIENT_SCOPE]),
+            "stream-alpha-apps must stay locked to defaultClientScopes: [\"basic\"]"
+        );
+        let matching: Vec<&Value> = client["protocolMappers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["name"] == MAPPER_APP_PREFERRED_USERNAME)
+            .collect();
+        assert_eq!(
+            matching.len(),
+            1,
+            "expected exactly one {MAPPER_APP_PREFERRED_USERNAME} mapper"
+        );
+        let mapper = matching[0];
+        assert_eq!(mapper["protocol"], "openid-connect");
+        assert_eq!(mapper["protocolMapper"], "oidc-usermodel-property-mapper");
+        assert_eq!(mapper["config"]["user.attribute"], "username");
+        assert_eq!(mapper["config"]["claim.name"], "preferred_username");
+        assert_eq!(mapper["config"]["jsonType.label"], "String");
+        assert_eq!(mapper["config"]["id.token.claim"], "true");
+        assert_eq!(mapper["config"]["access.token.claim"], "true");
+        assert_eq!(mapper["config"]["userinfo.token.claim"], "true");
+    };
+
+    // 1. Initial reconcile attaches `app-preferred-username` and is idempotent on repeat.
+    assert_eq!(
+        reconciler.reconcile_stream(&target).await.unwrap().action,
+        ReconcileAction::Created
+    );
+    let apps = server.get_client_by_client_id("stream-alpha-apps").unwrap();
+    assert_preferred_username_mapper(&apps);
+
+    // Non-`-apps` clients must NOT gain `app-preferred-username` (zero security-boundary widening).
+    for non_apps in ["stream-alpha", "stream-alpha-login", "stream-alpha-kernel"] {
+        let client = server.get_client_by_client_id(non_apps).unwrap();
+        let has_pu = client
+            .get("protocolMappers")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter().any(|m| {
+                    m["name"] == MAPPER_APP_PREFERRED_USERNAME
+                        || m["config"]["claim.name"] == "preferred_username"
+                })
+            });
+        assert!(
+            !has_pu,
+            "{non_apps} must not carry preferred_username mapper"
+        );
+    }
+
+    let before_idle = server.metrics();
+    assert_eq!(
+        reconciler.reconcile_stream(&target).await.unwrap().action,
+        ReconcileAction::Unchanged
+    );
+    let after_idle = server.metrics();
+    assert_eq!(
+        (
+            after_idle.admin_updates,
+            after_idle.mapper_creates,
+            after_idle.mapper_updates,
+            after_idle.mapper_deletes,
+        ),
+        (
+            before_idle.admin_updates,
+            before_idle.mapper_creates,
+            before_idle.mapper_updates,
+            before_idle.mapper_deletes,
+        )
+    );
+
+    // 2. Dropping `app-preferred-username` triggers repair and returns to Unchanged.
+    server.mutate_client_by_client_id("stream-alpha-apps", |c| {
+        c["protocolMappers"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|m| m["name"] != MAPPER_APP_PREFERRED_USERNAME);
+    });
+    assert_eq!(
+        reconciler.reconcile_stream(&target).await.unwrap().action,
+        ReconcileAction::Updated
+    );
+    assert_preferred_username_mapper(&server.get_client_by_client_id("stream-alpha-apps").unwrap());
+    assert_eq!(
+        reconciler.reconcile_stream(&target).await.unwrap().action,
+        ReconcileAction::Unchanged
+    );
+
+    // 3. Tampering any of the six config keys (`user.attribute`, `claim.name`, `jsonType.label`,
+    //    `id.token.claim`, `access.token.claim`, `userinfo.token.claim`) triggers in-place repair
+    //    and restores every field.
+    for (tamper_key, tamper_val) in [
+        ("user.attribute", "email"),
+        ("claim.name", "sub"),
+        ("jsonType.label", "boolean"),
+        ("id.token.claim", "false"),
+        ("access.token.claim", "false"),
+        ("userinfo.token.claim", "false"),
+    ] {
+        server.mutate_client_by_client_id("stream-alpha-apps", |c| {
+            let mapper = c["protocolMappers"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|m| m["name"] == MAPPER_APP_PREFERRED_USERNAME)
+                .unwrap();
+            mapper["config"]
+                .as_object_mut()
+                .unwrap()
+                .insert(tamper_key.to_owned(), json!(tamper_val));
+        });
+        assert_eq!(
+            reconciler.reconcile_stream(&target).await.unwrap().action,
+            ReconcileAction::Updated,
+            "tampering {tamper_key}={tamper_val} must trigger repair"
+        );
+        assert_preferred_username_mapper(
+            &server.get_client_by_client_id("stream-alpha-apps").unwrap(),
+        );
+        assert_eq!(
+            reconciler.reconcile_stream(&target).await.unwrap().action,
+            ReconcileAction::Unchanged
+        );
+    }
+
+    // 4. Tampering `protocolMapper` type replaces the mapper cleanly via DELETE + POST.
+    server.mutate_client_by_client_id("stream-alpha-apps", |c| {
+        let mapper = c["protocolMappers"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|m| m["name"] == MAPPER_APP_PREFERRED_USERNAME)
+            .unwrap();
+        mapper.as_object_mut().unwrap().insert(
+            "protocolMapper".to_owned(),
+            json!("oidc-hardcoded-claim-mapper"),
+        );
+    });
+    assert_eq!(
+        reconciler.reconcile_stream(&target).await.unwrap().action,
+        ReconcileAction::Updated
+    );
+    assert_preferred_username_mapper(&server.get_client_by_client_id("stream-alpha-apps").unwrap());
+    assert_eq!(
+        reconciler.reconcile_stream(&target).await.unwrap().action,
+        ReconcileAction::Unchanged
+    );
+
+    // 5. Duplicate `app-preferred-username` entries are deduplicated cleanly.
+    server.mutate_client_by_client_id("stream-alpha-apps", |c| {
+        let mappers = c["protocolMappers"].as_array_mut().unwrap();
+        let mut dup = mappers
+            .iter()
+            .find(|m| m["name"] == MAPPER_APP_PREFERRED_USERNAME)
+            .unwrap()
+            .clone();
+        dup.as_object_mut()
+            .unwrap()
+            .insert("id".to_owned(), json!("dup-preferred-username-id"));
+        mappers.push(dup);
+    });
+    assert_eq!(
+        reconciler.reconcile_stream(&target).await.unwrap().action,
+        ReconcileAction::Updated
+    );
+    assert_preferred_username_mapper(&server.get_client_by_client_id("stream-alpha-apps").unwrap());
+    assert_eq!(
+        reconciler.reconcile_stream(&target).await.unwrap().action,
+        ReconcileAction::Unchanged
+    );
 
     let _ = fs::remove_dir_all(sa_path.parent().unwrap());
 }
@@ -8744,7 +9010,8 @@ async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isola
     let key_b1 = TestRsaKeypair::from_prime_offsets("ux1a-beta-k1", KEY_PAIR_STREAM_B_V1);
 
     // 1. Bootstrap realm with `allowedProtocolMapperTypesForClientAdministrators` including
-    //    `oidc-usermodel-client-role-mapper`, zero `manage-realm` granted to controller.
+    //    `oidc-usermodel-client-role-mapper` and `oidc-usermodel-property-mapper`, zero
+    //    `manage-realm` granted to controller.
     let admin = kc.master_token().await;
     let post = http::Method::POST;
     let (status, body) = kc
@@ -8758,7 +9025,7 @@ async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isola
                 "enabled": true,
                 "sslRequired": "none",
                 "attributes": {
-                    "allowedProtocolMapperTypesForClientAdministrators": "oidc-audience-mapper,oidc-group-membership-mapper,oidc-hardcoded-claim-mapper,oidc-usermodel-client-role-mapper",
+                    "allowedProtocolMapperTypesForClientAdministrators": "oidc-audience-mapper,oidc-group-membership-mapper,oidc-hardcoded-claim-mapper,oidc-usermodel-client-role-mapper,oidc-usermodel-property-mapper",
                 },
             }))
             .unwrap(),
@@ -9086,6 +9353,65 @@ async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isola
             .unwrap()
             .action,
         ReconcileAction::Unchanged
+    );
+
+    // 2c. Live Keycloak 26.8.2 verification of `app-preferred-username` mapper + drift repair
+    //     under least-privilege `manage-clients` (zero `manage-realm`).
+    let (_, alpha_apps_mappers) = kc
+        .admin(
+            http::Method::GET,
+            &format!("/clients/{alpha_apps_uuid}/protocol-mappers/models"),
+            &admin,
+            None,
+        )
+        .await;
+    let pu_mapper = alpha_apps_mappers
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == MAPPER_APP_PREFERRED_USERNAME)
+        .expect("live stream-alpha-apps must carry app-preferred-username mapper");
+    assert_eq!(pu_mapper["protocol"], "openid-connect");
+    assert_eq!(
+        pu_mapper["protocolMapper"],
+        "oidc-usermodel-property-mapper"
+    );
+    assert_eq!(pu_mapper["config"]["user.attribute"], "username");
+    assert_eq!(pu_mapper["config"]["claim.name"], "preferred_username");
+    assert_eq!(pu_mapper["config"]["jsonType.label"], "String");
+    assert_eq!(pu_mapper["config"]["id.token.claim"], "true");
+    assert_eq!(pu_mapper["config"]["access.token.claim"], "true");
+    assert_eq!(pu_mapper["config"]["userinfo.token.claim"], "true");
+    let pu_mapper_id = pu_mapper["id"].as_str().unwrap().to_owned();
+    let (st_del, del_body) = kc
+        .admin(
+            http::Method::DELETE,
+            &format!("/clients/{alpha_apps_uuid}/protocol-mappers/models/{pu_mapper_id}"),
+            &admin,
+            None,
+        )
+        .await;
+    assert_eq!(
+        st_del, 204,
+        "deleting live app-preferred-username failed: {del_body}"
+    );
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&alpha_target)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Updated,
+        "live reconcile must repair dropped app-preferred-username"
+    );
+    assert_eq!(
+        reconciler
+            .reconcile_stream(&alpha_target)
+            .await
+            .unwrap()
+            .action,
+        ReconcileAction::Unchanged,
+        "live reconcile after app-preferred-username repair must be idempotent"
     );
 
     // 3. Wire Keycloak groups (`/werkhof/alpha/admin` -> `stream-alpha` role `admin`,
@@ -9590,8 +9916,37 @@ async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isola
         .await;
     assert_eq!(status, 200, "PKCE stream-alpha-apps login failed: {fp_tok}");
     let fp_raw = fp_tok["access_token"].as_str().unwrap().to_owned();
-    let fp_raw_claims =
-        DecodedJwtClaims::from_json_value(&decode_jwt_part(&fp_raw, 1).unwrap()).unwrap();
+    let fp_raw_json = decode_jwt_part(&fp_raw, 1).unwrap();
+    let fp_id_json = decode_jwt_part(fp_tok["id_token"].as_str().unwrap(), 1).unwrap();
+    assert_eq!(
+        fp_raw_json
+            .get("preferred_username")
+            .and_then(Value::as_str),
+        Some("alice-ux1a"),
+        "live stream-alpha-apps access_token must carry preferred_username: {fp_raw_json}"
+    );
+    assert_eq!(
+        fp_id_json.get("preferred_username").and_then(Value::as_str),
+        Some("alice-ux1a"),
+        "live stream-alpha-apps id_token must carry preferred_username: {fp_id_json}"
+    );
+    let bearer_fp = format!("Bearer {fp_raw}");
+    let (ui_status, _, ui_body) = kc
+        .send_raw(
+            http::Method::GET,
+            &format!("/realms/{realm}/protocol/openid-connect/userinfo"),
+            &[("Authorization", bearer_fp.as_str())],
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(ui_status, 200, "live userinfo failed: {ui_body}");
+    let ui_json: Value = serde_json::from_str(&ui_body).unwrap();
+    assert_eq!(
+        ui_json.get("preferred_username").and_then(Value::as_str),
+        Some("alice-ux1a"),
+        "live stream-alpha-apps userinfo must carry preferred_username: {ui_json}"
+    );
+    let fp_raw_claims = DecodedJwtClaims::from_json_value(&fp_raw_json).unwrap();
     assert_eq!(
         fp_raw_claims.nexus_channel.as_deref(),
         Some(CHANNEL_FIRST_PARTY)
@@ -9615,6 +9970,10 @@ async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isola
         "live first-party RFC 8693 exchange at stream-alpha-kernel failed: {fp_exchanged}"
     );
     let fp_ex_json = decode_jwt_part(fp_exchanged["access_token"].as_str().unwrap(), 1).unwrap();
+    assert!(
+        fp_ex_json.get("preferred_username").is_none(),
+        "exchanged kernel token must remain minimal without preferred_username: {fp_ex_json}"
+    );
     // D19 live proof: requesting `audience=<kernelAudience>` on a Stream that ALSO declares
     // `hostServices[].audience` yields exact single audience `<kernelAudience>` with ZERO
     // `<moduleAudience>` leak!
@@ -9771,6 +10130,10 @@ async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isola
         "host-service exchange token must never carry kernel nexus_channel: {mod_ex_json}"
     );
     assert!(
+        mod_ex_json.get("preferred_username").is_none(),
+        "host-service exchange token must remain minimal without preferred_username: {mod_ex_json}"
+    );
+    assert!(
         mod_ex_json
             .get("roles")
             .and_then(Value::as_array)
@@ -9814,6 +10177,10 @@ async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isola
         "omitting audience on stream-alpha-host-catalog-api must emit ONLY moduleAudience: {mod_noaud_json}"
     );
     assert!(mod_noaud_json.get("nexus_channel").is_none());
+    assert!(
+        mod_noaud_json.get("preferred_username").is_none(),
+        "omitted-audience host-service exchange token must remain minimal without preferred_username: {mod_noaud_json}"
+    );
 
     // 3. Requesting `kernelAudience` OR an undeclared enabled realm client (`undeclared-target-api`)
     //    at `stream-alpha-host-catalog-api` is REFUSED fail-closed (400)!
@@ -9895,6 +10262,22 @@ async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isola
     );
     let beta_apps_raw = beta_apps_tok["access_token"].as_str().unwrap().to_owned();
     let beta_apps_json = decode_jwt_part(&beta_apps_raw, 1).unwrap();
+    let beta_apps_id_json =
+        decode_jwt_part(beta_apps_tok["id_token"].as_str().unwrap(), 1).unwrap();
+    assert_eq!(
+        beta_apps_json
+            .get("preferred_username")
+            .and_then(Value::as_str),
+        Some("alice-ux1a"),
+        "unisolated stream-beta-apps access_token must carry preferred_username: {beta_apps_json}"
+    );
+    assert_eq!(
+        beta_apps_id_json
+            .get("preferred_username")
+            .and_then(Value::as_str),
+        Some("alice-ux1a"),
+        "unisolated stream-beta-apps id_token must carry preferred_username: {beta_apps_id_json}"
+    );
     assert!(
         beta_apps_json.get("nexus_channel").is_none(),
         "unisolated stream-beta-apps must omit nexus_channel: {beta_apps_json}"
@@ -9926,6 +10309,10 @@ async fn keycloak_live_ux1a_mcp_oauth_trust_tiers_scopes_roles_and_channel_isola
     assert!(
         beta_ex_json.get("nexus_channel").is_none(),
         "unisolated stream-beta-kernel must omit nexus_channel: {beta_ex_json}"
+    );
+    assert!(
+        beta_ex_json.get("preferred_username").is_none(),
+        "unisolated stream-beta-kernel must remain minimal without preferred_username: {beta_ex_json}"
     );
     // Stream `beta` is NOT in `host_service_audiences[0].streams` (`["alpha"]`), so requesting
     // `audience=<moduleAudience>` from `stream-beta-kernel` is REFUSED fail-closed (400)!
@@ -10514,6 +10901,7 @@ async fn kernel_exchange_host_service_audiences_scoping_drift_repair_and_refusal
             format!("{MAPPER_APP_HOST_SERVICE_EXCHANGE_AUDIENCE_PREFIX}shared-api"),
             MAPPER_APP_HUMAN.to_owned(),
             MAPPER_APP_KERNEL_EXCHANGE_AUDIENCE.to_owned(),
+            MAPPER_APP_PREFERRED_USERNAME.to_owned(),
         ]
     );
     assert_eq!(
@@ -10523,6 +10911,7 @@ async fn kernel_exchange_host_service_audiences_scoping_drift_repair_and_refusal
             format!("{MAPPER_APP_HOST_SERVICE_EXCHANGE_AUDIENCE_PREFIX}shared-api"),
             MAPPER_APP_HUMAN.to_owned(),
             MAPPER_APP_KERNEL_EXCHANGE_AUDIENCE.to_owned(),
+            MAPPER_APP_PREFERRED_USERNAME.to_owned(),
         ]
     );
     assert!(
