@@ -21,3 +21,12 @@ Host prerequisites (`preflight-checks.yaml`) are defined in `WS0c`, and the clou
 ```sh
 make e2e-sandbox E2E_MODE=dual E2E_NAMESPACE=agent2
 ```
+
+## Scale Ceilings (`U14`), Alert Evaluation (`W42`), and Cost Reconciliation (`U13`)
+
+`harness/probes/scale/` provides strictly offline checks plus opt-in throwaway-host drivers (`SPEC.md` §§9.5, 10.5):
+
+- **`scale_harness.py`**: builds incremental Stream scaling plans (`--dry-run` default, zero cluster calls) and runs live throwaway measurements (`--live --confirm-throwaway-host --throwaway-context <ctx> --throwaway-metrics-url <url>` requiring cluster marker `workspace-ci/workspace-throwaway-host-marker: throwaway="true"`). Benchmarks concurrent virtual-API writes against embedded SQLite (`run_concurrent_sqlite_write_probe`, configurable `--sqlite-concurrency` and `--sqlite-ops`, guaranteed `finally` zero-leftover cleanup) paired with before/after virtual `/metrics` deltas (`etcd_request_duration_seconds` + `apiserver_storage_size_bytes` / legacy `apiserver_storage_db_total_size_in_bytes`), and collects Ceiling 3 per-pod/container regular-container request breakdowns (`collect_control_plane_request_breakdown`).
+- **`throwaway_driver.py`**: sanitized, `W7`-neutral in-repo Stream rollout driver wired into `scale_harness.py --live --rollout-driver in-repo` (never provisions cloud infrastructure; supports arbitrary `N = 1..30+` steps, digest-pinned `restricted`-PSS own-pool load pods, per-step alert snapshots preserving `activeAt`, node instance counts, Ceiling 3 breakdown persistence via `--meta-out`, and `finally` namespace teardown).
+- **`alert_eval.py`**: validates rendered `charts/installation/templates/alerts.yaml` `PrometheusRule` metadata/PromQL across all `10/10` rules (`6` ceilings + `0`-Stream-safe `WorkspaceHostCeilingMetricsAbsent` guard), runs deterministic synthetic breach checks, and simulates multi-step `1–30 min` `for`-window `inactive -> pending -> firing -> inactive` transitions with persisted `activeAt` timestamps (`AlertRuleStateMachine`, `evaluate_for_window_transitions`).
+- **`cur_reconcile.py`**: reconciles strictly sanitized 37-column AWS CUR 2.0 / SCAD slices against `K3` hourly usage records (enforcing `W13`/`W21` and fail-closed redaction of unredacted account IDs, ARNs, and PII).

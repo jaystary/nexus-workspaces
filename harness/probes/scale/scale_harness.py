@@ -30,19 +30,24 @@ from __future__ import annotations
 
 import argparse
 import base64
+import concurrent.futures
+import contextlib
 from dataclasses import asdict, dataclass
 import importlib.util
 import json
 import math
 from pathlib import Path
 import re
+import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 import yaml
 
@@ -97,6 +102,16 @@ DEFAULT_STEPS: tuple[int, ...] = (1, 5, 10, 15, 20, 25, 30)  # Vorschlag
 DEFAULT_OWN_POOL_RATIO: float = 0.25  # Vorschlag
 DEFAULT_HEADROOM_FACTOR: float = 1.25  # Vorschlag: 25% headroom over observed p99
 DEFAULT_SQLITE_WRITE_OPS_PER_STREAM: int = 20  # Vorschlag
+DEFAULT_SQLITE_WRITE_CONCURRENCY: int = 4  # Vorschlag
+SQLITE_PROBE_PREFIX = "ws-u14-probe"
+SQLITE_LOCK_ERROR_TOKENS: tuple[str, ...] = (
+    "database is locked",
+    "sqlite_busy",
+    "sqlite_locked",
+    "too many requests",
+    "storage error",
+    "context deadline exceeded",
+)
 THROWAWAY_MARKER_NAMESPACE = "workspace-ci"  # SPEC.md §13
 THROWAWAY_MARKER_CONFIGMAP = "workspace-throwaway-host-marker"  # Vorschlag
 
@@ -156,6 +171,7 @@ class ScaleHarnessConfig:
     own_pool_ratio: float = DEFAULT_OWN_POOL_RATIO
     headroom_factor: float = DEFAULT_HEADROOM_FACTOR
     sqlite_write_ops_per_stream: int = DEFAULT_SQLITE_WRITE_OPS_PER_STREAM
+    sqlite_write_concurrency: int = DEFAULT_SQLITE_WRITE_CONCURRENCY
     run_id: str = "u14"
 
 
@@ -178,6 +194,51 @@ class StepPlan:
     size_distribution: dict[str, int]
     promql_queries: dict[str, str]
     sqlite_probe_ops_per_stream: int
+    sqlite_probe_concurrency: int = DEFAULT_SQLITE_WRITE_CONCURRENCY
+
+
+@dataclass(frozen=True)
+class VirtualApiStorageSnapshot:
+    db_size_bytes: float | None
+    etcd_create_buckets: dict[str, float]
+    etcd_create_sum_seconds: float
+    etcd_create_count: float
+    etcd_error_count: float
+
+
+@dataclass(frozen=True)
+class VirtualApiStorageDelta:
+    db_size_bytes_before: float | None
+    db_size_bytes_after: float | None
+    etcd_create_count_delta: int
+    etcd_create_mean_ms: float | None
+    etcd_create_p50_ms: float | None
+    etcd_create_p95_ms: float | None
+    etcd_create_p99_ms: float | None
+    etcd_error_delta: float
+
+
+@dataclass(frozen=True)
+class SqliteWriteBenchmarkResult:
+    stream_name: str
+    concurrency: int
+    total_ops: int
+    successful_ops: int
+    failed_ops: int
+    lock_contention_errors: int
+    client_write_latencies_ms: tuple[float, ...]
+    storage_delta: VirtualApiStorageDelta | None
+    cleaned_up_objects: int
+    leftover_objects: int
+
+
+@dataclass(frozen=True)
+class ControlPlaneRequestBreakdown:
+    namespace: str
+    pod: str
+    container: str
+    cpu_millicores: float
+    memory_mib: float
 
 
 @dataclass(frozen=True)
@@ -189,6 +250,13 @@ class ControlPlaneSizeMetrics:
     sqlite_write_p50_ms: float
     sqlite_write_p95_ms: float
     sqlite_write_p99_ms: float
+    etcd_storage_write_p50_ms: float | None = None
+    etcd_storage_write_p95_ms: float | None = None
+    etcd_storage_write_p99_ms: float | None = None
+    etcd_storage_write_mean_ms: float | None = None
+    storage_db_size_bytes: float | None = None
+    sqlite_write_concurrency: int = 1
+    sqlite_lock_contention_errors: int = 0
 
 
 @dataclass(frozen=True)
@@ -205,6 +273,7 @@ class StepMeasurement:
     own_node_pools_underutilized_share: float
     wake_convergence_p95_seconds: float
     control_plane_by_size: tuple[ControlPlaneSizeMetrics, ...]
+    control_plane_request_breakdown: tuple[ControlPlaneRequestBreakdown, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -250,6 +319,8 @@ def config_from_installation_file(
     steps: tuple[int, ...] = DEFAULT_STEPS,
     own_pool_ratio: float = DEFAULT_OWN_POOL_RATIO,
     headroom_factor: float = DEFAULT_HEADROOM_FACTOR,
+    sqlite_write_ops_per_stream: int = DEFAULT_SQLITE_WRITE_OPS_PER_STREAM,
+    sqlite_write_concurrency: int = DEFAULT_SQLITE_WRITE_CONCURRENCY,
     run_id: str = "u14",
 ) -> ScaleHarnessConfig:
     """Builds a ScaleHarnessConfig purely from a declaration installation.yaml file (W7)."""
@@ -264,6 +335,14 @@ def config_from_installation_file(
         raise ValueError(f"own_pool_ratio must be in [0.0, 1.0], got {own_pool_ratio!r}")
     if headroom_factor < 1.0:
         raise ValueError(f"headroom_factor must be >= 1.0, got {headroom_factor!r}")
+    if sqlite_write_ops_per_stream < 1:
+        raise ValueError(
+            f"sqlite_write_ops_per_stream must be >= 1, got {sqlite_write_ops_per_stream!r}"
+        )
+    if sqlite_write_concurrency < 1:
+        raise ValueError(
+            f"sqlite_write_concurrency must be >= 1, got {sqlite_write_concurrency!r}"
+        )
     if not re.match(r"^[a-z][a-z0-9-]{0,12}$", run_id):
         raise ValueError(f"run_id must be a short lowercase RFC 1035 prefix (<= 13 chars), got {run_id!r}")
 
@@ -293,6 +372,8 @@ def config_from_installation_file(
         steps=tuple(steps),
         own_pool_ratio=own_pool_ratio,
         headroom_factor=headroom_factor,
+        sqlite_write_ops_per_stream=sqlite_write_ops_per_stream,
+        sqlite_write_concurrency=sqlite_write_concurrency,
         run_id=run_id,
     )
 
@@ -395,6 +476,87 @@ def build_metric_queries(
     }
 
 
+def build_diagnostic_metric_queries() -> dict[str, str]:
+    """Returns diagnostic PromQL queries for Ceiling 3 per-pod request breakdown and virtual-API storage."""
+    return {
+        "control_plane_request_breakdown": (
+            'max by (namespace, pod, container, resource) '
+            '(kube_pod_container_resource_requests{namespace=~"stream-.*",resource=~"cpu|memory"}) '
+            '* on(namespace, pod) group_left() max by (namespace, pod) '
+            '(kube_pod_info{namespace=~"stream-.*",priority_class="workspace-control-plane"})'
+        ),
+        "control_plane_init_container_requests": (
+            'max by (namespace, pod, container, resource) '
+            '(kube_pod_init_container_resource_requests{namespace=~"stream-.*",resource=~"cpu|memory"}) '
+            '* on(namespace, pod) group_left() max by (namespace, pod) '
+            '(kube_pod_info{namespace=~"stream-.*",priority_class="workspace-control-plane"})'
+        ),
+        "host_allocatable_total": (
+            'sum by (resource) (max by (node, resource) (kube_node_status_allocatable{resource=~"cpu|memory"}))'
+        ),
+        "vcluster_apiserver_storage_size_bytes": (
+            'max by (namespace) (apiserver_storage_size_bytes{namespace=~"stream-.*"} '
+            'or apiserver_storage_db_total_size_in_bytes{namespace=~"stream-.*"})'
+        ),
+        "vcluster_etcd_create_p99_seconds": (
+            'histogram_quantile(0.99, sum by (le, namespace) '
+            '(rate(etcd_request_duration_seconds_bucket{namespace=~"stream-.*",operation="create",resource="configmaps"}[5m])))'
+        ),
+    }
+
+
+def collect_control_plane_request_breakdown(
+    query_fn: Callable[[str], list[tuple[dict[str, str], float]]],
+) -> tuple[ControlPlaneRequestBreakdown, ...]:
+    """Collects per-(namespace, pod, container) Ceiling 3 regular-container requests from Prometheus/Mimir."""
+    diag = build_diagnostic_metric_queries()
+    rows = query_fn(diag["control_plane_request_breakdown"])
+    by_key: dict[tuple[str, str, str], dict[str, float]] = {}
+    for lbls, val in rows:
+        key = (
+            str(lbls.get("namespace", "")),
+            str(lbls.get("pod", "")),
+            str(lbls.get("container", "")),
+        )
+        res = str(lbls.get("resource", ""))
+        entry = by_key.setdefault(key, {"cpu": 0.0, "memory": 0.0})
+        if res == "cpu":
+            entry["cpu"] = val * 1000.0
+        elif res == "memory":
+            entry["memory"] = val / (1024.0 * 1024.0)
+    return tuple(
+        ControlPlaneRequestBreakdown(
+            namespace=ns,
+            pod=pod,
+            container=container,
+            cpu_millicores=round(vals["cpu"], 2),
+            memory_mib=round(vals["memory"], 2),
+        )
+        for (ns, pod, container), vals in sorted(by_key.items())
+    )
+
+
+def reconcile_control_plane_capacity_share(
+    breakdown: tuple[ControlPlaneRequestBreakdown, ...] | list[ControlPlaneRequestBreakdown],
+    *,
+    total_allocatable_cpu_cores: float,
+    total_allocatable_memory_bytes: float,
+) -> dict[str, float]:
+    """Reconciles exact Ceiling 3 numerator/denominator shares from regular-container breakdown entries."""
+    if total_allocatable_cpu_cores <= 0 or total_allocatable_memory_bytes <= 0:
+        raise ValueError("total allocatable CPU and memory must be positive")
+    total_cpu_mcpu = sum(item.cpu_millicores for item in breakdown)
+    total_mem_mib = sum(item.memory_mib for item in breakdown)
+    cpu_share = (total_cpu_mcpu / 1000.0) / total_allocatable_cpu_cores
+    mem_share = (total_mem_mib * 1024.0 * 1024.0) / total_allocatable_memory_bytes
+    return {
+        "total_cpu_millicores": round(total_cpu_mcpu, 2),
+        "total_memory_mib": round(total_mem_mib, 2),
+        "cpu_share": cpu_share,
+        "memory_share": mem_share,
+    }
+
+
 def make_stream_name(run_id: str, index: int) -> str:
     """Produces a deterministic RFC 1035 Stream name <= 35 characters (SPEC.md §4.3)."""
     name = f"s-{run_id}-{index:03d}"
@@ -446,6 +608,7 @@ def build_scale_plan(
                 size_distribution=dict(size_dist),
                 promql_queries=queries,
                 sqlite_probe_ops_per_stream=cfg.sqlite_write_ops_per_stream,
+                sqlite_probe_concurrency=cfg.sqlite_write_concurrency,
             )
         )
     return tuple(plans)
@@ -643,6 +806,38 @@ def render_markdown_report(report: ScaleRunReport) -> str:
         for sz in sorted(report.step_plans[-1].size_distribution.keys()) if report.step_plans else ():
             lines.append(f"| `{sz}` | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ |")
 
+    if report.measurements and any(
+        cp.etcd_storage_write_p99_ms is not None or cp.storage_db_size_bytes is not None
+        for m in report.measurements
+        for cp in m.control_plane_by_size
+    ):
+        lines.extend(
+            [
+                "",
+                "### Virtual-API Storage Metrics (`etcd_request_duration_seconds` & DB Size)",
+                "",
+                "| Active Streams | Size Class | Concurrency | Storage Create p50 (ms) | Storage Create p95 (ms) | Storage Create p99 (ms) | Storage Mean (ms) | DB Size (MiB) | Lock Errors |",
+                "|---:|---|---:|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for m in report.measurements:
+            for cp in m.control_plane_by_size:
+                if cp.etcd_storage_write_p99_ms is None and cp.storage_db_size_bytes is None:
+                    continue
+                p50 = f"{cp.etcd_storage_write_p50_ms:.2f}" if cp.etcd_storage_write_p50_ms is not None else "—"
+                p95 = f"{cp.etcd_storage_write_p95_ms:.2f}" if cp.etcd_storage_write_p95_ms is not None else "—"
+                p99 = f"{cp.etcd_storage_write_p99_ms:.2f}" if cp.etcd_storage_write_p99_ms is not None else "—"
+                mean = f"{cp.etcd_storage_write_mean_ms:.2f}" if cp.etcd_storage_write_mean_ms is not None else "—"
+                db_mib = (
+                    f"{cp.storage_db_size_bytes / (1024.0 * 1024.0):.2f}"
+                    if cp.storage_db_size_bytes is not None
+                    else "—"
+                )
+                lines.append(
+                    f"| {m.active_streams} | `{cp.size_class}` | {cp.sqlite_write_concurrency} | "
+                    f"{p50} | {p95} | {p99} | {mean} | {db_mib} | {cp.sqlite_lock_contention_errors} |"
+                )
+
     if report.analysis:
         lines.extend(
             [
@@ -764,6 +959,523 @@ def query_prometheus_vector(
     return parse_prometheus_vector(payload)
 
 
+_PROM_METRIC_LINE_RE = re.compile(
+    r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{([^}]*)\})?\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|[+-]?Inf|NaN)(?:\s+\S+)?$"
+)
+_PROM_LABEL_PAIR_RE = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:\\.|[^"\\])*)"')
+
+
+def _parse_prom_text_line(line: str) -> tuple[str, dict[str, str], float] | None:
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        return None
+    m = _PROM_METRIC_LINE_RE.match(stripped)
+    if m is None:
+        return None
+    name, raw_labels, raw_val = m.group(1), m.group(2), m.group(3)
+    try:
+        val = float(raw_val)
+    except ValueError:
+        return None
+    if math.isnan(val):
+        return None
+    labels: dict[str, str] = {}
+    if raw_labels:
+        for lm in _PROM_LABEL_PAIR_RE.finditer(raw_labels):
+            lval = (
+                lm.group(2)
+                .replace(r"\\", "\\")
+                .replace(r"\"", '"')
+                .replace(r"\n", "\n")
+            )
+            labels[lm.group(1)] = lval
+    return name, labels, val
+
+
+def compute_histogram_quantile_from_buckets(
+    bucket_counts: dict[str, float],
+    phi: float,
+) -> float | None:
+    """Computes Prometheus-compatible linear-interpolated quantile (seconds) from cumulative buckets."""
+    if not bucket_counts or not (0.0 <= phi <= 1.0):
+        return None
+    parsed: list[tuple[float, float]] = []
+    for le_raw, cnt in bucket_counts.items():
+        if math.isnan(cnt):
+            continue
+        le_val = math.inf if le_raw == "+Inf" else float(le_raw)
+        parsed.append((le_val, max(0.0, float(cnt))))
+    if not parsed:
+        return None
+    parsed.sort(key=lambda item: item[0])
+    if not math.isinf(parsed[-1][0]):
+        return None
+    # Enforce cumulative monotonicity against minor scrape rounding.
+    mono: list[tuple[float, float]] = []
+    running = 0.0
+    for le_val, cnt in parsed:
+        running = max(running, cnt)
+        mono.append((le_val, running))
+    total = mono[-1][1]
+    if total <= 0.0:
+        return None
+    finite = [(le, cnt) for le, cnt in mono if not math.isinf(le)]
+    if not finite:
+        return None
+    rank = phi * total
+    prev_le = 0.0
+    prev_cnt = 0.0
+    for le_bound, cnt in finite:
+        if cnt >= rank:
+            bucket_delta = cnt - prev_cnt
+            if bucket_delta <= 0.0:
+                return le_bound
+            return prev_le + (le_bound - prev_le) * ((rank - prev_cnt) / bucket_delta)
+        prev_le = le_bound
+        prev_cnt = cnt
+    return finite[-1][0]
+
+
+def _matches_storage_resource(labels: dict[str, str], resource: str | None) -> bool:
+    if resource is None:
+        return True
+    if labels.get("resource") == resource:
+        return True
+    raw_type = labels.get("type", "").lower()
+    if not raw_type:
+        return False
+    singular = resource[:-1] if resource.endswith("s") else resource
+    return resource.lower() in raw_type or singular.lower() in raw_type
+
+
+def parse_virtual_apiserver_storage_metrics(
+    metrics_text: str,
+    *,
+    operation: str = "create",
+    resource: str | None = "configmaps",
+) -> VirtualApiStorageSnapshot:
+    """Parses virtual kube-apiserver /metrics for DB size, etcd/SQLite request latency, and errors."""
+    db_size_new: float | None = None
+    db_size_legacy: float | None = None
+    buckets: dict[str, float] = {}
+    sum_sec = 0.0
+    count_ops = 0.0
+    err_total = 0.0
+
+    error_metric_names = {
+        "etcd_request_errors_total",
+        "apiserver_storage_data_key_generation_failures_total",
+        "kine_sql_errors_total",
+        "sqlite_busy_total",
+        "sqlite_lock_errors_total",
+    }
+
+    for line in metrics_text.splitlines():
+        parsed = _parse_prom_text_line(line)
+        if parsed is None:
+            continue
+        name, labels, val = parsed
+        if name == "apiserver_storage_size_bytes" and math.isfinite(val):
+            db_size_new = val if db_size_new is None else max(db_size_new, val)
+        elif name == "apiserver_storage_db_total_size_in_bytes" and math.isfinite(val):
+            db_size_legacy = val if db_size_legacy is None else max(db_size_legacy, val)
+        elif name == "etcd_request_duration_seconds_bucket":
+            if labels.get("operation") == operation and _matches_storage_resource(labels, resource):
+                le = labels.get("le")
+                if le is not None:
+                    buckets[le] = buckets.get(le, 0.0) + val
+        elif name == "etcd_request_duration_seconds_sum":
+            if labels.get("operation") == operation and _matches_storage_resource(labels, resource):
+                sum_sec += val
+        elif name == "etcd_request_duration_seconds_count":
+            if labels.get("operation") == operation and _matches_storage_resource(labels, resource):
+                count_ops += val
+        elif name in error_metric_names and math.isfinite(val):
+            err_total += val
+
+    db_size = db_size_new if db_size_new is not None else db_size_legacy
+    return VirtualApiStorageSnapshot(
+        db_size_bytes=db_size,
+        etcd_create_buckets=buckets,
+        etcd_create_sum_seconds=sum_sec,
+        etcd_create_count=count_ops,
+        etcd_error_count=err_total,
+    )
+
+
+def compute_virtual_apiserver_storage_delta(
+    before: VirtualApiStorageSnapshot,
+    after: VirtualApiStorageSnapshot,
+) -> VirtualApiStorageDelta:
+    """Computes exact in-pod virtual-API storage latency delta across a benchmark burst."""
+    reset = after.etcd_create_count < before.etcd_create_count
+    count_delta_f = after.etcd_create_count if reset else (after.etcd_create_count - before.etcd_create_count)
+    sum_delta = after.etcd_create_sum_seconds if reset else max(0.0, after.etcd_create_sum_seconds - before.etcd_create_sum_seconds)
+    err_delta = after.etcd_error_count if after.etcd_error_count < before.etcd_error_count else (after.etcd_error_count - before.etcd_error_count)
+
+    bucket_deltas: dict[str, float] = {}
+    for le, after_cnt in after.etcd_create_buckets.items():
+        prev_cnt = 0.0 if reset else before.etcd_create_buckets.get(le, 0.0)
+        bucket_deltas[le] = max(0.0, after_cnt - prev_cnt)
+
+    count_delta = int(round(count_delta_f))
+    mean_ms = round((sum_delta / count_delta_f) * 1000.0, 3) if count_delta_f > 0.0 else None
+    p50_s = compute_histogram_quantile_from_buckets(bucket_deltas, 0.50) if count_delta > 0 else None
+    p95_s = compute_histogram_quantile_from_buckets(bucket_deltas, 0.95) if count_delta > 0 else None
+    p99_s = compute_histogram_quantile_from_buckets(bucket_deltas, 0.99) if count_delta > 0 else None
+
+    return VirtualApiStorageDelta(
+        db_size_bytes_before=before.db_size_bytes,
+        db_size_bytes_after=after.db_size_bytes,
+        etcd_create_count_delta=count_delta,
+        etcd_create_mean_ms=mean_ms,
+        etcd_create_p50_ms=round(p50_s * 1000.0, 3) if p50_s is not None else None,
+        etcd_create_p95_ms=round(p95_s * 1000.0, 3) if p95_s is not None else None,
+        etcd_create_p99_ms=round(p99_s * 1000.0, 3) if p99_s is not None else None,
+        etcd_error_delta=round(err_delta, 3),
+    )
+
+
+@contextlib.contextmanager
+def _build_kubeconfig_ssl_client(
+    kubeconfig_bytes: bytes,
+    *,
+    server_override: str | None = None,
+) -> Iterator[tuple[str, ssl.SSLContext, dict[str, str]]]:
+    """Extracts HTTPS server URL, verified TLS client context, and auth headers from a kubeconfig."""
+    kc = yaml.safe_load(kubeconfig_bytes.decode("utf-8"))
+    if not isinstance(kc, dict):
+        raise ValueError("exported kubeconfig must be a YAML mapping")
+
+    clusters = {c["name"]: c["cluster"] for c in (kc.get("clusters") or []) if isinstance(c, dict) and "cluster" in c}
+    users = {u["name"]: u["user"] for u in (kc.get("users") or []) if isinstance(u, dict) and "user" in u}
+    contexts = {c["name"]: c["context"] for c in (kc.get("contexts") or []) if isinstance(c, dict) and "context" in c}
+
+    curr_name = kc.get("current-context")
+    ctx_obj = contexts.get(curr_name) if curr_name in contexts else (next(iter(contexts.values())) if contexts else {})
+    cluster_obj = clusters.get(ctx_obj.get("cluster")) if ctx_obj else (next(iter(clusters.values())) if clusters else None)
+    user_obj = users.get(ctx_obj.get("user")) if ctx_obj else (next(iter(users.values())) if users else None)
+    if not isinstance(cluster_obj, dict) or not isinstance(user_obj, dict):
+        raise ValueError("kubeconfig is missing cluster or user credentials")
+
+    base_url = (server_override or str(cluster_obj.get("server", ""))).strip().rstrip("/")
+    if not base_url.startswith(("http://", "https://")):
+        raise ValueError(f"kubeconfig server must be http:// or https://, got {base_url!r}")
+
+    headers: dict[str, str] = {"Accept": "application/json"}
+    if user_obj.get("token"):
+        headers["Authorization"] = f"Bearer {user_obj['token']}"
+
+    with tempfile.TemporaryDirectory(prefix="ws-u14-tls-") as tls_dir:
+        tls_root = Path(tls_dir)
+        ssl_ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH)
+        if cluster_obj.get("certificate-authority-data"):
+            ca_path = tls_root / "ca.crt"
+            ca_path.write_bytes(base64.b64decode(cluster_obj["certificate-authority-data"]))
+            ssl_ctx.load_verify_locations(cafile=str(ca_path))
+        elif cluster_obj.get("certificate-authority"):
+            ssl_ctx.load_verify_locations(cafile=str(cluster_obj["certificate-authority"]))
+
+        if server_override:
+            parsed_ov = urllib.parse.urlparse(base_url)
+            if parsed_ov.hostname in {"127.0.0.1", "localhost", "::1"}:
+                ssl_ctx.check_hostname = False
+
+        if user_obj.get("client-certificate-data") and user_obj.get("client-key-data"):
+            cert_path = tls_root / "client.crt"
+            key_path = tls_root / "client.key"
+            cert_path.write_bytes(base64.b64decode(user_obj["client-certificate-data"]))
+            key_path.write_bytes(base64.b64decode(user_obj["client-key-data"]))
+            ssl_ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+        elif user_obj.get("client-certificate") and user_obj.get("client-key"):
+            ssl_ctx.load_cert_chain(
+                certfile=str(user_obj["client-certificate"]),
+                keyfile=str(user_obj["client-key"]),
+            )
+
+        yield base_url, ssl_ctx, headers
+
+
+def _kube_http_request(
+    base_url: str,
+    ssl_ctx: ssl.SSLContext,
+    headers: dict[str, str],
+    method: str,
+    path: str,
+    *,
+    body: bytes | None = None,
+    content_type: str | None = None,
+    timeout_sec: float = 15.0,
+) -> tuple[int, str]:
+    req_headers = dict(headers)
+    if content_type is not None:
+        req_headers["Content-Type"] = content_type
+    if path == "/metrics":
+        req_headers["Accept"] = "text/plain; version=0.0.4; charset=utf-8, */*"
+    req = urllib.request.Request(f"{base_url}{path}", data=body, headers=req_headers, method=method)
+    try:
+        with urllib.request.urlopen(req, context=ssl_ctx, timeout=timeout_sec) as resp:  # noqa: S310
+            return int(resp.status), resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace") if exc.fp is not None else str(exc)
+        return int(exc.code), err_body
+
+
+def scrape_virtual_apiserver_metrics(
+    kubeconfig_bytes: bytes,
+    *,
+    server_override: str | None = None,
+    timeout_sec: float = 15.0,
+) -> str:
+    """Directly scrapes `/metrics` from a Stream's virtual kube-apiserver using its exported kubeconfig."""
+    with _build_kubeconfig_ssl_client(kubeconfig_bytes, server_override=server_override) as (base_url, ssl_ctx, headers):
+        status, body = _kube_http_request(
+            base_url, ssl_ctx, headers, "GET", "/metrics", timeout_sec=timeout_sec
+        )
+    if status != 200:
+        raise RuntimeError(f"failed to scrape virtual kube-apiserver /metrics (HTTP {status}): {body[:300]}")
+    return body
+
+
+def _is_lock_contention_error(status: int, body: str) -> bool:
+    if status in {409, 429, 503}:
+        return True
+    lowered = body.lower()
+    return any(tok in lowered for tok in SQLITE_LOCK_ERROR_TOKENS)
+
+
+def run_concurrent_sqlite_write_probe(
+    stream: PlannedStream,
+    *,
+    kubeconfig_bytes: bytes | None = None,
+    ops: int = DEFAULT_SQLITE_WRITE_OPS_PER_STREAM,
+    concurrency: int = DEFAULT_SQLITE_WRITE_CONCURRENCY,
+    probe_namespace: str = "default",
+    create_ephemeral_namespace: bool = False,
+    run_tag: str | None = None,
+    server_override: str | None = None,
+    scrape_metrics: bool = True,
+    timeout_sec: float = 15.0,
+    request_fn: Callable[[str, str, bytes | None], tuple[int, str]] | None = None,
+) -> SqliteWriteBenchmarkResult:
+    """Runs a bounded concurrent virtual-API ConfigMap write benchmark with /metrics diff and guaranteed cleanup.
+
+    Measures both direct concurrent HTTPS write latencies (eliminating serial `kubectl` subprocess
+    overhead) and bare in-pod virtual-apiserver storage latency via `/metrics` deltas
+    (`etcd_request_duration_seconds` + `apiserver_storage_size_bytes` / `apiserver_storage_db_total_size_in_bytes`).
+    Every created probe object (and ephemeral probe namespace if requested) is unconditionally
+    deleted in `finally`, followed by a zero-leftover verification list.
+    """
+    if ops < 1:
+        raise ValueError(f"ops must be >= 1, got {ops!r}")
+    if concurrency < 1:
+        raise ValueError(f"concurrency must be >= 1, got {concurrency!r}")
+    if request_fn is None and kubeconfig_bytes is None:
+        raise ValueError("either kubeconfig_bytes or request_fn must be supplied")
+
+    effective_tag = run_tag or f"{int(time.time()) % 1000000:06d}"
+    label_key = f"{SQLITE_PROBE_PREFIX}-run"
+    workers = min(concurrency, ops)
+
+    @contextlib.contextmanager
+    def _client_scope() -> Iterator[Callable[[str, str, bytes | None], tuple[int, str]]]:
+        if request_fn is not None:
+            yield request_fn
+            return
+        assert kubeconfig_bytes is not None
+        with _build_kubeconfig_ssl_client(kubeconfig_bytes, server_override=server_override) as (
+            base_url,
+            ssl_ctx,
+            headers,
+        ):
+            def _do_req(method: str, path: str, body: bytes | None) -> tuple[int, str]:
+                ct = "application/json" if body is not None else None
+                return _kube_http_request(
+                    base_url,
+                    ssl_ctx,
+                    headers,
+                    method,
+                    path,
+                    body=body,
+                    content_type=ct,
+                    timeout_sec=timeout_sec,
+                )
+
+            yield _do_req
+
+    with _client_scope() as do_req:
+        created_names: list[str] = []
+        created_lock = threading.Lock()
+        latencies_ms: list[float] = []
+        failed_ops = 0
+        lock_errors = 0
+        ns_created = False
+        before_snap: VirtualApiStorageSnapshot | None = None
+        after_snap: VirtualApiStorageSnapshot | None = None
+        cleaned_up = 0
+        leftover = 0
+
+        try:
+            if create_ephemeral_namespace:
+                ns_body = json.dumps(
+                    {
+                        "apiVersion": "v1",
+                        "kind": "Namespace",
+                        "metadata": {
+                            "name": probe_namespace,
+                            "labels": {
+                                SQLITE_PROBE_PREFIX: "true",
+                                label_key: effective_tag,
+                            },
+                        },
+                    }
+                ).encode("utf-8")
+                ns_status, ns_resp = do_req("POST", "/api/v1/namespaces", ns_body)
+                if ns_status not in {200, 201, 409}:
+                    raise RuntimeError(
+                        f"failed to create ephemeral probe namespace {probe_namespace!r} "
+                        f"(HTTP {ns_status}): {ns_resp[:300]}"
+                    )
+                ns_created = ns_status in {200, 201}
+
+            if scrape_metrics:
+                m_status, m_body = do_req("GET", "/metrics", None)
+                if m_status == 200:
+                    before_snap = parse_virtual_apiserver_storage_metrics(
+                        m_body, operation="create", resource="configmaps"
+                    )
+
+            barrier = threading.Barrier(workers)
+
+            def _write_one(idx: int) -> tuple[bool, bool, float | None, str]:
+                cm_name = f"{SQLITE_PROBE_PREFIX}-{effective_tag}-{idx:04d}"
+                payload = json.dumps(
+                    {
+                        "apiVersion": "v1",
+                        "kind": "ConfigMap",
+                        "metadata": {
+                            "name": cm_name,
+                            "namespace": probe_namespace,
+                            "labels": {
+                                SQLITE_PROBE_PREFIX: "true",
+                                label_key: effective_tag,
+                            },
+                        },
+                        "data": {
+                            "seq": str(idx),
+                            "stream": stream.name,
+                            "payload": "x" * 256,
+                        },
+                    }
+                ).encode("utf-8")
+                if idx < workers:
+                    try:
+                        barrier.wait(timeout=min(timeout_sec, 10.0))
+                    except threading.BrokenBarrierError:
+                        pass
+                t0 = time.monotonic()
+                status, resp_body = do_req(
+                    "POST", f"/api/v1/namespaces/{probe_namespace}/configmaps", payload
+                )
+                elapsed_ms = (time.monotonic() - t0) * 1000.0
+                if status in {200, 201}:
+                    with created_lock:
+                        created_names.append(cm_name)
+                    return True, False, elapsed_ms, ""
+                is_lock = _is_lock_contention_error(status, resp_body)
+                return False, is_lock, None, f"HTTP {status}: {resp_body[:200]}"
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(_write_one, idx) for idx in range(ops)]
+                last_err = ""
+                for fut in concurrent.futures.as_completed(futures):
+                    ok, is_lock, lat_ms, err_msg = fut.result()
+                    if ok and lat_ms is not None:
+                        latencies_ms.append(lat_ms)
+                    else:
+                        failed_ops += 1
+                        if is_lock:
+                            lock_errors += 1
+                        if err_msg:
+                            last_err = err_msg
+
+            if scrape_metrics:
+                m_status, m_body = do_req("GET", "/metrics", None)
+                if m_status == 200:
+                    after_snap = parse_virtual_apiserver_storage_metrics(
+                        m_body, operation="create", resource="configmaps"
+                    )
+        finally:
+            def _delete_cm(cm_name: str) -> bool:
+                d_status, _ = do_req(
+                    "DELETE",
+                    f"/api/v1/namespaces/{probe_namespace}/configmaps/{cm_name}",
+                    None,
+                )
+                return d_status in {200, 202, 404}
+
+            if created_names:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(created_names))) as del_pool:
+                    for deleted in del_pool.map(_delete_cm, list(created_names)):
+                        if deleted:
+                            cleaned_up += 1
+
+            # Verify zero leftover probe ConfigMaps by label selector; retry delete once if needed.
+            selector = urllib.parse.urlencode({"labelSelector": f"{label_key}={effective_tag}"})
+            l_status, l_body = do_req(
+                "GET", f"/api/v1/namespaces/{probe_namespace}/configmaps?{selector}", None
+            )
+            if l_status == 200:
+                try:
+                    items = json.loads(l_body).get("items") or []
+                except json.JSONDecodeError:
+                    items = []
+                if items:
+                    for item in items:
+                        rem_name = (item.get("metadata") or {}).get("name")
+                        if rem_name:
+                            _delete_cm(str(rem_name))
+                    l_status2, l_body2 = do_req(
+                        "GET", f"/api/v1/namespaces/{probe_namespace}/configmaps?{selector}", None
+                    )
+                    if l_status2 == 200:
+                        try:
+                            leftover = len(json.loads(l_body2).get("items") or [])
+                        except json.JSONDecodeError:
+                            leftover = len(items)
+                    else:
+                        leftover = len(items)
+                else:
+                    leftover = 0
+
+            if ns_created:
+                do_req("DELETE", f"/api/v1/namespaces/{probe_namespace}", None)
+
+        if not latencies_ms:
+            raise RuntimeError(
+                f"concurrent SQLite write probe failed for {stream.name}: "
+                f"0/{ops} writes succeeded (last_error={last_err!r})"
+            )
+
+        storage_delta = (
+            compute_virtual_apiserver_storage_delta(before_snap, after_snap)
+            if before_snap is not None and after_snap is not None
+            else None
+        )
+        return SqliteWriteBenchmarkResult(
+            stream_name=stream.name,
+            concurrency=workers,
+            total_ops=ops,
+            successful_ops=len(latencies_ms),
+            failed_ops=failed_ops,
+            lock_contention_errors=lock_errors,
+            client_write_latencies_ms=tuple(round(v, 3) for v in latencies_ms),
+            storage_delta=storage_delta,
+            cleaned_up_objects=cleaned_up,
+            leftover_objects=leftover,
+        )
+
+
 def collect_step_measurement_from_prometheus(
     plan: StepPlan,
     active_streams: list[PlannedStream],
@@ -771,6 +1483,8 @@ def collect_step_measurement_from_prometheus(
     query_fn: Callable[[str], list[tuple[dict[str, str], float]]],
     sqlite_latencies_ms_by_stream: dict[str, list[float]],
     wake_convergence_seconds: list[float],
+    sqlite_benchmarks_by_stream: dict[str, SqliteWriteBenchmarkResult] | None = None,
+    control_plane_request_breakdown: tuple[ControlPlaneRequestBreakdown, ...] = (),
 ) -> StepMeasurement:
     """Collects all six §10.5 metrics and per-size CP metrics; fails closed on missing data (H5)."""
     q = plan.promql_queries
@@ -825,8 +1539,33 @@ def collect_step_measurement_from_prometheus(
         cpus = [cpu_by_ns[st.namespace] for st in st_list if st.namespace in cpu_by_ns]
         mems = [mem_by_ns[st.namespace] for st in st_list if st.namespace in mem_by_ns]
         sql_lat: list[float] = []
+        storage_p50s: list[float] = []
+        storage_p95s: list[float] = []
+        storage_p99s: list[float] = []
+        storage_means: list[float] = []
+        db_sizes: list[float] = []
+        max_concurrency = 1
+        total_lock_errors = 0
+
         for st in st_list:
             sql_lat.extend(sqlite_latencies_ms_by_stream.get(st.name, ()))
+            if sqlite_benchmarks_by_stream and st.name in sqlite_benchmarks_by_stream:
+                bench = sqlite_benchmarks_by_stream[st.name]
+                max_concurrency = max(max_concurrency, bench.concurrency)
+                total_lock_errors += bench.lock_contention_errors
+                if bench.storage_delta is not None:
+                    sd = bench.storage_delta
+                    if sd.etcd_create_p50_ms is not None:
+                        storage_p50s.append(sd.etcd_create_p50_ms)
+                    if sd.etcd_create_p95_ms is not None:
+                        storage_p95s.append(sd.etcd_create_p95_ms)
+                    if sd.etcd_create_p99_ms is not None:
+                        storage_p99s.append(sd.etcd_create_p99_ms)
+                    if sd.etcd_create_mean_ms is not None:
+                        storage_means.append(sd.etcd_create_mean_ms)
+                    if sd.db_size_bytes_after is not None:
+                        db_sizes.append(sd.db_size_bytes_after)
+
         if len(cpus) != len(st_list) or len(mems) != len(st_list):
             raise MissingMetricError(
                 f"incomplete control-plane CPU/memory samples for size class {size_class!r}: "
@@ -843,6 +1582,13 @@ def collect_step_measurement_from_prometheus(
                 sqlite_write_p50_ms=round(compute_percentile(sql_lat, 50.0), 2),
                 sqlite_write_p95_ms=round(compute_percentile(sql_lat, 95.0), 2),
                 sqlite_write_p99_ms=round(compute_percentile(sql_lat, 99.0), 2),
+                etcd_storage_write_p50_ms=round(max(storage_p50s), 3) if storage_p50s else None,
+                etcd_storage_write_p95_ms=round(max(storage_p95s), 3) if storage_p95s else None,
+                etcd_storage_write_p99_ms=round(max(storage_p99s), 3) if storage_p99s else None,
+                etcd_storage_write_mean_ms=round(max(storage_means), 3) if storage_means else None,
+                storage_db_size_bytes=round(max(db_sizes), 1) if db_sizes else None,
+                sqlite_write_concurrency=max_concurrency,
+                sqlite_lock_contention_errors=total_lock_errors,
             )
         )
 
@@ -859,6 +1605,7 @@ def collect_step_measurement_from_prometheus(
         own_node_pools_underutilized_share=round(own_underutil, 4),
         wake_convergence_p95_seconds=round(compute_percentile(wake_convergence_seconds, 95.0), 3),
         control_plane_by_size=tuple(cp_by_size),
+        control_plane_request_breakdown=tuple(control_plane_request_breakdown),
     )
 
 
@@ -885,13 +1632,7 @@ def run_dry_run(
     )
 
 
-def _default_sqlite_write_probe(context: str, stream: PlannedStream, ops: int) -> list[float]:
-    """Measures virtual API write RTT over embedded SQLite via exported vc-<name>-access kubeconfig (U6).
-
-    shortcut: Measures client-observed ConfigMap create RTT through the virtual kube-apiserver
-    backed by embedded SQLite rather than scraping internal SQLite fsync histograms directly;
-    pair with virtual apiserver storage duration metrics once verified during the U14 throwaway run.
-    """
+def _fetch_stream_kubeconfig(context: str, stream: PlannedStream) -> bytes:
     sec_proc = subprocess.run(
         [
             "kubectl",
@@ -913,49 +1654,30 @@ def _default_sqlite_write_probe(context: str, stream: PlannedStream, ops: int) -
         raise RuntimeError(
             f"failed to fetch exported kubeconfig Secret vc-{stream.name}-access: {sec_proc.stderr.strip()}"
         )
-    kubeconfig_bytes = base64.b64decode(sec_proc.stdout.strip())
-    latencies_ms: list[float] = []
-    with tempfile.NamedTemporaryFile("wb", suffix=".kubeconfig", delete=True) as kc_file:
-        kc_file.write(kubeconfig_bytes)
-        kc_file.flush()
-        for idx in range(ops):
-            cm_name = f"u14-write-probe-{idx}"
-            t_start = time.monotonic()
-            create_proc = subprocess.run(
-                [
-                    "kubectl",
-                    "--kubeconfig",
-                    kc_file.name,
-                    "create",
-                    "configmap",
-                    cm_name,
-                    f"--from-literal=seq={idx}",
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            elapsed_ms = (time.monotonic() - t_start) * 1000.0
-            if create_proc.returncode != 0:
-                raise RuntimeError(
-                    f"SQLite write probe failed for {stream.name} ({cm_name}): {create_proc.stderr.strip()}"
-                )
-            latencies_ms.append(elapsed_ms)
-            subprocess.run(
-                [
-                    "kubectl",
-                    "--kubeconfig",
-                    kc_file.name,
-                    "delete",
-                    "configmap",
-                    cm_name,
-                    "--ignore-not-found=true",
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-    return latencies_ms
+    return base64.b64decode(sec_proc.stdout.strip())
+
+
+def _default_sqlite_write_probe(
+    context: str,
+    stream: PlannedStream,
+    ops: int,
+    *,
+    concurrency: int = DEFAULT_SQLITE_WRITE_CONCURRENCY,
+    server_override: str | None = None,
+    probe_namespace: str = "default",
+    create_ephemeral_namespace: bool = False,
+) -> SqliteWriteBenchmarkResult:
+    """Measures concurrent virtual-API write/lock latency and in-pod /metrics storage deltas (U6, U14)."""
+    kubeconfig_bytes = _fetch_stream_kubeconfig(context, stream)
+    return run_concurrent_sqlite_write_probe(
+        stream,
+        kubeconfig_bytes=kubeconfig_bytes,
+        ops=ops,
+        concurrency=concurrency,
+        probe_namespace=probe_namespace,
+        create_ephemeral_namespace=create_ephemeral_namespace,
+        server_override=server_override,
+    )
 
 
 def run_live_throwaway(
@@ -968,7 +1690,8 @@ def run_live_throwaway(
     prom_rule_doc: dict[str, Any] | None = None,
     cluster_guard_fn: Callable[[str], None] | None = None,
     query_fn: Callable[[str], list[tuple[dict[str, str], float]]] | None = None,
-    sqlite_probe_fn: Callable[[PlannedStream, int], list[float]] | None = None,
+    sqlite_probe_fn: Callable[[PlannedStream, int], list[float] | SqliteWriteBenchmarkResult] | None = None,
+    collect_breakdown: bool = False,
 ) -> ScaleRunReport:
     """Executes incremental U14 measurements against a positively verified throwaway host cluster."""
     enforce_throwaway_host_guard(
@@ -983,7 +1706,7 @@ def run_live_throwaway(
     if step_apply_fn is None:
         raise ThrowawayHostGuardError(
             "refusing --live scale run without a Stream rollout driver (step_apply_fn); "
-            "live execution requires the WS10a throwaway declaration GitOps harness"
+            "pass --rollout-driver in-repo (with pinned --vcluster-chart) or supply step_apply_fn programmatically"
         )
 
     guard = cluster_guard_fn if cluster_guard_fn is not None else verify_cluster_throwaway_marker
@@ -994,10 +1717,17 @@ def run_live_throwaway(
         if query_fn is not None
         else (lambda promql: query_prometheus_vector(throwaway_metrics_url, promql))
     )
-    active_probe_fn: Callable[[PlannedStream, int], list[float]] = (
+    active_probe_fn: Callable[[PlannedStream, int], list[float] | SqliteWriteBenchmarkResult] = (
         sqlite_probe_fn
         if sqlite_probe_fn is not None
-        else (lambda st, ops: _default_sqlite_write_probe(throwaway_context, st, ops))
+        else (
+            lambda st, ops: _default_sqlite_write_probe(
+                throwaway_context,
+                st,
+                ops,
+                concurrency=cfg.sqlite_write_concurrency,
+            )
+        )
     )
 
     thresholds = dict(DEFAULT_CEILING_THRESHOLDS)
@@ -1011,9 +1741,20 @@ def run_live_throwaway(
     for plan in plans:
         active_streams.extend(plan.streams_to_add)
         wake_times = step_apply_fn(plan)
-        sql_latencies: dict[str, list[float]] = {
-            st.name: active_probe_fn(st, plan.sqlite_probe_ops_per_stream) for st in active_streams
-        }
+        sql_latencies: dict[str, list[float]] = {}
+        sql_benchmarks: dict[str, SqliteWriteBenchmarkResult] = {}
+        for st in active_streams:
+            probe_out = active_probe_fn(st, plan.sqlite_probe_ops_per_stream)
+            if isinstance(probe_out, SqliteWriteBenchmarkResult):
+                sql_benchmarks[st.name] = probe_out
+                sql_latencies[st.name] = list(probe_out.client_write_latencies_ms)
+            else:
+                sql_latencies[st.name] = list(probe_out)
+
+        breakdown: tuple[ControlPlaneRequestBreakdown, ...] = ()
+        if collect_breakdown:
+            breakdown = collect_control_plane_request_breakdown(active_query_fn)
+
         measurements.append(
             collect_step_measurement_from_prometheus(
                 plan,
@@ -1021,6 +1762,8 @@ def run_live_throwaway(
                 query_fn=active_query_fn,
                 sqlite_latencies_ms_by_stream=sql_latencies,
                 wake_convergence_seconds=wake_times,
+                sqlite_benchmarks_by_stream=sql_benchmarks or None,
+                control_plane_request_breakdown=breakdown,
             )
         )
 
@@ -1061,6 +1804,19 @@ def _parse_steps_arg(raw: str) -> tuple[int, ...]:
     return parts
 
 
+def _load_throwaway_driver_module() -> Any:
+    driver_path = Path(__file__).resolve().with_name("throwaway_driver.py")
+    mod_name = "nexus_ws10b_scale_throwaway_driver"
+    if mod_name in sys.modules:
+        return sys.modules[mod_name]
+    spec = importlib.util.spec_from_file_location(mod_name, driver_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="U14 load-ceiling harness for SPEC.md §10.5 (defaults to offline --dry-run)."
@@ -1083,6 +1839,18 @@ def main(argv: list[str] | None = None) -> int:
         type=float,
         default=DEFAULT_OWN_POOL_RATIO,
         help="Fraction of Streams assigned pool=own (default: 0.25).",
+    )
+    parser.add_argument(
+        "--sqlite-ops",
+        type=int,
+        default=DEFAULT_SQLITE_WRITE_OPS_PER_STREAM,
+        help="Number of ConfigMap write ops per Stream during SQLite benchmark (default: 20).",
+    )
+    parser.add_argument(
+        "--sqlite-concurrency",
+        type=int,
+        default=DEFAULT_SQLITE_WRITE_CONCURRENCY,
+        help="Concurrent virtual-API write workers per Stream during SQLite benchmark (default: 4).",
     )
     parser.add_argument("--run-id", type=str, default="u14", help="Short RFC 1035 run prefix (<= 13 chars).")
     parser.add_argument("--dry-run", action="store_true", default=False, help="Run offline planning only (default).")
@@ -1110,6 +1878,49 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Throwaway Prometheus metrics query URL distinct from installation.core.metricsQuery (required with --live).",
     )
+    parser.add_argument(
+        "--rollout-driver",
+        choices=("none", "in-repo"),
+        default="none",
+        help="Rollout driver for --live runs: 'none' (default fail-closed) or 'in-repo' (sanitized throwaway_driver.py).",
+    )
+    parser.add_argument(
+        "--vcluster-chart",
+        type=str,
+        default="",
+        help="Pinned OSS vCluster chart path or OCI ref (required with --rollout-driver in-repo).",
+    )
+    parser.add_argument(
+        "--own-pool-workload-image",
+        type=str,
+        default="",
+        help="Digest-pinned (@sha256:...) workload image for own-pool Streams when using --rollout-driver in-repo.",
+    )
+    parser.add_argument(
+        "--own-pool-workload-cpu",
+        type=str,
+        default="1100m",
+        help="CPU request for own-pool Stream load pods (default: 1100m).",
+    )
+    parser.add_argument(
+        "--own-pool-workload-memory",
+        type=str,
+        default="300Mi",
+        help="Memory request for own-pool Stream load pods (default: 300Mi).",
+    )
+    parser.add_argument(
+        "--disable-own-pool-workload",
+        action="store_true",
+        default=False,
+        help="Skip deploying synthetic own-pool load pods during --rollout-driver in-repo.",
+    )
+    parser.add_argument(
+        "--skip-teardown",
+        action="store_true",
+        default=False,
+        help="Keep throwaway Streams deployed after --rollout-driver in-repo finishes (default: tear down in finally).",
+    )
+    parser.add_argument("--meta-out", type=Path, default=None, help="Optional path to write per-step driver metadata JSON.")
     parser.add_argument("--json-out", type=Path, default=None, help="Optional path to write JSON report.")
     parser.add_argument("--markdown-out", type=Path, default=None, help="Optional path to write Markdown report.")
     args = parser.parse_args(argv)
@@ -1122,20 +1933,57 @@ def main(argv: list[str] | None = None) -> int:
         args.installation,
         steps=args.steps,
         own_pool_ratio=args.own_pool_ratio,
+        sqlite_write_ops_per_stream=args.sqlite_ops,
+        sqlite_write_concurrency=args.sqlite_concurrency,
         run_id=args.run_id,
     )
     prom_rule_doc = _ALERT_EVAL.load_prometheus_rule_from_yaml(args.rules) if args.rules is not None else None
 
     try:
         if args.live:
-            report = run_live_throwaway(
-                cfg,
-                confirm_throwaway_host=args.confirm_throwaway_host,
-                throwaway_context=args.throwaway_context,
-                throwaway_metrics_url=args.throwaway_metrics_url,
-                step_apply_fn=None,
-                prom_rule_doc=prom_rule_doc,
-            )
+            step_apply_fn: Callable[[StepPlan], list[float]] | None = None
+            driver: Any = None
+            if args.rollout_driver == "in-repo":
+                enforce_throwaway_host_guard(
+                    live=True,
+                    confirm_throwaway_host=args.confirm_throwaway_host,
+                    throwaway_context=args.throwaway_context,
+                    throwaway_metrics_url=args.throwaway_metrics_url,
+                    installation_metrics_url=cfg.metrics_query_url,
+                )
+                assert args.throwaway_context is not None and args.throwaway_metrics_url is not None
+                driver_mod = _load_throwaway_driver_module()
+                try:
+                    driver_cfg = driver_mod.ThrowawayDriverConfig(
+                        throwaway_context=args.throwaway_context,
+                        throwaway_metrics_url=args.throwaway_metrics_url,
+                        installation_path=args.installation,
+                        vcluster_chart_ref=args.vcluster_chart,
+                        own_pool_workload_enabled=not args.disable_own_pool_workload,
+                        own_pool_workload_image=args.own_pool_workload_image,
+                        own_pool_workload_cpu=args.own_pool_workload_cpu,
+                        own_pool_workload_memory=args.own_pool_workload_memory,
+                        teardown_on_exit=not args.skip_teardown,
+                        meta_out=args.meta_out,
+                    )
+                    driver = driver_mod.ThrowawayRolloutDriver(driver_cfg)
+                except ValueError as exc:
+                    raise ThrowawayHostGuardError(str(exc)) from exc
+                step_apply_fn = driver.apply_step
+
+            try:
+                report = run_live_throwaway(
+                    cfg,
+                    confirm_throwaway_host=args.confirm_throwaway_host,
+                    throwaway_context=args.throwaway_context,
+                    throwaway_metrics_url=args.throwaway_metrics_url,
+                    step_apply_fn=step_apply_fn,
+                    prom_rule_doc=prom_rule_doc,
+                    collect_breakdown=(driver is not None),
+                )
+            finally:
+                if driver is not None and driver.config.teardown_on_exit and driver.deployed_streams:
+                    driver.teardown_streams(run_id_prefix=f"s-{cfg.run_id}-")
         else:
             report = run_dry_run(cfg, prom_rule_doc=prom_rule_doc)
     except (ThrowawayHostGuardError, MissingMetricError) as exc:
