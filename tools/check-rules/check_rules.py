@@ -354,12 +354,20 @@ HARNESS_CLI_BRAND_ALLOWED_EXACT_PATHS: frozenset[str] = frozenset(
         "docs/guide/interactive-terminal.md",
         "docs/guide/testing.md",
         f"tools/terminal-workbench/{_HARNESS_CLI_BRAND_TOKEN}-agent.env",
+        f"tools/terminal-workbench/{_HARNESS_CLI_BRAND_TOKEN}-wrapper.sh",
         "tools/terminal-workbench/Containerfile.harness",
         "tools/terminal-workbench/build-image.sh",
+        "tools/terminal-workbench/backends.py",
+        "tools/terminal-workbench/k8s_backend.py",
+        "tools/terminal-workbench/session_agent.py",
+        "tools/terminal-workbench/desktop/exec_9p.py",
+        "tools/terminal-workbench/desktop/gateway_bridge.py",
         "tools/terminal-workbench/desktop/routing-zshrc",
         "tools/terminal-workbench/desktop/unkernel-nexus.patch",
         "charts/tests/test_terminal_workbench.py",
         "harness/tests/test_desktop_workbench.py",
+        f"harness/tests/test_desktop_{_HARNESS_CLI_BRAND_TOKEN}_identity.py",
+        "harness/tests/test_terminal_workbench.py",
     }
 )
 _BRAND_TOKENS: tuple[str, ...] = tuple(

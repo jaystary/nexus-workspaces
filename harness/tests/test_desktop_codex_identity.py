@@ -961,11 +961,15 @@ class TestSpiffeGatewayBridgeAndSystemOneE2E(unittest.TestCase):
         self.assertEqual(pod_cfg.config_rel_path, f"{DEFAULT_AGENT_CONFIG_DIR_NAME}/config.toml")
         self.assertEqual(pod_cfg.environments_rel_path, f"{DEFAULT_AGENT_CONFIG_DIR_NAME}/environments.toml")
         parsed_pod = tomllib.loads(pod_cfg.config_toml)
+        self.assertIs(parsed_pod["check_for_update_on_startup"], False)
+        self.assertIs(parsed_pod["features"]["daemon_auto_start"], False)
+        self.assertIs(parsed_pod["features"]["plugins"], False)
         self.assertEqual(parsed_pod["model_provider"], "nexus_gateway")
         self.assertEqual(parsed_pod["model"], "default")
         prov_pod = parsed_pod["model_providers"]["nexus_gateway"]
         self.assertEqual(prov_pod["base_url"], "http://127.0.0.1:18080/v1/hosted")
         self.assertEqual(prov_pod["wire_api"], "responses")
+        self.assertIs(prov_pod["requires_openai_auth"], False)
         self.assertNotIn("api_key", prov_pod)
         self.assertNotIn("env_key", prov_pod)
         self.assertNotIn("auth", prov_pod)
@@ -984,9 +988,13 @@ class TestSpiffeGatewayBridgeAndSystemOneE2E(unittest.TestCase):
         self.assertEqual(tab_cfg.config_rel_path, ".custom-agent/config.toml")
         self.assertEqual(tab_cfg.base_url, "http://gateway:8443/v1/hosted")
         parsed_tab = tomllib.loads(tab_cfg.config_toml)
+        self.assertIs(parsed_tab["check_for_update_on_startup"], False)
+        self.assertIs(parsed_tab["features"]["daemon_auto_start"], False)
+        self.assertIs(parsed_tab["features"]["plugins"], False)
         self.assertEqual(parsed_tab["model"], "sample-model-v1")
         prov_tab = parsed_tab["model_providers"]["nexus_gateway"]
         self.assertEqual(prov_tab["wire_api"], "responses")
+        self.assertIs(prov_tab["requires_openai_auth"], False)
         self.assertEqual(prov_tab["auth"], {"command": "nexus-gateway-token"})
         self.assertNotIn("api_key", prov_tab)
         parsed_tab_env = tomllib.loads(tab_cfg.environments_toml)
@@ -1005,20 +1013,34 @@ class TestSpiffeGatewayBridgeAndSystemOneE2E(unittest.TestCase):
             with self.assertRaises(ValueError):
                 generate_agent_configs(codex_mode="tab", tab_gateway_base_url=bad_tab_url)
 
-        # Safe file writer (0700 / 0600, symlink refusal)
+        # Safe file writer (0700 / 0600, symlink refusal, and optional ~/.codex + CODEX_HOME mirroring)
         home = self.tmp_dir / "sandbox-home"
         home.mkdir(mode=0o700)
-        cfg_file, env_file = write_agent_configs(home, pod_cfg)
+        alt_codex_home = self.tmp_dir / "pod-codex-home"
+        cfg_file, env_file = write_agent_configs(home, pod_cfg, codex_home_dir=alt_codex_home, seed_codex_config=True)
         self.assertEqual(cfg_file.parent.name, DEFAULT_AGENT_CONFIG_DIR_NAME)
         self.assertEqual(cfg_file.stat().st_mode & 0o777, 0o600)
         self.assertEqual(env_file.stat().st_mode & 0o777, 0o600)
         self.assertEqual(cfg_file.parent.stat().st_mode & 0o777, 0o700)
+        for mirrored in (home / ".codex" / "config.toml", alt_codex_home / "config.toml"):
+            self.assertTrue(mirrored.is_file(), f"missing mirrored codex config at {mirrored}")
+            self.assertEqual(mirrored.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(mirrored.parent.stat().st_mode & 0o777, 0o700)
+            mirrored_parsed = tomllib.loads(mirrored.read_text(encoding="utf-8"))
+            self.assertEqual(mirrored_parsed["model_providers"]["nexus_gateway"]["base_url"], "http://127.0.0.1:18080/v1/hosted")
+            self.assertIs(mirrored_parsed["check_for_update_on_startup"], False)
 
         sym_home = self.tmp_dir / "symlink-home"
         sym_home.mkdir()
         (sym_home / DEFAULT_AGENT_CONFIG_DIR_NAME).symlink_to(self.tmp_dir)
         with self.assertRaises(ValueError):
             write_agent_configs(sym_home, pod_cfg)
+
+        sym_codex_home = self.tmp_dir / "symlink-codex-home"
+        sym_codex_home.mkdir()
+        (sym_codex_home / ".codex").symlink_to(self.tmp_dir)
+        with self.assertRaises(ValueError):
+            write_agent_configs(sym_codex_home, pod_cfg, seed_codex_config=True)
 
     def test_pod_mode_mtls_header_stripping_sse_and_svid_hot_reload(self) -> None:
         fwd = self._start_forwarder()
@@ -2721,6 +2743,16 @@ class TestWiredBrokerSessionAgentAndK8sE2E(unittest.TestCase):
             cfg_toml["model_providers"]["nexus_gateway"]["base_url"],
             f"http://127.0.0.1:{agent.gateway_forwarder.bound_port}/v1/hosted",
         )
+        codex_toml = tomllib.loads((slot.home_dir / ".codex" / "config.toml").read_text(encoding="utf-8"))
+        self.assertEqual(
+            codex_toml["model_providers"]["nexus_gateway"]["base_url"],
+            f"http://127.0.0.1:{agent.gateway_forwarder.bound_port}/v1/hosted",
+        )
+        self.assertEqual(codex_toml["model_providers"]["nexus_gateway"]["wire_api"], "responses")
+        self.assertIs(codex_toml["model_providers"]["nexus_gateway"]["requires_openai_auth"], False)
+        self.assertIs(codex_toml["check_for_update_on_startup"], False)
+        self.assertIs(codex_toml["features"]["daemon_auto_start"], False)
+        self.assertNotIn("api_key", codex_toml["model_providers"]["nexus_gateway"])
         gitconfig = (slot.home_dir / ".gitconfig").read_text(encoding="utf-8")
         self.assertIn('[credential "https://git.example.invalid"]', gitconfig)
         self.assertIn("git-credential-nexus", gitconfig)
@@ -2755,6 +2787,12 @@ class TestWiredBrokerSessionAgentAndK8sE2E(unittest.TestCase):
         slot2 = self.bg.run(unwired_agent._ensure_slot(ALICE_HASH, "sess-agent-02"))
         self.assertFalse((slot2.home_dir / DEFAULT_AGENT_CONFIG_DIR_NAME / "config.toml").exists())
         self.assertFalse((slot2.home_dir / ".gitconfig").exists())
+        # Air-gapped default ~/.codex/config.toml IS seeded without any dead gateway URL or API keys!
+        tab_codex_toml = tomllib.loads((slot2.home_dir / ".codex" / "config.toml").read_text(encoding="utf-8"))
+        self.assertIs(tab_codex_toml["check_for_update_on_startup"], False)
+        self.assertIs(tab_codex_toml["features"]["daemon_auto_start"], False)
+        self.assertIs(tab_codex_toml["features"]["plugins"], False)
+        self.assertNotIn("model_providers", tab_codex_toml)
 
     def test_round1_regressions_git_gating_dev_login_scoped_revoke_wipe_lock_and_pod_relay(self) -> None:
         # 1. R1-M2: Default WS-UX-3 broker (`allowed_git_host=""`) admits non-ASCII / internal X-Forwarded-Email cleanly!

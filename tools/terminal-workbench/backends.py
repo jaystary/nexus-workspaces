@@ -227,6 +227,7 @@ def _sanitized_sandbox_env(
         "XDG_CONFIG_HOME": str(home_dir / ".config"),
         "XDG_CACHE_HOME": str(tmp_dir / ".cache"),
         "PI_CODING_AGENT_DIR": str(home_dir / ".pi"),
+        "CODEX_HOME": str(home_dir / ".codex"),
         "PS1": "nexus:\\w$ ",
         "BASH_SILENCE_DEPRECATION_WARNING": "1",
         "NEXUS_SLOT_ID": slot_id,
@@ -418,13 +419,13 @@ class LocalTmuxBackend(RuntimeBackend):
         shared_work = _resolve_writable_work_dir(self.work_dir)
         if shared_work is not None:
             workspace_dir = shared_work
-            for d in (root_dir, home_dir, tmp_dir):
+            for d in (root_dir, home_dir, home_dir / ".codex", tmp_dir):
                 d.mkdir(parents=True, exist_ok=True)
                 os.chmod(d, 0o700)
             _ensure_workspace_symlink(home_dir, shared_work)
         else:
             workspace_dir = home_dir / "workspace"
-            for d in (root_dir, home_dir, workspace_dir, tmp_dir):
+            for d in (root_dir, home_dir, home_dir / ".codex", workspace_dir, tmp_dir):
                 d.mkdir(parents=True, exist_ok=True)
                 os.chmod(d, 0o700)
 
@@ -869,13 +870,13 @@ class LocalPtyBackend(RuntimeBackend):
         shared_work = _resolve_writable_work_dir(self.work_dir)
         if shared_work is not None:
             workspace_dir = shared_work
-            for d in (root_dir, home_dir, tmp_dir):
+            for d in (root_dir, home_dir, home_dir / ".codex", tmp_dir):
                 d.mkdir(parents=True, exist_ok=True)
                 os.chmod(d, 0o700)
             _ensure_workspace_symlink(home_dir, shared_work)
         else:
             workspace_dir = home_dir / "workspace"
-            for d in (root_dir, home_dir, workspace_dir, tmp_dir):
+            for d in (root_dir, home_dir, home_dir / ".codex", workspace_dir, tmp_dir):
                 d.mkdir(parents=True, exist_ok=True)
                 os.chmod(d, 0o700)
         master_fd, slave_fd = pty.openpty()

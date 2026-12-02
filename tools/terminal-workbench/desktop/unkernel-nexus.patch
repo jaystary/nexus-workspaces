@@ -746,10 +746,10 @@ index 0000000..4b545e7
 +);
 diff --git a/web/src/apps/nexus/shell.ts b/web/src/apps/nexus/shell.ts
 new file mode 100644
-index 0000000..52a9650
+index 0000000..355a597
 --- /dev/null
 +++ b/web/src/apps/nexus/shell.ts
-@@ -0,0 +1,286 @@
+@@ -0,0 +1,419 @@
 +// SPDX-License-Identifier: MIT
 +// Nexus Pod Shell: mounts the isolated Kata pod's /work over locked Wisp 9p2000.L (pod:5640),
 +// installs injection-safe PATH shims ($HOME/.nexus-route-bin) so bare heavy dev & coding-harness
@@ -804,7 +804,19 @@ index 0000000..52a9650
 +	/work|/work/*) ;;
 +	*) _cwd="/work" ;;
 +esac
-+exec "\${NEXUS_EXEC_BIN:-nexus-exec}" --cwd "$_cwd" -- "$_cmd" "$@"
++_exec_bin="\${NEXUS_EXEC_BIN:-nexus-exec}"
++if ! command -v "$_exec_bin" >/dev/null 2>&1 && [ -x /run/kw/bin/nexus-exec ]; then
++	_exec_bin="/run/kw/bin/nexus-exec"
++fi
++if [ -t 0 ] && [ -t 1 ]; then
++	_old_tty="$(stty -g 2>/dev/null || true)"
++	trap '[ -n "$_old_tty" ] && stty "$_old_tty" 2>/dev/null || stty sane 2>/dev/null || true' EXIT INT TERM
++	stty raw -echo 2>/dev/null || true
++	_rc=0
++	"$_exec_bin" --tty --cwd "$_cwd" -- "$_cmd" "$@" || _rc=$?
++	exit "$_rc"
++fi
++exec "$_exec_bin" --cwd "$_cwd" -- "$_cmd" "$@"
 +DISPATCH
 +chmod 0755 "$SHIM_DIR/.nexus-route-exec"
 +
@@ -830,7 +842,7 @@ index 0000000..52a9650
 +# so bare invocations auto-route to the Kata pod without bloating the Alpine browser rootfs.
 +# Prune stale symlinks only when discovery returned a non-empty list so transient timeouts
 +# preserve previously installed dynamic shims (R2-L4).
-+_DISCOVERED="$(timeout 4 "\${NEXUS_EXEC_BIN:-nexus-exec}" --cwd /work -- /bin/sh -c 'for p in /usr/local/bin/*; do [ -f "$p" ] && [ -x "$p" ] && basename -- "$p"; done' 2>/dev/null || true)"
++_DISCOVERED="$(timeout 4 "\${NEXUS_EXEC_BIN:-nexus-exec}" --stdio --cwd /work -- /bin/sh -c 'for p in /usr/local/bin/*; do [ -f "$p" ] && [ -x "$p" ] && basename -- "$p"; done' 2>/dev/null || true)"
 +if [ -n "$_DISCOVERED" ]; then
 +	for _old in "$SHIM_DIR"/* "$SHIM_DIR"/.*; do
 +		case "$_old" in
@@ -967,6 +979,17 @@ index 0000000..52a9650
 +	fi
 +	local _cwd="\${PWD:-/work}"
 +	case "\$_cwd" in /work|/work/*) ;; *) _cwd="/work" ;; esac
++	if [ -t 0 ] && [ -t 1 ]; then
++		(
++			_old_tty="\$(stty -g 2>/dev/null || true)"
++			trap '[ -n "$_old_tty" ] && stty "$_old_tty" 2>/dev/null || stty sane 2>/dev/null || true' EXIT INT TERM
++			stty raw -echo 2>/dev/null || true
++			_rc=0
++			"\$NEXUS_EXEC_BIN" --tty --cwd "\$_cwd" -- "\$@" || _rc=\$?
++			exit "\$_rc"
++		)
++		return \$?
++	fi
 +	"\$NEXUS_EXEC_BIN" --cwd "\$_cwd" -- "\$@"
 +}
 +
@@ -1020,6 +1043,116 @@ index 0000000..52a9650
 +ENV="$APP_DIR/routing-sh" exec /bin/sh -i
 +`;
 +
++export const BOOTSTRAP_CONSOLE_SH = `#!/bin/sh
++set -eu
++
++GLOBAL_BIN="\${NEXUS_GLOBAL_BIN_DIR:-/usr/local/bin}"
++GLOBAL_LIB="\${NEXUS_GLOBAL_LIB_DIR:-/usr/local/lib/nexus-route}"
++ETC_DIR="\${NEXUS_ETC_DIR:-/etc}"
++DISPATCHER="$GLOBAL_LIB/exec"
++
++if [ -L "$GLOBAL_LIB" ] || [ -L "$GLOBAL_BIN" ]; then
++	printf '[nexus] refusing symlink global route dir\\n' >&2
++	exit 1
++fi
++
++# 1. Disable online apk auto-fetch in air-gapped Nexus mode (both new shells via profile.d
++#    and the already-running initial Console shell via /etc/kw-apk-install).
++if [ -d "$ETC_DIR/profile.d" ] && [ ! -L "$ETC_DIR/profile.d" ]; then
++	if [ ! -L "$ETC_DIR/profile.d/kw-nexus.sh" ]; then
++		cat <<'PROFILE_EOF' > "$ETC_DIR/profile.d/kw-nexus.sh"
++# Air-gapped Nexus Hybrid Desktop console defaults
++export KW_AUTO_APK=0
++PROFILE_EOF
++		chmod 0644 "$ETC_DIR/profile.d/kw-nexus.sh"
++	fi
++fi
++if [ -f "$ETC_DIR/kw-apk-install" ] && [ ! -L "$ETC_DIR/kw-apk-install" ]; then
++	cat <<'APK_EOF' > "$ETC_DIR/kw-apk-install"
++#!/bin/sh
++printf 'sh: %s: not found\\n' "\${1:-}" >&2
++exit 127
++APK_EOF
++	chmod 0755 "$ETC_DIR/kw-apk-install"
++fi
++
++# 2. Install injection-safe global pod-route dispatcher and /usr/local/bin shims so bare
++#    coding-harness and heavy dev commands (codex, pi, git, rg, python3, etc.)
++#    work immediately in BOTH default Terminal: Console AND Pod shell with auto-TTY.
++mkdir -p "$GLOBAL_LIB" "$GLOBAL_BIN"
++if [ -L "$DISPATCHER" ]; then
++	printf '[nexus] refusing symlink dispatcher: %s\\n' "$DISPATCHER" >&2
++	exit 1
++fi
++cat <<'DISPATCH' > "$DISPATCHER"
++#!/bin/sh
++set -eu
++_cmd="\${0##*/}"
++case "$_cmd" in
++	""|[!A-Za-z0-9]*|*[!A-Za-z0-9._+-]*)
++		printf 'nexus-route: invalid command name: %s\\n' "$_cmd" >&2
++		exit 126
++		;;
++esac
++_cwd="\${PWD:-/work}"
++case "$_cwd" in
++	/work|/work/*) ;;
++	*) _cwd="/work" ;;
++esac
++_exec_bin="\${NEXUS_EXEC_BIN:-nexus-exec}"
++if ! command -v "$_exec_bin" >/dev/null 2>&1 && [ -x /run/kw/bin/nexus-exec ]; then
++	_exec_bin="/run/kw/bin/nexus-exec"
++fi
++if [ -t 0 ] && [ -t 1 ]; then
++	_old_tty="$(stty -g 2>/dev/null || true)"
++	trap '[ -n "$_old_tty" ] && stty "$_old_tty" 2>/dev/null || stty sane 2>/dev/null || true' EXIT INT TERM
++	stty raw -echo 2>/dev/null || true
++	_rc=0
++	"$_exec_bin" --tty --cwd "$_cwd" -- "$_cmd" "$@" || _rc=$?
++	exit "$_rc"
++fi
++exec "$_exec_bin" --cwd "$_cwd" -- "$_cmd" "$@"
++DISPATCH
++chmod 0755 "$DISPATCHER"
++
++_RESERVED=" sh ash bash dash zsh env sudo mount umount timeout stty ls cat head tail pwd echo printf clear cd export unset alias which type true false wc cut tr sort uniq basename dirname date stat readlink realpath id uname mkdir rmdir touch cp mv rm ln chmod less more vi curl git-credential-nexus "
++_STATIC_CMDS="pi codex git rg python python3 pytest node npm pnpm yarn make cmake ninja cargo rustc go gcc g++ clang tmux kubectl helm tofu terraform"
++
++_install_global_shim() {
++	_name="$1"
++	case "$_name" in
++		""|[!A-Za-z0-9]*|nexus-*|*[!A-Za-z0-9._+-]*)
++			return 0
++			;;
++	esac
++	case "$_RESERVED" in
++		*" $_name "*)
++			return 0
++			;;
++	esac
++	_dst="$GLOBAL_BIN/$_name"
++	if [ -e "$_dst" ] || [ -L "$_dst" ]; then
++		return 0
++	fi
++	ln -s "$DISPATCHER" "$_dst"
++}
++
++set -f
++for _c in $_STATIC_CMDS; do
++	_install_global_shim "$_c"
++done
++_exec_probe="\${NEXUS_EXEC_BIN:-nexus-exec}"
++if ! command -v "$_exec_probe" >/dev/null 2>&1 && [ -x /run/kw/bin/nexus-exec ]; then
++	_exec_probe="/run/kw/bin/nexus-exec"
++fi
++_DISCOVERED="$(timeout 4 "$_exec_probe" --stdio --cwd /work -- /bin/sh -c 'for p in /usr/local/bin/*; do [ -f "$p" ] && [ -x "$p" ] && basename -- "$p"; done' 2>/dev/null || true)"
++printf '%s\\n' "$_DISCOVERED" | while IFS= read -r _c; do
++	[ -n "$_c" ] || continue
++	_install_global_shim "$_c"
++done
++set +f
++`;
++
 +export default {
 +	id: "pod-shell",
 +	title: "Pod shell",
@@ -1052,19 +1185,21 @@ index 73496a3..14b5a06 100644
 -export default defineGroup({ id: "system", title: "System", desc: "The page's own apps", inline: true }, [terminal, browser, settings, system, docs]);
 +export default defineGroup({ id: "system", title: "System", desc: "The page's own apps", inline: true }, [terminal, browser, settings, system]);
 diff --git a/web/src/boot.ts b/web/src/boot.ts
-index a1f83c4..f3c23f8 100644
+index a1f83c4..5ae9088 100644
 --- a/web/src/boot.ts
 +++ b/web/src/boot.ts
-@@ -35,6 +35,8 @@ import { agoSince, capitalize, fmtMiB, fmtS, fmtSize, plural } from "./format.ts
+@@ -35,6 +35,10 @@ import { agoSince, capitalize, fmtMiB, fmtS, fmtSize, plural } from "./format.ts
  import { KW } from "./kw.ts";
  import { showcaseFromUrl, waitPort } from "./launcher.ts";
  import { browserNet, browserNetSpec } from "./net.ts";
++import { BOOTSTRAP_CONSOLE_SH, MOUNT_WORK_SH } from "./apps/nexus/shell.ts";
 +import { isNexusEmbedded, isRamOnly, reportNexusBootStatus, takeGuestWispPort, waitNexusBridge } from "./nexus-bridge.ts";
 +import { createNexusCommands } from "./nexus-exec.ts";
++import { execAsRoot } from "./sudo.ts";
  import { openCommand } from "./open.ts";
  import { attachPreview, closePreview, openPreview, previewState, previewSupported, previewUrl } from "./preview.ts";
  import { isRunning, isStopped, ui$ } from "./store.ts";
-@@ -105,6 +107,7 @@ const STEP: Record<string, string> = { kernel: "Download the kernel", compile: "
+@@ -105,6 +109,7 @@ const STEP: Record<string, string> = { kernel: "Download the kernel", compile: "
   */
  const AUTO_REBOOT_KEY = "kw-auto-reboot", AUTO_REBOOT_MAX = 3, AUTO_REBOOT_WINDOW = 60000;
  function autoRebootAllowed(): boolean {
@@ -1072,7 +1207,7 @@ index a1f83c4..f3c23f8 100644
  	const now = Date.now();
  	let times: number[] = [];
  	try {
-@@ -423,8 +426,8 @@ export function start(): void {
+@@ -423,8 +428,8 @@ export function start(): void {
  	KW.ready = () => guestReady;
  	// ?showcase: the scripted tour of the demos (launcher.ts).
  	void guestReady.then(showcaseFromUrl, () => {});
@@ -1083,7 +1218,7 @@ index a1f83c4..f3c23f8 100644
  	// What the base booted (/run/kw-base: the image id, the upper layer), for the
  	// Environment rows, About and diagnostics.
  	void guestReady.then(showBase, () => {});
-@@ -537,6 +540,7 @@ export function start(): void {
+@@ -537,6 +542,7 @@ export function start(): void {
  		ui.stage("userspace", "done", why);
  		ui.setState("running");
  		ui.bootDone(); // the boot indicator fades out as what is below is written, in this same task
@@ -1091,7 +1226,7 @@ index a1f83c4..f3c23f8 100644
  		if (!resumed) autoHide.arm(); // a resumed session's windows stay as they were
  		if (phase === "boot" && !cfg.verbose) {
  			phase = "user";
-@@ -844,6 +848,7 @@ export function start(): void {
+@@ -844,6 +850,7 @@ export function start(): void {
  			return { bytes: h.bytes, ms: 0 };
  		}
  		if (!vm || ended() || !running) throw new Error("the system is not running");
@@ -1099,7 +1234,7 @@ index a1f83c4..f3c23f8 100644
  		if (suspending) throw new Error("a suspend is in progress");
  		if (typeof indexedDB === "undefined") throw new Error("this browser has no IndexedDB to keep the session in");
  		// The SMP kernel on one CPU (the worker could not start their threads): no load would boot that again.
-@@ -1123,6 +1128,23 @@ export function start(): void {
+@@ -1123,6 +1130,23 @@ export function start(): void {
  	 * make the reload try the same again: then the caller reports the failure.
  	 */
  	function bootUpOnce(reason: string, resume = false, inline = false): boolean {
@@ -1123,7 +1258,7 @@ index a1f83c4..f3c23f8 100644
  		try {
  			sessionStorage.setItem(inline ? INLINE_ONCE_KEY : UP_ONCE_KEY, reason);
  		} catch {
-@@ -1143,6 +1165,7 @@ export function start(): void {
+@@ -1143,6 +1167,7 @@ export function start(): void {
  		: cfg.smpBlocked ?? cfg.smpWhy ?? (n > cfg.cpuMax ? `this device reports ${cfg.cpuMax} CPU threads` : null);
  	/** Reload this tab once on `n` CPUs (config.ts reads CPUS_ONCE_KEY) and resume the suspended session. False if sessionStorage refuses. */
  	function resumeOnCpus(n: number, reason: string): boolean {
@@ -1131,7 +1266,7 @@ index a1f83c4..f3c23f8 100644
  		try {
  			sessionStorage.setItem(CPUS_ONCE_KEY, String(n));
  		} catch {
-@@ -1480,6 +1503,8 @@ export function start(): void {
+@@ -1480,6 +1505,8 @@ export function start(): void {
  	async function boot() {
  		ui.setState("loading", "Downloading");
  		setLive(" .... ", "Downloading");
@@ -1140,7 +1275,7 @@ index a1f83c4..f3c23f8 100644
  		const t0 = performance.now();
  		// The kernel downloads and compiles on this thread in both modes (the engine compiles
  		// off-thread while it streams), so it overlaps the terminal's start and, in worker
-@@ -1507,7 +1532,7 @@ export function start(): void {
+@@ -1507,7 +1534,7 @@ export function start(): void {
  			? openDistroDisk(distro.url, { log: (m) => { console.log(m); ui.hostLog(m); } }).then((d) => ({ d, ms: performance.now() - tDistro }))
  			: null;
  		distroOpening?.catch(() => {}); // awaited below
@@ -1149,7 +1284,7 @@ index a1f83c4..f3c23f8 100644
  		session.catch(() => {});
  		if (resumeRequest === null && quietResume) {
  			// A plain load: quiet only if there is a session it can resume as it is (offerResume() decides for good,
-@@ -1671,6 +1696,8 @@ export function start(): void {
+@@ -1671,6 +1698,8 @@ export function start(): void {
  		// A session on this load's CPU count (another: offerResumeCpus(), above).
  		const resume = await offerResume(session, dataDisks);
  		if (!resume) unquiet(); // a fresh boot
@@ -1158,7 +1293,7 @@ index a1f83c4..f3c23f8 100644
  		kernelStarting = true;
  		try {
  			const create = (restore?: KernelSnapshot) => {
-@@ -1684,7 +1711,7 @@ export function start(): void {
+@@ -1684,7 +1713,7 @@ export function start(): void {
  					shared: cfg.shared ? undefined : false, // shared memory where the page is cross-origin isolated (?shared=0: never)
  					disks: dataDisks as DiskSpec[], onDiskError: (_i, e) => saveError(e),
  					distro: distro?.url, // a spec the page makes (relative to the page); the worker opens it
@@ -1167,7 +1302,7 @@ index a1f83c4..f3c23f8 100644
  					restore, transferRestore: true, // the snapshot is read for this boot only
  				});
  				return cfg.worker
-@@ -1695,7 +1722,7 @@ export function start(): void {
+@@ -1695,7 +1724,7 @@ export function start(): void {
  					})
  					: createKernel({
  						...common, ...glDevices(), kernel: module, disks: dataDisks as BlockDevice[], restore, distro: distroDisk ?? undefined,
@@ -1176,7 +1311,7 @@ index a1f83c4..f3c23f8 100644
  					});
  			};
  			if (resume) {
-@@ -1720,6 +1747,14 @@ export function start(): void {
+@@ -1720,6 +1749,14 @@ export function start(): void {
  					ui.toast(`Could not resume: ${why}`);
  					ui.check("session", "Suspended session", "warn", "not resumed", why);
  					dropSessionGl();
@@ -1191,29 +1326,44 @@ index a1f83c4..f3c23f8 100644
  					vm = await create();
  				}
  				// Resumed or refused, it is used up: the running machine changes the disk. Resumed on several
-@@ -1770,6 +1805,21 @@ export function start(): void {
+@@ -1770,6 +1807,36 @@ export function start(): void {
  		});
  		for (const name of ["open", "xdg-open"])
  			vm.addCommand(name, openUrl, { timeout: 120000 }).catch((e: Error) => ui.hostLog(`[host] the guest's ${name}: ${e.message}`));
 +		if (isNexusEmbedded()) {
 +			const nexusCmds = createNexusCommands();
-+			void Promise.all(
++			const cmdsReady = Promise.all(
 +				Object.entries(nexusCmds).map(([name, fn]) =>
 +					vm!.addCommand(name, fn, { timeout: 120000 }).catch((e: Error) => {
 +						ui.hostLog(`[host] the guest's ${name}: ${e.message}`);
 +						return false;
 +					})
 +				)
-+			).then((results) => {
-+				if (results.every((r) => r !== false)) {
-+					reportNexusBootStatus({ state: "commands-ready", commands: Object.keys(nexusCmds) });
++			);
++			void Promise.all([guestReady, cmdsReady]).then(async ([readyVm, results]) => {
++				if (!results.every((r) => r !== false)) return;
++				reportNexusBootStatus({ state: "commands-ready", commands: Object.keys(nexusCmds) });
++				try {
++					const bootRes = await execAsRoot(readyVm, BOOTSTRAP_CONSOLE_SH, [], { timeout: 30000 });
++					if (bootRes.exitCode === 0) {
++						reportNexusBootStatus({ state: "route-shims-ready" });
++					} else {
++						ui.hostLog(`[host] nexus console bootstrap exited ${bootRes.exitCode ?? "signal"}`);
++					}
++				} catch (e) {
++					ui.hostLog(`[host] nexus console bootstrap: ${(e as Error)?.message ?? e}`);
++				}
++				try {
++					await readyVm.exec("/bin/sh", ["-c", MOUNT_WORK_SH], { timeout: 15000 });
++				} catch (e) {
++					ui.hostLog(`[host] nexus /work mount: ${(e as Error)?.message ?? e}`);
 +				}
 +			});
 +		}
  		checkReady();
  		const inst = local();
  		if (inst) {
-@@ -1894,6 +1944,7 @@ export function start(): void {
+@@ -1894,6 +1961,7 @@ export function start(): void {
  
  	boot().catch((e: StageError) => {
  		console.error(e);
@@ -2026,10 +2176,10 @@ index 0000000..dd6e948
 +}
 diff --git a/web/src/nexus-exec.ts b/web/src/nexus-exec.ts
 new file mode 100644
-index 0000000..45e4c82
+index 0000000..62d88ef
 --- /dev/null
 +++ b/web/src/nexus-exec.ts
-@@ -0,0 +1,323 @@
+@@ -0,0 +1,334 @@
 +// SPDX-License-Identifier: MIT
 +// Host commands registered into Unkernel's /run/kw/bin via kwcmd/vsock:
 +//   - nexus-exec: non-root remote execution over broker-locked Wisp pod:7682 (zero sshd / zero SSH keys)
@@ -2044,6 +2194,7 @@ index 0000000..45e4c82
 +const EXEC_STDOUT = 0x04;
 +const EXEC_STDERR = 0x05;
 +const EXEC_SIGNAL = 0x07;
++const SAFE_TERM_RE = /^[A-Za-z0-9._+-]{1,64}$/;
 +const EXEC_EXIT = 0x08;
 +const EXEC_ERROR = 0x09;
 +
@@ -2181,7 +2332,17 @@ index 0000000..45e4c82
 +	if (!cwd) {
 +		cwd = ctx.cwd === "/work" || ctx.cwd.startsWith("/work/") ? ctx.cwd : "/work";
 +	}
-+	return { addr, cwd, env, tty: wantTty && !wantStdio, help: false, argv };
++	const autoTty = Boolean(ctx.isTTY?.stdin && ctx.isTTY?.stdout);
++	const useTty = !wantStdio && (wantTty || autoTty);
++	if (useTty) {
++		if (!("TERM" in env) && typeof ctx.env.TERM === "string" && SAFE_TERM_RE.test(ctx.env.TERM)) {
++			env.TERM = ctx.env.TERM;
++		}
++		if (!("COLORTERM" in env) && typeof ctx.env.COLORTERM === "string" && SAFE_TERM_RE.test(ctx.env.COLORTERM)) {
++			env.COLORTERM = ctx.env.COLORTERM;
++		}
++	}
++	return { addr, cwd, env, tty: useTty, help: false, argv };
 +}
 +
 +async function runNexusExecCommand(ctx: HostCommandContext): Promise<number> {

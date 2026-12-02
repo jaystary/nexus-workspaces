@@ -1070,11 +1070,18 @@ class TestTerminalWorkbenchChart(unittest.TestCase):
         # 2. Containerfile.harness stage-2 extra-bin verification snippet actually fails closed
         #    inside a POSIX `sh -eu && ... && true` chain on non-executable or missing binaries (M1, L5).
         harness_cf_text = (WORKBENCH_DIR / "Containerfile.harness").read_text(encoding="utf-8")
+        self.assertIn("CODEX_HOME=/home/nonroot/.codex", harness_cf_text)
+        self.assertIn("codex-wrapper.sh", harness_cf_text)
+        self.assertIn("ln -s /opt/terminal-workbench/codex-wrapper.sh /usr/local/bin/codex || exit 1", harness_cf_text)
         self.assertIn('ln -s "$extra" "/usr/local/bin/$bname" || exit 1', harness_cf_text)
         self.assertIn('test -x "/usr/local/bin/$bname" || exit 1', harness_cf_text)
         self.assertIn('test "$found_extra" -eq 1 || exit 1', harness_cf_text)
         self.assertIn('test -x "/usr/local/bin/${EXTRA_AGENT_BIN}" || exit 1', harness_cf_text)
         self.assertIn('/usr/local/bin/codex --version || exit 1', harness_cf_text)
+        self.assertIn('/usr/local/bin/codex features list >/dev/null || exit 1', harness_cf_text)
+        self.assertIn('"--strict-config"', harness_cf_text)
+        self.assertIn('pty.openpty()', harness_cf_text)
+        self.assertIn('no complete local package', harness_cf_text)
         self.assertIn('smoke_home="$(mktemp -d)"', harness_cf_text)
 
         def _elf64_header(e_machine: int) -> bytes:

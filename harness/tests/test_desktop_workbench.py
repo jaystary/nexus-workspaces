@@ -3438,7 +3438,7 @@ let ts = fs.readFileSync(process.argv[1], "utf8");
 ts = ts.replace(/^import .*$/gm, "")
        .replace(/export const /g, "const ")
        .replace(/export default \{[\s\S]*$/m, "")
-       .concat("\nmodule.exports = { MOUNT_WORK_SH, SETUP_ROUTE_SHIMS_SH, ROUTING_SH, ENTER_SH };\n");
+       .concat("\nmodule.exports = { MOUNT_WORK_SH, SETUP_ROUTE_SHIMS_SH, ROUTING_SH, ENTER_SH, BOOTSTRAP_CONSOLE_SH };\n");
 const mod = { exports: {} };
 new Function("module", "exports", ts)(mod, mod.exports);
 process.stdout.write(JSON.stringify(mod.exports));
@@ -3458,6 +3458,7 @@ process.stdout.write(JSON.stringify(mod.exports));
             ("setup-route-shims.sh", "SETUP_ROUTE_SHIMS_SH"),
             ("routing-sh", "ROUTING_SH"),
             ("enter.sh", "ENTER_SH"),
+            ("bootstrap-console.sh", "BOOTSTRAP_CONSOLE_SH"),
         ):
             p = app_dir / fname
             p.write_text(scripts[key], encoding="utf-8")
@@ -3595,6 +3596,124 @@ process.stdout.write(JSON.stringify(mod.exports));
         self.assertIn(str(shim_dir), kv["AFTER_R_EXPORT_PATH"], "r export must not clobber $PATH shims (M4)")
         self.assertEqual(kv["POD_EXPLICIT"], "POD_ROUTED:[--cwd][/work][--][uname][-a]")
 
+        # 1b. Verify global Unkernel `Terminal: Console` bootstrap (`BOOTSTRAP_CONSOLE_SH`):
+        #     disables online apk fetch, preserves pre-existing /usr/local/bin/curl, installs global
+        #     `codex` & `pi` + discovered pod shims, and forwards `--tty` automatically on real PTYs!
+        global_bin = self.tmp_dir / "global-usr-local-bin"
+        global_lib = self.tmp_dir / "global-usr-local-lib-nexus"
+        fake_etc = self.tmp_dir / "global-etc"
+        (fake_etc / "profile.d").mkdir(parents=True)
+        global_bin.mkdir()
+        preexisting_curl = global_bin / "curl"
+        preexisting_curl.write_text("#!/bin/sh\necho STOCK_ALPINE_CURL\n", encoding="utf-8")
+        os.chmod(preexisting_curl, 0o755)
+        fake_apk_install = fake_etc / "kw-apk-install"
+        fake_apk_install.write_text("#!/bin/sh\necho SHOULD_BE_REPLACED_BY_OFFLINE_STUB\nexit 0\n", encoding="utf-8")
+        os.chmod(fake_apk_install, 0o755)
+
+        boot_env = {
+            **run_env,
+            "NEXUS_GLOBAL_BIN_DIR": str(global_bin),
+            "NEXUS_GLOBAL_LIB_DIR": str(global_lib),
+            "NEXUS_ETC_DIR": str(fake_etc),
+        }
+        boot_res = subprocess.run(
+            ["sh", str(app_dir / "bootstrap-console.sh")],
+            cwd=str(glob_cwd),
+            env=boot_env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(boot_res.returncode, 0, boot_res.stderr)
+        self.assertIn("export KW_AUTO_APK=0", (fake_etc / "profile.d" / "kw-nexus.sh").read_text(encoding="utf-8"))
+        apk_stub_res = subprocess.run([str(fake_apk_install), "missing-tool"], capture_output=True, text=True, timeout=5)
+        self.assertEqual(apk_stub_res.returncode, 127)
+        self.assertIn("sh: missing-tool: not found", apk_stub_res.stderr)
+        self.assertFalse(preexisting_curl.is_symlink(), "global bootstrap must never overwrite stock /usr/local/bin/curl")
+        self.assertIn("STOCK_ALPINE_CURL", preexisting_curl.read_text(encoding="utf-8"))
+        for expected_global in ("codex", "pi", "git", "rg", "python3", "custom-agent-cli"):
+            self.assertTrue((global_bin / expected_global).is_symlink(), f"missing global console shim: {expected_global}")
+        for forbidden_global in ("*", "decoy-from-glob", ".hidden", "../escape", "sh", "ls", "nexus-exec"):
+            self.assertFalse((global_bin / forbidden_global).exists() or (global_bin / forbidden_global).is_symlink())
+
+        # Pipe invocation of global console shim omits --tty; real PTY invocation passes --tty AND restores termios!
+        pipe_codex = subprocess.run(
+            [str(global_bin / "codex"), "--version"],
+            env=run_env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(pipe_codex.returncode, 0, pipe_codex.stderr)
+        self.assertEqual(pipe_codex.stdout.strip(), "POD_ROUTED:[--cwd][/work][--][codex][--version]")
+
+        import pty
+        import select
+        import termios
+
+        def _run_in_pty(cmd: list[str], env: dict[str, str]) -> tuple[int, str, int]:
+            master_fd, slave_fd = pty.openpty()
+            before_lflag = termios.tcgetattr(slave_fd)[3]
+            proc = subprocess.Popen(
+                cmd,
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                env=env,
+                close_fds=True,
+            )
+            os.close(slave_fd)
+            buf = bytearray()
+            deadline = time.monotonic() + 8.0
+            try:
+                while time.monotonic() < deadline:
+                    r, _, _ = select.select([master_fd], [], [], 0.1)
+                    if master_fd in r:
+                        try:
+                            chunk = os.read(master_fd, 4096)
+                        except OSError:
+                            break
+                        if not chunk:
+                            break
+                        buf.extend(chunk)
+                    if proc.poll() is not None:
+                        while select.select([master_fd], [], [], 0.05)[0]:
+                            try:
+                                chunk = os.read(master_fd, 4096)
+                            except OSError:
+                                break
+                            if not chunk:
+                                break
+                            buf.extend(chunk)
+                        break
+                rc = proc.wait(timeout=3.0)
+                after_lflag = termios.tcgetattr(master_fd)[3]
+            finally:
+                os.close(master_fd)
+            return rc, buf.decode("utf-8", errors="replace"), (after_lflag & (termios.ECHO | termios.ICANON)) - (before_lflag & (termios.ECHO | termios.ICANON))
+
+        for label, pty_cmd, expected_marker in (
+            ("console-codex", [str(global_bin / "codex")], "POD_ROUTED:[--tty][--cwd][/work][--][codex]"),
+            ("console-pi", [str(global_bin / "pi")], "POD_ROUTED:[--tty][--cwd][/work][--][pi]"),
+            ("pod-shell-codex", [str(shim_dir / "codex")], "POD_ROUTED:[--tty][--cwd][/work][--][codex]"),
+            ("pod-shell-pi", [str(shim_dir / "pi")], "POD_ROUTED:[--tty][--cwd][/work][--][pi]"),
+            (
+                "routing-sh-pod-codex",
+                ["sh", "-c", f'. "{app_dir / "routing-sh"}" >/dev/null && pod codex'],
+                "POD_ROUTED:[--tty][--cwd][/work][--][codex]",
+            ),
+        ):
+            rc_pty, out_pty, lflag_delta = _run_in_pty(pty_cmd, run_env)
+            self.assertEqual(rc_pty, 0, f"{label} failed: {out_pty!r}")
+            self.assertIn(expected_marker, out_pty, f"{label} did not pass --tty: {out_pty!r}")
+            self.assertEqual(lflag_delta, 0, f"{label} did not restore TTY ECHO/ICANON state")
+
+        # Verify web/src/nexus-exec.ts auto-detects interactive TTY while honoring --stdio, and boot.ts runs BOOTSTRAP_CONSOLE_SH.
+        self.assertIn("const autoTty = Boolean(ctx.isTTY?.stdin && ctx.isTTY?.stdout);", patch_text)
+        self.assertIn("const useTty = !wantStdio && (wantTty || autoTty);", patch_text)
+        self.assertIn("execAsRoot(readyVm, BOOTSTRAP_CONSOLE_SH", patch_text)
+
         # 2. Verify `/desktop/` shell HTML & JS invariants (slim topbar, default-collapsed rail, popover drawer, blur dismiss, zero localStorage).
         desktop_html = (DESKTOP_DIR / "ui" / "index.html").read_text(encoding="utf-8")
         desktop_js = (DESKTOP_DIR / "ui" / "desktop.js").read_text(encoding="utf-8")
@@ -3614,6 +3733,103 @@ process.stdout.write(JSON.stringify(mod.exports));
         ):
             self.assertIn(required_id, desktop_html)
         self.assertNotIn("localStorage", desktop_js, "desktop.js must never write localStorage (RAM-only guarantee)")
+
+    def test_codex_wrapper_injects_no_daemon_and_seeds_airgapped_config(self) -> None:
+        import tomllib
+
+        wrapper = WORKBENCH_DIR / "codex-wrapper.sh"
+        self.assertTrue(wrapper.is_file(), "codex-wrapper.sh must exist")
+        chk = subprocess.run(["sh", "-n", str(wrapper)], capture_output=True, text=True, timeout=10)
+        self.assertEqual(chk.returncode, 0, chk.stderr)
+
+        mock_real = self.tmp_dir / "mock-real-codex"
+        mock_real.write_text(
+            "#!/bin/sh\n"
+            "printf 'ARGV:'\n"
+            "for a in \"$@\"; do printf '[%s]' \"$a\"; done\n"
+            "printf '\\n'\n",
+            encoding="utf-8",
+        )
+        os.chmod(mock_real, 0o755)
+
+        home_dir = self.tmp_dir / "codex-user-home"
+        home_dir.mkdir()
+        codex_home = home_dir / ".codex"
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(home_dir),
+            "CODEX_HOME": str(codex_home),
+            "NEXUS_CODEX_REAL_BIN": str(mock_real),
+        }
+
+        def _invoke(args: list[str], extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+            run_env = dict(env)
+            if extra_env:
+                run_env.update(extra_env)
+            return subprocess.run(["sh", str(wrapper), *args], env=run_env, capture_output=True, text=True, timeout=10)
+
+        # 1. Bare `codex` auto-creates missing CODEX_HOME, seeds air-gapped config.toml, and injects `--no-daemon`.
+        bare = _invoke([])
+        self.assertEqual(bare.returncode, 0, bare.stderr)
+        self.assertEqual(bare.stdout.strip(), "ARGV:[--no-daemon]")
+        self.assertTrue(codex_home.is_dir())
+        seeded_cfg = tomllib.loads((codex_home / "config.toml").read_text(encoding="utf-8"))
+        self.assertIs(seeded_cfg["check_for_update_on_startup"], False)
+        self.assertIs(seeded_cfg["features"]["daemon_auto_start"], False)
+        self.assertIs(seeded_cfg["features"]["plugins"], False)
+        self.assertEqual((codex_home / "config.toml").stat().st_mode & 0o777, 0o600)
+
+        # 2. Existing custom/gateway config.toml is preserved (never clobbered by wrapper).
+        custom_marker = 'check_for_update_on_startup = false\nmodel_provider = "nexus_gateway"\n'
+        (codex_home / "config.toml").write_text(custom_marker, encoding="utf-8")
+        _invoke(["--version"])
+        self.assertEqual((codex_home / "config.toml").read_text(encoding="utf-8"), custom_marker)
+
+        # 3. Interactive invocations inject `--no-daemon`; duplicates, `--remote`, and non-TUI subcommands do NOT!
+        cases: list[tuple[list[str], str]] = [
+            (["resume"], "ARGV:[--no-daemon][resume]"),
+            (["resume", "--last"], "ARGV:[--no-daemon][resume][--last]"),
+            (["fork", "--last"], "ARGV:[--no-daemon][fork][--last]"),
+            (["agents"], "ARGV:[--no-daemon][agents]"),
+            (["-m", "default", "fix bug"], "ARGV:[--no-daemon][-m][default][fix bug]"),
+            (["-C", "/work"], "ARGV:[--no-daemon][-C][/work]"),
+            (["--", "-prompt"], "ARGV:[--no-daemon][--][-prompt]"),
+            (["--", "--help"], "ARGV:[--no-daemon][--][--help]"),
+            (["--no-daemon"], "ARGV:[--no-daemon]"),
+            (["resume", "--no-daemon"], "ARGV:[resume][--no-daemon]"),
+            (["--remote", "ws://127.0.0.1:9999"], "ARGV:[--remote][ws://127.0.0.1:9999]"),
+            (["--remote=ws://127.0.0.1:9999"], "ARGV:[--remote=ws://127.0.0.1:9999]"),
+            (["--version"], "ARGV:[--version]"),
+            (["-V"], "ARGV:[-V]"),
+            (["--help"], "ARGV:[--help]"),
+            (["-h"], "ARGV:[-h]"),
+            (["help"], "ARGV:[help]"),
+            (["doctor"], "ARGV:[doctor]"),
+            (["doctor", "--json"], "ARGV:[doctor][--json]"),
+            (["-c", "model=default", "doctor"], "ARGV:[-c][model=default][doctor]"),
+            (["exec", "--help"], "ARGV:[exec][--help]"),
+            (["exec", "summarize"], "ARGV:[exec][summarize]"),
+            (["e", "summarize"], "ARGV:[e][summarize]"),
+            (["review"], "ARGV:[review]"),
+            (["features", "list"], "ARGV:[features][list]"),
+            (["completion", "bash"], "ARGV:[completion][bash]"),
+            (["app-server"], "ARGV:[app-server]"),
+            (["exec-server", "--listen", "stdio"], "ARGV:[exec-server][--listen][stdio]"),
+        ]
+        for argv, expected in cases:
+            res = _invoke(argv)
+            self.assertEqual(res.returncode, 0, f"argv={argv}: {res.stderr}")
+            self.assertEqual(res.stdout.strip(), expected, f"unexpected wrapper argv for {argv}")
+
+        # 4. Symlinked config.toml is never overwritten by the wrapper.
+        sym_home = self.tmp_dir / "sym-codex-home"
+        sym_home.mkdir()
+        outside = self.tmp_dir / "outside-keep.toml"
+        outside.write_text("KEEP_ME\n", encoding="utf-8")
+        (sym_home / "config.toml").symlink_to(outside)
+        res_sym = _invoke(["--version"], extra_env={"CODEX_HOME": str(sym_home)})
+        self.assertEqual(res_sym.returncode, 0, res_sym.stderr)
+        self.assertEqual(outside.read_text(encoding="utf-8"), "KEEP_ME\n")
 
 
 if __name__ == "__main__":
