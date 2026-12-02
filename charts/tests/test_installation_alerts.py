@@ -202,10 +202,18 @@ class InstallationAlertsChartTests(unittest.TestCase):
                 self.assertEqual(report.rules_checked, len(ALERT_EVAL.REQUIRED_ALERT_NAMES))
                 self.assertEqual(len(report.ceilings_covered), 6)
                 self.assertEqual(set(report.ceilings_covered), set(ALERT_EVAL.REQUIRED_CEILINGS.keys()))
+                self.assertEqual(len(report.for_window_results), len(ALERT_EVAL.REQUIRED_ALERT_NAMES))
                 for outcome in report.per_rule_results:
                     self.assertFalse(outcome.healthy_fired, f"{label}/{outcome.alert} false positive on healthy baseline")
                     self.assertTrue(outcome.breach_fired, f"{label}/{outcome.alert} did not fire on seeded breach")
                     self.assertEqual(outcome.spurious_alerts_on_breach, ())
+                for fw in report.for_window_results:
+                    self.assertTrue(fw.passed, f"{label}/{fw.alert} for-window simulation failed: {fw}")
+                    self.assertEqual(fw.observed_states, ("inactive", "pending", "firing", "inactive"))
+                    self.assertTrue(fw.active_at_preserved_across_firing)
+                    self.assertTrue(fw.premature_firing_prevented)
+                    self.assertIsNotNone(fw.active_at_iso)
+                    self.assertIsNotNone(fw.fired_at_iso)
 
         bad_rule = copy.deepcopy(self.nordwerk_rule)
         bad_rule["spec"]["unknownField"] = True
@@ -862,6 +870,112 @@ class InstallationAlertsChartTests(unittest.TestCase):
                         render_chart(tmp_path, release_name="bad-core")
                 finally:
                     tmp_path.unlink(missing_ok=True)
+
+    def test_ceiling3_excludes_init_containers_and_workloads_while_accounting_for_control_plane_pods(self) -> None:
+        """Proves Ceiling 3 sums regular workspace-control-plane containers only (excluding initContainers and workloads)."""
+        rules = {r["alert"]: r for r in self.nordwerk_rule["spec"]["groups"][0]["rules"]}
+        c3_expr = rules["WorkspaceControlPlaneCapacityShareHigh"]["expr"]
+        c3_metric_expr, _op, _thresh = ALERT_EVAL.strip_top_level_threshold(c3_expr)
+
+        # Single 10-CPU / 10-GiB host node for exact mental arithmetic.
+        ds = [
+            ALERT_EVAL.TimeSeries("kube_node_status_allocatable", {"node": "host-1", "resource": "cpu"}, ((1000.0, 10.0),)),
+            ALERT_EVAL.TimeSeries(
+                "kube_node_status_allocatable",
+                {"node": "host-1", "resource": "memory"},
+                ((1000.0, 10.0 * (1024**3)),),
+            ),
+            # 1) vc-alpha-0: regular syncer (200m/256Mi) + initContainer kubernetes (40m/64Mi -> must NOT be counted!)
+            ALERT_EVAL.TimeSeries(
+                "kube_pod_info",
+                {"namespace": "stream-alpha", "pod": "vc-alpha-0", "node": "host-1", "priority_class": "workspace-control-plane"},
+                ((1000.0, 1.0),),
+            ),
+            ALERT_EVAL.TimeSeries(
+                "kube_pod_container_resource_requests",
+                {"namespace": "stream-alpha", "pod": "vc-alpha-0", "container": "syncer", "resource": "cpu"},
+                ((1000.0, 0.200),),
+            ),
+            ALERT_EVAL.TimeSeries(
+                "kube_pod_container_resource_requests",
+                {"namespace": "stream-alpha", "pod": "vc-alpha-0", "container": "syncer", "resource": "memory"},
+                ((1000.0, 256.0 * (1024**2)),),
+            ),
+            ALERT_EVAL.TimeSeries(
+                "kube_pod_init_container_resource_requests",
+                {"namespace": "stream-alpha", "pod": "vc-alpha-0", "container": "kubernetes", "resource": "cpu"},
+                ((1000.0, 0.040),),
+            ),
+            ALERT_EVAL.TimeSeries(
+                "kube_pod_init_container_resource_requests",
+                {"namespace": "stream-alpha", "pod": "vc-alpha-0", "container": "kubernetes", "resource": "memory"},
+                ((1000.0, 64.0 * (1024**2)),),
+            ),
+            # 2) coredns: regular coredns (20m/64Mi)
+            ALERT_EVAL.TimeSeries(
+                "kube_pod_info",
+                {"namespace": "stream-alpha", "pod": "coredns-0", "node": "host-1", "priority_class": "workspace-control-plane"},
+                ((1000.0, 1.0),),
+            ),
+            ALERT_EVAL.TimeSeries(
+                "kube_pod_container_resource_requests",
+                {"namespace": "stream-alpha", "pod": "coredns-0", "container": "coredns", "resource": "cpu"},
+                ((1000.0, 0.020),),
+            ),
+            ALERT_EVAL.TimeSeries(
+                "kube_pod_container_resource_requests",
+                {"namespace": "stream-alpha", "pod": "coredns-0", "container": "coredns", "resource": "memory"},
+                ((1000.0, 64.0 * (1024**2)),),
+            ),
+            # 3) optional apps-login: regular oauth2-proxy (25m/64Mi) + initContainer cookie-key (25m/64Mi -> excluded!)
+            ALERT_EVAL.TimeSeries(
+                "kube_pod_info",
+                {"namespace": "stream-alpha", "pod": "apps-login-0", "node": "host-1", "priority_class": "workspace-control-plane"},
+                ((1000.0, 1.0),),
+            ),
+            ALERT_EVAL.TimeSeries(
+                "kube_pod_container_resource_requests",
+                {"namespace": "stream-alpha", "pod": "apps-login-0", "container": "oauth2-proxy", "resource": "cpu"},
+                ((1000.0, 0.025),),
+            ),
+            ALERT_EVAL.TimeSeries(
+                "kube_pod_container_resource_requests",
+                {"namespace": "stream-alpha", "pod": "apps-login-0", "container": "oauth2-proxy", "resource": "memory"},
+                ((1000.0, 64.0 * (1024**2)),),
+            ),
+            ALERT_EVAL.TimeSeries(
+                "kube_pod_init_container_resource_requests",
+                {"namespace": "stream-alpha", "pod": "apps-login-0", "container": "cookie-key", "resource": "cpu"},
+                ((1000.0, 0.025),),
+            ),
+            ALERT_EVAL.TimeSeries(
+                "kube_pod_init_container_resource_requests",
+                {"namespace": "stream-alpha", "pod": "apps-login-0", "container": "cookie-key", "resource": "memory"},
+                ((1000.0, 64.0 * (1024**2)),),
+            ),
+            # 4) Huge workspace-workload pod in stream-alpha (5 CPU / 5 GiB -> must NOT be counted in Ceiling 3!)
+            ALERT_EVAL.TimeSeries(
+                "kube_pod_info",
+                {"namespace": "stream-alpha", "pod": "app-x-default-x-vc-alpha", "node": "host-1", "priority_class": "workspace-workload"},
+                ((1000.0, 1.0),),
+            ),
+            ALERT_EVAL.TimeSeries(
+                "kube_pod_container_resource_requests",
+                {"namespace": "stream-alpha", "pod": "app-x-default-x-vc-alpha", "container": "app", "resource": "cpu"},
+                ((1000.0, 5.0),),
+            ),
+            ALERT_EVAL.TimeSeries(
+                "kube_pod_container_resource_requests",
+                {"namespace": "stream-alpha", "pod": "app-x-default-x-vc-alpha", "container": "app", "resource": "memory"},
+                ((1000.0, 5.0 * (1024**3)),),
+            ),
+        ]
+
+        samples = {s.labels["resource"]: s.value for s in ALERT_EVAL.evaluate_promql(c3_metric_expr, ds)}
+        # Exact regular-container sum: 200m + 20m + 25m = 245m / 10.0 CPU = 0.0245 (NOT 0.0310 with initContainers!)
+        self.assertAlmostEqual(samples["cpu"], 0.245 / 10.0, places=9)
+        # Exact regular-container sum: 256Mi + 64Mi + 64Mi = 384Mi / 10240Mi = 0.0375 (NOT 512Mi with initContainers!)
+        self.assertAlmostEqual(samples["memory"], 384.0 / 10240.0, places=9)
 
 
 if __name__ == "__main__":

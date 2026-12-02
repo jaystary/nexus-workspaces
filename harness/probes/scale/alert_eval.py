@@ -18,12 +18,13 @@ from __future__ import annotations
 import argparse
 import copy
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 import json
 import math
 from pathlib import Path
 import re
 import sys
-from typing import Any
+from typing import Any, Callable
 
 import yaml
 
@@ -971,6 +972,35 @@ class RuleEvalOutcome:
 
 
 @dataclass(frozen=True)
+class AlertTransitionTick:
+    eval_time: float
+    eval_time_iso: str
+    state: str  # "inactive" | "pending" | "firing"
+    active_at: float | None
+    active_at_iso: str | None
+    value: float | None
+    labels: dict[str, str]
+
+
+@dataclass(frozen=True)
+class ForWindowSimulationOutcome:
+    alert: str
+    ceiling_id: str
+    for_duration: str
+    for_seconds: float
+    eval_interval_seconds: float
+    steps_evaluated: int
+    observed_states: tuple[str, ...]
+    active_at_iso: str | None
+    fired_at_iso: str | None
+    elapsed_pending_to_firing_seconds: float | None
+    active_at_preserved_across_firing: bool
+    premature_firing_prevented: bool
+    recovered_to_inactive: bool
+    passed: bool
+
+
+@dataclass(frozen=True)
 class AlertEvalReport:
     installation_name: str
     telemetry_namespace: str
@@ -981,6 +1011,7 @@ class AlertEvalReport:
     violations: tuple[str, ...]
     per_rule_results: tuple[RuleEvalOutcome, ...]
     passed: bool
+    for_window_results: tuple[ForWindowSimulationOutcome, ...] = ()
 
 
 def _extract_rules(prom_rule_doc: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1767,13 +1798,269 @@ def build_breach_dataset(
     raise ValueError(f"no synthetic breach generator defined for alert {target_alert!r}")
 
 
+def _format_utc_iso(epoch_seconds: float) -> str:
+    return datetime.fromtimestamp(epoch_seconds, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _extract_group_interval_seconds(prom_rule_doc: dict[str, Any], default: float = 30.0) -> float:
+    groups = prom_rule_doc.get("spec", {}).get("groups", [])
+    for grp in groups:
+        if isinstance(grp, dict) and isinstance(grp.get("interval"), str):
+            try:
+                return parse_prom_duration_seconds(grp["interval"])
+            except PromQLSyntaxError:
+                pass
+    return default
+
+
+class AlertRuleStateMachine:
+    """Deterministic Prometheus alerting-rule `for`-window state machine with persisted `activeAt`."""
+
+    def __init__(self, alert_name: str, ast: tuple[Any, ...], for_seconds: float) -> None:
+        if for_seconds < 0:
+            raise ValueError(f"for_seconds must be >= 0, got {for_seconds!r}")
+        self.alert_name = alert_name
+        self.ast = ast
+        self.for_seconds = float(for_seconds)
+        # Active alert instances keyed by canonical sorted label tuple -> {"active_at": float, "state": str, ...}
+        self._active: dict[tuple[tuple[str, str], ...], dict[str, Any]] = {}
+
+    def step(self, dataset: list[TimeSeries], eval_time: float) -> list[AlertTransitionTick]:
+        """Evaluates the rule at `eval_time`, updating per-instance `pending`/`firing` states and `activeAt`."""
+        matched = evaluate_promql(self.ast, dataset, eval_time=eval_time)
+        seen_keys: set[tuple[tuple[str, str], ...]] = set()
+        ticks: list[AlertTransitionTick] = []
+
+        for sample in matched:
+            clean_labels = {k: v for k, v in sample.labels.items() if k != "__name__"}
+            key = tuple(sorted(clean_labels.items()))
+            seen_keys.add(key)
+            prev = self._active.get(key)
+            if prev is None:
+                active_at = float(eval_time)
+                state = "firing" if self.for_seconds <= 0.0 else "pending"
+                self._active[key] = {
+                    "active_at": active_at,
+                    "state": state,
+                    "labels": clean_labels,
+                }
+            else:
+                active_at = float(prev["active_at"])
+                state = "firing" if (eval_time - active_at) >= self.for_seconds - 1e-9 else "pending"
+                prev["state"] = state
+            ticks.append(
+                AlertTransitionTick(
+                    eval_time=float(eval_time),
+                    eval_time_iso=_format_utc_iso(eval_time),
+                    state=state,
+                    active_at=active_at,
+                    active_at_iso=_format_utc_iso(active_at),
+                    value=float(sample.value),
+                    labels=clean_labels,
+                )
+            )
+
+        # Resolve any previously active instances no longer matching on this tick (clears activeAt).
+        for stale_key in list(self._active.keys()):
+            if stale_key not in seen_keys:
+                del self._active[stale_key]
+
+        if not ticks:
+            ticks.append(
+                AlertTransitionTick(
+                    eval_time=float(eval_time),
+                    eval_time_iso=_format_utc_iso(eval_time),
+                    state="inactive",
+                    active_at=None,
+                    active_at_iso=None,
+                    value=None,
+                    labels={},
+                )
+            )
+        return ticks
+
+
+def simulate_rule_for_window(
+    rule: dict[str, Any],
+    *,
+    healthy_ds_fn: Callable[[float], list[TimeSeries]],
+    breach_ds_fn: Callable[[float], list[TimeSeries]],
+    start_time: float = 1_764_633_600.0,
+    eval_interval_seconds: float = 30.0,
+) -> ForWindowSimulationOutcome:
+    """Deterministically proves sub-`for` non-firing and full `inactive -> pending -> firing -> inactive`."""
+    alert_name = str(rule.get("alert", ""))
+    ceiling_id = str((rule.get("labels") or {}).get("ceiling_id", ""))
+    for_raw = str(rule.get("for", ""))
+    for_sec = parse_prom_duration_seconds(for_raw)
+    ast = parse_promql(str(rule["expr"]))
+
+    if eval_interval_seconds <= 0:
+        raise ValueError(f"eval_interval_seconds must be positive, got {eval_interval_seconds!r}")
+    step_sec = min(float(eval_interval_seconds), for_sec)
+
+    sm = AlertRuleStateMachine(alert_name, ast, for_sec)
+    t = float(start_time)
+    steps_evaluated = 0
+
+    def _agg_state(ticks: list[AlertTransitionTick]) -> str:
+        states = {tk.state for tk in ticks}
+        if "firing" in states:
+            return "firing"
+        if "pending" in states:
+            return "pending"
+        return "inactive"
+
+    # Phase 1: Sub-`for` transient breach must stay strictly `pending` and reset cleanly to `inactive`.
+    premature_firing_prevented = True
+    t0_ticks = sm.step(healthy_ds_fn(t), t)
+    steps_evaluated += 1
+    if _agg_state(t0_ticks) != "inactive":
+        premature_firing_prevented = False
+    t += step_sec
+
+    sub_ticks = max(1, int(math.ceil(for_sec / step_sec)) - 1) if for_sec > step_sec else 1
+    if for_sec > 0.0:
+        transient_start = t
+        for _ in range(sub_ticks):
+            if (t - transient_start) >= for_sec - 1e-9:
+                break
+            ticks = sm.step(breach_ds_fn(t), t)
+            steps_evaluated += 1
+            if _agg_state(ticks) != "pending":
+                premature_firing_prevented = False
+            t += step_sec
+        # Heal back to healthy -> must return to inactive and drop transient activeAt.
+        heal_ticks = sm.step(healthy_ds_fn(t), t)
+        steps_evaluated += 1
+        if _agg_state(heal_ticks) != "inactive":
+            premature_firing_prevented = False
+        t += step_sec
+
+    # Phase 2: Sustained breach past the full `for` window -> inactive -> pending -> firing -> inactive.
+    observed_transitions: list[str] = []
+
+    def _record(state: str) -> None:
+        if not observed_transitions or observed_transitions[-1] != state:
+            observed_transitions.append(state)
+
+    pre_ticks = sm.step(healthy_ds_fn(t), t)
+    steps_evaluated += 1
+    _record(_agg_state(pre_ticks))
+    t += step_sec
+
+    first_active_at: float | None = None
+    fired_at: float | None = None
+    active_at_preserved = True
+
+    sustained_start = t
+    needed_steps = int(math.ceil(for_sec / step_sec)) + 2
+    for _ in range(needed_steps):
+        ticks = sm.step(breach_ds_fn(t), t)
+        steps_evaluated += 1
+        agg = _agg_state(ticks)
+        _record(agg)
+        active_ticks = [tk for tk in ticks if tk.state in {"pending", "firing"}]
+        if active_ticks:
+            tick_active = active_ticks[0].active_at
+            if first_active_at is None:
+                first_active_at = tick_active
+            elif tick_active != first_active_at:
+                active_at_preserved = False
+            if agg == "firing" and fired_at is None:
+                fired_at = t
+        t += step_sec
+
+    post_ticks = sm.step(healthy_ds_fn(t), t)
+    steps_evaluated += 1
+    post_state = _agg_state(post_ticks)
+    _record(post_state)
+    recovered = post_state == "inactive"
+
+    elapsed = (fired_at - first_active_at) if (fired_at is not None and first_active_at is not None) else None
+    expected_sequence = ("inactive", "pending", "firing", "inactive") if for_sec > 0.0 else ("inactive", "firing", "inactive")
+    elapsed_ok = (
+        elapsed is not None
+        and elapsed >= for_sec - 1e-9
+        and elapsed < for_sec + step_sec + 1e-9
+        and first_active_at == sustained_start
+    )
+    passed = (
+        tuple(observed_transitions) == expected_sequence
+        and active_at_preserved
+        and premature_firing_prevented
+        and recovered
+        and elapsed_ok
+    )
+
+    return ForWindowSimulationOutcome(
+        alert=alert_name,
+        ceiling_id=ceiling_id,
+        for_duration=for_raw,
+        for_seconds=for_sec,
+        eval_interval_seconds=step_sec,
+        steps_evaluated=steps_evaluated,
+        observed_states=tuple(observed_transitions),
+        active_at_iso=_format_utc_iso(first_active_at) if first_active_at is not None else None,
+        fired_at_iso=_format_utc_iso(fired_at) if fired_at is not None else None,
+        elapsed_pending_to_firing_seconds=round(elapsed, 3) if elapsed is not None else None,
+        active_at_preserved_across_firing=active_at_preserved,
+        premature_firing_prevented=premature_firing_prevented,
+        recovered_to_inactive=recovered,
+        passed=passed,
+    )
+
+
+def evaluate_for_window_transitions(
+    prom_rule_doc: dict[str, Any],
+    installation: dict[str, Any],
+    *,
+    start_time: float = 1_764_633_600.0,
+    eval_interval_seconds: float | None = None,
+) -> tuple[ForWindowSimulationOutcome, ...]:
+    """Runs multi-step `for`-window simulations across every required W42 alert rule."""
+    rules_by_name = {
+        str(r["alert"]): r for r in _extract_rules(prom_rule_doc) if isinstance(r.get("alert"), str)
+    }
+    step_sec = (
+        float(eval_interval_seconds)
+        if eval_interval_seconds is not None
+        else _extract_group_interval_seconds(prom_rule_doc, default=30.0)
+    )
+    outcomes: list[ForWindowSimulationOutcome] = []
+    for alert_name in REQUIRED_ALERT_NAMES:
+        rule = rules_by_name.get(alert_name)
+        if rule is None:
+            continue
+        expr = rule.get("expr")
+        for_dur = rule.get("for")
+        if not isinstance(expr, str) or not isinstance(for_dur, str):
+            continue
+        try:
+            parse_promql(expr)
+            parse_prom_duration_seconds(for_dur)
+        except PromQLSyntaxError:
+            continue
+        outcomes.append(
+            simulate_rule_for_window(
+                rule,
+                healthy_ds_fn=lambda ts: build_healthy_dataset(installation, eval_time=ts),
+                breach_ds_fn=lambda ts, target=alert_name: build_breach_dataset(installation, target, eval_time=ts),
+                start_time=start_time,
+                eval_interval_seconds=step_sec,
+            )
+        )
+    return tuple(outcomes)
+
+
 def evaluate_seeded_alerts(
     prom_rule_doc: dict[str, Any],
     installation: dict[str, Any],
     *,
     eval_time: float = 1000.0,
+    verify_for_windows: bool = True,
 ) -> AlertEvalReport:
-    """Validates PrometheusRule metadata/PromQL and proves every W42 alert fires on seeded breach."""
+    """Validates PrometheusRule metadata/PromQL and proves every W42 alert fires on seeded breach and `for` window."""
     rules_by_name, violations = validate_prometheus_rule(prom_rule_doc, installation)
     parsed_asts: dict[str, tuple[Any, ...]] = {}
     for alert_name, rule in rules_by_name.items():
@@ -1954,6 +2241,19 @@ def evaluate_seeded_alerts(
                 "CEILING4_EXHAUST_UNLABELLED_MATCH: WorkspaceHostPodIpExhausted matched series without node label"
             )
 
+    for_window_results: tuple[ForWindowSimulationOutcome, ...] = ()
+    if verify_for_windows:
+        for_window_results = evaluate_for_window_transitions(prom_rule_doc, installation)
+        for fw in for_window_results:
+            if not fw.passed:
+                violations.append(
+                    f"W42_FOR_WINDOW_FAILED_{fw.alert}: states={fw.observed_states} "
+                    f"for={fw.for_duration} elapsed={fw.elapsed_pending_to_firing_seconds}s "
+                    f"active_at_preserved={fw.active_at_preserved_across_firing} "
+                    f"premature_prevented={fw.premature_firing_prevented} "
+                    f"recovered={fw.recovered_to_inactive}"
+                )
+
     ceilings_covered = tuple(
         sorted(
             {
@@ -1967,7 +2267,15 @@ def evaluate_seeded_alerts(
         outcome.alert == SIGNAL_HEALTH_ALERT_NAME and outcome.passed for outcome in per_rule
     )
     all_ceilings_ok = set(ceilings_covered) == set(REQUIRED_CEILINGS) and signal_guard_ok
-    passed = not violations and all_ceilings_ok and len(per_rule) == len(REQUIRED_ALERT_NAMES)
+    for_windows_ok = (not verify_for_windows) or (
+        len(for_window_results) == len(REQUIRED_ALERT_NAMES) and all(fw.passed for fw in for_window_results)
+    )
+    passed = (
+        not violations
+        and all_ceilings_ok
+        and len(per_rule) == len(REQUIRED_ALERT_NAMES)
+        and for_windows_ok
+    )
 
     core = installation.get("core")
     alerts_ns = (
@@ -1985,6 +2293,7 @@ def evaluate_seeded_alerts(
         violations=tuple(sorted(set(violations))),
         per_rule_results=tuple(per_rule),
         passed=passed,
+        for_window_results=for_window_results,
     )
 
 
@@ -1998,10 +2307,16 @@ def load_prometheus_rule_from_yaml(path: Path) -> dict[str, Any]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Validate rendered PrometheusRule and run W42 synthetic threshold firing tests."
+        description="Validate rendered PrometheusRule and run W42 synthetic threshold & for-window firing tests."
     )
     parser.add_argument("--rules", type=Path, required=True, help="Path to rendered YAML containing PrometheusRule.")
     parser.add_argument("--installation", type=Path, required=True, help="Path to installation.yaml declaration.")
+    parser.add_argument(
+        "--skip-for-windows",
+        action="store_true",
+        default=False,
+        help="Skip multi-step for-window (1-30m) inactive->pending->firing state-machine simulation.",
+    )
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report to stdout.")
     args = parser.parse_args(argv)
 
@@ -2011,16 +2326,22 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     prom_rule = load_prometheus_rule_from_yaml(args.rules)
-    report = evaluate_seeded_alerts(prom_rule, inst_doc["installation"])
+    report = evaluate_seeded_alerts(
+        prom_rule,
+        inst_doc["installation"],
+        verify_for_windows=not args.skip_for_windows,
+    )
 
     if args.as_json:
         print(json.dumps(asdict(report), indent=2, sort_keys=True))
     else:
         status = "PASS" if report.passed else "FAIL"
+        fw_pass = sum(1 for fw in report.for_window_results if fw.passed)
         print(
             f"alert-eval [{status}]: installation={report.installation_name} "
             f"rules={report.rules_checked}/{len(REQUIRED_ALERT_NAMES)} "
-            f"ceilings={len(report.ceilings_covered)}/{len(REQUIRED_CEILINGS)}"
+            f"ceilings={len(report.ceilings_covered)}/{len(REQUIRED_CEILINGS)} "
+            f"for_windows={fw_pass}/{len(report.for_window_results)}"
         )
         for item in report.per_rule_results:
             tag = "OK" if item.passed else "FAIL"
@@ -2028,6 +2349,13 @@ def main(argv: list[str] | None = None) -> int:
                 f"  [{tag}] {item.alert} ({item.ceiling_id}): "
                 f"healthy_fired={item.healthy_fired} breach_fired={item.breach_fired} "
                 f"threshold={item.comparator}{item.threshold}"
+            )
+        for fw in report.for_window_results:
+            tag = "OK" if fw.passed else "FAIL"
+            print(
+                f"  [for:{tag}] {fw.alert} ({fw.for_duration}, interval={fw.eval_interval_seconds:g}s): "
+                f"states={' -> '.join(fw.observed_states)} activeAt={fw.active_at_iso} "
+                f"firedAt={fw.fired_at_iso} elapsed={fw.elapsed_pending_to_firing_seconds}s"
             )
         for v in report.violations:
             print(f"  VIOLATION: {v}", file=sys.stderr)

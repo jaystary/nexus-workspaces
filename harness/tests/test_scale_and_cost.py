@@ -6,6 +6,7 @@ and U13/W13/W21 sanitized AWS CUR 2.0 / K3 reconciler across nordwerk and suedli
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import copy
 import csv
@@ -17,15 +18,19 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from typing import Any
 import unittest
 
+import jsonschema
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FIXTURES_DIR = REPO_ROOT / "fixtures"
 CHART_DIR = REPO_ROOT / "charts" / "installation"
 SCALE_DIR = REPO_ROOT / "harness" / "probes" / "scale"
+STREAM_SCHEMA_PATH = REPO_ROOT / "schemas" / "stream.schema.json"
 
 
 def _load_module(name: str, path: Path) -> Any:
@@ -40,6 +45,7 @@ def _load_module(name: str, path: Path) -> Any:
 
 ALERT_EVAL = _load_module("nexus_ws10b_h_alert_eval", SCALE_DIR / "alert_eval.py")
 SCALE_HARNESS = _load_module("nexus_ws10b_h_scale_harness", SCALE_DIR / "scale_harness.py")
+THROWAWAY_DRIVER = _load_module("nexus_ws10b_h_throwaway_driver", SCALE_DIR / "throwaway_driver.py")
 CUR_RECONCILE = _load_module("nexus_ws10b_h_cur_reconcile", SCALE_DIR / "cur_reconcile.py")
 
 
@@ -857,6 +863,466 @@ class ScaleHarnessTests(unittest.TestCase):
                         wake_convergence_seconds=[4.0],
                     )
                 self.assertIn(expected_key, str(ctx.exception))
+
+    def test_virtual_apiserver_storage_metrics_parser_and_delta_both_k8s_names(self) -> None:
+        # K8s 1.36+ metric name (`apiserver_storage_size_bytes`) + resource="configmaps"
+        before_text = """
+# HELP apiserver_storage_size_bytes Size of storage database.
+apiserver_storage_size_bytes{storage_cluster_id="etcd-0"} 2.256896e+06
+etcd_request_duration_seconds_bucket{group="",operation="create",resource="configmaps",le="0.005"} 2
+etcd_request_duration_seconds_bucket{group="",operation="create",resource="configmaps",le="0.025"} 6
+etcd_request_duration_seconds_bucket{group="",operation="create",resource="configmaps",le="0.05"} 8
+etcd_request_duration_seconds_bucket{group="",operation="create",resource="configmaps",le="0.1"} 8
+etcd_request_duration_seconds_bucket{group="",operation="create",resource="configmaps",le="+Inf"} 8
+etcd_request_duration_seconds_sum{group="",operation="create",resource="configmaps"} 0.120
+etcd_request_duration_seconds_count{group="",operation="create",resource="configmaps"} 8
+etcd_request_errors_total{operation="create"} 0
+"""
+        after_text = """
+apiserver_storage_size_bytes{storage_cluster_id="etcd-0"} 2.314240e+06
+etcd_request_duration_seconds_bucket{group="",operation="create",resource="configmaps",le="0.005"} 4
+etcd_request_duration_seconds_bucket{group="",operation="create",resource="configmaps",le="0.025"} 14
+etcd_request_duration_seconds_bucket{group="",operation="create",resource="configmaps",le="0.05"} 24
+etcd_request_duration_seconds_bucket{group="",operation="create",resource="configmaps",le="0.1"} 28
+etcd_request_duration_seconds_bucket{group="",operation="create",resource="configmaps",le="+Inf"} 28
+etcd_request_duration_seconds_sum{group="",operation="create",resource="configmaps"} 0.720
+etcd_request_duration_seconds_count{group="",operation="create",resource="configmaps"} 28
+etcd_request_errors_total{operation="create"} 1
+"""
+        b_snap = SCALE_HARNESS.parse_virtual_apiserver_storage_metrics(before_text)
+        a_snap = SCALE_HARNESS.parse_virtual_apiserver_storage_metrics(after_text)
+        delta = SCALE_HARNESS.compute_virtual_apiserver_storage_delta(b_snap, a_snap)
+        self.assertEqual(delta.db_size_bytes_before, 2256896.0)
+        self.assertEqual(delta.db_size_bytes_after, 2314240.0)
+        self.assertEqual(delta.etcd_create_count_delta, 20)
+        self.assertAlmostEqual(delta.etcd_create_mean_ms, 30.0, places=3)
+        # Delta buckets: <=5ms: 2, <=25ms: 8, <=50ms: 16, <=100ms: 20 -> p50=31.25ms, p95=87.5ms, p99=97.5ms
+        self.assertAlmostEqual(delta.etcd_create_p50_ms, 31.25, places=2)
+        self.assertAlmostEqual(delta.etcd_create_p95_ms, 87.5, places=2)
+        self.assertAlmostEqual(delta.etcd_create_p99_ms, 97.5, places=2)
+        self.assertAlmostEqual(delta.etcd_error_delta, 1.0, places=3)
+
+        # Legacy K8s <= 1.35 name (`apiserver_storage_db_total_size_in_bytes`) + `type="*core.ConfigMap"` + counter reset
+        legacy_text = """
+apiserver_storage_db_total_size_in_bytes{endpoint="sqlite"} 1048576
+etcd_request_duration_seconds_bucket{operation="create",type="*core.ConfigMap",le="0.01"} 5
+etcd_request_duration_seconds_bucket{operation="create",type="*core.ConfigMap",le="+Inf"} 5
+etcd_request_duration_seconds_sum{operation="create",type="*core.ConfigMap"} 0.025
+etcd_request_duration_seconds_count{operation="create",type="*core.ConfigMap"} 5
+"""
+        legacy_snap = SCALE_HARNESS.parse_virtual_apiserver_storage_metrics(legacy_text)
+        self.assertEqual(legacy_snap.db_size_bytes, 1048576.0)
+        reset_delta = SCALE_HARNESS.compute_virtual_apiserver_storage_delta(a_snap, legacy_snap)
+        self.assertEqual(reset_delta.etcd_create_count_delta, 5)
+        self.assertAlmostEqual(reset_delta.etcd_create_mean_ms, 5.0, places=3)
+
+    def test_concurrent_sqlite_write_probe_contention_and_guaranteed_finally_cleanup(self) -> None:
+        stream = SCALE_HARNESS.PlannedStream(
+            name="s-u14-001",
+            namespace="stream-s-u14-001",
+            size="small",
+            pool="shared",
+            runtime="default",
+            uses_kernel=False,
+            ring=0,
+        )
+        lock = threading.Lock()
+        store: dict[str, dict[str, Any]] = {}
+        ns_events: list[str] = []
+        in_flight = {"cur": 0, "max": 0}
+        create_seq = {"n": 0}
+
+        def mock_api(method: str, path: str, body: bytes | None) -> tuple[int, str]:
+            if method == "POST" and path == "/api/v1/namespaces":
+                doc = json.loads((body or b"{}").decode())
+                ns_events.append(f"create:{doc['metadata']['name']}")
+                return 201, "{}"
+            if method == "DELETE" and path.startswith("/api/v1/namespaces/") and "/configmaps" not in path:
+                ns_events.append(f"delete:{path.rsplit('/', 1)[-1]}")
+                return 200, "{}"
+            if method == "GET" and path == "/metrics":
+                with lock:
+                    c = create_seq["n"]
+                text = (
+                    f'apiserver_storage_size_bytes{{storage_cluster_id="etcd-0"}} {2000000 + c * 1024}\n'
+                    f'etcd_request_duration_seconds_bucket{{group="",operation="create",resource="configmaps",le="0.005"}} {c // 2}\n'
+                    f'etcd_request_duration_seconds_bucket{{group="",operation="create",resource="configmaps",le="0.025"}} {c}\n'
+                    f'etcd_request_duration_seconds_bucket{{group="",operation="create",resource="configmaps",le="+Inf"}} {c}\n'
+                    f'etcd_request_duration_seconds_sum{{group="",operation="create",resource="configmaps"}} {c * 0.010:.6f}\n'
+                    f'etcd_request_duration_seconds_count{{group="",operation="create",resource="configmaps"}} {c}\n'
+                )
+                return 200, text
+            if method == "POST" and "/configmaps" in path:
+                with lock:
+                    in_flight["cur"] += 1
+                    in_flight["max"] = max(in_flight["max"], in_flight["cur"])
+                try:
+                    time.sleep(0.01)
+                    doc = json.loads((body or b"{}").decode())
+                    name = doc["metadata"]["name"]
+                    with lock:
+                        # Inject one synthetic SQLITE_BUSY contention error on op #3
+                        if name.endswith("-0003"):
+                            return 500, '{"message":"SQLITE_BUSY: database is locked"}'
+                        store[name] = doc
+                        create_seq["n"] += 1
+                    return 201, "{}"
+                finally:
+                    with lock:
+                        in_flight["cur"] -= 1
+            if method == "DELETE" and "/configmaps/" in path:
+                cm_name = path.rsplit("/", 1)[-1]
+                with lock:
+                    existed = store.pop(cm_name, None) is not None
+                return (200 if existed else 404), "{}"
+            if method == "GET" and "/configmaps?" in path:
+                with lock:
+                    items = list(store.values())
+                return 200, json.dumps({"items": items})
+            raise AssertionError(f"unexpected request {method} {path}")
+
+        res = SCALE_HARNESS.run_concurrent_sqlite_write_probe(
+            stream,
+            ops=12,
+            concurrency=4,
+            probe_namespace="ws-u14-probe-unit",
+            create_ephemeral_namespace=True,
+            run_tag="unit01",
+            scrape_metrics=True,
+            request_fn=mock_api,
+        )
+        self.assertEqual(res.concurrency, 4)
+        self.assertGreaterEqual(in_flight["max"], 2, "expected genuine concurrent worker overlap")
+        self.assertEqual(res.total_ops, 12)
+        self.assertEqual(res.successful_ops, 11)
+        self.assertEqual(res.failed_ops, 1)
+        self.assertEqual(res.lock_contention_errors, 1)
+        self.assertEqual(res.cleaned_up_objects, 11)
+        self.assertEqual(res.leftover_objects, 0)
+        self.assertEqual(store, {}, "finally cleanup must delete 100% of created probe ConfigMaps")
+        self.assertEqual(ns_events, ["create:ws-u14-probe-unit", "delete:ws-u14-probe-unit"])
+        self.assertIsNotNone(res.storage_delta)
+        assert res.storage_delta is not None
+        self.assertEqual(res.storage_delta.etcd_create_count_delta, 11)
+        self.assertAlmostEqual(res.storage_delta.etcd_create_mean_ms, 10.0, places=2)
+
+        # Error path: if 100% of writes fail, probe raises RuntimeError AND still cleans up ephemeral namespace!
+        ns_fail_events: list[str] = []
+
+        def all_fail_api(method: str, path: str, body: bytes | None) -> tuple[int, str]:
+            if method == "POST" and path == "/api/v1/namespaces":
+                ns_fail_events.append("create")
+                return 201, "{}"
+            if method == "DELETE" and path.startswith("/api/v1/namespaces/") and "/configmaps" not in path:
+                ns_fail_events.append("delete")
+                return 200, "{}"
+            if method == "GET" and path == "/metrics":
+                return 200, ""
+            if method == "GET" and "/configmaps?" in path:
+                return 200, json.dumps({"items": []})
+            return 500, "database is locked"
+
+        with self.assertRaises(RuntimeError):
+            SCALE_HARNESS.run_concurrent_sqlite_write_probe(
+                stream,
+                ops=4,
+                concurrency=2,
+                probe_namespace="ws-u14-probe-fail",
+                create_ephemeral_namespace=True,
+                run_tag="fail01",
+                request_fn=all_fail_api,
+            )
+        self.assertEqual(ns_fail_events, ["create", "delete"])
+
+    def test_ceiling3_breakdown_reconciliation_and_live_benchmark_integration(self) -> None:
+        # Verify exact reconciliation matching regular containers (vc + coredns + optional apps-login)
+        def breakdown_query(_promql: str) -> list[tuple[dict[str, str], float]]:
+            return [
+                ({"namespace": "stream-a", "pod": "vc-a-0", "container": "syncer", "resource": "cpu"}, 0.200),
+                ({"namespace": "stream-a", "pod": "vc-a-0", "container": "syncer", "resource": "memory"}, 256 * 1024**2),
+                ({"namespace": "stream-a", "pod": "coredns-0", "container": "coredns", "resource": "cpu"}, 0.020),
+                ({"namespace": "stream-a", "pod": "coredns-0", "container": "coredns", "resource": "memory"}, 64 * 1024**2),
+                ({"namespace": "stream-a", "pod": "apps-login-0", "container": "oauth2-proxy", "resource": "cpu"}, 0.025),
+                ({"namespace": "stream-a", "pod": "apps-login-0", "container": "oauth2-proxy", "resource": "memory"}, 64 * 1024**2),
+            ]
+
+        bd = SCALE_HARNESS.collect_control_plane_request_breakdown(breakdown_query)
+        self.assertEqual(len(bd), 3)
+        rec = SCALE_HARNESS.reconcile_control_plane_capacity_share(
+            bd,
+            total_allocatable_cpu_cores=11.58,
+            total_allocatable_memory_bytes=44519698432.0,
+        )
+        self.assertAlmostEqual(rec["total_cpu_millicores"], 245.0, places=2)
+        self.assertAlmostEqual(rec["total_memory_mib"], 384.0, places=2)
+        self.assertAlmostEqual(rec["cpu_share"], 0.245 / 11.58, places=9)
+        self.assertAlmostEqual(rec["memory_share"], (384.0 * 1024**2) / 44519698432.0, places=9)
+
+        # Verify run_live_throwaway integrates SqliteWriteBenchmarkResult + collect_breakdown=True into report & Markdown.
+        inst_path = FIXTURES_DIR / "nordwerk" / "installation.yaml"
+        cfg = SCALE_HARNESS.config_from_installation_file(
+            inst_path, steps=(2,), own_pool_ratio=0.0, sqlite_write_ops_per_stream=8, sqlite_write_concurrency=4
+        )
+        prom_rule = _render_prom_rule_for_fixture("nordwerk")
+
+        def q_fn(promql: str) -> list[tuple[dict[str, str], float]]:
+            if "container_memory_working_set_bytes" in promql and "resource_limits" in promql:
+                return [({"namespace": "argocd-sys", "pod": "ctrl-0"}, 0.25)]
+            if "argocd_app_reconcile_bucket" in promql:
+                return [({"namespace": "argocd-sys"}, 1.1)]
+            if "apiserver_watch_cache_read_wait_seconds_bucket" in promql:
+                return [({"resource": "pods"}, 0.05)]
+            if "kube_node_status_allocatable" in promql and "workspace-control-plane" in promql:
+                return [({"resource": "cpu"}, 0.04), ({"resource": "memory"}, 0.02)]
+            if "kube_pod_container_resource_requests" in promql and "workspace-control-plane" in promql:
+                return breakdown_query(promql)
+            if "awscni_assigned_ip_addresses" in promql and "awscni_ip_max" in promql:
+                return [({"node": "node-a"}, 0.12)]
+            if "awscni_no_available_ip_addresses" in promql:
+                return [({"node": "node-a"}, 0.0)]
+            if 'label_ws_nordwerk_example_org_pool="own"' in promql:
+                return []
+            if 'label_ws_nordwerk_example_org_lifecycle=~"active|draining"' in promql:
+                return [({}, 2.0)]
+            if "container_cpu_usage_seconds_total" in promql:
+                return [({"namespace": f"stream-s-u14-{i:03d}"}, 55.0) for i in (1, 2)]
+            if "1024 * 1024" in promql:
+                return [({"namespace": f"stream-s-u14-{i:03d}"}, 295.0) for i in (1, 2)]
+            raise AssertionError(f"unexpected query: {promql}")
+
+        def bench_probe(st: Any, ops: int) -> Any:
+            return SCALE_HARNESS.SqliteWriteBenchmarkResult(
+                stream_name=st.name,
+                concurrency=4,
+                total_ops=ops,
+                successful_ops=ops,
+                failed_ops=0,
+                lock_contention_errors=0,
+                client_write_latencies_ms=tuple(18.0 + i for i in range(ops)),
+                storage_delta=SCALE_HARNESS.VirtualApiStorageDelta(
+                    db_size_bytes_before=2_000_000.0,
+                    db_size_bytes_after=2_097_152.0,
+                    etcd_create_count_delta=ops,
+                    etcd_create_mean_ms=14.5,
+                    etcd_create_p50_ms=12.0,
+                    etcd_create_p95_ms=24.0,
+                    etcd_create_p99_ms=31.0,
+                    etcd_error_delta=0.0,
+                ),
+                cleaned_up_objects=ops,
+                leftover_objects=0,
+            )
+
+        rep = SCALE_HARNESS.run_live_throwaway(
+            cfg,
+            confirm_throwaway_host=True,
+            throwaway_context="u14-throwaway-live",
+            throwaway_metrics_url="https://throwaway-metrics.example.invalid/api/v1/query",
+            step_apply_fn=lambda _p: [12.0, 14.0],
+            prom_rule_doc=prom_rule,
+            cluster_guard_fn=lambda _ctx: None,
+            query_fn=q_fn,
+            sqlite_probe_fn=bench_probe,
+            collect_breakdown=True,
+        )
+        self.assertEqual(len(rep.measurements), 1)
+        m = rep.measurements[0]
+        self.assertEqual(len(m.control_plane_request_breakdown), 3)
+        self.assertTrue(all(cp.etcd_storage_write_p99_ms == 31.0 for cp in m.control_plane_by_size))
+        self.assertTrue(all(cp.sqlite_write_concurrency == 4 for cp in m.control_plane_by_size))
+        md = SCALE_HARNESS.render_markdown_report(rep)
+        self.assertIn("Virtual-API Storage Metrics", md)
+        self.assertIn("31.00", md)
+
+    def test_alert_eval_for_window_transitions_all_ten_rules_and_planted_failure(self) -> None:
+        for fixture_name in ("nordwerk", "suedlicht"):
+            with self.subTest(fixture=fixture_name):
+                inst = yaml.safe_load((FIXTURES_DIR / fixture_name / "installation.yaml").read_text(encoding="utf-8"))[
+                    "installation"
+                ]
+                prom_rule = _render_prom_rule_for_fixture(fixture_name)
+                outcomes = ALERT_EVAL.evaluate_for_window_transitions(prom_rule, inst)
+                self.assertEqual(len(outcomes), len(ALERT_EVAL.REQUIRED_ALERT_NAMES))
+                by_name = {o.alert: o for o in outcomes}
+                self.assertEqual(by_name["WorkspaceHostPodIpExhausted"].for_seconds, 60.0)
+                self.assertEqual(by_name["WorkspaceHostCeilingMetricsAbsent"].for_seconds, 600.0)
+                self.assertEqual(by_name["WorkspaceControlPlaneCapacityShareHigh"].for_seconds, 900.0)
+                self.assertEqual(by_name["WorkspaceOwnNodePoolsUnderutilized"].for_seconds, 1800.0)
+                for o in outcomes:
+                    self.assertTrue(o.passed, f"{fixture_name}/{o.alert} failed: {o}")
+                    self.assertEqual(o.observed_states, ("inactive", "pending", "firing", "inactive"))
+                    self.assertTrue(o.active_at_preserved_across_firing)
+                    self.assertTrue(o.premature_firing_prevented)
+                    self.assertTrue(o.recovered_to_inactive)
+                    self.assertAlmostEqual(o.elapsed_pending_to_firing_seconds, o.for_seconds, places=3)
+                    self.assertIsNotNone(o.active_at_iso)
+                    self.assertIsNotNone(o.fired_at_iso)
+                    self.assertNotEqual(o.active_at_iso, o.fired_at_iso)
+
+        # Planted fault: an unreachable rule fails both seeded breach and for-window evaluation.
+        inst = yaml.safe_load((FIXTURES_DIR / "nordwerk" / "installation.yaml").read_text(encoding="utf-8"))["installation"]
+        mutated = copy.deepcopy(_render_prom_rule_for_fixture("nordwerk"))
+        for rule in mutated["spec"]["groups"][0]["rules"]:
+            if rule["alert"] == "WorkspaceActiveStreamsCeilingNear":
+                rule["expr"] = rule["expr"].replace("> 20", "> 999")
+                rule["labels"]["threshold"] = "999"
+                rule["annotations"]["threshold"] = "999"
+        rep = ALERT_EVAL.evaluate_seeded_alerts(mutated, inst, verify_for_windows=True)
+        self.assertFalse(rep.passed)
+        self.assertTrue(any("W42_FOR_WINDOW_FAILED_WorkspaceActiveStreamsCeilingNear" in v for v in rep.violations))
+
+    def test_throwaway_driver_schema_valid_declarations_restricted_workload_and_n_gt_30_rollout(self) -> None:
+        stream_schema = json.loads(STREAM_SCHEMA_PATH.read_text(encoding="utf-8"))
+        stream_validator = jsonschema.Draft202012Validator(stream_schema)
+        pinned_img = "registry.example.invalid/mirror/busybox:1.37@sha256:" + ("a" * 64)
+
+        # Validate rendered Stream declarations against schemas/stream.schema.json across both fixtures!
+        for fixture_name in ("nordwerk", "suedlicht"):
+            inst_path = FIXTURES_DIR / fixture_name / "installation.yaml"
+            inst = yaml.safe_load(inst_path.read_text(encoding="utf-8"))["installation"]
+            cfg = SCALE_HARNESS.config_from_installation_file(inst_path, steps=(1, 10, 35), own_pool_ratio=0.25, run_id="n35")
+            plans = SCALE_HARNESS.build_scale_plan(cfg)
+            self.assertEqual(plans[-1].step_active_streams, 35)
+            for st in plans[0].streams_to_add + plans[1].streams_to_add[:3]:
+                decl = THROWAWAY_DRIVER.render_stream_declaration(st, inst, board_item=42)
+                errs = list(stream_validator.iter_errors(decl))
+                self.assertEqual(errs, [], f"{fixture_name}/{st.name} schema errors: {[e.message for e in errs]}")
+                if st.pool == "own":
+                    wl = THROWAWAY_DRIVER.render_own_pool_workload_manifest(
+                        st,
+                        image=pinned_img,
+                        cpu_request="1100m",
+                        memory_request="300Mi",
+                        label_prefix=inst["labelPrefix"],
+                    )
+                    pod_spec = wl["spec"]["template"]["spec"]
+                    self.assertFalse(pod_spec["automountServiceAccountToken"])
+                    self.assertTrue(pod_spec["securityContext"]["runAsNonRoot"])
+                    c_sc = pod_spec["containers"][0]["securityContext"]
+                    self.assertFalse(c_sc["allowPrivilegeEscalation"])
+                    self.assertTrue(c_sc["readOnlyRootFilesystem"])
+                    self.assertEqual(c_sc["capabilities"]["drop"], ["ALL"])
+                    self.assertIn(f"{inst['labelPrefix']}/task", wl["spec"]["template"]["metadata"]["labels"])
+
+        # Reject unpinned own-pool workload image fail-closed.
+        sample_st = SCALE_HARNESS.PlannedStream("s-u14-001", "stream-s-u14-001", "small", "own", "default", False, 0)
+        with self.assertRaises(ValueError):
+            THROWAWAY_DRIVER.render_own_pool_workload_manifest(sample_st, image="registry.example.invalid/busybox:latest")
+
+        # Drive mocked N = 1..35 (N > 30) rollout, metadata capture (including activeAt), and clean teardown!
+        inst_path = FIXTURES_DIR / "nordwerk" / "installation.yaml"
+        cfg35 = SCALE_HARNESS.config_from_installation_file(inst_path, steps=(1, 35), own_pool_ratio=0.25, run_id="u14n35")
+        plans35 = SCALE_HARNESS.build_scale_plan(cfg35)
+
+        fake_kc = base64.b64encode(b"apiVersion: v1\nkind: Config\n").decode("ascii")
+        recorded_cmds: list[list[str]] = []
+        clock_val = {"t": 100.0}
+
+        def fake_clock() -> float:
+            clock_val["t"] += 1.5
+            return clock_val["t"]
+
+        def fake_cmd(args: list[str], _stdin: str | None) -> tuple[int, str, str]:
+            recorded_cmds.append(list(args))
+            if args[0] == "helm" and args[1] == "template":
+                return 0, "telemetry:\n  enabled: false\n", ""
+            if args[0] == "helm" and args[1] in {"upgrade", "uninstall"}:
+                return 0, "ok", ""
+            if args[0] == "kubectl" and "jsonpath={.status.readyReplicas}" in args:
+                return 0, "1", ""
+            if args[0] == "kubectl" and "jsonpath={.data.config}" in args:
+                return 0, fake_kc, ""
+            if args[0] == "kubectl" and "nodes" in args:
+                return 0, json.dumps(
+                    {
+                        "items": [
+                            {"metadata": {"labels": {"node.kubernetes.io/instance-type": "m7g.2xlarge"}}},
+                            {"metadata": {"labels": {"node.kubernetes.io/instance-type": "t4g.large"}}},
+                        ]
+                    }
+                ), ""
+            if args[0] == "kubectl" and "namespaces" in args and "get" in args:
+                return 0, json.dumps({"items": []}), ""
+            return 0, "ok", ""
+
+        def fake_alerts_http(url: str) -> dict[str, Any]:
+            self.assertTrue(url.endswith("/api/v1/alerts"))
+            return {
+                "status": "success",
+                "data": {
+                    "alerts": [
+                        {
+                            "labels": {"alertname": "WorkspaceActiveStreamsCeilingNear", "ceiling_id": "ceiling-6-active-streams"},
+                            "state": "firing",
+                            "activeAt": "2026-12-02T12:00:00Z",
+                            "value": "35",
+                        }
+                    ]
+                },
+            }
+
+        with tempfile.TemporaryDirectory(prefix="ws-u14-driver-test-") as tmp_dir:
+            meta_file = Path(tmp_dir) / "meta.json"
+            drv_cfg = THROWAWAY_DRIVER.ThrowawayDriverConfig(
+                throwaway_context="u14-throwaway-eks",
+                throwaway_metrics_url="https://throwaway-prom.example.invalid/api/v1/query",
+                installation_path=inst_path,
+                vcluster_chart_ref="/opt/charts/vcluster-0.38.0.tgz",
+                own_pool_workload_enabled=True,
+                own_pool_workload_image=pinned_img,
+                settle_seconds=0.0,
+                meta_out=meta_file,
+            )
+            driver = THROWAWAY_DRIVER.ThrowawayRolloutDriver(
+                drv_cfg,
+                cmd_fn=fake_cmd,
+                http_get_json_fn=fake_alerts_http,
+                query_fn=lambda _q: [
+                    ({"namespace": "stream-s-u14n35-001", "pod": "vc-s-u14n35-001-0", "container": "syncer", "resource": "cpu"}, 0.2),
+                    ({"namespace": "stream-s-u14n35-001", "pod": "vc-s-u14n35-001-0", "container": "syncer", "resource": "memory"}, 256 * 1024**2),
+                ],
+                sleep_fn=lambda _s: None,
+                clock_fn=fake_clock,
+            )
+            w1 = driver.apply_step(plans35[0])
+            self.assertEqual(len(w1), 1)
+            w35 = driver.apply_step(plans35[1])
+            self.assertEqual(len(w35), 34)
+            self.assertEqual(len(driver.deployed_streams), 35)
+            saved_meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            self.assertEqual(len(saved_meta), 2)
+            self.assertEqual(saved_meta[-1]["step_active_streams"], 35)
+            self.assertEqual(saved_meta[-1]["alerts_snapshot"][0]["activeAt"], "2026-12-02T12:00:00Z")
+            self.assertEqual(saved_meta[-1]["node_counts_by_instance_type"], {"m7g.2xlarge": 1, "t4g.large": 1})
+            self.assertEqual(len(saved_meta[-1]["control_plane_request_breakdown"]), 1)
+
+            # Teardown removes all 35 throwaway Streams and refuses non-throwaway namespaces fail-closed!
+            td = driver.teardown_streams(run_id_prefix="s-u14n35-")
+            self.assertEqual(len(td["deleted_streams"]), 35)
+            self.assertEqual(td["leftover_namespaces"], [])
+            foreign_st = SCALE_HARNESS.PlannedStream("other", "stream-other", "small", "shared", "default", False, 0)
+            with self.assertRaises(RuntimeError):
+                driver.teardown_streams([foreign_st], run_id_prefix="s-u14n35-")
+
+        # CLI --rollout-driver in-repo fails closed with exit 3 when --vcluster-chart is omitted.
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            rc = SCALE_HARNESS.main(
+                [
+                    "--installation",
+                    str(inst_path),
+                    "--live",
+                    "--confirm-throwaway-host",
+                    "--throwaway-context",
+                    "u14-throwaway-01",
+                    "--throwaway-metrics-url",
+                    "https://throwaway.example.invalid/api/v1/query",
+                    "--rollout-driver",
+                    "in-repo",
+                ]
+            )
+        self.assertEqual(rc, 3)
+        self.assertIn("vcluster_chart_ref", err_buf.getvalue())
 
 
 class CurReconcileTests(unittest.TestCase):
