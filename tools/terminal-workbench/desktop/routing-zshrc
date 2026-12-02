@@ -173,7 +173,11 @@ pod() {
     printf 'usage: pod <command> [args...]\n' >&2
     return 2
   fi
-  "$NEXUS_EXEC_BIN" --cwd "${PWD:-/work}" -- "$@"
+  if [ -t 0 ] && [ -t 1 ]; then
+    "$NEXUS_EXEC_BIN" --tty --cwd "${PWD:-/work}" -- "$@"
+  else
+    "$NEXUS_EXEC_BIN" --cwd "${PWD:-/work}" -- "$@"
+  fi
 }
 
 # Explicit local tab execution wrapper.

@@ -609,6 +609,7 @@ def build_warm_pod_manifest(
                 "env": [
                     {"name": "HOME", "value": "/home/nonroot"},
                     {"name": "TMPDIR", "value": "/tmp"},
+                    {"name": "CODEX_HOME", "value": "/home/nonroot/.codex"},
                     {"name": "PYTHONDONTWRITEBYTECODE", "value": "1"},
                 ],
                 "securityContext": {

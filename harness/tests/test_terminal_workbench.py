@@ -2637,6 +2637,9 @@ console.log("OK");
                 self.assertEqual(e_env.get("NODE_OPTIONS"), "--max-old-space-size=1024")
                 self.assertEqual(s_env.get("PI_CODING_AGENT_DIR"), str(ep / "h" / ".pi"))
                 self.assertEqual(e_env.get("PI_CODING_AGENT_DIR"), str((ep / "h").resolve() / ".pi"))
+                self.assertEqual(s_env.get("CODEX_HOME"), str(ep / "h" / ".codex"))
+                self.assertEqual(e_env.get("CODEX_HOME"), str((ep / "h").resolve() / ".codex"))
+                self.assertEqual(e_env.get("COLORTERM"), "truecolor")
             os.environ["NODE_OPTIONS"] = "--require=/tmp/evil.js"
             with tempfile.TemporaryDirectory(prefix="nexus-l4-bad-") as env_td:
                 ep = Path(env_td)

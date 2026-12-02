@@ -76,6 +76,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     XDG_CONFIG_HOME=/home/nonroot/.config \
     XDG_CACHE_HOME=/tmp/.cache \
     PI_CODING_AGENT_DIR=/home/nonroot/.pi \
+    CODEX_HOME=/home/nonroot/.codex \
     NODE_OPTIONS=--max-old-space-size=1024
 
 # Exact Alpine 3.24 runtime tool pins (identical across linux/amd64 and linux/arm64; zero curl/npm in final image).
@@ -93,7 +94,7 @@ COPY --from=harness-builder /opt/nexus-extra-bin /opt/nexus-extra-bin
 
 WORKDIR /opt/terminal-workbench
 
-COPY --chmod=0555 __init__.py ws_protocol.py auth.py backends.py k8s_backend.py session_agent.py broker.py nexus-attach ./
+COPY --chmod=0555 __init__.py ws_protocol.py auth.py backends.py k8s_backend.py session_agent.py broker.py nexus-attach codex-wrapper.sh ./
 COPY ui/ ./ui/
 COPY --chmod=0555 desktop/__init__.py desktop/exec_9p.py desktop/wisp_mux.py desktop/nexus-exec desktop/delegated_actor.py desktop/gateway_bridge.py desktop/nexus-gateway-token desktop/git_credential.py desktop/git-credential-nexus desktop/pvc_manager.py desktop/storage_guard.py ./desktop/
 COPY --chmod=0444 desktop/routing-zshrc ./desktop/routing-zshrc
@@ -120,21 +121,82 @@ RUN set -eu \
             printf 'error: refusing to overwrite or shadow existing command %s\n' "$bname" >&2; \
             exit 1; \
         fi; \
-        ln -s "$extra" "/usr/local/bin/$bname" || exit 1; \
+        if [ "$bname" = "codex" ]; then \
+            test -x "$extra" || exit 1; \
+            ln -s /opt/terminal-workbench/codex-wrapper.sh /usr/local/bin/codex || exit 1; \
+        else \
+            ln -s "$extra" "/usr/local/bin/$bname" || exit 1; \
+        fi; \
         test -x "/usr/local/bin/$bname" || exit 1; \
         found_extra=1; \
     done \
     && smoke_home="$(mktemp -d)" \
-    && trap 'rm -rf "$smoke_home"' EXIT \
+    && codex_smoke_home="/home/nonroot/.codex-smoke-$$" \
+    && trap 'rm -rf "$smoke_home" "$codex_smoke_home"' EXIT \
     && if [ -n "${EXTRA_AGENT_BIN}" ]; then \
         test "$found_extra" -eq 1 || exit 1; \
         test -x "/usr/local/bin/${EXTRA_AGENT_BIN}" || exit 1; \
         if [ "${EXTRA_AGENT_BIN}" = "codex" ]; then \
-            HOME="$smoke_home" CODEX_HOME="$smoke_home/.codex" /usr/local/bin/codex --version || exit 1; \
+            HOME="$smoke_home" CODEX_HOME="$codex_smoke_home" /usr/local/bin/codex --version || exit 1; \
+            HOME="$smoke_home" CODEX_HOME="$codex_smoke_home" /usr/local/bin/codex --help >/dev/null || exit 1; \
+            HOME="$smoke_home" CODEX_HOME="$codex_smoke_home" /usr/local/bin/codex exec --help >/dev/null || exit 1; \
+            HOME="$smoke_home" CODEX_HOME="$codex_smoke_home" /usr/local/bin/codex features list >/dev/null || exit 1; \
+            python3 -c "$(printf '%s\n' \
+                'import os, pathlib, pty, select, signal, subprocess, sys, time, tomllib' \
+                'home_dir, codex_home = sys.argv[1], sys.argv[2]' \
+                'cfg = tomllib.loads((pathlib.Path(codex_home) / "config.toml").read_text(encoding="utf-8"))' \
+                'assert cfg.get("check_for_update_on_startup") is False, cfg' \
+                'assert (cfg.get("features") or {}).get("daemon_auto_start") is False, cfg' \
+                'assert (cfg.get("features") or {}).get("plugins") is False, cfg' \
+                'env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": home_dir, "CODEX_HOME": codex_home, "TERM": "xterm-256color", "LANG": "C.UTF-8"}' \
+                'esc = bytes([27])' \
+                'for argv in (["/usr/local/bin/codex"], ["/usr/local/bin/codex", "--strict-config"]):' \
+                '    master, slave = pty.openpty()' \
+                '    proc = subprocess.Popen(argv, stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True, start_new_session=True)' \
+                '    os.close(slave)' \
+                '    buf = bytearray()' \
+                '    deadline = time.monotonic() + 8.0' \
+                '    try:' \
+                '        while time.monotonic() < deadline:' \
+                '            r, _, _ = select.select([master], [], [], 0.15)' \
+                '            if master in r:' \
+                '                try:' \
+                '                    chunk = os.read(master, 4096)' \
+                '                except OSError:' \
+                '                    break' \
+                '                if not chunk:' \
+                '                    break' \
+                '                buf.extend(chunk)' \
+                '                if (esc + b"[?1049h") in buf or (esc + b"[?2004h") in buf:' \
+                '                    break' \
+                '            if proc.poll() is not None:' \
+                '                break' \
+                '        rc = proc.poll()' \
+                '    finally:' \
+                '        if proc.poll() is None:' \
+                '            try:' \
+                '                os.killpg(proc.pid, signal.SIGTERM)' \
+                '            except OSError:' \
+                '                proc.terminate()' \
+                '            try:' \
+                '                proc.wait(timeout=2.0)' \
+                '            except subprocess.TimeoutExpired:' \
+                '                try:' \
+                '                    os.killpg(proc.pid, signal.SIGKILL)' \
+                '                except OSError:' \
+                '                    proc.kill()' \
+                '                proc.wait(timeout=2.0)' \
+                '        os.close(master)' \
+                '    text = buf.decode("utf-8", errors="replace")' \
+                '    assert "no complete local package" not in text, f"daemon error for {argv}: {text!r}"' \
+                '    assert "stdin is not a terminal" not in text, f"tty error for {argv}: {text!r}"' \
+                '    assert rc is None, f"{argv} exited rc={rc}: {text!r}"' \
+                '    assert (esc + b"[") in buf, f"no TUI output for {argv}: {text!r}"' \
+            )" "$smoke_home" "$codex_smoke_home" || exit 1; \
         fi; \
     fi \
     && HOME="$smoke_home" PI_CODING_AGENT_DIR="$smoke_home/.pi" /usr/local/bin/pi --version \
-    && rm -rf "$smoke_home"
+    && rm -rf "$smoke_home" "$codex_smoke_home"
 
 USER 65532:65532
 

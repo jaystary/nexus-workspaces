@@ -472,6 +472,7 @@ def build_exec_env(
     env: dict[str, str] = {
         "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
         "TERM": "xterm-256color",
+        "COLORTERM": "truecolor",
         "LANG": "C.UTF-8",
         "LC_ALL": "C.UTF-8",
         "HOME": str(safe_home),
@@ -483,6 +484,7 @@ def build_exec_env(
         "XDG_CONFIG_HOME": str(safe_home / ".config"),
         "XDG_CACHE_HOME": str(safe_tmp / ".cache"),
         "PI_CODING_AGENT_DIR": str(safe_home / ".pi"),
+        "CODEX_HOME": str(safe_home / ".codex"),
     }
     node_opts = os.environ.get("NODE_OPTIONS", "").strip()
     if node_opts and re.fullmatch(r"--max-old-space-size=[0-9]{2,5}", node_opts):
