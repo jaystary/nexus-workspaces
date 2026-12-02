@@ -30,7 +30,7 @@ Entry point for all guides, architecture selection records, runbooks, probe evid
 ## Runbooks, Probe Results & Research
 
 - [Restore an `admin` Stream](runbooks/restore-admin-stream.md) — step-by-step control-plane restore procedure.
-- Probe evidence: [early probe](probe-results/early-probe.md), [full probe](probe-results/full-probe.md), [scale and cost](probe-results/scale-and-cost.md).
+- Probe evidence: [early probe](probe-results/early-probe.md), [full probe](probe-results/full-probe.md), [scale and cost](probe-results/scale-and-cost.md), [NC-5 Kata OCR probe](probe-results/nc5-kata-ocr.md).
 - Research notes: [cost attribution and board facts](research/2026-11-25-cost-attribution-and-board-facts.md).
 
 ## Specification & Subsystem References

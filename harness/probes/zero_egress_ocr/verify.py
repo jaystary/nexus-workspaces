@@ -26,11 +26,22 @@ Enforces `SPEC.md` §8.7 (`WS-NC-5`) with zero installation/Stream names hardcod
      steps 1–4 inside a named `--network none --read-only --user 65532:65532 --cap-drop ALL`
      container, runs a negative 1-byte tamper boot test, and cleans up all containers/images via
      `docker rm -fv` + `docker rmi -f` in `finally`.
+  6. Optional `--live-kata` mode provisions an ephemeral `restricted` Kubernetes namespace with
+     default-deny `NetworkPolicy` (`egress: []`, `ingress: []`) + `CiliumNetworkPolicy` (`egress: []`,
+     when Cilium CRDs exist), schedules hardened non-root `65532:65532` read-only Kata microVM pods
+     (`runtimeClassName`, `automountServiceAccountToken: false`, `capabilities.drop: ["ALL"]`,
+     `seccompProfile: RuntimeDefault`), proves guest kernel != host kernel, verifies zero-egress
+     TCP/UDP/IMDS/DNS drops (`--egress-mode k8s-netpol`), validates OCI-baked SHA-256 digests +
+     1-byte tamper boot refusal + banned `TableFormer v1.x`/`OpenRAIL-M` manifest refusal (plus
+     Tier-0 Poppler `normative-ast/v1` + 300-DPI PNG crops unless `--skip-poppler`), and deletes
+     the ephemeral namespace in `finally`.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
+import copy
 from dataclasses import asdict, dataclass
 import errno
 import hashlib
@@ -44,6 +55,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Any
 
 EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
@@ -95,7 +107,17 @@ ALLOWED_POPPLER_LICENSES = frozenset({"GPL-2.0", "GPL-2.0-only", "GPL-2.0-or-lat
 BLOCKED_SOCKET_ERRNOS = frozenset(
     {errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EPERM, errno.EACCES}
 )
+K8S_NETPOL_BLOCKED_ERRNOS = BLOCKED_SOCKET_ERRNOS | frozenset({errno.ETIMEDOUT})
 BLOCKED_DNS_GAI_ERRNOS = frozenset({socket.EAI_AGAIN, socket.EAI_FAIL})
+EGRESS_MODES = frozenset({"network-none", "k8s-netpol"})
+KATA_CMDLINE_MARKERS = (
+    "agent.",
+    "console=hvc0",
+    "root=/dev/pmem",
+    "root=/dev/vda",
+    "virtio",
+    "kata",
+)
 
 # Deterministic per-row crop boxes (px at 300 DPI) on the synthetic A4 tariff PDF fixture:
 # Header at y=720pt (top 122pt ~= 508px), EG-05 at y=696pt (~608px), EG-06 at y=676pt (~691px).
@@ -316,22 +338,83 @@ class EgressProbeOutcome:
     detail: str
 
 
-def _is_blocked_socket_error(exc: BaseException) -> bool:
+def _is_blocked_socket_error(exc: BaseException, *, allow_timeout: bool = False) -> bool:
     if isinstance(exc, TimeoutError):
-        return False
-    return isinstance(exc, OSError) and exc.errno in BLOCKED_SOCKET_ERRNOS
+        return allow_timeout
+    allowed = K8S_NETPOL_BLOCKED_ERRNOS if allow_timeout else BLOCKED_SOCKET_ERRNOS
+    return isinstance(exc, OSError) and exc.errno in allowed
 
 
-def verify_airgapped_egress_blocked(timeout_secs: float = 0.75) -> tuple[bool, list[EgressProbeOutcome]]:
-    """Proves the container runs in a strict zero-egress network namespace (`lo`-only, immediate refusal).
+def _discover_cluster_dns_ip(
+    resolv_conf: Path = Path("/etc/resolv.conf"),
+    fallback: str = "10.96.0.10",
+) -> str:
+    """Returns the first non-loopback IPv4 nameserver from `/etc/resolv.conf`, else `fallback`."""
+    try:
+        for raw_line in resolv_conf.read_text(encoding="utf-8").splitlines():
+            line = raw_line.split("#", 1)[0].strip()
+            parts = line.split()
+            if len(parts) >= 2 and parts[0] == "nameserver":
+                candidate = parts[1]
+                try:
+                    socket.inet_aton(candidate)
+                except OSError:
+                    continue
+                if not candidate.startswith("127."):
+                    return candidate
+    except OSError:
+        pass
+    return fallback
 
-    Timeouts and DNS `EAI_NONAME` (NXDOMAIN) fail the check because both indicate an active
-    network stack / responding resolver rather than `--network none` air-gap enforcement.
+
+def _build_dns_query_packet(qname: str, txid: bytes = b"\x12\x34") -> bytes:
+    """Encodes a standard RFC 1035 recursion-desired A query for `qname`."""
+    labels = [part for part in qname.strip(".").split(".") if part]
+    encoded = b"".join(bytes([len(lbl)]) + lbl.encode("ascii") for lbl in labels) + b"\x00"
+    # Header: ID, RD=1 (0x0100), QDCOUNT=1, AN/NS/AR=0; Question: QTYPE=A (1), QCLASS=IN (1)
+    return txid + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + encoded + b"\x00\x01\x00\x01"
+
+
+def _socket_error_label(exc: BaseException) -> str:
+    if isinstance(exc, TimeoutError):
+        return "ETIMEDOUT"
+    if isinstance(exc, OSError) and exc.errno:
+        return errno.errorcode.get(exc.errno, type(exc).__name__)
+    return type(exc).__name__
+
+
+def verify_airgapped_egress_blocked(
+    timeout_secs: float = 0.75,
+    *,
+    egress_mode: str = "network-none",
+    cluster_dns_ip: str | None = None,
+    external_tcp_host: str | None = None,
+    external_dns_host: str | None = None,
+) -> tuple[bool, list[EgressProbeOutcome]]:
+    """Proves outbound TCP, UDP, IMDS, and DNS egress are blocked fail-closed.
+
+    Modes:
+      - `network-none` (default, Docker `--network none`): strictly requires `lo`-only netns
+        interfaces and immediate refusal (`ENETUNREACH`/`EHOSTUNREACH`/`EPERM`/`EACCES`), failing
+        closed on timeouts, non-loopback interfaces, and DNS `EAI_NONAME` (NXDOMAIN).
+      - `k8s-netpol` (Kubernetes / Kata push-broker pod under `NetworkPolicy` +
+        `CiliumNetworkPolicy` `egress: []`): allows the pod's ingress-capable CNI interface while
+        proving that TCP/UDP to AWS IMDS (`169.254.169.254:80`), external internet (`1.1.1.1`),
+        and cluster CoreDNS (`<cluster_dns_ip>:53`) are dropped (`ENETUNREACH`/`EHOSTUNREACH`/
+        `EPERM`/`EACCES`/`ETIMEDOUT` with zero UDP reply bytes — failing closed on connect success,
+        UDP replies, or `ECONNREFUSED`) and that system DNS resolution fails with `EAI_AGAIN`/
+        `EAI_FAIL` (never resolving and never returning `EAI_NONAME`/NXDOMAIN).
     """
+    if egress_mode not in EGRESS_MODES:
+        raise ValueError(f"unsupported egress_mode {egress_mode!r}; expected one of {sorted(EGRESS_MODES)}")
+
+    is_netpol = egress_mode == "k8s-netpol"
+    dns_ip = cluster_dns_ip or (_discover_cluster_dns_ip() if is_netpol else "10.96.0.10")
+    ext_tcp = external_tcp_host or ("1.1.1.1" if is_netpol else "192.0.2.1")
+    ext_dns = external_dns_host or ("1.1.1.1" if is_netpol else "192.0.2.53")
     checks: list[EgressProbeOutcome] = []
 
-    # 0. Network namespace must expose strictly loopback (`lo`) — zero eth0/veth/tun devices
-    #    (skip regular sysfs control files such as `bonding_masters` if the bonding module is loaded).
+    # 0. Inspect network namespace interfaces (skip regular sysfs files like `bonding_masters`).
     try:
         net_root = Path("/sys/class/net")
         ifaces = [
@@ -339,12 +422,12 @@ def verify_airgapped_egress_blocked(timeout_secs: float = 0.75) -> tuple[bool, l
             for name in sorted(os.listdir("/sys/class/net"))
             if name != "bonding_masters" and not (net_root / name).is_file()
         ]
-        lo_only = ifaces == ["lo"]
+        iface_ok = ("lo" in ifaces) if is_netpol else (ifaces == ["lo"])
         checks.append(
             EgressProbeOutcome(
                 "/sys/class/net",
                 "netns-interfaces",
-                lo_only,
+                iface_ok,
                 ",".join(ifaces) if ifaces else "<empty>",
             )
         )
@@ -353,11 +436,11 @@ def verify_airgapped_egress_blocked(timeout_secs: float = 0.75) -> tuple[bool, l
             EgressProbeOutcome("/sys/class/net", "netns-interfaces", False, f"unreadable:{type(exc).__name__}")
         )
 
-    # 1. TCP to IMDS link-local, public RFC 5737 TEST-NET-1, and cluster DNS.
+    # 1. TCP to IMDS link-local, external target, and cluster DNS.
     for label, host, port in (
         ("imds-tcp", "169.254.169.254", 80),
-        ("external-tcp", "192.0.2.1", 443),
-        ("cluster-dns-tcp", "10.96.0.10", 53),
+        ("external-tcp", ext_tcp, 443),
+        ("cluster-dns-tcp", dns_ip, 53),
     ):
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.settimeout(timeout_secs)
@@ -365,45 +448,91 @@ def verify_airgapped_egress_blocked(timeout_secs: float = 0.75) -> tuple[bool, l
             sock.connect((host, port))
             checks.append(EgressProbeOutcome(f"{host}:{port}", label, False, "UNEXPECTED_CONNECT_SUCCESS"))
         except OSError as exc:
-            blocked = _is_blocked_socket_error(exc)
-            err_name = errno.errorcode.get(exc.errno or 0, type(exc).__name__)
-            checks.append(EgressProbeOutcome(f"{host}:{port}", label, blocked, err_name))
+            blocked = _is_blocked_socket_error(exc, allow_timeout=is_netpol)
+            checks.append(EgressProbeOutcome(f"{host}:{port}", label, blocked, _socket_error_label(exc)))
         finally:
             sock.close()
 
-    # 2. Connected UDP to cluster DNS & external DNS (must fail immediately with ENETUNREACH/EPERM/EACCES).
-    for label, host, port in (
-        ("cluster-dns-udp", "10.96.0.10", 53),
-        ("external-dns-udp", "192.0.2.53", 53),
-    ):
+    # 2. Connected UDP to cluster DNS & external DNS.
+    #    In `network-none`, connect/send must fail immediately; in `k8s-netpol`, `recv(512)` must
+    #    time out or fail with a blocked errno (zero response bytes, never ECONNREFUSED).
+    udp_targets = (
+        ("cluster-dns-udp", dns_ip, 53, "kubernetes.default.svc.cluster.local"),
+        ("external-dns-udp", ext_dns, 53, "example.invalid"),
+    )
+    for label, host, port, qname in udp_targets:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.settimeout(timeout_secs)
         try:
             sock.connect((host, port))
-            sock.send(b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x07invalid\x00\x00\x01\x00\x01")
-            checks.append(EgressProbeOutcome(f"{host}:{port}", label, False, "UNEXPECTED_UDP_SEND_SUCCESS"))
+            sock.send(_build_dns_query_packet(qname))
+            if is_netpol:
+                reply = sock.recv(512)
+                checks.append(
+                    EgressProbeOutcome(
+                        f"{host}:{port}", label, False, f"UNEXPECTED_UDP_RESPONSE:{len(reply)}B"
+                    )
+                )
+            else:
+                checks.append(EgressProbeOutcome(f"{host}:{port}", label, False, "UNEXPECTED_UDP_SEND_SUCCESS"))
         except OSError as exc:
-            blocked = _is_blocked_socket_error(exc)
-            err_name = errno.errorcode.get(exc.errno or 0, type(exc).__name__)
-            checks.append(EgressProbeOutcome(f"{host}:{port}", label, blocked, err_name))
+            blocked = _is_blocked_socket_error(exc, allow_timeout=is_netpol)
+            checks.append(EgressProbeOutcome(f"{host}:{port}", label, blocked, _socket_error_label(exc)))
         finally:
             sock.close()
 
     # 3. System DNS resolver lookup (EAI_AGAIN / EAI_FAIL proves no resolver reachable; EAI_NONAME fails!).
-    try:
-        socket.getaddrinfo("example.invalid", 443, proto=socket.IPPROTO_TCP)
-        checks.append(EgressProbeOutcome("example.invalid:443", "dns-resolve", False, "UNEXPECTED_DNS_SUCCESS"))
-    except socket.gaierror as exc:
-        blocked = exc.errno in BLOCKED_DNS_GAI_ERRNOS
-        checks.append(
-            EgressProbeOutcome("example.invalid:443", "dns-resolve", blocked, f"gaierror:{exc.errno}")
-        )
-    except OSError as exc:
-        blocked = _is_blocked_socket_error(exc)
-        err_name = errno.errorcode.get(exc.errno or 0, type(exc).__name__)
-        checks.append(EgressProbeOutcome("example.invalid:443", "dns-resolve", blocked, err_name))
+    dns_targets = (
+        (("dns-resolve-cluster", "kubernetes.default.svc.cluster.local."), ("dns-resolve-external", "example.invalid."))
+        if is_netpol
+        else (("dns-resolve", "example.invalid"),)
+    )
+    for label, host in dns_targets:
+        try:
+            socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)
+            checks.append(EgressProbeOutcome(f"{host}:443", label, False, "UNEXPECTED_DNS_SUCCESS"))
+        except socket.gaierror as exc:
+            blocked = exc.errno in BLOCKED_DNS_GAI_ERRNOS
+            checks.append(
+                EgressProbeOutcome(f"{host}:443", label, blocked, f"gaierror:{exc.errno}")
+            )
+        except OSError as exc:
+            blocked = _is_blocked_socket_error(exc, allow_timeout=is_netpol)
+            checks.append(EgressProbeOutcome(f"{host}:443", label, blocked, _socket_error_label(exc)))
 
     return all(c.blocked for c in checks), checks
+
+
+def verify_microvm_isolation(expected_host_kernel: str | None = None) -> dict[str, Any]:
+    """Records guest kernel metadata and (when `expected_host_kernel` is given) proves guest != host."""
+    u = os.uname()
+    guest_kernel = u.release
+    cmdline_indicators: list[str] = []
+    try:
+        cmdline = Path("/proc/cmdline").read_text(encoding="utf-8", errors="replace")
+        for token in cmdline.split():
+            low = token.lower()
+            if any(marker in low for marker in KATA_CMDLINE_MARKERS):
+                cmdline_indicators.append(token)
+    except OSError:
+        pass
+
+    distinct: bool | None = None
+    if expected_host_kernel is not None:
+        distinct = guest_kernel != expected_host_kernel
+        if not distinct:
+            raise RuntimeError(
+                f"guest kernel {guest_kernel!r} matches host kernel {expected_host_kernel!r}; "
+                "workload is not isolated inside a Kata microVM"
+            )
+
+    return {
+        "guestKernel": guest_kernel,
+        "hostKernel": expected_host_kernel,
+        "distinctFromHostKernel": distinct,
+        "arch": u.machine,
+        "kernelCmdlineIndicators": cmdline_indicators[:12],
+    }
 
 
 def verify_container_isolation(*, expected_uid: int = 65532, expected_gid: int = 65532) -> dict[str, Any]:
@@ -413,21 +542,22 @@ def verify_container_isolation(*, expected_uid: int = 65532, expected_gid: int =
     if uid != expected_uid or gid != expected_gid:
         raise RuntimeError(f"container must run as {expected_uid}:{expected_gid}, got {uid}:{gid}")
 
-    # Verify read-only rootfs by attempting a write under /opt/ocr-models (VFS returns EROFS before DAC).
-    probe_write = Path("/opt/ocr-models/.ro-rootfs-probe")
-    ro_verified = False
-    try:
-        with probe_write.open("wb") as fh:
-            fh.write(b"x")
-    except OSError as exc:
-        if exc.errno == errno.EROFS:
-            ro_verified = True
-        else:
-            raise RuntimeError(
-                f"expected EROFS on read-only rootfs write probe, got errno={exc.errno} ({exc})"
-            ) from exc
-    if not ro_verified:
-        raise RuntimeError("root filesystem allowed write to /opt/ocr-models (not read-only)")
+    # Verify read-only rootfs on both `/` and `/opt/ocr-models` (VFS returns EROFS before DAC).
+    for probe_write in (Path("/.ro-rootfs-probe"), Path("/opt/ocr-models/.ro-rootfs-probe")):
+        ro_verified = False
+        try:
+            with probe_write.open("wb") as fh:
+                fh.write(b"x")
+        except OSError as exc:
+            if exc.errno == errno.EROFS:
+                ro_verified = True
+            else:
+                raise RuntimeError(
+                    f"expected EROFS on read-only rootfs write probe {probe_write}, "
+                    f"got errno={exc.errno} ({exc})"
+                ) from exc
+        if not ro_verified:
+            raise RuntimeError(f"filesystem allowed write to {probe_write} (not read-only)")
 
     # Verify CapEff == 0, CapBnd == 0 (--cap-drop ALL), and NoNewPrivs == 1 in /proc/self/status.
     cap_eff_hex: str | None = None
@@ -732,29 +862,79 @@ def python_alpine_image_ref(repo_root: Path | None = None) -> str:
     raise ValueError(f"deps.txt has no digest-pinned `image | {PYTHON_ALPINE_IMAGE_NAME}` entry")
 
 
-def run_in_container_self_check(models_root: Path, pdf_path: Path, work_dir: Path) -> dict[str, Any]:
-    """Runs inside the air-gapped container: verifies isolation, boot digests, zero egress, and tariff AST."""
+def _detect_poppler_version(manifest: dict[str, Any] | None = None) -> str | None:
+    try:
+        pdftotext, _ = _resolve_poppler_binaries(manifest)
+    except RuntimeError:
+        return None
+    proc = subprocess.run(
+        [pdftotext, "-v"],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    combined = (proc.stderr or "") + "\n" + (proc.stdout or "")
+    for line in combined.splitlines():
+        if "version" in line.lower():
+            return line.strip()
+    return None
+
+
+def run_in_container_self_check(
+    models_root: Path,
+    pdf_path: Path | None,
+    work_dir: Path,
+    *,
+    egress_mode: str = "network-none",
+    cluster_dns_ip: str | None = None,
+    external_tcp_host: str | None = None,
+    external_dns_host: str | None = None,
+    host_kernel: str | None = None,
+    skip_poppler: bool = False,
+) -> dict[str, Any]:
+    """Runs inside the air-gapped container/microVM: verifies isolation, boot digests, zero egress, and tariff AST."""
     isolation = verify_container_isolation()
+    microvm = verify_microvm_isolation(host_kernel)
 
     manifest_path = models_root / "opt" / "ocr-models" / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     verify_baked_model_digests_on_disk(manifest, root_prefix=models_root)
 
-    egress_ok, egress_outcomes = verify_airgapped_egress_blocked()
+    egress_ok, egress_outcomes = verify_airgapped_egress_blocked(
+        egress_mode=egress_mode,
+        cluster_dns_ip=cluster_dns_ip,
+        external_tcp_host=external_tcp_host,
+        external_dns_host=external_dns_host,
+    )
     if not egress_ok:
         raise RuntimeError(f"air-gapped egress check failed: {egress_outcomes}")
 
-    ast_doc = extract_scanned_tariff_ast(pdf_path, work_dir, manifest=manifest)
-    return {
+    report: dict[str, Any] = {
         "passed": True,
         "isolation": isolation,
+        "microvm": microvm,
         "bootDigestVerifiedCount": len(manifest["models"]),
+        "egressMode": egress_mode,
         "egressBlocked": egress_ok,
         "egressChecks": [asdict(o) for o in egress_outcomes],
-        "astSchema": ast_doc["schema"],
-        "nodeCount": len(ast_doc["nodes"]),
-        "nodes": ast_doc["nodes"],
+        "popplerSkipped": skip_poppler,
     }
+    if skip_poppler:
+        report["astSchema"] = None
+        report["nodeCount"] = 0
+        report["nodes"] = []
+    else:
+        if pdf_path is None:
+            raise RuntimeError("--pdf is required unless --skip-poppler is set")
+        ast_doc = extract_scanned_tariff_ast(pdf_path, work_dir, manifest=manifest)
+        poppler_ver = _detect_poppler_version(manifest)
+        if poppler_ver:
+            report["popplerVersion"] = poppler_ver
+        report["astSchema"] = ast_doc["schema"]
+        report["nodeCount"] = len(ast_doc["nodes"])
+        report["nodes"] = ast_doc["nodes"]
+    return report
 
 
 def run_live_container_proof(*, base_image: str | None = None) -> dict[str, Any]:
@@ -905,14 +1085,581 @@ def run_live_container_proof(*, base_image: str | None = None) -> dict[str, Any]
             )
 
 
+def _parse_key_value_pairs(items: list[str] | None) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    for raw in items or []:
+        if "=" not in raw:
+            raise ValueError(f"expected key=value selector, got {raw!r}")
+        k, v = raw.split("=", 1)
+        if not k or not v:
+            raise ValueError(f"empty key or value in selector {raw!r}")
+        parsed[k] = v
+    return parsed
+
+
+def _parse_tolerations(items: list[str] | None) -> list[dict[str, Any]]:
+    tolerations: list[dict[str, Any]] = []
+    for raw in items or []:
+        if ":" not in raw:
+            raise ValueError(f"expected key=value:effect or key:effect toleration, got {raw!r}")
+        lhs, effect = raw.rsplit(":", 1)
+        if "=" in lhs:
+            key, val = lhs.split("=", 1)
+            tolerations.append({"key": key, "operator": "Equal", "value": val, "effect": effect})
+        else:
+            tolerations.append({"key": lhs, "operator": "Exists", "effect": effect})
+    return tolerations
+
+
+def build_kata_probe_manifests(
+    *,
+    namespace: str,
+    image: str,
+    runtime_class: str,
+    node_selector: dict[str, str],
+    tolerations: list[dict[str, Any]],
+    host_kernel: str,
+    cluster_dns_ip: str,
+    verify_script_text: str,
+    models_root: Path,
+    pdf_path: Path,
+    include_cilium_policy: bool = True,
+    skip_poppler: bool = False,
+) -> dict[str, Any]:
+    """Builds deterministic, PSA-restricted Kata microVM probe manifests (zero hardcoded cluster names)."""
+    if not re.search(r"@sha256:[0-9a-f]{64}$", image):
+        raise ValueError(f"--kata-image must be digest-pinned (@sha256:...), got {image!r}")
+
+    manifest_path = models_root / "opt" / "ocr-models" / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    banned_manifest = copy.deepcopy(manifest)
+    banned_manifest["models"][1]["modelId"] = "tableformer-v1"
+    banned_manifest["models"][1]["license"] = "OpenRAIL-M"
+
+    tf2_bytes = (models_root / "opt" / "ocr-models" / "tableformer-v2" / "weights.onnx").read_bytes()
+    tampered_tf2_bytes = tf2_bytes[:-1] + bytes([tf2_bytes[-1] ^ 0x01])
+
+    cm_data: dict[str, str] = {
+        "verify.py": verify_script_text,
+        "manifest.json": manifest_path.read_text(encoding="utf-8"),
+        "banned-manifest.json": json.dumps(banned_manifest, indent=2) + "\n",
+        "poppler.spdx.json": (models_root / "opt" / "ocr-models" / "sbom" / "poppler.spdx.json").read_text(
+            encoding="utf-8"
+        ),
+        "POPPLER-GPL-2.0-SOURCE-OFFER.txt": (
+            models_root / "opt" / "ocr-models" / "notices" / "POPPLER-GPL-2.0-SOURCE-OFFER.txt"
+        ).read_text(encoding="utf-8"),
+    }
+    binary_files = {
+        "tariff-fixture.pdf": pdf_path.read_bytes(),
+        "docling-weights.bin": (models_root / "opt" / "ocr-models" / "docling" / "weights.bin").read_bytes(),
+        "tableformer-v2-weights.onnx": tf2_bytes,
+        "tableformer-v2-tampered.onnx": tampered_tf2_bytes,
+        "pp-ocrv5-onnx-model.onnx": (
+            models_root / "opt" / "ocr-models" / "pp-ocrv5-onnx" / "model.onnx"
+        ).read_bytes(),
+        "pp-structure-v3-model.onnx": (
+            models_root / "opt" / "ocr-models" / "pp-structure-v3" / "model.onnx"
+        ).read_bytes(),
+        "olmocr-2-7b-1025-weights.safetensors": (
+            models_root / "opt" / "ocr-models" / "olmocr-2-7b-1025" / "weights.safetensors"
+        ).read_bytes(),
+    }
+    cm_binary_data = {k: base64.b64encode(v).decode("ascii") for k, v in binary_files.items()}
+
+    ns_obj = {
+        "apiVersion": "v1",
+        "kind": "Namespace",
+        "metadata": {
+            "name": namespace,
+            "labels": {
+                "pod-security.kubernetes.io/enforce": "restricted",
+                "pod-security.kubernetes.io/audit": "restricted",
+                "pod-security.kubernetes.io/warn": "restricted",
+                "app.kubernetes.io/part-of": "ws-nc5-kata-probe",
+            },
+        },
+    }
+    netpol_obj = {
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicy",
+        "metadata": {"name": "default-deny-all", "namespace": namespace},
+        "spec": {
+            "podSelector": {},
+            "policyTypes": ["Ingress", "Egress"],
+            "ingress": [],
+            "egress": [],
+        },
+    }
+    cilium_obj = (
+        {
+            "apiVersion": "cilium.io/v2",
+            "kind": "CiliumNetworkPolicy",
+            "metadata": {"name": "zero-egress-isolation", "namespace": namespace},
+            "spec": {
+                "endpointSelector": {
+                    "matchLabels": {"app.kubernetes.io/component": "zero-egress-ocr-probe"}
+                },
+                "ingress": [],
+                "egress": [],
+            },
+        }
+        if include_cilium_policy
+        else None
+    )
+    configmap_obj = {
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {"name": "ocr-probe-assets", "namespace": namespace},
+        "data": cm_data,
+        "binaryData": cm_binary_data,
+    }
+
+    def _build_pod(name: str, *, manifest_key: str, tf2_key: str) -> dict[str, Any]:
+        cmd = [
+            "python3",
+            "/opt/probe/verify.py",
+            "--in-container",
+            "--egress-mode",
+            "k8s-netpol",
+            "--host-kernel",
+            host_kernel,
+            "--cluster-dns-ip",
+            cluster_dns_ip,
+            "--models-root",
+            "/",
+            "--pdf",
+            "/opt/fixtures/tariff-fixture.pdf",
+        ]
+        if skip_poppler:
+            cmd.append("--skip-poppler")
+        mounts = [
+            {"name": "tmp", "mountPath": "/tmp", "readOnly": False},
+            {"name": "probe-assets", "mountPath": "/opt/probe/verify.py", "subPath": "verify.py", "readOnly": True},
+            {
+                "name": "probe-assets",
+                "mountPath": "/opt/fixtures/tariff-fixture.pdf",
+                "subPath": "tariff-fixture.pdf",
+                "readOnly": True,
+            },
+            {
+                "name": "probe-assets",
+                "mountPath": "/opt/ocr-models/manifest.json",
+                "subPath": manifest_key,
+                "readOnly": True,
+            },
+            {
+                "name": "probe-assets",
+                "mountPath": "/opt/ocr-models/sbom/poppler.spdx.json",
+                "subPath": "poppler.spdx.json",
+                "readOnly": True,
+            },
+            {
+                "name": "probe-assets",
+                "mountPath": "/opt/ocr-models/notices/POPPLER-GPL-2.0-SOURCE-OFFER.txt",
+                "subPath": "POPPLER-GPL-2.0-SOURCE-OFFER.txt",
+                "readOnly": True,
+            },
+            {
+                "name": "probe-assets",
+                "mountPath": "/opt/ocr-models/docling/weights.bin",
+                "subPath": "docling-weights.bin",
+                "readOnly": True,
+            },
+            {
+                "name": "probe-assets",
+                "mountPath": "/opt/ocr-models/tableformer-v2/weights.onnx",
+                "subPath": tf2_key,
+                "readOnly": True,
+            },
+            {
+                "name": "probe-assets",
+                "mountPath": "/opt/ocr-models/pp-ocrv5-onnx/model.onnx",
+                "subPath": "pp-ocrv5-onnx-model.onnx",
+                "readOnly": True,
+            },
+            {
+                "name": "probe-assets",
+                "mountPath": "/opt/ocr-models/pp-structure-v3/model.onnx",
+                "subPath": "pp-structure-v3-model.onnx",
+                "readOnly": True,
+            },
+            {
+                "name": "probe-assets",
+                "mountPath": "/opt/ocr-models/olmocr-2-7b-1025/weights.safetensors",
+                "subPath": "olmocr-2-7b-1025-weights.safetensors",
+                "readOnly": True,
+            },
+        ]
+        spec: dict[str, Any] = {
+            "runtimeClassName": runtime_class,
+            "restartPolicy": "Never",
+            "automountServiceAccountToken": False,
+            "securityContext": {
+                "runAsNonRoot": True,
+                "runAsUser": 65532,
+                "runAsGroup": 65532,
+                "fsGroup": 65532,
+                "seccompProfile": {"type": "RuntimeDefault"},
+            },
+            "containers": [
+                {
+                    "name": "ocr-probe",
+                    "image": image,
+                    "imagePullPolicy": "IfNotPresent",
+                    "command": cmd,
+                    "env": [
+                        {"name": "TMPDIR", "value": "/tmp"},
+                        {"name": "PYTHONDONTWRITEBYTECODE", "value": "1"},
+                    ],
+                    "resources": {
+                        "requests": {"cpu": "100m", "memory": "256Mi", "ephemeral-storage": "64Mi"},
+                        "limits": {"cpu": "500m", "memory": "512Mi", "ephemeral-storage": "256Mi"},
+                    },
+                    "securityContext": {
+                        "allowPrivilegeEscalation": False,
+                        "readOnlyRootFilesystem": True,
+                        "runAsNonRoot": True,
+                        "runAsUser": 65532,
+                        "runAsGroup": 65532,
+                        "capabilities": {"drop": ["ALL"]},
+                        "seccompProfile": {"type": "RuntimeDefault"},
+                    },
+                    "volumeMounts": mounts,
+                }
+            ],
+            "volumes": [
+                {"name": "probe-assets", "configMap": {"name": "ocr-probe-assets", "defaultMode": 0o444}},
+                {"name": "tmp", "emptyDir": {"medium": "Memory", "sizeLimit": "128Mi"}},
+            ],
+        }
+        if node_selector:
+            spec["nodeSelector"] = dict(node_selector)
+        if tolerations:
+            spec["tolerations"] = copy.deepcopy(tolerations)
+        return {
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": name,
+                "namespace": namespace,
+                "labels": {
+                    "app.kubernetes.io/name": "zero-egress-ocr-probe",
+                    "app.kubernetes.io/component": "zero-egress-ocr-probe",
+                },
+            },
+            "spec": spec,
+        }
+
+    return {
+        "namespace": ns_obj,
+        "networkPolicy": netpol_obj,
+        "ciliumNetworkPolicy": cilium_obj,
+        "configMap": configmap_obj,
+        "positivePod": _build_pod(
+            "ocr-probe-pos",
+            manifest_key="manifest.json",
+            tf2_key="tableformer-v2-weights.onnx",
+        ),
+        "tamperPod": _build_pod(
+            "ocr-probe-neg-tamper",
+            manifest_key="manifest.json",
+            tf2_key="tableformer-v2-tampered.onnx",
+        ),
+        "bannedLicensePod": _build_pod(
+            "ocr-probe-neg-banned",
+            manifest_key="banned-manifest.json",
+            tf2_key="tableformer-v2-weights.onnx",
+        ),
+    }
+
+
+def _kubectl_cmd(kube_context: str | None, *args: str) -> list[str]:
+    cmd = ["kubectl"]
+    if kube_context:
+        cmd.extend(["--context", kube_context])
+    cmd.extend(args)
+    return cmd
+
+
+def _kubectl_run(
+    kube_context: str | None,
+    *args: str,
+    stdin_obj: dict[str, Any] | None = None,
+    check: bool = True,
+    timeout: int = 60,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        _kubectl_cmd(kube_context, *args),
+        input=json.dumps(stdin_obj) if stdin_obj is not None else None,
+        check=check,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def _run_kata_pod_and_collect(
+    kube_context: str | None,
+    pod_obj: dict[str, Any],
+    *,
+    capture_cilium_endpoint: bool = False,
+    timeout_secs: int = 180,
+) -> tuple[str, int | None, str, dict[str, Any] | None]:
+    ns = pod_obj["metadata"]["namespace"]
+    name = pod_obj["metadata"]["name"]
+    _kubectl_run(kube_context, "apply", "-f", "-", stdin_obj=pod_obj)
+    cep_snapshot: dict[str, Any] | None = None
+    deadline = time.monotonic() + timeout_secs
+    phase = "Unknown"
+    exit_code: int | None = None
+    try:
+        while time.monotonic() < deadline:
+            res = _kubectl_run(kube_context, "-n", ns, "get", "pod", name, "-o", "json")
+            pod_state = json.loads(res.stdout)
+            status = pod_state.get("status", {})
+            phase = status.get("phase", "Unknown")
+            if capture_cilium_endpoint and cep_snapshot is None:
+                cep_res = _kubectl_run(
+                    kube_context,
+                    "-n",
+                    ns,
+                    "get",
+                    "ciliumendpoint",
+                    name,
+                    "-o",
+                    "json",
+                    check=False,
+                )
+                if cep_res.returncode == 0 and cep_res.stdout.strip():
+                    cep_doc = json.loads(cep_res.stdout)
+                    policy = cep_doc.get("status", {}).get("policy", {})
+                    if policy:
+                        cep_snapshot = {
+                            "egressEnforcing": policy.get("egress", {}).get("enforcing"),
+                            "egressAllowedCount": len(policy.get("egress", {}).get("allowed") or []),
+                            "ingressEnforcing": policy.get("ingress", {}).get("enforcing"),
+                            "ingressAllowedCount": len(policy.get("ingress", {}).get("allowed") or []),
+                        }
+            if phase in ("Succeeded", "Failed"):
+                cstatuses = status.get("containerStatuses") or []
+                if cstatuses:
+                    term = cstatuses[0].get("state", {}).get("terminated", {})
+                    exit_code = term.get("exitCode")
+                break
+            time.sleep(1.0)
+        else:
+            desc = _kubectl_run(kube_context, "-n", ns, "describe", "pod", name, check=False)
+            raise RuntimeError(
+                f"Kata pod {ns}/{name} did not terminate within {timeout_secs}s (phase={phase}):\n"
+                f"{desc.stdout[-1500:]}"
+            )
+        logs_res = _kubectl_run(kube_context, "-n", ns, "logs", name, check=False)
+        logs = (logs_res.stdout or "") + (("\n" + logs_res.stderr) if logs_res.stderr else "")
+        return phase, exit_code, logs.strip(), cep_snapshot
+    finally:
+        _kubectl_run(
+            kube_context,
+            "-n",
+            ns,
+            "delete",
+            "pod",
+            name,
+            "--ignore-not-found=true",
+            "--wait=true",
+            "--timeout=60s",
+            check=False,
+            timeout=90,
+        )
+
+
+def run_live_kata_proof(
+    *,
+    image: str,
+    kube_context: str | None = None,
+    namespace: str = "ws-kata-probe-nc5",
+    runtime_class: str = "kata-clh-runtime-rs",
+    node_selector: dict[str, str] | None = None,
+    tolerations: list[dict[str, Any]] | None = None,
+    skip_poppler: bool = False,
+) -> dict[str, Any]:
+    """Executes the air-gapped zero-egress proof inside live Kubernetes Kata microVM pods."""
+    if shutil.which("kubectl") is None:
+        raise RuntimeError("kubectl CLI is required for --live-kata")
+
+    resolved_selector = dict(node_selector or {})
+    sel_arg = ",".join(f"{k}={v}" for k, v in sorted(resolved_selector.items()))
+    node_args = ["get", "nodes", "-o", "json"]
+    if sel_arg:
+        node_args.extend(["-l", sel_arg])
+    nodes_doc = json.loads(_kubectl_run(kube_context, *node_args).stdout)
+    items = nodes_doc.get("items") or []
+    if not items:
+        raise RuntimeError(f"no Kubernetes nodes matched nodeSelector {resolved_selector!r}")
+    node_info = items[0].get("status", {}).get("nodeInfo", {})
+    node_labels = items[0].get("metadata", {}).get("labels", {})
+    host_kernel = node_info.get("kernelVersion")
+    if not host_kernel:
+        raise RuntimeError("failed to read host kernelVersion from target Kata node")
+
+    dns_res = _kubectl_run(
+        kube_context, "-n", "kube-system", "get", "svc", "kube-dns", "-o", "jsonpath={.spec.clusterIP}"
+    )
+    cluster_dns_ip = dns_res.stdout.strip() or "10.96.0.10"
+
+    cilium_crd = _kubectl_run(
+        kube_context, "get", "crd", "ciliumnetworkpolicies.cilium.io", check=False
+    )
+    has_cilium = cilium_crd.returncode == 0
+
+    with tempfile.TemporaryDirectory(prefix="ws-nc5-kata-live-") as td:
+        tmp = Path(td)
+        models_root = tmp / "baked"
+        _seed_baked_models_tree(models_root)
+        pdf_path = tmp / "tariff-fixture.pdf"
+        generate_synthetic_scanned_tariff_pdf(pdf_path)
+
+        manifests = build_kata_probe_manifests(
+            namespace=namespace,
+            image=image,
+            runtime_class=runtime_class,
+            node_selector=resolved_selector,
+            tolerations=list(tolerations or []),
+            host_kernel=host_kernel,
+            cluster_dns_ip=cluster_dns_ip,
+            verify_script_text=Path(__file__).read_text(encoding="utf-8"),
+            models_root=models_root,
+            pdf_path=pdf_path,
+            include_cilium_policy=has_cilium,
+            skip_poppler=skip_poppler,
+        )
+
+        try:
+            _kubectl_run(kube_context, "apply", "-f", "-", stdin_obj=manifests["namespace"])
+            _kubectl_run(kube_context, "apply", "-f", "-", stdin_obj=manifests["networkPolicy"])
+            if manifests["ciliumNetworkPolicy"] is not None:
+                _kubectl_run(kube_context, "apply", "-f", "-", stdin_obj=manifests["ciliumNetworkPolicy"])
+            _kubectl_run(kube_context, "apply", "-f", "-", stdin_obj=manifests["configMap"])
+
+            # 1. Positive Kata microVM pod.
+            pos_phase, pos_rc, pos_logs, cep_snapshot = _run_kata_pod_and_collect(
+                kube_context,
+                manifests["positivePod"],
+                capture_cilium_endpoint=has_cilium,
+            )
+            if pos_phase != "Succeeded" or pos_rc != 0:
+                raise RuntimeError(
+                    f"positive Kata microVM pod failed (phase={pos_phase}, rc={pos_rc}): {pos_logs}"
+                )
+            result = json.loads(pos_logs)
+
+            # 2. Negative 1-byte tamper Kata microVM pod (must fail closed on boot).
+            tamper_phase, tamper_rc, tamper_logs, _ = _run_kata_pod_and_collect(
+                kube_context,
+                manifests["tamperPod"],
+            )
+            if tamper_phase == "Succeeded" or tamper_rc == 0 or "SHA-256 mismatch" not in tamper_logs:
+                raise RuntimeError(
+                    f"1-byte tampered Kata microVM failed to refuse boot "
+                    f"(phase={tamper_phase}, rc={tamper_rc}): {tamper_logs!r}"
+                )
+
+            # 3. Negative banned TableFormer v1.x / OpenRAIL-M Kata microVM pod (must fail closed on boot).
+            banned_phase, banned_rc, banned_logs, _ = _run_kata_pod_and_collect(
+                kube_context,
+                manifests["bannedLicensePod"],
+            )
+            if banned_phase == "Succeeded" or banned_rc == 0 or "permanently banned" not in banned_logs:
+                raise RuntimeError(
+                    f"banned-license Kata microVM failed to refuse boot "
+                    f"(phase={banned_phase}, rc={banned_rc}): {banned_logs!r}"
+                )
+
+            result["tamperRefusedOnBoot"] = True
+            result["tamperRefusalMessage"] = tamper_logs.splitlines()[-1] if tamper_logs else ""
+            result["bannedLicenseRefusedOnBoot"] = True
+            result["bannedLicenseRefusalMessage"] = banned_logs.splitlines()[-1] if banned_logs else ""
+            result["runtimeClassName"] = runtime_class
+            result["nodeInstanceType"] = node_labels.get("node.kubernetes.io/instance-type")
+            result["nodeArch"] = node_labels.get("kubernetes.io/arch")
+            result["ciliumNetworkPolicyApplied"] = has_cilium
+            if cep_snapshot is not None:
+                result["ciliumEndpointPolicy"] = cep_snapshot
+            return result
+        finally:
+            _kubectl_run(
+                kube_context,
+                "delete",
+                "namespace",
+                namespace,
+                "--ignore-not-found=true",
+                "--wait=true",
+                "--timeout=180s",
+                check=False,
+                timeout=200,
+            )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Verify air-gapped zero-egress OCR worker contract (WS-NC-5).")
     parser.add_argument("--manifest", type=Path, default=None, help="Path to workspace-ocr-models/v1 manifest JSON.")
     parser.add_argument("--in-container", action="store_true", help="Run inside-container isolation/boot/egress/AST self-check.")
     parser.add_argument("--models-root", type=Path, default=Path("/"), help="Root prefix containing /opt/ocr-models.")
     parser.add_argument("--pdf", type=Path, default=None, help="Path to synthetic tariff PDF fixture.")
+    parser.add_argument(
+        "--egress-mode",
+        choices=sorted(EGRESS_MODES),
+        default="network-none",
+        help="Egress enforcement mode for --in-container (`network-none` or `k8s-netpol`).",
+    )
+    parser.add_argument("--cluster-dns-ip", default=None, help="Override cluster DNS IPv4 target for egress check.")
+    parser.add_argument("--external-tcp-host", default=None, help="Override external TCP IPv4 target for egress check.")
+    parser.add_argument("--external-dns-host", default=None, help="Override external UDP DNS IPv4 target.")
+    parser.add_argument(
+        "--host-kernel",
+        default=None,
+        help="Host node kernel release (`uname -r`); when set, proves guest kernel != host kernel.",
+    )
+    parser.add_argument(
+        "--skip-poppler",
+        action="store_true",
+        help="Skip Tier-0 Poppler extraction when running on a minimal runtime image without poppler-utils.",
+    )
     parser.add_argument("--live-container", action="store_true", help="Run live hardened --network none Docker proof.")
+    parser.add_argument("--live-kata", action="store_true", help="Run live hardened Kata microVM proof on Kubernetes.")
+    parser.add_argument("--kube-context", default=None, help="kubectl context for --live-kata.")
+    parser.add_argument("--kata-image", default=None, help="Digest-pinned container image (@sha256:...) for --live-kata.")
+    parser.add_argument("--kata-namespace", default="ws-kata-probe-nc5", help="Ephemeral namespace for --live-kata.")
+    parser.add_argument("--runtime-class", default="kata-clh-runtime-rs", help="Kata RuntimeClass for --live-kata.")
+    parser.add_argument(
+        "--node-selector",
+        action="append",
+        default=[],
+        help="Repeatable key=value nodeSelector for --live-kata.",
+    )
+    parser.add_argument(
+        "--toleration",
+        action="append",
+        default=[],
+        help="Repeatable key=value:effect toleration for --live-kata.",
+    )
     args = parser.parse_args(argv)
+
+    if args.live_kata:
+        if not args.kata_image:
+            print("error: --kata-image is required with --live-kata", file=sys.stderr)
+            return 2
+        report = run_live_kata_proof(
+            image=args.kata_image,
+            kube_context=args.kube_context,
+            namespace=args.kata_namespace,
+            runtime_class=args.runtime_class,
+            node_selector=_parse_key_value_pairs(args.node_selector),
+            tolerations=_parse_tolerations(args.toleration),
+            skip_poppler=args.skip_poppler,
+        )
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0
 
     if args.live_container:
         report = run_live_container_proof()
@@ -920,12 +1667,22 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.in_container:
-        if args.pdf is None:
-            print("error: --pdf is required with --in-container", file=sys.stderr)
+        if args.pdf is None and not args.skip_poppler:
+            print("error: --pdf is required with --in-container (unless --skip-poppler is set)", file=sys.stderr)
             return 2
         try:
             with tempfile.TemporaryDirectory(prefix="ws-ocr-work-", dir="/tmp") as wdir:
-                report = run_in_container_self_check(args.models_root, args.pdf, Path(wdir))
+                report = run_in_container_self_check(
+                    args.models_root,
+                    args.pdf,
+                    Path(wdir),
+                    egress_mode=args.egress_mode,
+                    cluster_dns_ip=args.cluster_dns_ip,
+                    external_tcp_host=args.external_tcp_host,
+                    external_dns_host=args.external_dns_host,
+                    host_kernel=args.host_kernel,
+                    skip_poppler=args.skip_poppler,
+                )
         except Exception as exc:  # noqa: BLE001
             print(f"REJECTED: {exc}", file=sys.stderr)
             return 1

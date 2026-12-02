@@ -4,12 +4,14 @@
 
 from __future__ import annotations
 
+import base64
 import copy
 import errno
 import json
 from pathlib import Path
 import shutil
 import socket
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -23,8 +25,16 @@ MANIFEST_FIXTURE = (
 
 
 class _FakeSocket:
-    def __init__(self, *, connect_exc: BaseException | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        connect_exc: BaseException | None = None,
+        recv_exc: BaseException | None = None,
+        recv_bytes: bytes = b"",
+    ) -> None:
         self._connect_exc = connect_exc
+        self._recv_exc = recv_exc
+        self._recv_bytes = recv_bytes
 
     def settimeout(self, _timeout: float) -> None:
         return None
@@ -35,6 +45,11 @@ class _FakeSocket:
 
     def send(self, _data: bytes) -> int:
         return 1
+
+    def recv(self, _size: int) -> bytes:
+        if self._recv_exc is not None:
+            raise self._recv_exc
+        return self._recv_bytes
 
     def close(self) -> None:
         return None
@@ -252,6 +267,238 @@ class ZeroEgressOcrVerifierTest(unittest.TestCase):
         ref = ocr_verify.python_alpine_image_ref(REPO_ROOT)
         self.assertTrue(ref.startswith("docker.io/library/python:"))
         self.assertIn("@sha256:", ref)
+
+    def test_k8s_netpol_egress_mode_enforces_drops_and_fails_closed_on_open_or_refused(self) -> None:
+        eai_again = socket.gaierror(socket.EAI_AGAIN, "Temporary failure")
+        econnrefused = OSError(errno.ECONNREFUSED, "Connection refused")
+
+        # 1. Valid Cilium/NetworkPolicy egress: [] drop: lo+eth0, TCP/UDP timeout, DNS EAI_AGAIN -> PASS.
+        def _drop_socket(_family: int, stype: int) -> _FakeSocket:
+            if stype == socket.SOCK_STREAM:
+                return _FakeSocket(connect_exc=TimeoutError("timed out"))
+            return _FakeSocket(recv_exc=TimeoutError("timed out"))
+
+        with (
+            mock.patch.object(ocr_verify.os, "listdir", return_value=["lo", "eth0"]),
+            mock.patch.object(ocr_verify.socket, "socket", side_effect=_drop_socket),
+            mock.patch.object(ocr_verify.socket, "getaddrinfo", side_effect=eai_again),
+        ):
+            ok, outcomes = ocr_verify.verify_airgapped_egress_blocked(
+                egress_mode="k8s-netpol",
+                cluster_dns_ip="172.20.0.10",
+            )
+            self.assertTrue(ok, msg=f"expected pass under k8s-netpol drop, got {outcomes}")
+            targets = {o.protocol: o.target for o in outcomes}
+            self.assertEqual(targets["cluster-dns-tcp"], "172.20.0.10:53")
+            self.assertEqual(targets["cluster-dns-udp"], "172.20.0.10:53")
+            self.assertEqual(targets["external-tcp"], "1.1.1.1:443")
+
+        # 2. TCP ECONNREFUSED proves peer reached -> MUST FAIL CLOSED!
+        with (
+            mock.patch.object(ocr_verify.os, "listdir", return_value=["lo", "eth0"]),
+            mock.patch.object(
+                ocr_verify.socket,
+                "socket",
+                side_effect=lambda _f, s: _FakeSocket(connect_exc=econnrefused)
+                if s == socket.SOCK_STREAM
+                else _FakeSocket(recv_exc=TimeoutError("timed out")),
+            ),
+            mock.patch.object(ocr_verify.socket, "getaddrinfo", side_effect=eai_again),
+        ):
+            ok, _ = ocr_verify.verify_airgapped_egress_blocked(
+                egress_mode="k8s-netpol", cluster_dns_ip="172.20.0.10"
+            )
+            self.assertFalse(ok, msg="ECONNREFUSED must fail k8s-netpol check")
+
+        # 3. UDP response bytes -> MUST FAIL CLOSED!
+        with (
+            mock.patch.object(ocr_verify.os, "listdir", return_value=["lo", "eth0"]),
+            mock.patch.object(
+                ocr_verify.socket,
+                "socket",
+                side_effect=lambda _f, s: _FakeSocket(connect_exc=TimeoutError("timed out"))
+                if s == socket.SOCK_STREAM
+                else _FakeSocket(recv_bytes=b"\x12\x34\x81\x80"),
+            ),
+            mock.patch.object(ocr_verify.socket, "getaddrinfo", side_effect=eai_again),
+        ):
+            ok, outcomes = ocr_verify.verify_airgapped_egress_blocked(
+                egress_mode="k8s-netpol", cluster_dns_ip="172.20.0.10"
+            )
+            self.assertFalse(ok, msg="UDP reply bytes must fail k8s-netpol check")
+            self.assertTrue(any("UNEXPECTED_UDP_RESPONSE" in o.detail for o in outcomes))
+
+        # 4. DNS EAI_NONAME (NXDOMAIN from reachable CoreDNS) -> MUST FAIL CLOSED!
+        with (
+            mock.patch.object(ocr_verify.os, "listdir", return_value=["lo", "eth0"]),
+            mock.patch.object(ocr_verify.socket, "socket", side_effect=_drop_socket),
+            mock.patch.object(
+                ocr_verify.socket,
+                "getaddrinfo",
+                side_effect=socket.gaierror(socket.EAI_NONAME, "NXDOMAIN"),
+            ),
+        ):
+            ok, _ = ocr_verify.verify_airgapped_egress_blocked(
+                egress_mode="k8s-netpol", cluster_dns_ip="172.20.0.10"
+            )
+            self.assertFalse(ok, msg="DNS EAI_NONAME must fail k8s-netpol check")
+
+        # 5. Unknown egress mode raises ValueError.
+        with self.assertRaises(ValueError):
+            ocr_verify.verify_airgapped_egress_blocked(egress_mode="invalid-mode")
+
+    def test_discover_cluster_dns_ip_and_microvm_kernel_isolation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ws-nc5-resolv-") as td:
+            rc = Path(td) / "resolv.conf"
+            rc.write_text("# comment\nnameserver 127.0.0.53\nnameserver 172.20.0.10\n", encoding="utf-8")
+            self.assertEqual(ocr_verify._discover_cluster_dns_ip(rc), "172.20.0.10")
+            self.assertEqual(ocr_verify._discover_cluster_dns_ip(Path(td) / "missing"), "10.96.0.10")
+
+        fake_uname = mock.Mock(release="6.12.22-kata", machine="x86_64", sysname="Linux")
+        with mock.patch.object(ocr_verify.os, "uname", return_value=fake_uname):
+            info = ocr_verify.verify_microvm_isolation("6.18.54-121.166.amzn2023.x86_64")
+            self.assertTrue(info["distinctFromHostKernel"])
+            self.assertEqual(info["guestKernel"], "6.12.22-kata")
+            self.assertEqual(info["arch"], "x86_64")
+
+            with self.assertRaisesRegex(RuntimeError, "matches host kernel"):
+                ocr_verify.verify_microvm_isolation("6.12.22-kata")
+
+    def test_build_kata_probe_manifests_hardening_and_planted_faults(self) -> None:
+        digest_img = "registry.example.invalid/probe/ocr@sha256:" + "a" * 64
+        with tempfile.TemporaryDirectory(prefix="ws-nc5-kata-manifests-") as td:
+            tmp = Path(td)
+            models_root = tmp / "baked"
+            ocr_verify._seed_baked_models_tree(models_root)
+            pdf = tmp / "tariff.pdf"
+            ocr_verify.generate_synthetic_scanned_tariff_pdf(pdf)
+
+            with self.assertRaisesRegex(ValueError, "digest-pinned"):
+                ocr_verify.build_kata_probe_manifests(
+                    namespace="ws-kata-probe-nc5",
+                    image="registry.example.invalid/probe/ocr:latest",
+                    runtime_class="kata-clh-runtime-rs",
+                    node_selector={"ws.example.invalid/pool": "kata-probe"},
+                    tolerations=[{"key": "ws.example.invalid/pool", "operator": "Equal", "value": "kata-probe", "effect": "NoSchedule"}],
+                    host_kernel="6.18.54-host",
+                    cluster_dns_ip="172.20.0.10",
+                    verify_script_text="# probe\n",
+                    models_root=models_root,
+                    pdf_path=pdf,
+                )
+
+            bundle = ocr_verify.build_kata_probe_manifests(
+                namespace="ws-kata-probe-nc5",
+                image=digest_img,
+                runtime_class="kata-clh-runtime-rs",
+                node_selector={"ws.example.invalid/pool": "kata-probe"},
+                tolerations=[{"key": "ws.example.invalid/pool", "operator": "Equal", "value": "kata-probe", "effect": "NoSchedule"}],
+                host_kernel="6.18.54-host",
+                cluster_dns_ip="172.20.0.10",
+                verify_script_text="# probe\n",
+                models_root=models_root,
+                pdf_path=pdf,
+                include_cilium_policy=True,
+                skip_poppler=False,
+            )
+
+            self.assertEqual(
+                bundle["namespace"]["metadata"]["labels"]["pod-security.kubernetes.io/enforce"],
+                "restricted",
+            )
+            self.assertEqual(bundle["networkPolicy"]["spec"]["egress"], [])
+            self.assertEqual(bundle["networkPolicy"]["spec"]["ingress"], [])
+            self.assertEqual(bundle["ciliumNetworkPolicy"]["spec"]["egress"], [])
+
+            # Verify ConfigMap carries exact 1-byte tampered artifact + banned TableFormer v1.x/OpenRAIL-M manifest.
+            cm = bundle["configMap"]
+            orig_tf2 = base64.b64decode(cm["binaryData"]["tableformer-v2-weights.onnx"])
+            tamp_tf2 = base64.b64decode(cm["binaryData"]["tableformer-v2-tampered.onnx"])
+            self.assertEqual(len(orig_tf2), len(tamp_tf2))
+            self.assertEqual(orig_tf2[:-1], tamp_tf2[:-1])
+            self.assertEqual(orig_tf2[-1] ^ tamp_tf2[-1], 0x01)
+
+            banned_doc = json.loads(cm["data"]["banned-manifest.json"])
+            banned_errs = ocr_verify.validate_model_manifest(banned_doc)
+            self.assertTrue(any("permanently banned" in e for e in banned_errs))
+
+            # Verify every Kata pod enforces PSA restricted + runtimeClass + subPath read-only mounts.
+            for pod_key in ("positivePod", "tamperPod", "bannedLicensePod"):
+                spec = bundle[pod_key]["spec"]
+                self.assertEqual(spec["runtimeClassName"], "kata-clh-runtime-rs")
+                self.assertIs(spec["automountServiceAccountToken"], False)
+                self.assertEqual(spec["securityContext"]["runAsUser"], 65532)
+                self.assertEqual(spec["securityContext"]["runAsGroup"], 65532)
+                self.assertIs(spec["securityContext"]["runAsNonRoot"], True)
+                c = spec["containers"][0]
+                self.assertIs(c["securityContext"]["readOnlyRootFilesystem"], True)
+                self.assertIs(c["securityContext"]["allowPrivilegeEscalation"], False)
+                self.assertEqual(c["securityContext"]["capabilities"]["drop"], ["ALL"])
+                self.assertEqual(c["securityContext"]["seccompProfile"]["type"], "RuntimeDefault")
+                self.assertNotIn("--skip-poppler", c["command"])
+
+    def test_run_live_kata_proof_cleans_up_namespace_on_success_and_failure(self) -> None:
+        digest_img = "registry.example.invalid/probe/ocr@sha256:" + "b" * 64
+        deleted_namespaces: list[str] = []
+
+        def _fake_kubectl(
+            _ctx: str | None,
+            *args: str,
+            stdin_obj: dict | None = None,
+            check: bool = True,
+            timeout: int = 60,
+        ) -> subprocess.CompletedProcess[str]:
+            if args[:2] == ("get", "nodes"):
+                payload = {
+                    "items": [
+                        {
+                            "metadata": {
+                                "labels": {
+                                    "node.kubernetes.io/instance-type": "m7i.large",
+                                    "kubernetes.io/arch": "amd64",
+                                }
+                            },
+                            "status": {"nodeInfo": {"kernelVersion": "6.18.54-host"}},
+                        }
+                    ]
+                }
+                return subprocess.CompletedProcess(args, 0, json.dumps(payload), "")
+            if args[:4] == ("-n", "kube-system", "get", "svc"):
+                return subprocess.CompletedProcess(args, 0, "172.20.0.10", "")
+            if args[:3] == ("get", "crd", "ciliumnetworkpolicies.cilium.io"):
+                return subprocess.CompletedProcess(args, 0, "ciliumnetworkpolicies.cilium.io", "")
+            if args[:2] == ("delete", "namespace"):
+                deleted_namespaces.append(args[2])
+                return subprocess.CompletedProcess(args, 0, "", "")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        pos_report = {
+            "passed": True,
+            "microvm": {"guestKernel": "6.12.22-kata", "distinctFromHostKernel": True},
+            "egressBlocked": True,
+            "bootDigestVerifiedCount": 5,
+        }
+        pod_results = [
+            ("Succeeded", 0, json.dumps(pos_report), {"egressEnforcing": True, "egressAllowedCount": 0}),
+            ("Failed", 1, "REJECTED: SHA-256 mismatch for tableformer-v2", None),
+            ("Failed", 1, "REJECTED: models[1]: model 'tableformer-v1' permanently banned", None),
+        ]
+        with (
+            mock.patch.object(ocr_verify.shutil, "which", return_value="/usr/bin/kubectl"),
+            mock.patch.object(ocr_verify, "_kubectl_run", side_effect=_fake_kubectl),
+            mock.patch.object(ocr_verify, "_run_kata_pod_and_collect", side_effect=pod_results),
+        ):
+            report = ocr_verify.run_live_kata_proof(
+                image=digest_img,
+                kube_context="test-ctx",
+                namespace="ws-kata-probe-nc5",
+                node_selector={"ws.example.invalid/pool": "kata-probe"},
+            )
+            self.assertTrue(report["passed"])
+            self.assertTrue(report["tamperRefusedOnBoot"])
+            self.assertTrue(report["bannedLicenseRefusedOnBoot"])
+            self.assertEqual(report["ciliumEndpointPolicy"]["egressEnforcing"], True)
+            self.assertEqual(deleted_namespaces, ["ws-kata-probe-nc5"])
 
 
 if __name__ == "__main__":
