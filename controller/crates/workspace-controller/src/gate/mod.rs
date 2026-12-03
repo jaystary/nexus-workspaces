@@ -40,6 +40,7 @@ pub use pipeline::{
     PreGateHook, PreGateTransitionRequirements, QuiescePreGateVerifier, StandaloneNoKernel,
     WebhookSecretSourceConfig, start_git_gate_webhook_server,
     start_git_gate_webhook_server_with_kernel_watch,
-    start_git_gate_webhook_server_with_kernel_watch_and_leader, stop_webhook_server,
+    start_git_gate_webhook_server_with_kernel_watch_and_leader,
+    start_git_gate_webhook_server_with_kernel_watch_leader_and_revocation_hub, stop_webhook_server,
     validate_declaration_trees,
 };

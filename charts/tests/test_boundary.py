@@ -2465,6 +2465,11 @@ class ApplicationsRenderTests(unittest.TestCase):
                 self.assertIn("--custom-templates-dir=/etc/oauth2-proxy/templates", args)
                 self.assertIn("--cookie-csrf-expire=15m", args)
                 self.assertNotIn("--cookie-csrf-expire=5m", args)
+                self.assertIn("--cookie-expire=15m", args)
+                # D-05 (#217): 2m OIDC session refresh bounds browser revocation lag without minimal-cookie conflict.
+                self.assertIn("--cookie-refresh=2m", args)
+                self.assertEqual([a for a in args if a.startswith("--cookie-refresh=")], ["--cookie-refresh=2m"])
+                self.assertFalse(any(a.startswith("--session-cookie-minimal=true") for a in args))
                 tpl_cm = got[("ConfigMap", "apps-login-templates")]
                 error_html = tpl_cm["data"]["error.html"]
                 self.assertEqual(
@@ -2563,6 +2568,40 @@ class ApplicationsRenderTests(unittest.TestCase):
         self.assertIn(f"--redirect-url=https://lagerplanung.{APP_DOMAIN}:8443/oauth2/callback", port_args)
         self.assertIn("--whitelist-domain=id.nordwerk.example.org:8443", port_args)
         self.assertFalse(any(a.startswith("--backend-logout-url=") for a in port_args))
+
+    def test_apps_login_cookie_refresh_shortens_session_revocation_lag(self) -> None:
+        # D-05 (#217): apps-login oauth2-proxy must enforce --cookie-refresh=2m (< --cookie-expire=15m)
+        # across application-only, terminal-only, and combined applications+terminal renders, without
+        # conflicting --session-cookie-minimal=true or duplicate refresh flags.
+        apps_docs, _ = self._render_apps([APP_UI])
+
+        term_inst, term_stream = self._docs([])
+        term_stream["stream"]["terminal"] = {
+            "namespace": "terminal-wb",
+            "service": "terminal-broker",
+            "port": 7681,
+            "roles": ["dev"],
+        }
+        term_docs, _ = self._render(term_inst, term_stream)
+
+        both_inst, both_stream = self._docs([APP_UI])
+        both_stream["stream"]["applicationRoles"] = ["planung", "dev"]
+        both_stream["stream"]["terminal"] = {
+            "namespace": "terminal-wb",
+            "service": "terminal-broker",
+            "port": 7681,
+            "roles": ["dev"],
+        }
+        both_docs, _ = self._render(both_inst, both_stream)
+
+        for label, docs in (("apps-only", apps_docs), ("terminal-only", term_docs), ("apps-and-terminal", both_docs)):
+            with self.subTest(mode=label):
+                dep = self._by_key(docs)[("Deployment", "apps-login")]["spec"]
+                args = dep["template"]["spec"]["containers"][0]["args"]
+                self.assertEqual([a for a in args if a.startswith("--cookie-expire=")], ["--cookie-expire=15m"])
+                self.assertEqual([a for a in args if a.startswith("--cookie-refresh=")], ["--cookie-refresh=2m"])
+                self.assertIn("--pass-access-token=true", args)
+                self.assertFalse(any(a == "--session-cookie-minimal=true" for a in args))
 
     def test_applications_undeclared_port_stays_closed(self) -> None:
         docs, _ = self._render_apps([APP_UI])
@@ -2760,6 +2799,9 @@ class ApplicationsRenderTests(unittest.TestCase):
         self.assertIn("--flush-interval=100ms", args)
         self.assertIn("--upstream-timeout=60s", args)
         self.assertIn("--skip-auth-strip-headers=true", args)
+        self.assertIn("--cookie-expire=15m", args)
+        self.assertIn("--cookie-refresh=2m", args)
+        self.assertEqual([a for a in args if a.startswith("--cookie-refresh=")], ["--cookie-refresh=2m"])
         self.assertIn("--skip-auth-route=GET=^/terminal/ws/attach/[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$", args)
         self.assertIn("--allowed-group=/nordwerk/lagerplanung/dev", args)
         self.assertIn("--allowed-group=/nordwerk/lagerplanung/ops", args)

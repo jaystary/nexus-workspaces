@@ -1114,7 +1114,12 @@ impl<T: TokenProvider> GitAdapter for ForgejoGitAdapter<T> {
             "/repos/{}/{}/raw/{encoded_path}?ref={encoded_branch}",
             self.config.owner, self.config.repo
         );
-        let max_bytes = usize::try_from(MAX_DECLARATION_FILE_BYTES).unwrap_or(1024 * 1024);
+        let limit_u64 = if repo_path == workspace_model::enterprise::KERNEL_GENERATED_REPO_PATH {
+            MAX_KERNEL_GENERATED_FILE_BYTES
+        } else {
+            MAX_DECLARATION_FILE_BYTES
+        };
+        let max_bytes = usize::try_from(limit_u64).unwrap_or(1024 * 1024);
         let resp = self
             .send_request("get_branch_raw_file", "GET", &url_path, None, max_bytes)
             .await?;
@@ -1246,6 +1251,7 @@ pub struct OidcClientAssertionTokenProvider {
     assertion_source: FileTokenProvider,
     tls_config: Option<Arc<ClientConfig>>,
     timeout: Duration,
+    reject_kc_admin_scope: bool,
     cached: Mutex<Option<CachedAccessToken>>,
 }
 
@@ -1255,7 +1261,8 @@ struct CachedAccessToken {
 }
 
 impl OidcClientAssertionTokenProvider {
-    /// Creates an RFC 7523 client-assertion [`TokenProvider`] targeting `token_endpoint`.
+    /// Creates an RFC 7523 client-assertion [`TokenProvider`] targeting `token_endpoint` for Git /
+    /// Forgejo API calls (strictly refusing `kc-admin-api` / `realm-management` scopes).
     pub fn new(
         token_endpoint: &str,
         client_id: impl Into<String>,
@@ -1263,6 +1270,53 @@ impl OidcClientAssertionTokenProvider {
         sa_token_path: PathBuf,
         ca_bundle_path: Option<PathBuf>,
         allow_loopback_http: bool,
+    ) -> Result<Self, GitError> {
+        Self::build(
+            token_endpoint,
+            client_id,
+            scope,
+            sa_token_path,
+            ca_bundle_path,
+            allow_loopback_http,
+            true,
+        )
+    }
+
+    /// Creates an internal RFC 7523 client-assertion [`TokenProvider`] strictly scoped to
+    /// `kc-admin-api` for read-only Keycloak Admin API queries (never passed to Git/Forgejo).
+    pub(crate) fn new_keycloak_admin(
+        token_endpoint: &str,
+        client_id: impl Into<String>,
+        sa_token_path: PathBuf,
+        ca_bundle_path: Option<PathBuf>,
+        allow_loopback_http: bool,
+    ) -> Result<Self, GitError> {
+        Self::build(
+            token_endpoint,
+            client_id,
+            Some("kc-admin-api".to_owned()),
+            sa_token_path,
+            ca_bundle_path,
+            allow_loopback_http,
+            false,
+        )
+    }
+
+    /// Overrides the per-request HTTP timeout for token exchange (clamped to `>= 100ms`).
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout.max(Duration::from_millis(100));
+        self
+    }
+
+    fn build(
+        token_endpoint: &str,
+        client_id: impl Into<String>,
+        scope: Option<String>,
+        sa_token_path: PathBuf,
+        ca_bundle_path: Option<PathBuf>,
+        allow_loopback_http: bool,
+        reject_kc_admin_scope: bool,
     ) -> Result<Self, GitError> {
         let parsed =
             ParsedHttpUrl::parse(token_endpoint, "oidcTokenEndpoint", allow_loopback_http)?;
@@ -1294,6 +1348,7 @@ impl OidcClientAssertionTokenProvider {
             assertion_source: FileTokenProvider::new(sa_token_path),
             tls_config,
             timeout: DEFAULT_GIT_HTTP_TIMEOUT,
+            reject_kc_admin_scope,
             cached: Mutex::new(None),
         })
     }
@@ -1386,7 +1441,11 @@ impl TokenProvider for OidcClientAssertionTokenProvider {
                 reason: "OIDC token endpoint returned invalid access_token",
             });
         }
-        let (jwt_iat, jwt_exp) = crate::git::adapter::validate_exchanged_git_jwt_bounds(trimmed)?;
+        let (jwt_iat, jwt_exp) = if self.reject_kc_admin_scope {
+            crate::git::adapter::validate_exchanged_git_jwt_bounds(trimmed)?
+        } else {
+            crate::git::adapter::validate_short_lived_jwt_bounds(trimmed)?
+        };
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|_| GitError::TokenUnavailable {

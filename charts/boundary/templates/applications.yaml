@@ -276,6 +276,8 @@ spec:
             - --cookie-csrf-per-request-limit=5
             - --cookie-csrf-expire=15m
             - --cookie-expire=15m
+            # Periodic OIDC session revalidation so revoked sessions/groups expire within <= 2m (SPEC.md section 5.9, #217).
+            - --cookie-refresh=2m
             - {{ printf "--http-address=0.0.0.0:%d" $proxyPort | quote }}
             - --ping-path=/oauth2/ping
             - --ready-path=/oauth2/ready

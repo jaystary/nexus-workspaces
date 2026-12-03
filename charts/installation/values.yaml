@@ -144,6 +144,45 @@ controller:
   gitTokenSecret:
     name: ""
     key: token
+  # Opt-in leader-gated active Forgejo push-reconciler for leaver revocation (SPEC.md §7.2, D-05, #217).
+  # Dormant by default (`enabled: false`). Requires a dedicated Forgejo site-admin credential
+  # (`oidcScope` OR `tokenSecret.name`, never reusing `controller.oidcScope` or `controller.gitTokenSecret`).
+  forgejoRevocation:
+    enabled: false
+    # Authoritative access source: "keycloak-group" (default) or "declaration-authority".
+    source: keycloak-group
+    # Keycloak realm group path when `source == "keycloak-group"` (e.g. "/forgejo").
+    keycloakGroupPath: ""
+    # Declaration repository branch when `source == "declaration-authority"`.
+    declarationBranch: main
+    # Forgejo organization slug whose managed teams are reconciled.
+    org: ""
+    # Non-empty list of managed Forgejo team names (never built-in "Owners").
+    managedTeams: []
+    # Mandatory Forgejo external OIDC auth source_id (>= 1); local (0) and foreign auth sources fail closed.
+    authSourceId: 0
+    # Optional additional protected Forgejo usernames (acting user and site admins are always protected).
+    protectedUsernames: []
+    # Periodic fallback interval in seconds (1..=8s; intervalSeconds*1000 + confirmationDelayMs <= 9000ms,
+    # leaving >= 1s execution headroom inside the 10s SLA).
+    intervalSeconds: 4
+    # Two-pass confirmation delay in milliseconds (50..=2000ms).
+    confirmationDelayMs: 500
+    # Per-pass blast-radius cap on destructive user revocations (1..=50).
+    maxRevocationsPerPass: 5
+    # One-way fail-closed account suspension (`active: false, prohibit_login: true`).
+    suspendUsers: true
+    # Dedicated RFC 7523 OAuth2 scope for Forgejo site-admin revocation integration (mutually exclusive
+    # with `tokenSecret.name`; must never contain `kc-admin-api`/`realm-management` or equal `controller.oidcScope`).
+    oidcScope: ""
+    # Optional explicit OIDC token endpoint override for Forgejo revocation token exchange.
+    oidcTokenEndpoint: ""
+    # Optional dedicated Kubernetes Secret in `installation.controller.namespace` holding a Forgejo
+    # admin token (mutually exclusive with `oidcScope`/`oidcTokenEndpoint`; distinct from
+    # `webhookSecretName`, `controller.gitTokenSecret.name`, and `connect.credentialsSecret.name`).
+    tokenSecret:
+      name: ""
+      key: token
   # Projected ServiceAccount token lifetime in seconds for RFC 7523 client assertions (600..=900s; SPEC.md §5.6).
   saTokenExpirationSeconds: 600
   # Full identity resync: how often every Stream's key set is re-read without a change (1..=86400s; SPEC.md §7.1).
