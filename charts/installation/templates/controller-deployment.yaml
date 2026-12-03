@@ -153,11 +153,11 @@ monthly epic budget enforcement env wiring when `installation.budgets` is presen
     {{- if hasKey $rawIgs "maxGroupPrunesPerPass" -}}
       {{- $rawMaxP := index $rawIgs "maxGroupPrunesPerPass" -}}
       {{- if or (kindIs "invalid" $rawMaxP) (kindIs "bool" $rawMaxP) (kindIs "string" $rawMaxP) (kindIs "map" $rawMaxP) (kindIs "slice" $rawMaxP) -}}
-        {{- fail (printf "controller.identityGroupSync.maxGroupPrunesPerPass must be an integer in 1..=256, got %v" $rawMaxP) -}}
+        {{- fail (printf "controller.identityGroupSync.maxGroupPrunesPerPass must be an integer in 1..=100, got %v" $rawMaxP) -}}
       {{- end -}}
       {{- $idGroupSyncMaxPrunes = int64 $rawMaxP -}}
-      {{- if or (ne (float64 $idGroupSyncMaxPrunes) (float64 $rawMaxP)) (lt $idGroupSyncMaxPrunes 1) (gt $idGroupSyncMaxPrunes 256) -}}
-        {{- fail (printf "controller.identityGroupSync.maxGroupPrunesPerPass must be an integer in 1..=256, got %v" $rawMaxP) -}}
+      {{- if or (ne (float64 $idGroupSyncMaxPrunes) (float64 $rawMaxP)) (lt $idGroupSyncMaxPrunes 1) (gt $idGroupSyncMaxPrunes 100) -}}
+        {{- fail (printf "controller.identityGroupSync.maxGroupPrunesPerPass must be an integer in 1..=100, got %v" $rawMaxP) -}}
       {{- end -}}
     {{- end -}}
     {{- if hasKey $rawIgs "eAuthSyncEnabled" -}}
@@ -170,11 +170,11 @@ monthly epic budget enforcement env wiring when `installation.budgets` is presen
     {{- if hasKey $rawIgs "maxMembershipPrunesPerPass" -}}
       {{- $rawMaxM := index $rawIgs "maxMembershipPrunesPerPass" -}}
       {{- if or (kindIs "invalid" $rawMaxM) (kindIs "bool" $rawMaxM) (kindIs "string" $rawMaxM) (kindIs "map" $rawMaxM) (kindIs "slice" $rawMaxM) -}}
-        {{- fail (printf "controller.identityGroupSync.maxMembershipPrunesPerPass must be an integer in 1..=512, got %v" $rawMaxM) -}}
+        {{- fail (printf "controller.identityGroupSync.maxMembershipPrunesPerPass must be an integer in 1..=500, got %v" $rawMaxM) -}}
       {{- end -}}
       {{- $idGroupSyncMaxMemberPrunes = int64 $rawMaxM -}}
-      {{- if or (ne (float64 $idGroupSyncMaxMemberPrunes) (float64 $rawMaxM)) (lt $idGroupSyncMaxMemberPrunes 1) (gt $idGroupSyncMaxMemberPrunes 512) -}}
-        {{- fail (printf "controller.identityGroupSync.maxMembershipPrunesPerPass must be an integer in 1..=512, got %v" $rawMaxM) -}}
+      {{- if or (ne (float64 $idGroupSyncMaxMemberPrunes) (float64 $rawMaxM)) (lt $idGroupSyncMaxMemberPrunes 1) (gt $idGroupSyncMaxMemberPrunes 500) -}}
+        {{- fail (printf "controller.identityGroupSync.maxMembershipPrunesPerPass must be an integer in 1..=500, got %v" $rawMaxM) -}}
       {{- end -}}
     {{- end -}}
   {{- end -}}

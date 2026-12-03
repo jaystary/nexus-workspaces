@@ -1746,7 +1746,7 @@ impl IdentityRuntimeConfig {
                 .filter(|v| (1..=MAX_ALLOWED_GROUP_PRUNES_PER_PASS).contains(v))
                 .ok_or(IdentityError::InvalidConfig {
                     field: "maxGroupPrunesPerPass",
-                    reason: "WORKSPACE_CONTROLLER_IDENTITY_MAX_GROUP_PRUNES_PER_PASS must be an integer in 1..=256",
+                    reason: "WORKSPACE_CONTROLLER_IDENTITY_MAX_GROUP_PRUNES_PER_PASS must be an integer in 1..=100",
                 })?;
             keycloak.max_group_prunes_per_pass = parsed;
         }
@@ -1773,7 +1773,7 @@ impl IdentityRuntimeConfig {
                 .filter(|v| (1..=MAX_ALLOWED_MEMBERSHIP_PRUNES_PER_PASS).contains(v))
                 .ok_or(IdentityError::InvalidConfig {
                     field: "maxMembershipPrunesPerPass",
-                    reason: "WORKSPACE_CONTROLLER_IDENTITY_MAX_MEMBERSHIP_PRUNES_PER_PASS must be an integer in 1..=512",
+                    reason: "WORKSPACE_CONTROLLER_IDENTITY_MAX_MEMBERSHIP_PRUNES_PER_PASS must be an integer in 1..=500",
                 })?;
             keycloak.max_membership_prunes_per_pass = parsed;
         }

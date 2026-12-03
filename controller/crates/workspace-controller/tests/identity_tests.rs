@@ -12688,34 +12688,52 @@ async fn d12_live_e_auth_spiffe_mtls_group_projection_sync_and_fail_closed_guard
             "schema_version": "kernel-authority-directory/v1",
             "factory": "werkhof",
             "auth_epoch": 7,
+            "policy_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            "ledger_merkle_root": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+            "reference_date": "2026-12-03",
+            "group_scheme": "/{factory}/{stream}/{role}",
+            "longest_term": 365,
             "self_only": false,
+            "streams": ["alpha"],
+            "emergency_subjects": [],
+            "units": [],
+            "sod_rules": [],
             "roles": [
-                {"role": "operator", "stream": "alpha", "bucket": "B2_Discretionary"},
-                {"role": "reviewer", "stream": "alpha", "bucket": "B2_Discretionary"},
-                {"role": "betriebsrat", "stream": "alpha", "bucket": "B3A_ElectedStatutory", "statutory_partition": "betriebsrat"},
-                {"role": "sbv", "stream": "alpha", "bucket": "B3A_ElectedStatutory", "statutory_partition": "sbv"},
-                {"role": "jav", "stream": "alpha", "bucket": "B3A_ElectedStatutory", "statutory_partition": "jav"},
-                {"role": "custom-b3a", "stream": "alpha", "bucket": "B3A_ElectedStatutory", "statutory_partition": "betriebsrat"},
-                {"role": "admin", "stream": "alpha", "bucket": "B4_Tier0ControlPlane"},
-                {"role": "custom-b4", "stream": "alpha", "bucket": "B4_Tier0ControlPlane"}
+                {"role": "operator", "stream": "alpha", "group_path": "/werkhof/alpha/operator", "bucket": "B2_Discretionary"},
+                {"role": "reviewer", "stream": "alpha", "group_path": "/werkhof/alpha/reviewer", "bucket": "B2_Discretionary"},
+                {"role": "betriebsrat", "stream": "alpha", "group_path": "/werkhof/alpha/betriebsrat", "bucket": "B3A_ElectedStatutory", "statutory_partition": "betriebsrat"},
+                {"role": "sbv", "stream": "alpha", "group_path": "/werkhof/alpha/sbv", "bucket": "B3A_ElectedStatutory", "statutory_partition": "sbv"},
+                {"role": "jav", "stream": "alpha", "group_path": "/werkhof/alpha/jav", "bucket": "B3A_ElectedStatutory", "statutory_partition": "jav"},
+                {"role": "custom-b3a", "stream": "alpha", "group_path": "/werkhof/alpha/custom-b3a", "bucket": "B3A_ElectedStatutory", "statutory_partition": "betriebsrat"},
+                {"role": "admin", "stream": "alpha", "group_path": "/werkhof/alpha/admin", "bucket": "B4_Tier0ControlPlane"},
+                {"role": "custom-b4", "stream": "alpha", "group_path": "/werkhof/alpha/custom-b4", "bucket": "B4_Tier0ControlPlane"}
             ],
             "accounts": [
                 {
                     "account": "alice-sub",
-                    "idp_subject": "alice-sub",
+                    "self": false,
+                    "human": true,
+                    "tier0_dedicated": false,
+                    "home_unit": "werkstatt-nord",
+                    "units": ["werkstatt-nord"],
+                    "active_b3a_partitions": ["betriebsrat"],
                     "memberships": [
-                        {"role": "operator", "stream": "alpha", "bucket": "B2_Discretionary"},
-                        {"role": "betriebsrat", "stream": "alpha", "bucket": "B3A_ElectedStatutory"},
-                        {"role": "admin", "stream": "alpha", "bucket": "B4_Tier0ControlPlane"},
-                        {"role": "custom-b3a", "stream": "alpha", "bucket": "B3A_ElectedStatutory"},
-                        {"role": "custom-b4", "stream": "alpha", "bucket": "B4_Tier0ControlPlane"}
+                        {"role": "operator", "stream": "alpha", "group_path": "/werkhof/alpha/operator", "bucket": "B2_Discretionary"},
+                        {"role": "betriebsrat", "stream": "alpha", "group_path": "/werkhof/alpha/betriebsrat", "bucket": "B3A_ElectedStatutory"},
+                        {"role": "admin", "stream": "alpha", "group_path": "/werkhof/alpha/admin", "bucket": "B4_Tier0ControlPlane"},
+                        {"role": "custom-b3a", "stream": "alpha", "group_path": "/werkhof/alpha/custom-b3a", "bucket": "B3A_ElectedStatutory"},
+                        {"role": "custom-b4", "stream": "alpha", "group_path": "/werkhof/alpha/custom-b4", "bucket": "B4_Tier0ControlPlane"}
                     ]
                 },
                 {
                     "account": "carol-sub",
                     "idp_subject": "carol-sub",
+                    "self": false,
+                    "human": false,
+                    "tier0_dedicated": false,
+                    "units": [],
                     "memberships": [
-                        {"role": "reviewer", "stream": "alpha", "bucket": "B2_Discretionary"}
+                        {"role": "reviewer", "stream": "alpha", "group_path": "/werkhof/alpha/reviewer", "bucket": "B2_Discretionary"}
                     ]
                 }
             ]
@@ -13110,46 +13128,66 @@ fn d12_runtime_config_env_vars_and_standalone_e_auth_fail_closed() {
             ("WORKSPACE_CONTROLLER_IDENTITY_PRUNE_STALE_GROUPS", "false"),
             (
                 "WORKSPACE_CONTROLLER_IDENTITY_MAX_GROUP_PRUNES_PER_PASS",
-                "12",
+                "100",
             ),
             ("WORKSPACE_CONTROLLER_IDENTITY_E_AUTH_SYNC_ENABLED", "true"),
             (
                 "WORKSPACE_CONTROLLER_IDENTITY_MAX_MEMBERSHIP_PRUNES_PER_PASS",
-                "30",
+                "500",
             ),
         ]),
     )
     .unwrap()
     .unwrap();
     assert!(!parsed.keycloak().prune_stale_realm_groups);
-    assert_eq!(parsed.keycloak().max_group_prunes_per_pass, 12);
+    assert_eq!(parsed.keycloak().max_group_prunes_per_pass, 100);
     assert!(parsed.keycloak().e_auth_sync_enabled);
-    assert_eq!(parsed.keycloak().max_membership_prunes_per_pass, 30);
+    assert_eq!(parsed.keycloak().max_membership_prunes_per_pass, 500);
 
-    for bad in [
-        ("WORKSPACE_CONTROLLER_IDENTITY_PRUNE_STALE_GROUPS", "maybe"),
+    for (bad, expected_substr) in [
         (
-            "WORKSPACE_CONTROLLER_IDENTITY_MAX_GROUP_PRUNES_PER_PASS",
-            "0",
+            ("WORKSPACE_CONTROLLER_IDENTITY_PRUNE_STALE_GROUPS", "maybe"),
+            "boolean",
         ),
         (
-            "WORKSPACE_CONTROLLER_IDENTITY_MAX_GROUP_PRUNES_PER_PASS",
-            "257",
-        ),
-        ("WORKSPACE_CONTROLLER_IDENTITY_E_AUTH_SYNC_ENABLED", "yes"),
-        (
-            "WORKSPACE_CONTROLLER_IDENTITY_MAX_MEMBERSHIP_PRUNES_PER_PASS",
-            "0",
+            (
+                "WORKSPACE_CONTROLLER_IDENTITY_MAX_GROUP_PRUNES_PER_PASS",
+                "0",
+            ),
+            "1..=100",
         ),
         (
-            "WORKSPACE_CONTROLLER_IDENTITY_MAX_MEMBERSHIP_PRUNES_PER_PASS",
-            "513",
+            (
+                "WORKSPACE_CONTROLLER_IDENTITY_MAX_GROUP_PRUNES_PER_PASS",
+                "101",
+            ),
+            "1..=100",
+        ),
+        (
+            ("WORKSPACE_CONTROLLER_IDENTITY_E_AUTH_SYNC_ENABLED", "yes"),
+            "boolean",
+        ),
+        (
+            (
+                "WORKSPACE_CONTROLLER_IDENTITY_MAX_MEMBERSHIP_PRUNES_PER_PASS",
+                "0",
+            ),
+            "1..=500",
+        ),
+        (
+            (
+                "WORKSPACE_CONTROLLER_IDENTITY_MAX_MEMBERSHIP_PRUNES_PER_PASS",
+                "501",
+            ),
+            "1..=500",
         ),
     ] {
-        assert!(
+        let err =
             IdentityRuntimeConfig::from_controller_config_and_env(&ctrl_cfg, base_env(&[bad]))
-                .is_err(),
-            "expected fail-closed config rejection for {bad:?}"
+                .unwrap_err();
+        assert!(
+            err.to_string().contains(expected_substr),
+            "expected fail-closed config rejection `{expected_substr}` for {bad:?}, got `{err}`"
         );
     }
 

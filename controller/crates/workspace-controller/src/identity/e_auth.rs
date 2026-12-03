@@ -83,8 +83,10 @@ pub struct AuthorityDirectoryAccountEntry {
     pub account: String,
     #[serde(default)]
     pub idp_subject: Option<String>,
+    #[serde(default, rename = "self")]
+    pub is_self: bool,
     #[serde(default)]
-    pub human: Option<String>,
+    pub human: Option<bool>,
     #[serde(default)]
     pub tier0_dedicated: bool,
     #[serde(default)]

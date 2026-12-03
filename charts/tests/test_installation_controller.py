@@ -3535,15 +3535,15 @@ class InstallationControllerChartTests(unittest.TestCase):
         self.assertNotIn("WORKSPACE_CONTROLLER_IDENTITY_E_AUTH_SYNC_ENABLED", sa_envs)
         self.assertNotIn("WORKSPACE_CONTROLLER_IDENTITY_MAX_MEMBERSHIP_PRUNES_PER_PASS", sa_envs)
 
-        # 2. Kernel-integrated rendering with live e_auth sync enabled renders all 4 env vars
-        #    and matches Rust env-var parity.
+        # 2. Kernel-integrated rendering with live e_auth sync enabled at exact upper bounds
+        #    (100 / 500) renders all 4 env vars and matches Rust env-var parity.
         nw_docs = render_mutated(
             self.nordwerk_doc,
             extra_args=[
                 "--set", "controller.identityGroupSync.pruneStaleGroups=true",
-                "--set", "controller.identityGroupSync.maxGroupPrunesPerPass=40",
+                "--set", "controller.identityGroupSync.maxGroupPrunesPerPass=100",
                 "--set", "controller.identityGroupSync.eAuthSyncEnabled=true",
-                "--set", "controller.identityGroupSync.maxMembershipPrunesPerPass=80",
+                "--set", "controller.identityGroupSync.maxMembershipPrunesPerPass=500",
             ],
         )
         nw_dep = one_by_kind(nw_docs, "Deployment")
@@ -3553,18 +3553,18 @@ class InstallationControllerChartTests(unittest.TestCase):
         nw_envs = env_map(nw_ctrl)
         self.assertEqual(sorted(set(nw_envs.keys()) - self.rust_env_vars), [])
         self.assertEqual(nw_envs["WORKSPACE_CONTROLLER_IDENTITY_PRUNE_STALE_GROUPS"]["value"], "true")
-        self.assertEqual(nw_envs["WORKSPACE_CONTROLLER_IDENTITY_MAX_GROUP_PRUNES_PER_PASS"]["value"], "40")
+        self.assertEqual(nw_envs["WORKSPACE_CONTROLLER_IDENTITY_MAX_GROUP_PRUNES_PER_PASS"]["value"], "100")
         self.assertEqual(nw_envs["WORKSPACE_CONTROLLER_IDENTITY_E_AUTH_SYNC_ENABLED"]["value"], "true")
-        self.assertEqual(nw_envs["WORKSPACE_CONTROLLER_IDENTITY_MAX_MEMBERSHIP_PRUNES_PER_PASS"]["value"], "80")
+        self.assertEqual(nw_envs["WORKSPACE_CONTROLLER_IDENTITY_MAX_MEMBERSHIP_PRUNES_PER_PASS"]["value"], "500")
 
         # 3. Standalone fail-closed when eAuthSyncEnabled=true without installation.core, plus bad bounds/keys.
         bad_cases = (
             ("standalone-e-auth-forbidden", self.standalone_doc, ["controller.identityGroupSync.eAuthSyncEnabled=true"], "requires installation.core"),
             ("unknown-key", self.standalone_doc, ["controller.identityGroupSync.extraKey=true"], "unexpected key"),
-            ("max-group-prunes-zero", self.standalone_doc, ["controller.identityGroupSync.maxGroupPrunesPerPass=0"], "1..=256"),
-            ("max-group-prunes-overflow", self.standalone_doc, ["controller.identityGroupSync.maxGroupPrunesPerPass=257"], "1..=256"),
-            ("max-member-prunes-zero", self.nordwerk_doc, ["controller.identityGroupSync.maxMembershipPrunesPerPass=0"], "1..=512"),
-            ("max-member-prunes-overflow", self.nordwerk_doc, ["controller.identityGroupSync.maxMembershipPrunesPerPass=513"], "1..=512"),
+            ("max-group-prunes-zero", self.standalone_doc, ["controller.identityGroupSync.maxGroupPrunesPerPass=0"], "1..=100"),
+            ("max-group-prunes-overflow", self.standalone_doc, ["controller.identityGroupSync.maxGroupPrunesPerPass=101"], "1..=100"),
+            ("max-member-prunes-zero", self.nordwerk_doc, ["controller.identityGroupSync.maxMembershipPrunesPerPass=0"], "1..=500"),
+            ("max-member-prunes-overflow", self.nordwerk_doc, ["controller.identityGroupSync.maxMembershipPrunesPerPass=501"], "1..=500"),
         )
         for label, doc, set_args, expected_err in bad_cases:
             with self.subTest(bad_identity_group_sync=label):
