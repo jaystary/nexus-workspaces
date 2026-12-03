@@ -197,6 +197,10 @@ mod proofs {
     use k8s_openapi::jiff::Timestamp;
     use workspace_model::domain::{Lifecycle, StreamName};
 
+    use crate::identity::{
+        GroupProtectionClass, is_realm_group_membership_sync_permitted,
+        is_realm_group_prune_permitted,
+    };
     use crate::lifecycle::{
         MAX_POD_GRACE_PERIOD_SECS, MIN_POD_GRACE_PERIOD_SECS, effective_pod_grace_period,
         is_active_control_plane_pod, is_synced_workload_pod,
@@ -926,5 +930,89 @@ mod proofs {
         assert!(overflow_evict.is_some());
         assert!(queue.evicted_total() == 1);
         assert!(queue.len() == cap);
+    }
+
+    // =======================================================================
+    // D-12 (#218): FGAP v2 Realm Group Pruning & e_auth Membership Sync Guard
+    // =======================================================================
+
+    /// Proves production `is_realm_group_prune_permitted` and
+    /// `is_realm_group_membership_sync_permitted` NEVER permit deleting or membership-mutating
+    /// any protected `B3A` statutory role, `B4` Tier-0 / governance role, platform bootstrap
+    /// role, or denied segment (`/forgejo`, `realm-management`), and ALWAYS fail closed on
+    /// non-leaf groups, non-canonical paths, parent mismatches, empty desired sets, or
+    /// unhealthy `e_auth` snapshots (`SPEC.md` §7.1, `D-12`, `#218`).
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn verify_d12_realm_group_prune_never_touches_b3a_b4_or_denied() {
+        let class_idx: u8 = kani::any();
+        kani::assume(class_idx < 5);
+        let class = match class_idx {
+            0 => GroupProtectionClass::Managed,
+            1 => GroupProtectionClass::B3aStatutory,
+            2 => GroupProtectionClass::B4Tier0,
+            3 => GroupProtectionClass::PlatformBootstrap,
+            _ => GroupProtectionClass::DeniedSegment,
+        };
+        let in_desired_set: bool = kani::any();
+        let has_subgroups: bool = kani::any();
+        let path_matches_canonical_leaf: bool = kani::any();
+        let parent_matches_stream_group: bool = kani::any();
+        let prune_enabled: bool = kani::any();
+        let desired_source_non_empty: bool = kani::any();
+        let e_auth_healthy_and_fresh: bool = kani::any();
+
+        let prune_allowed = is_realm_group_prune_permitted(
+            class,
+            in_desired_set,
+            has_subgroups,
+            path_matches_canonical_leaf,
+            parent_matches_stream_group,
+            prune_enabled,
+            desired_source_non_empty,
+        );
+        let sync_allowed = is_realm_group_membership_sync_permitted(
+            class,
+            path_matches_canonical_leaf,
+            e_auth_healthy_and_fresh,
+        );
+
+        // Hard safety invariants: protected classes NEVER pruned and NEVER membership-mutated.
+        if class != GroupProtectionClass::Managed {
+            assert!(!prune_allowed);
+            assert!(!sync_allowed);
+        }
+        // Fail-closed preconditions for pruning.
+        if in_desired_set
+            || has_subgroups
+            || !path_matches_canonical_leaf
+            || !parent_matches_stream_group
+            || !prune_enabled
+            || !desired_source_non_empty
+        {
+            assert!(!prune_allowed);
+        }
+        // Fail-closed preconditions for e_auth membership sync.
+        if !path_matches_canonical_leaf || !e_auth_healthy_and_fresh {
+            assert!(!sync_allowed);
+        }
+        // Positive liveness: stale managed non-B3A/non-B4 leaf group IS prunable when all guards hold.
+        if class == GroupProtectionClass::Managed
+            && !in_desired_set
+            && !has_subgroups
+            && path_matches_canonical_leaf
+            && parent_matches_stream_group
+            && prune_enabled
+            && desired_source_non_empty
+        {
+            assert!(prune_allowed);
+        }
+        // Positive liveness: managed non-B3A/non-B4 canonical leaf IS syncable when e_auth is healthy.
+        if class == GroupProtectionClass::Managed
+            && path_matches_canonical_leaf
+            && e_auth_healthy_and_fresh
+        {
+            assert!(sync_allowed);
+        }
     }
 }

@@ -128,6 +128,60 @@ monthly epic budget enforcement env wiring when `installation.budgets` is presen
 {{- if or (ne (float64 $resync) (float64 $resyncRaw)) (lt $resync 1) (gt $resync 86400) -}}
   {{- fail (printf "controller.identityResyncSeconds must be an integer between 1 and 86400, got %v" $resyncRaw) -}}
 {{- end -}}
+{{- $idGroupSyncPrune := true -}}
+{{- $idGroupSyncMaxPrunes := int64 25 -}}
+{{- $idGroupSyncEAuth := false -}}
+{{- $idGroupSyncMaxMemberPrunes := int64 50 -}}
+{{- if hasKey $ctrlVals "identityGroupSync" -}}
+  {{- $rawIgs := index $ctrlVals "identityGroupSync" -}}
+  {{- if not (kindIs "invalid" $rawIgs) -}}
+    {{- if not (kindIs "map" $rawIgs) -}}
+      {{- fail (printf "controller.identityGroupSync must be a map, got %T" $rawIgs) -}}
+    {{- end -}}
+    {{- range $k, $_ := $rawIgs -}}
+      {{- if not (has $k (list "pruneStaleGroups" "maxGroupPrunesPerPass" "eAuthSyncEnabled" "maxMembershipPrunesPerPass")) -}}
+        {{- fail (printf "unexpected key %q in controller.identityGroupSync" $k) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if hasKey $rawIgs "pruneStaleGroups" -}}
+      {{- $rawPrune := index $rawIgs "pruneStaleGroups" -}}
+      {{- if not (kindIs "bool" $rawPrune) -}}
+        {{- fail (printf "controller.identityGroupSync.pruneStaleGroups must be a boolean, got %T" $rawPrune) -}}
+      {{- end -}}
+      {{- $idGroupSyncPrune = $rawPrune -}}
+    {{- end -}}
+    {{- if hasKey $rawIgs "maxGroupPrunesPerPass" -}}
+      {{- $rawMaxP := index $rawIgs "maxGroupPrunesPerPass" -}}
+      {{- if or (kindIs "invalid" $rawMaxP) (kindIs "bool" $rawMaxP) (kindIs "string" $rawMaxP) (kindIs "map" $rawMaxP) (kindIs "slice" $rawMaxP) -}}
+        {{- fail (printf "controller.identityGroupSync.maxGroupPrunesPerPass must be an integer in 1..=100, got %v" $rawMaxP) -}}
+      {{- end -}}
+      {{- $idGroupSyncMaxPrunes = int64 $rawMaxP -}}
+      {{- if or (ne (float64 $idGroupSyncMaxPrunes) (float64 $rawMaxP)) (lt $idGroupSyncMaxPrunes 1) (gt $idGroupSyncMaxPrunes 100) -}}
+        {{- fail (printf "controller.identityGroupSync.maxGroupPrunesPerPass must be an integer in 1..=100, got %v" $rawMaxP) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if hasKey $rawIgs "eAuthSyncEnabled" -}}
+      {{- $rawEAuth := index $rawIgs "eAuthSyncEnabled" -}}
+      {{- if not (kindIs "bool" $rawEAuth) -}}
+        {{- fail (printf "controller.identityGroupSync.eAuthSyncEnabled must be a boolean, got %T" $rawEAuth) -}}
+      {{- end -}}
+      {{- $idGroupSyncEAuth = $rawEAuth -}}
+    {{- end -}}
+    {{- if hasKey $rawIgs "maxMembershipPrunesPerPass" -}}
+      {{- $rawMaxM := index $rawIgs "maxMembershipPrunesPerPass" -}}
+      {{- if or (kindIs "invalid" $rawMaxM) (kindIs "bool" $rawMaxM) (kindIs "string" $rawMaxM) (kindIs "map" $rawMaxM) (kindIs "slice" $rawMaxM) -}}
+        {{- fail (printf "controller.identityGroupSync.maxMembershipPrunesPerPass must be an integer in 1..=500, got %v" $rawMaxM) -}}
+      {{- end -}}
+      {{- $idGroupSyncMaxMemberPrunes = int64 $rawMaxM -}}
+      {{- if or (ne (float64 $idGroupSyncMaxMemberPrunes) (float64 $rawMaxM)) (lt $idGroupSyncMaxMemberPrunes 1) (gt $idGroupSyncMaxMemberPrunes 500) -}}
+        {{- fail (printf "controller.identityGroupSync.maxMembershipPrunesPerPass must be an integer in 1..=500, got %v" $rawMaxM) -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- if and $idGroupSyncEAuth (not $hasCore) -}}
+  {{- fail "controller.identityGroupSync.eAuthSyncEnabled requires installation.core (SPIFFE mTLS kernel Client API)" -}}
+{{- end -}}
 {{- $identityIssuer := required "installation.identity.issuer is required" $inst.identity.issuer -}}
 {{- $identityAdminUrl := required "installation.identity.adminUrl is required" $inst.identity.adminUrl -}}
 {{- $groupClaim := required "installation.identity.groupClaim is required" $inst.identity.groupClaim -}}
@@ -866,6 +920,16 @@ spec:
               value: {{ $identityClientId | quote }}
             - name: WORKSPACE_CONTROLLER_IDENTITY_RESYNC_SECS
               value: {{ $resync | quote }}
+            - name: WORKSPACE_CONTROLLER_IDENTITY_PRUNE_STALE_GROUPS
+              value: {{ ternary "true" "false" $idGroupSyncPrune | quote }}
+            - name: WORKSPACE_CONTROLLER_IDENTITY_MAX_GROUP_PRUNES_PER_PASS
+              value: {{ printf "%d" $idGroupSyncMaxPrunes | quote }}
+            {{- if $idGroupSyncEAuth }}
+            - name: WORKSPACE_CONTROLLER_IDENTITY_E_AUTH_SYNC_ENABLED
+              value: "true"
+            - name: WORKSPACE_CONTROLLER_IDENTITY_MAX_MEMBERSHIP_PRUNES_PER_PASS
+              value: {{ printf "%d" $idGroupSyncMaxMemberPrunes | quote }}
+            {{- end }}
             {{- with $inst.identity.workloadSubject }}
             - name: WORKSPACE_CONTROLLER_IDENTITY_WORKLOAD_SUBJECT
               value: {{ . | quote }}

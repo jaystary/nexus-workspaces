@@ -15,7 +15,7 @@
 
 use core::fmt;
 use core::future::Future;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -77,11 +77,28 @@ const MAX_WIRE_IDENT_LEN: usize = 256;
 /// in a pull-request description (`SPEC.md` §8.4, `nexus_v2#350` `N13i`).
 pub const GENESIS_ATTESTATION_FENCE: &str = "nexus-authority-genesis-v1";
 
+/// Markdown code-fence info string carrying a signed `B3A` statutory partition co-signature
+/// attestation block in a pull-request description (`SPEC.md` §8.4, `MF-7`, `SF-8`).
+pub const PARTITION_COSIGN_ATTESTATION_FENCE: &str = "nexus-partition-cosign-v1";
+
+/// Domain-separation prefix for `B3A` statutory partition co-signature Ed25519 signing bytes
+/// (`SPEC.md` §8.4, `MF-7`, `SF-8`).
+pub const PARTITION_COSIGN_DOMAIN_PREFIX: &[u8] = b"nexus-b3a-partition-cosign-v1\n";
+
 /// Maximum permitted raw JSON payload size of a PR-body `genesis` attestation block (64 KiB).
 const MAX_GENESIS_BLOCK_BYTES: usize = 64 * 1024;
 
 /// Maximum permitted signature entries in `body.genesis.signatures[]` (matches `MAX_CELL_KEYS`).
 const MAX_GENESIS_SIGNATURES: usize = 64;
+
+/// Maximum permitted raw JSON payload size of a single `nexus-partition-cosign-v1` block (64 KiB).
+const MAX_PARTITION_COSIGN_BLOCK_BYTES: usize = 64 * 1024;
+
+/// Maximum permitted `nexus-partition-cosign-v1` blocks in one pull-request description.
+const MAX_PARTITION_COSIGN_BLOCKS: usize = 16;
+
+/// Maximum permitted signature entries per `nexus-partition-cosign-v1` block.
+const MAX_PARTITION_COSIGN_SIGNATURES: usize = 64;
 
 /// Change identification payload carried inside `POST /v1/gate` `body` (`nexus_v2#140`).
 ///
@@ -704,6 +721,654 @@ fn parse_genesis_json_value(
         other => other,
     })?;
     Ok(att)
+}
+
+/// One Ed25519 partition co-signature carried inside a `nexus-partition-cosign-v1` attestation
+/// block (`SPEC.md` §8.4, `MF-7`, `SF-8`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PartitionCosignSignature {
+    pub key: String,
+    pub sig: String,
+}
+
+/// Signed `B3A` statutory partition co-signature attestation carried in a pull-request description
+/// (`SPEC.md` §8.4, `MF-7`, `SF-8`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PartitionCosignAttestation {
+    pub partition: String,
+    pub before: String,
+    pub after: String,
+    pub expires_at: u64,
+    pub signatures: Vec<PartitionCosignSignature>,
+}
+
+impl PartitionCosignAttestation {
+    /// Validates structural wire bounds of a partition co-signature attestation fail-closed.
+    pub fn validate(&self) -> Result<(), KernelGateError> {
+        if !workspace_model::enterprise::is_valid_unit_id(&self.partition) {
+            return Err(KernelGateError::InvalidPartitionCosign {
+                reason: "partition must be a valid statutory partition identifier",
+            });
+        }
+        if !is_valid_sha256_prefixed(&self.before) {
+            return Err(KernelGateError::InvalidPartitionCosign {
+                reason: "before digest must match `sha256:<64-lowercase-hex>`",
+            });
+        }
+        if !is_valid_sha256_prefixed(&self.after) {
+            return Err(KernelGateError::InvalidPartitionCosign {
+                reason: "after digest must match `sha256:<64-lowercase-hex>`",
+            });
+        }
+        if self.expires_at == 0 || self.expires_at > MAX_CANONICAL_INT {
+            return Err(KernelGateError::InvalidPartitionCosign {
+                reason: "expires_at must be in 1..=2^53-1",
+            });
+        }
+        if self.signatures.is_empty() || self.signatures.len() > MAX_PARTITION_COSIGN_SIGNATURES {
+            return Err(KernelGateError::InvalidPartitionCosign {
+                reason: "signatures must contain 1..=64 entries",
+            });
+        }
+        let mut seen_keys = BTreeSet::new();
+        for entry in &self.signatures {
+            if entry.key.is_empty()
+                || entry.key != entry.key.trim()
+                || entry.key.len() > MAX_WIRE_IDENT_LEN
+                || entry.key.bytes().any(|b| b.is_ascii_control())
+            {
+                return Err(KernelGateError::InvalidPartitionCosign {
+                    reason: "signature key must be a trimmed non-empty printable identifier",
+                });
+            }
+            if !seen_keys.insert(entry.key.as_str()) {
+                return Err(KernelGateError::InvalidPartitionCosign {
+                    reason: "duplicate key id in partition co-signature attestation",
+                });
+            }
+            if !is_valid_ed25519_sig_hex(&entry.sig) {
+                return Err(KernelGateError::InvalidPartitionCosign {
+                    reason: "signature sig must be 128 lowercase hexadecimal characters",
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Computes the deterministic S2 policy digest (`sha256:<64-lower-hex>`) committing to BOTH
+/// canonical `enterprise/<enterprise>.yaml` and canonical `declarations.authority` bytes
+/// (`SPEC.md` §8.4, `MF-7`).
+///
+/// Any edit to either file changes the digest and invalidates prior partition co-signatures.
+#[must_use]
+pub fn compute_s2_policy_digest(
+    enterprise_canonical: Option<&[u8]>,
+    authority_canonical: Option<&[u8]>,
+) -> String {
+    let mut map = serde_json::Map::with_capacity(2);
+    map.insert(
+        "authority".to_owned(),
+        serde_json::Value::String(
+            authority_canonical
+                .map(sha256_prefixed_hex)
+                .unwrap_or_default(),
+        ),
+    );
+    map.insert(
+        "enterprise".to_owned(),
+        serde_json::Value::String(
+            enterprise_canonical
+                .map(sha256_prefixed_hex)
+                .unwrap_or_default(),
+        ),
+    );
+    let value = serde_json::Value::Object(map);
+    let canonical = canonical_json_bytes(&value)
+        .unwrap_or_else(|_| serde_json::to_vec(&value).unwrap_or_default());
+    sha256_prefixed_hex(&canonical)
+}
+
+/// Computes the exact domain-separated signing bytes (`PARTITION_COSIGN_DOMAIN_PREFIX || SHA-256(
+/// RFC-8785({after, before, expires_at, factory, partition}))`) verified by Ed25519
+/// `verify_strict` (`SPEC.md` §8.4, `MF-7`, `SF-8`).
+pub fn partition_cosign_signing_bytes(
+    factory: &str,
+    partition: &str,
+    before: &str,
+    after: &str,
+    expires_at: u64,
+) -> Result<Vec<u8>, KernelGateError> {
+    if factory.is_empty() || factory.bytes().any(|b| b.is_ascii_control()) {
+        return Err(KernelGateError::InvalidPartitionCosign {
+            reason: "factory must be non-empty without control characters",
+        });
+    }
+    if !workspace_model::enterprise::is_valid_unit_id(partition)
+        || !is_valid_sha256_prefixed(before)
+        || !is_valid_sha256_prefixed(after)
+        || expires_at == 0
+        || expires_at > MAX_CANONICAL_INT
+    {
+        return Err(KernelGateError::InvalidPartitionCosign {
+            reason: "invalid fields for partition co-signature signing payload",
+        });
+    }
+    let mut map = serde_json::Map::with_capacity(5);
+    map.insert(
+        "after".to_owned(),
+        serde_json::Value::String(after.to_owned()),
+    );
+    map.insert(
+        "before".to_owned(),
+        serde_json::Value::String(before.to_owned()),
+    );
+    map.insert("expires_at".to_owned(), serde_json::Value::from(expires_at));
+    map.insert(
+        "factory".to_owned(),
+        serde_json::Value::String(factory.to_owned()),
+    );
+    map.insert(
+        "partition".to_owned(),
+        serde_json::Value::String(partition.to_owned()),
+    );
+    let canonical = canonical_json_bytes(&serde_json::Value::Object(map)).map_err(|_| {
+        KernelGateError::InvalidPartitionCosign {
+            reason: "failed to canonicalize partition co-signature payload",
+        }
+    })?;
+    let payload_hash = digest::digest(&digest::SHA256, &canonical);
+    let mut out =
+        Vec::with_capacity(PARTITION_COSIGN_DOMAIN_PREFIX.len() + payload_hash.as_ref().len());
+    out.extend_from_slice(PARTITION_COSIGN_DOMAIN_PREFIX);
+    out.extend_from_slice(payload_hash.as_ref());
+    Ok(out)
+}
+
+/// Extracts zero or more `nexus-partition-cosign-v1` attestation blocks from a pull-request
+/// description (`SPEC.md` §8.4, `MF-7`, `SF-8`).
+///
+/// Supports:
+/// - Primary format: one or more backtick-fenced ```` ```nexus-partition-cosign-v1 ```` JSON
+///   blocks (at most one per distinct `partition` ID, up to 16 blocks).
+/// - Secondary format: a standalone raw JSON object `{"partition_cosign": <obj | [obj, ...]>}`.
+///
+/// Fails closed on malformed headers, tilde fences, unterminated blocks, oversized blocks
+/// (`> 64 KiB`), duplicate partition IDs, non-canonical JSON, extra keys, duplicate signature
+/// key IDs, or malformed hex signatures.
+pub fn parse_partition_cosign_attestations_from_pr_body(
+    body: &str,
+) -> Result<Vec<PartitionCosignAttestation>, KernelGateError> {
+    let fenced_payloads = extract_fenced_partition_cosign_payloads(body)?;
+    if !fenced_payloads.is_empty() {
+        let mut out = Vec::with_capacity(fenced_payloads.len());
+        let mut seen_partitions = BTreeSet::new();
+        for payload in fenced_payloads {
+            let att = parse_partition_cosign_json_str(&payload)?;
+            if !seen_partitions.insert(att.partition.clone()) {
+                return Err(KernelGateError::InvalidPartitionCosign {
+                    reason: "PR description contains duplicate nexus-partition-cosign-v1 blocks for the same partition",
+                });
+            }
+            out.push(att);
+        }
+        return Ok(out);
+    }
+
+    let trimmed = body.trim();
+    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        let looks_like_cosign = trimmed.contains("\"partition_cosign\"");
+        if trimmed.len() > MAX_PARTITION_COSIGN_BLOCK_BYTES {
+            if looks_like_cosign {
+                return Err(KernelGateError::InvalidPartitionCosign {
+                    reason: "raw partition co-signature PR body exceeds 64 KiB size bound",
+                });
+            }
+            return Ok(Vec::new());
+        }
+        match parse_canonical_json(trimmed.as_bytes()) {
+            Ok(serde_json::Value::Object(map)) if map.contains_key("partition_cosign") => {
+                if map.len() != 1 {
+                    return Err(KernelGateError::InvalidPartitionCosign {
+                        reason: "raw partition_cosign wrapper object must contain only `partition_cosign`",
+                    });
+                }
+                let inner =
+                    map.get("partition_cosign")
+                        .ok_or(KernelGateError::InvalidPartitionCosign {
+                            reason: "missing `partition_cosign` field",
+                        })?;
+                match inner {
+                    serde_json::Value::Object(_) => {
+                        return Ok(vec![parse_partition_cosign_json_value(inner)?]);
+                    }
+                    serde_json::Value::Array(items) => {
+                        if items.is_empty() || items.len() > MAX_PARTITION_COSIGN_BLOCKS {
+                            return Err(KernelGateError::InvalidPartitionCosign {
+                                reason: "partition_cosign array must contain 1..=16 attestations",
+                            });
+                        }
+                        let mut out = Vec::with_capacity(items.len());
+                        let mut seen = BTreeSet::new();
+                        for item in items {
+                            let att = parse_partition_cosign_json_value(item)?;
+                            if !seen.insert(att.partition.clone()) {
+                                return Err(KernelGateError::InvalidPartitionCosign {
+                                    reason: "duplicate partition in partition_cosign array",
+                                });
+                            }
+                            out.push(att);
+                        }
+                        return Ok(out);
+                    }
+                    _ => {
+                        return Err(KernelGateError::InvalidPartitionCosign {
+                            reason: "`partition_cosign` must be a JSON object or array of objects",
+                        });
+                    }
+                }
+            }
+            Ok(_) => return Ok(Vec::new()),
+            Err(_) => {
+                if looks_like_cosign {
+                    return Err(KernelGateError::InvalidPartitionCosign {
+                        reason: "malformed or non-canonical JSON in raw partition_cosign PR body",
+                    });
+                }
+                return Ok(Vec::new());
+            }
+        }
+    }
+
+    Ok(Vec::new())
+}
+
+fn extract_fenced_partition_cosign_payloads(body: &str) -> Result<Vec<String>, KernelGateError> {
+    let mut in_other_fence: Option<(char, usize)> = None;
+    let mut in_cosign_fence: Option<usize> = None;
+    let mut cosign_buf = String::new();
+    let mut found_payloads: Vec<String> = Vec::new();
+
+    for raw_line in body.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let indent_len = line.bytes().take(4).take_while(|&b| b == b' ').count();
+        let rest = if indent_len <= 3 {
+            &line[indent_len..]
+        } else {
+            ""
+        };
+
+        if let Some(open_ticks) = in_cosign_fence {
+            let close_ticks = rest.bytes().take_while(|&b| b == b'`').count();
+            if close_ticks >= open_ticks
+                && rest[close_ticks..].bytes().all(|b| b == b' ' || b == b'\t')
+            {
+                found_payloads.push(std::mem::take(&mut cosign_buf));
+                in_cosign_fence = None;
+            } else {
+                let extra = line
+                    .len()
+                    .saturating_add(usize::from(!cosign_buf.is_empty()));
+                if cosign_buf.len().saturating_add(extra) > MAX_PARTITION_COSIGN_BLOCK_BYTES {
+                    return Err(KernelGateError::InvalidPartitionCosign {
+                        reason: "partition co-signature block exceeds 64 KiB size bound",
+                    });
+                }
+                if !cosign_buf.is_empty() {
+                    cosign_buf.push('\n');
+                }
+                cosign_buf.push_str(line);
+            }
+            continue;
+        }
+
+        if let Some((fence_ch, open_len)) = in_other_fence {
+            let close_len = rest.bytes().take_while(|&b| b == fence_ch as u8).count();
+            if close_len >= open_len && rest[close_len..].bytes().all(|b| b == b' ' || b == b'\t') {
+                in_other_fence = None;
+            }
+            continue;
+        }
+
+        if rest.starts_with("```") {
+            let ticks = rest.bytes().take_while(|&b| b == b'`').count();
+            let info = rest[ticks..].trim();
+            if info == PARTITION_COSIGN_ATTESTATION_FENCE {
+                if found_payloads.len() >= MAX_PARTITION_COSIGN_BLOCKS {
+                    return Err(KernelGateError::InvalidPartitionCosign {
+                        reason: "PR description exceeds maximum 16 nexus-partition-cosign-v1 blocks",
+                    });
+                }
+                in_cosign_fence = Some(ticks);
+            } else if info.starts_with("nexus-partition-cosign") {
+                return Err(KernelGateError::InvalidPartitionCosign {
+                    reason: "malformed or unsupported nexus-partition-cosign fence header",
+                });
+            } else if !info.contains('`') {
+                in_other_fence = Some(('`', ticks));
+            }
+        } else if rest.starts_with("~~~") {
+            let tildes = rest.bytes().take_while(|&b| b == b'~').count();
+            let info = rest[tildes..].trim();
+            if info.starts_with("nexus-partition-cosign") {
+                return Err(KernelGateError::InvalidPartitionCosign {
+                    reason: "partition co-signature must use backtick fence nexus-partition-cosign-v1",
+                });
+            }
+            in_other_fence = Some(('~', tildes));
+        }
+    }
+
+    if in_cosign_fence.is_some() {
+        return Err(KernelGateError::InvalidPartitionCosign {
+            reason: "unterminated nexus-partition-cosign-v1 block",
+        });
+    }
+
+    Ok(found_payloads)
+}
+
+fn parse_partition_cosign_json_str(
+    payload: &str,
+) -> Result<PartitionCosignAttestation, KernelGateError> {
+    let trimmed = payload.trim();
+    if trimmed.is_empty() {
+        return Err(KernelGateError::InvalidPartitionCosign {
+            reason: "partition co-signature block is empty",
+        });
+    }
+    if trimmed.len() > MAX_PARTITION_COSIGN_BLOCK_BYTES {
+        return Err(KernelGateError::InvalidPartitionCosign {
+            reason: "partition co-signature block exceeds 64 KiB size bound",
+        });
+    }
+    let parsed = parse_canonical_json(trimmed.as_bytes()).map_err(|_| {
+        KernelGateError::InvalidPartitionCosign {
+            reason: "malformed or non-canonical JSON in partition co-signature block",
+        }
+    })?;
+    parse_partition_cosign_json_value(&parsed)
+}
+
+fn parse_partition_cosign_json_value(
+    value: &serde_json::Value,
+) -> Result<PartitionCosignAttestation, KernelGateError> {
+    let Some(obj) = value.as_object() else {
+        return Err(KernelGateError::InvalidPartitionCosign {
+            reason: "partition co-signature attestation must be a JSON object",
+        });
+    };
+    if obj.len() != 5
+        || !obj.contains_key("partition")
+        || !obj.contains_key("before")
+        || !obj.contains_key("after")
+        || !obj.contains_key("expires_at")
+        || !obj.contains_key("signatures")
+    {
+        return Err(KernelGateError::InvalidPartitionCosign {
+            reason: "partition co-signature attestation must contain strictly `partition`, `before`, `after`, `expires_at`, and `signatures`",
+        });
+    }
+    let Some(partition) = obj.get("partition").and_then(serde_json::Value::as_str) else {
+        return Err(KernelGateError::InvalidPartitionCosign {
+            reason: "partition co-signature `partition` must be a string",
+        });
+    };
+    let Some(before) = obj.get("before").and_then(serde_json::Value::as_str) else {
+        return Err(KernelGateError::InvalidPartitionCosign {
+            reason: "partition co-signature `before` must be a string",
+        });
+    };
+    let Some(after) = obj.get("after").and_then(serde_json::Value::as_str) else {
+        return Err(KernelGateError::InvalidPartitionCosign {
+            reason: "partition co-signature `after` must be a string",
+        });
+    };
+    let Some(expires_at) = obj.get("expires_at").and_then(serde_json::Value::as_u64) else {
+        return Err(KernelGateError::InvalidPartitionCosign {
+            reason: "partition co-signature `expires_at` must be a non-negative integer",
+        });
+    };
+    let Some(sig_items) = obj.get("signatures").and_then(serde_json::Value::as_array) else {
+        return Err(KernelGateError::InvalidPartitionCosign {
+            reason: "partition co-signature `signatures` must be a JSON array",
+        });
+    };
+    if sig_items.is_empty() || sig_items.len() > MAX_PARTITION_COSIGN_SIGNATURES {
+        return Err(KernelGateError::InvalidPartitionCosign {
+            reason: "partition co-signature `signatures` must contain 1..=64 entries",
+        });
+    }
+    let mut signatures = Vec::with_capacity(sig_items.len());
+    for item in sig_items {
+        let Some(sig_obj) = item.as_object() else {
+            return Err(KernelGateError::InvalidPartitionCosign {
+                reason: "each partition co-signature entry must be a JSON object",
+            });
+        };
+        if sig_obj.len() != 2 || !sig_obj.contains_key("key") || !sig_obj.contains_key("sig") {
+            return Err(KernelGateError::InvalidPartitionCosign {
+                reason: "each partition co-signature entry must contain strictly `key` and `sig`",
+            });
+        }
+        let Some(key) = sig_obj.get("key").and_then(serde_json::Value::as_str) else {
+            return Err(KernelGateError::InvalidPartitionCosign {
+                reason: "partition co-signature `key` must be a string",
+            });
+        };
+        let Some(sig) = sig_obj.get("sig").and_then(serde_json::Value::as_str) else {
+            return Err(KernelGateError::InvalidPartitionCosign {
+                reason: "partition co-signature `sig` must be a string",
+            });
+        };
+        signatures.push(PartitionCosignSignature {
+            key: key.to_owned(),
+            sig: sig.to_owned(),
+        });
+    }
+    let att = PartitionCosignAttestation {
+        partition: partition.to_owned(),
+        before: before.to_owned(),
+        after: after.to_owned(),
+        expires_at,
+        signatures,
+    };
+    att.validate()?;
+    Ok(att)
+}
+
+/// Cryptographic verification outcome for PR-body `nexus-partition-cosign-v1` attestations
+/// (`SPEC.md` §8.4, `MF-7`, `SF-8`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PartitionCosignVerificationOutcome {
+    pub verified_partitions: BTreeSet<String>,
+    pub findings: Vec<workspace_model::declarations::ValidationFinding>,
+}
+
+/// Cryptographically verifies `nexus-partition-cosign-v1` attestations STRICTLY against merge
+/// `base`'s declared `B3A` partition `cosign_keys` using strict Ed25519 verification
+/// (`VerifyingKey::from_bytes` + `!is_weak()` + `verify_strict`).
+///
+/// Public keys from `head` are NEVER trusted. Any expired, digest-mismatched, unknown-key,
+/// weak-key, forged, or under-quorum attestation fails closed with a typed finding.
+#[must_use]
+pub fn verify_partition_cosign_attestations(
+    attestations: &[PartitionCosignAttestation],
+    factory: &str,
+    before_s2_digest: &str,
+    after_s2_digest: &str,
+    base_partitions: &BTreeMap<String, workspace_model::validate::BaseB3aPartitionPolicy>,
+    eval_time_ms: u64,
+    enterprise_file_path: &str,
+) -> PartitionCosignVerificationOutcome {
+    use workspace_model::declarations::{TreeSide, ValidationFinding};
+
+    let mut out = PartitionCosignVerificationOutcome::default();
+    let push_finding = |findings: &mut Vec<ValidationFinding>, code: &str, msg: String| {
+        findings.push(ValidationFinding::new(
+            code,
+            TreeSide::Head,
+            enterprise_file_path,
+            1,
+            1,
+            "MF-7",
+            msg,
+        ));
+    };
+
+    for att in attestations {
+        let Some(policy) = base_partitions.get(&att.partition) else {
+            push_finding(
+                &mut out.findings,
+                "b3a-partition-cosign-invalid",
+                format!(
+                    "partition co-signature targets `{}` which is not a merge-`base` `B3A` statutory partition (`SPEC.md` §8.4, `MF-7`)",
+                    att.partition
+                ),
+            );
+            continue;
+        };
+        if policy.cosign_keys.is_empty() {
+            push_finding(
+                &mut out.findings,
+                "b3a-partition-keys-missing",
+                format!(
+                    "merge-`base` `B3A` statutory partition `{}` declares no trusted `cosign_keys`; failing closed (`SPEC.md` §8.4, `MF-7`)",
+                    att.partition
+                ),
+            );
+            continue;
+        }
+        if att.expires_at <= eval_time_ms {
+            push_finding(
+                &mut out.findings,
+                "b3a-partition-cosign-expired",
+                format!(
+                    "partition co-signature for `{}` expired (`expires_at={}` <= `eval_time_ms={}`; `SPEC.md` §8.4, `MF-7`)",
+                    att.partition, att.expires_at, eval_time_ms
+                ),
+            );
+            continue;
+        }
+        if att.before != before_s2_digest || att.after != after_s2_digest {
+            push_finding(
+                &mut out.findings,
+                "b3a-partition-cosign-invalid",
+                format!(
+                    "partition co-signature for `{}` does not match authoritative `before`/`after` S2 policy digests (`SPEC.md` §8.4, `MF-7`)",
+                    att.partition
+                ),
+            );
+            continue;
+        }
+        let signing_bytes = match partition_cosign_signing_bytes(
+            factory,
+            &att.partition,
+            &att.before,
+            &att.after,
+            att.expires_at,
+        ) {
+            Ok(b) => b,
+            Err(err) => {
+                push_finding(
+                    &mut out.findings,
+                    "b3a-partition-cosign-invalid",
+                    format!(
+                        "failed to build signing payload for partition `{}`: {err}",
+                        att.partition
+                    ),
+                );
+                continue;
+            }
+        };
+
+        let mut verified_pubkeys: BTreeSet<[u8; 32]> = BTreeSet::new();
+        let mut sig_failed = false;
+        for sig_entry in &att.signatures {
+            let Some(base_key) = policy.cosign_keys.iter().find(|k| k.id == sig_entry.key) else {
+                sig_failed = true;
+                push_finding(
+                    &mut out.findings,
+                    "b3a-partition-cosign-invalid",
+                    format!(
+                        "partition co-signature key `{}` is not a trusted merge-`base` key of `B3A` partition `{}` (`SPEC.md` §8.4, `MF-7`)",
+                        sig_entry.key, att.partition
+                    ),
+                );
+                continue;
+            };
+            let Some(sig_bytes) = decode_lowercase_hex(&sig_entry.sig) else {
+                sig_failed = true;
+                push_finding(
+                    &mut out.findings,
+                    "b3a-partition-cosign-invalid",
+                    format!(
+                        "partition co-signature hex decoding failed for key `{}` on partition `{}`",
+                        sig_entry.key, att.partition
+                    ),
+                );
+                continue;
+            };
+            let Ok(sig) = DalekSignature::from_slice(&sig_bytes) else {
+                sig_failed = true;
+                push_finding(
+                    &mut out.findings,
+                    "b3a-partition-cosign-invalid",
+                    format!(
+                        "malformed Ed25519 signature length for key `{}` on partition `{}`",
+                        sig_entry.key, att.partition
+                    ),
+                );
+                continue;
+            };
+            let Ok(vk) = DalekVerifyingKey::from_bytes(&base_key.public) else {
+                sig_failed = true;
+                push_finding(
+                    &mut out.findings,
+                    "b3a-partition-cosign-invalid",
+                    format!(
+                        "merge-`base` partition key `{}` on `{}` is not a valid Ed25519 curve point",
+                        sig_entry.key, att.partition
+                    ),
+                );
+                continue;
+            };
+            if vk.is_weak() || vk.verify_strict(&signing_bytes, &sig).is_err() {
+                sig_failed = true;
+                push_finding(
+                    &mut out.findings,
+                    "b3a-partition-cosign-invalid",
+                    format!(
+                        "Ed25519 strict signature verification failed for key `{}` on `B3A` partition `{}` (`SPEC.md` §8.4, `MF-7`)",
+                        sig_entry.key, att.partition
+                    ),
+                );
+                continue;
+            }
+            verified_pubkeys.insert(base_key.public);
+        }
+
+        let required = policy.min_signatures.max(1);
+        if (verified_pubkeys.len() as u64) < required {
+            push_finding(
+                &mut out.findings,
+                "b3a-partition-cosign-invalid",
+                format!(
+                    "`B3A` partition `{}` requires at least {required} distinct verified merge-`base` co-signature(s), got {} (`SPEC.md` §8.4, `MF-7`)",
+                    att.partition,
+                    verified_pubkeys.len()
+                ),
+            );
+            continue;
+        }
+        if !sig_failed {
+            out.verified_partitions.insert(att.partition.clone());
+        }
+    }
+
+    out
 }
 
 /// Change identification payload carried inside `POST /v1/gate` with `kind: "authority"`
@@ -1679,6 +2344,11 @@ pub enum KernelGateError {
     InvalidGenesisAttestation {
         reason: &'static str,
     },
+    /// PR description contained a malformed, duplicate, unterminated, or schema-invalid
+    /// `nexus-partition-cosign-v1` `B3A` partition co-signature block (`SPEC.md` §8.4, `MF-7`).
+    InvalidPartitionCosign {
+        reason: &'static str,
+    },
 }
 
 impl KernelGateError {
@@ -1700,6 +2370,7 @@ impl KernelGateError {
             Self::SignatureInvalid { .. } => "kernel-gate-signature-invalid",
             Self::PublishDigestMismatch { .. } => "kernel-publish-digest-mismatch",
             Self::InvalidGenesisAttestation { .. } => "gate-authority-genesis-invalid",
+            Self::InvalidPartitionCosign { .. } => "b3a-partition-cosign-invalid",
         }
     }
 
@@ -1728,7 +2399,8 @@ impl KernelGateError {
             | Self::ReceiptKeyMismatch
             | Self::SignatureInvalid { .. }
             | Self::PublishDigestMismatch { .. }
-            | Self::InvalidGenesisAttestation { .. } => ErrorClass::Invalid,
+            | Self::InvalidGenesisAttestation { .. }
+            | Self::InvalidPartitionCosign { .. } => ErrorClass::Invalid,
             Self::Refused {
                 status_code,
                 refused,
@@ -1848,6 +2520,9 @@ impl fmt::Display for KernelGateError {
             }
             Self::InvalidGenesisAttestation { reason } => {
                 write!(f, "invalid authority genesis attestation: {reason}")
+            }
+            Self::InvalidPartitionCosign { reason } => {
+                write!(f, "invalid B3A partition co-signature attestation: {reason}")
             }
         }
     }

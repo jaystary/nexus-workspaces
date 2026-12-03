@@ -81,10 +81,12 @@ pub const MAX_KERNEL_API_TIMEOUT: Duration = Duration::from_secs(60);
 /// Wire request passed to [`KernelTransport::post_v1`] (mirrors `nexus-client::Request`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelWireRequest {
-    /// Route name without leading `/v1/` (e.g. `"gate"`, `"stream-open"`, `"usage-append"`).
+    /// Route name without leading `/v1/` (e.g. `"gate"`, `"stream-open"`, `"authority/directory"`).
     pub route: String,
     /// Optional W3C `traceparent` header propagated to `kernel-node`.
     pub traceparent: Option<String>,
+    /// Optional causal minimum epoch propagated via `X-Nexus-Min-Epoch` (`N21`, `D-12`).
+    pub min_auth_epoch: Option<u64>,
     /// JSON request payload (must not exceed [`MAX_KERNEL_REQUEST_BYTES`]).
     pub body: Vec<u8>,
 }
@@ -103,6 +105,7 @@ impl KernelWireRequest {
         Ok(Self {
             route,
             traceparent: current_traceparent(),
+            min_auth_epoch: None,
             body,
         })
     }
@@ -118,6 +121,23 @@ impl KernelWireRequest {
         self.traceparent = traceparent;
         Ok(self)
     }
+
+    /// Sets the outbound causal minimum epoch header (`X-Nexus-Min-Epoch`, `N21`, `D-12`).
+    pub fn with_min_auth_epoch(
+        mut self,
+        min_auth_epoch: Option<u64>,
+    ) -> Result<Self, KernelTransportError> {
+        if let Some(epoch) = min_auth_epoch
+            && epoch > MAX_CANONICAL_INT
+        {
+            return Err(KernelTransportError::InvalidConfig {
+                field: "minAuthEpoch",
+                reason: "X-Nexus-Min-Epoch exceeds RFC 8785 safe integer bound (2^53 - 1)",
+            });
+        }
+        self.min_auth_epoch = min_auth_epoch;
+        Ok(self)
+    }
 }
 
 /// Wire response returned by [`KernelTransport::post_v1`] (mirrors `nexus-client::Response`).
@@ -125,6 +145,7 @@ impl KernelWireRequest {
 pub struct KernelWireResponse {
     pub status: u16,
     pub traceparent: Option<String>,
+    pub auth_epoch: Option<u64>,
     pub body: Vec<u8>,
 }
 
@@ -419,10 +440,14 @@ impl KernelTransport for SpiffeMtlsTransport {
 
         // K2 (#137): authenticate strictly via SPIFFE X.509-SVID client certificate — NEVER attach
         // an Authorization header, and omit custom headers ignored by kernel-node.
-        let mut headers: Vec<(&str, &str)> = Vec::with_capacity(2);
+        let min_epoch_header = request.min_auth_epoch.map(|e| e.to_string());
+        let mut headers: Vec<(&str, &str)> = Vec::with_capacity(3);
         headers.push(("Content-Type", "application/json"));
         if let Some(ref tp) = request.traceparent {
             headers.push(("traceparent", tp.as_str()));
+        }
+        if let Some(ref epoch_str) = min_epoch_header {
+            headers.push(("X-Nexus-Min-Epoch", epoch_str.as_str()));
         }
 
         let raw_request =
@@ -444,6 +469,7 @@ impl KernelTransport for SpiffeMtlsTransport {
         Ok(KernelWireResponse {
             status: response.status_code,
             traceparent: response.traceparent,
+            auth_epoch: response.auth_epoch,
             body: response.body,
         })
     }
@@ -734,16 +760,26 @@ fn validate_timeout(timeout: Duration) -> Result<(), KernelTransportError> {
 }
 
 fn validate_route_segment(route: &str) -> Result<(), KernelTransportError> {
-    if route.is_empty()
-        || route.len() > MAX_ROUTE_SEGMENT_LEN
-        || !route
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    {
+    if route.is_empty() || route.len() > MAX_ROUTE_SEGMENT_LEN {
         return Err(KernelTransportError::InvalidConfig {
             field: "route",
-            reason: "route must be a single lowercase kebab-case segment (1..=64 chars)",
+            reason: "route must be 1..=2 lowercase kebab-case segments (1..=64 chars total)",
         });
+    }
+    let mut segment_count = 0usize;
+    for seg in route.split('/') {
+        segment_count += 1;
+        if segment_count > 2
+            || seg.is_empty()
+            || !seg
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(KernelTransportError::InvalidConfig {
+                field: "route",
+                reason: "route must be 1..=2 lowercase kebab-case segments (1..=64 chars total)",
+            });
+        }
     }
     Ok(())
 }

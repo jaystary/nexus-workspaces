@@ -27,9 +27,196 @@ pub const CANONICAL_REALM_GROUP_SCHEME: &str = "/{factory}/{stream}/{role}";
 /// groups (`#209`, defense-in-depth alongside Keycloak FGAP v2).
 pub const PLATFORM_BOOTSTRAP_ROLES: [&str; 3] = ["admin", "gitops", "lead"];
 
+/// Canonical `B3A` elected statutory roles protected by the `MF-7`/`SF-8` partition lock
+/// (`BetrVG` / `SGB IX`, `SPEC.md` §§7.1, 8.4, `D-12`). `workspace-controller` MUST NEVER prune
+/// these groups or mutate their user memberships.
+pub const STATUTORY_B3A_ROLES: [&str; 3] = ["betriebsrat", "sbv", "jav"];
+
+/// Canonical `B4` / Tier-0 control-plane leaf roles protected by the defense-in-depth denylist
+/// (`SPEC.md` §7.1, `D-12`). `workspace-controller` MUST NEVER prune these groups or mutate their
+/// user memberships.
+pub const TIER0_B4_PROTECTED_ROLES: [&str; 8] = [
+    "admin",
+    "gitops",
+    "lead",
+    "systemverwaltung",
+    "gate-owner",
+    "factory-lead",
+    "governance",
+    "notfall",
+];
+
 /// Reserved Keycloak root/client/system segments that `workspace-controller` MUST refuse
 /// unconditionally in any group segment or path (`#209`, defense-in-depth alongside FGAP v2).
 pub const DENIED_REALM_GROUP_SEGMENTS: [&str; 2] = ["forgejo", "realm-management"];
+
+/// Default blast-radius ceiling on stale Realm Groups pruned in a single Stream reconcile pass (`D-12`).
+pub const DEFAULT_MAX_GROUP_PRUNES_PER_PASS: usize = 25;
+
+/// Hard upper bound on configurable `max_group_prunes_per_pass` (`D-12`).
+pub const MAX_ALLOWED_GROUP_PRUNES_PER_PASS: usize = 100;
+
+/// Default blast-radius ceiling on stale user group memberships pruned in a single Stream pass (`D-12`).
+pub const DEFAULT_MAX_MEMBERSHIP_PRUNES_PER_PASS: usize = 50;
+
+/// Hard upper bound on configurable `max_membership_prunes_per_pass` (`D-12`).
+pub const MAX_ALLOWED_MEMBERSHIP_PRUNES_PER_PASS: usize = 500;
+
+/// Protection classification of a Realm Group role slug (`SPEC.md` §7.1, `D-12`, `MF-7`, `SF-8`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupProtectionClass {
+    /// Non-B3A, non-B4, non-platform managed role eligible for desired-set creation, pruning,
+    /// and live `e_auth` membership sync.
+    Managed,
+    /// OpenTofu-owned platform bootstrap role (`admin`, `gitops`, `lead`).
+    PlatformBootstrap,
+    /// `B3A` elected statutory role (`betriebsrat`, `sbv`, `jav`, or live `e_auth` `B3A`).
+    B3aStatutory,
+    /// `B4` / Tier-0 control-plane role (`systemverwaltung`, `gate-owner`, `factory-lead`,
+    /// `governance`, `notfall`, or live `e_auth` `B4`).
+    B4Tier0,
+    /// Denied Keycloak system/root segment (`forgejo`, `realm-management`).
+    DeniedSegment,
+}
+
+impl GroupProtectionClass {
+    /// Returns `true` when this group MUST NEVER be created, modified, pruned, or have its user
+    /// memberships mutated by `workspace-controller`.
+    #[must_use]
+    pub const fn is_protected(self) -> bool {
+        !matches!(self, Self::Managed)
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Managed => "managed",
+            Self::PlatformBootstrap => "platform-bootstrap",
+            Self::B3aStatutory => "b3a-statutory",
+            Self::B4Tier0 => "b4-tier0",
+            Self::DeniedSegment => "denied-segment",
+        }
+    }
+}
+
+/// Combined static + dynamic (`e_auth`) protection policy for Realm Group pruning and membership
+/// sync (`SPEC.md` §7.1, `D-12`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GroupProtectionPolicy {
+    pub extra_b3a_roles: BTreeSet<String>,
+    pub extra_b4_roles: BTreeSet<String>,
+}
+
+impl GroupProtectionPolicy {
+    /// Classifies `role` fail-closed against all static and dynamic (`e_auth`) protection sets.
+    #[must_use]
+    pub fn classify(&self, role: &str) -> GroupProtectionClass {
+        if is_denied_realm_group_segment(role) {
+            return GroupProtectionClass::DeniedSegment;
+        }
+        if is_platform_bootstrap_role(role) {
+            return GroupProtectionClass::PlatformBootstrap;
+        }
+        if is_statutory_b3a_role(role)
+            || self
+                .extra_b3a_roles
+                .iter()
+                .any(|r| r.eq_ignore_ascii_case(role))
+        {
+            return GroupProtectionClass::B3aStatutory;
+        }
+        if is_tier0_b4_protected_role(role)
+            || self
+                .extra_b4_roles
+                .iter()
+                .any(|r| r.eq_ignore_ascii_case(role))
+        {
+            return GroupProtectionClass::B4Tier0;
+        }
+        GroupProtectionClass::Managed
+    }
+
+    /// Merges live `B3A` and `B4` role sets discovered from `e_auth` into a copy of this policy.
+    #[must_use]
+    pub fn with_dynamic_protected(
+        &self,
+        b3a_roles: impl IntoIterator<Item = String>,
+        b4_roles: impl IntoIterator<Item = String>,
+    ) -> Self {
+        let mut merged = self.clone();
+        for role in b3a_roles {
+            merged.extra_b3a_roles.insert(role.to_ascii_lowercase());
+        }
+        for role in b4_roles {
+            merged.extra_b4_roles.insert(role.to_ascii_lowercase());
+        }
+        merged
+    }
+}
+
+/// Observed direct child Realm Group returned by Keycloak `GET /groups/{parent_id}/children`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ExistingStreamChildGroup {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub parent_id: Option<String>,
+    pub sub_group_count: u64,
+}
+
+/// Deterministic FGAP v2 desired-set Realm Group reconciliation plan (`SPEC.md` §7.1, `D-12`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RealmGroupDesiredSetPlan {
+    pub factory: String,
+    pub stream: String,
+    pub parent_path: String,
+    /// Managed non-protected leaf groups missing in Keycloak (to create via `POST /children`).
+    pub to_create: Vec<CanonicalRealmGroup>,
+    /// Managed non-protected leaf groups already present and desired.
+    pub kept_desired: Vec<CanonicalRealmGroup>,
+    /// Stale non-protected leaf groups eligible for pruning (`DELETE /groups/{id}`).
+    pub to_prune: Vec<ExistingStreamChildGroup>,
+    /// Protected groups (`PlatformBootstrap`, `B3A`, `B4`, `DeniedSegment`) preserved untouched.
+    pub skipped_protected: Vec<(String, GroupProtectionClass)>,
+    /// Optional reason why pruning was intentionally skipped (e.g. `empty_desired_roles`).
+    pub prune_skipped_reason: Option<&'static str>,
+}
+
+/// Pure total Kani-verifiable classifier proving `B3A`, `B4`, `PlatformBootstrap`, `DeniedSegment`,
+/// subgroup parents, non-canonical paths, wrong parents, and empty desired sets NEVER allow
+/// pruning (`SPEC.md` §7.1, `D-12`).
+#[must_use]
+pub const fn is_realm_group_prune_permitted(
+    protection: GroupProtectionClass,
+    in_desired_set: bool,
+    has_subgroups: bool,
+    path_matches_canonical_leaf: bool,
+    parent_id_matches: bool,
+    prune_enabled: bool,
+    desired_source_non_empty: bool,
+) -> bool {
+    matches!(protection, GroupProtectionClass::Managed)
+        && !in_desired_set
+        && !has_subgroups
+        && path_matches_canonical_leaf
+        && parent_id_matches
+        && prune_enabled
+        && desired_source_non_empty
+}
+
+/// Pure total Kani-verifiable classifier proving `B3A`, `B4`, `PlatformBootstrap`, `DeniedSegment`,
+/// non-canonical paths, and unhealthy/stale `e_auth` snapshots NEVER allow Keycloak user group
+/// membership mutation (`SPEC.md` §7.1, `D-12`).
+#[must_use]
+pub const fn is_realm_group_membership_sync_permitted(
+    protection: GroupProtectionClass,
+    path_matches_canonical_leaf: bool,
+    e_auth_healthy_and_fresh: bool,
+) -> bool {
+    matches!(protection, GroupProtectionClass::Managed)
+        && path_matches_canonical_leaf
+        && e_auth_healthy_and_fresh
+}
 
 /// Deterministically derived canonical 3-segment Keycloak Realm Group under `/{factory}/{stream}/{role}`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -89,6 +276,24 @@ pub struct RealmGroupReconcilePlan {
 #[must_use]
 pub fn is_platform_bootstrap_role(role: &str) -> bool {
     PLATFORM_BOOTSTRAP_ROLES
+        .iter()
+        .any(|reserved| role.eq_ignore_ascii_case(reserved))
+}
+
+/// Returns `true` when `role` matches one of the canonical `B3A` elected statutory roles
+/// (`betriebsrat`, `sbv`, `jav`), case-insensitively (`MF-7`, `SF-8`, `D-12`).
+#[must_use]
+pub fn is_statutory_b3a_role(role: &str) -> bool {
+    STATUTORY_B3A_ROLES
+        .iter()
+        .any(|reserved| role.eq_ignore_ascii_case(reserved))
+}
+
+/// Returns `true` when `role` matches one of the canonical `B4` / Tier-0 control-plane protected
+/// roles, case-insensitively (`D-12`).
+#[must_use]
+pub fn is_tier0_b4_protected_role(role: &str) -> bool {
+    TIER0_B4_PROTECTED_ROLES
         .iter()
         .any(|reserved| role.eq_ignore_ascii_case(reserved))
 }
@@ -280,6 +485,226 @@ pub fn plan_stream_realm_groups(
         parent_path,
         controller_groups: controller_set.into_iter().collect(),
         skipped_platform_roles: skipped_set.into_iter().collect(),
+    })
+}
+
+/// Defense-in-depth client-side guard enforced immediately before ANY Keycloak
+/// `DELETE /groups/{child_id}` pruning call (`SPEC.md` §7.1, `D-12`, `MF-7`, `SF-8`).
+///
+/// Unconditionally refuses deleting any `B3A` statutory group, `B4` Tier-0 group, platform
+/// bootstrap group, `/forgejo`, `realm-management`, non-leaf group (`sub_group_count > 0`),
+/// mismatched parent group, or non-canonical path.
+pub fn assert_group_prune_allowed(
+    factory: &str,
+    stream: &StreamName,
+    parent_gid: &str,
+    child: &ExistingStreamChildGroup,
+    protection: &GroupProtectionPolicy,
+) -> Result<(), IdentityError> {
+    validate_factory_segment(factory)?;
+    validate_stream_segment(stream)?;
+
+    let class = protection.classify(&child.name);
+    let expected_path = format!("/{factory}/{}/{}", stream.as_str(), child.name);
+    let path_matches = child.path == expected_path
+        && is_dns_label(&child.name)
+        && assert_raw_group_path_not_denied(&child.path).is_ok();
+    let parent_matches = !parent_gid.is_empty() && child.parent_id.as_deref() == Some(parent_gid);
+
+    if !is_realm_group_prune_permitted(
+        class,
+        false,
+        child.sub_group_count > 0,
+        path_matches,
+        parent_matches,
+        true,
+        true,
+    ) {
+        let reason = match class {
+            GroupProtectionClass::B3aStatutory => {
+                "B3A elected statutory Realm Groups (`betriebsrat`, `sbv`, `jav`, or live e_auth B3A) are partition-locked and NEVER pruned by workspace-controller"
+            }
+            GroupProtectionClass::B4Tier0 => {
+                "B4 / Tier-0 control-plane Realm Groups are protected and NEVER pruned by workspace-controller"
+            }
+            GroupProtectionClass::PlatformBootstrap => {
+                "platform bootstrap roles (`admin`, `gitops`, `lead`) are owned by the installation base and NEVER pruned by workspace-controller"
+            }
+            GroupProtectionClass::DeniedSegment => {
+                "Realm Group targets forbidden `/forgejo` or `realm-management` namespace"
+            }
+            GroupProtectionClass::Managed if child.sub_group_count > 0 => {
+                "Realm Group has nested subgroups and MUST NOT be pruned"
+            }
+            GroupProtectionClass::Managed if !parent_matches => {
+                "Realm Group parentId does not match the canonical `/{factory}/{stream}` parent group"
+            }
+            GroupProtectionClass::Managed => {
+                "Realm Group path failed canonical `/{factory}/{stream}/{role}` leaf verification"
+            }
+        };
+        return Err(IdentityError::ForbiddenRealmGroup {
+            target: child.path.clone(),
+            reason,
+        });
+    }
+
+    Ok(())
+}
+
+/// Defense-in-depth client-side guard enforced immediately before ANY Keycloak user group
+/// membership mutation (`PUT`/`DELETE /users/{uid}/groups/{gid}`, `SPEC.md` §7.1, `D-12`).
+///
+/// Unconditionally refuses touching memberships of `B3A` statutory groups, `B4` Tier-0 groups,
+/// platform bootstrap groups, `/forgejo`, `realm-management`, or non-canonical paths.
+pub fn assert_group_membership_sync_allowed(
+    factory: &str,
+    stream: &StreamName,
+    role: &str,
+    group_path: &str,
+    protection: &GroupProtectionPolicy,
+) -> Result<(), IdentityError> {
+    validate_factory_segment(factory)?;
+    validate_stream_segment(stream)?;
+    validate_role_segment(role)?;
+
+    let class = protection.classify(role);
+    let expected_path = format!("/{factory}/{}/{role}", stream.as_str());
+    let path_matches =
+        group_path == expected_path && assert_raw_group_path_not_denied(group_path).is_ok();
+
+    if !is_realm_group_membership_sync_permitted(class, path_matches, true) {
+        let reason = match class {
+            GroupProtectionClass::B3aStatutory => {
+                "B3A elected statutory group memberships are partition-locked and NEVER mutated by workspace-controller"
+            }
+            GroupProtectionClass::B4Tier0 => {
+                "B4 / Tier-0 group memberships are protected and NEVER mutated by workspace-controller"
+            }
+            GroupProtectionClass::PlatformBootstrap => {
+                "platform bootstrap group memberships are owned by the installation base and NEVER mutated by workspace-controller"
+            }
+            GroupProtectionClass::DeniedSegment => {
+                "Realm Group targets forbidden `/forgejo` or `realm-management` namespace"
+            }
+            GroupProtectionClass::Managed => {
+                "Realm Group path failed canonical `/{factory}/{stream}/{role}` verification"
+            }
+        };
+        return Err(IdentityError::ForbiddenRealmGroup {
+            target: group_path.to_owned(),
+            reason,
+        });
+    }
+
+    Ok(())
+}
+
+/// Computes a deterministic FGAP v2 desired-set Realm Group reconciliation plan (`to_create`,
+/// `kept_desired`, `to_prune`, `skipped_protected`) respecting the `B3A` partition lock, `B4`
+/// Tier-0 denylist, platform bootstrap denylist, subgroup safety, and empty-desired-set protection
+/// (`SPEC.md` §7.1, `D-12`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "pure deterministic desired-set planner separating policy, existing state, and flags cleanly"
+)]
+pub fn plan_stream_realm_group_desired_set(
+    group_scheme: &str,
+    factory: &str,
+    stream: &StreamName,
+    parent_gid: &str,
+    declared_roles: &[String],
+    existing_children: &[ExistingStreamChildGroup],
+    protection: &GroupProtectionPolicy,
+    prune_enabled: bool,
+) -> Result<RealmGroupDesiredSetPlan, IdentityError> {
+    validate_canonical_group_scheme(group_scheme)?;
+    validate_factory_segment(factory)?;
+    validate_stream_segment(stream)?;
+
+    let mut desired_managed: BTreeSet<CanonicalRealmGroup> = BTreeSet::new();
+    let mut skipped_protected_map: std::collections::BTreeMap<String, GroupProtectionClass> =
+        std::collections::BTreeMap::new();
+
+    for role in declared_roles {
+        validate_role_segment(role)?;
+        let class = protection.classify(role);
+        if class.is_protected() {
+            skipped_protected_map.insert(role.clone(), class);
+            continue;
+        }
+        let group = derive_canonical_realm_group(group_scheme, factory, stream, role)?;
+        assert_group_mutation_allowed(&group)?;
+        desired_managed.insert(group);
+    }
+
+    let parent_path = format!("/{factory}/{}", stream.as_str());
+    let desired_role_names: BTreeSet<&str> = desired_managed
+        .iter()
+        .map(CanonicalRealmGroup::role)
+        .collect();
+    let existing_names: BTreeSet<&str> =
+        existing_children.iter().map(|c| c.name.as_str()).collect();
+
+    let mut to_create = Vec::new();
+    let mut kept_desired = Vec::new();
+    for group in &desired_managed {
+        if existing_names.contains(group.role()) {
+            kept_desired.push(group.clone());
+        } else {
+            to_create.push(group.clone());
+        }
+    }
+
+    let desired_source_non_empty = !declared_roles.is_empty();
+    let prune_skipped_reason = if !prune_enabled {
+        Some("pruning_disabled")
+    } else if !desired_source_non_empty {
+        Some("empty_desired_roles")
+    } else {
+        None
+    };
+
+    let mut sorted_existing: Vec<ExistingStreamChildGroup> = existing_children.to_vec();
+    sorted_existing.sort();
+
+    let mut to_prune = Vec::new();
+    for child in sorted_existing {
+        let class = protection.classify(&child.name);
+        if class.is_protected() {
+            skipped_protected_map.insert(child.name.clone(), class);
+            continue;
+        }
+        let expected_path = format!("{parent_path}/{}", child.name);
+        let path_matches = child.path == expected_path
+            && is_dns_label(&child.name)
+            && assert_raw_group_path_not_denied(&child.path).is_ok();
+        let parent_matches =
+            !parent_gid.is_empty() && child.parent_id.as_deref() == Some(parent_gid);
+        let in_desired = desired_role_names.contains(child.name.as_str());
+
+        if is_realm_group_prune_permitted(
+            class,
+            in_desired,
+            child.sub_group_count > 0,
+            path_matches,
+            parent_matches,
+            prune_enabled,
+            desired_source_non_empty,
+        ) {
+            to_prune.push(child);
+        }
+    }
+
+    Ok(RealmGroupDesiredSetPlan {
+        factory: factory.to_owned(),
+        stream: stream.as_str().to_owned(),
+        parent_path,
+        to_create,
+        kept_desired,
+        to_prune,
+        skipped_protected: skipped_protected_map.into_iter().collect(),
+        prune_skipped_reason,
     })
 }
 

@@ -16,9 +16,12 @@ pub use client::{
     CodeGateRequest, CodeGateResponse, DEFAULT_KERNEL_GATE_TIMEOUT, GATE_ENDPOINT_PATH,
     GATE_KIND_AUTHORITY, GATE_KIND_CODE, GATE_ROUTE_NAME, GENESIS_ATTESTATION_FENCE,
     GateRuleResult, HttpKernelGateClient, KernelGateClient, KernelGateError,
-    MAX_KERNEL_GATE_RESPONSE_BYTES, MtlsHttpKernelGateClient, PUBLISH_ENDPOINT_PATH,
-    PUBLISH_ROUTE_NAME, PublishRequest, PublishResponse, encode_standard_base64,
-    parse_genesis_attestation_from_pr_body, sha256_prefixed_hex,
+    MAX_KERNEL_GATE_RESPONSE_BYTES, MtlsHttpKernelGateClient, PARTITION_COSIGN_ATTESTATION_FENCE,
+    PARTITION_COSIGN_DOMAIN_PREFIX, PUBLISH_ENDPOINT_PATH, PUBLISH_ROUTE_NAME,
+    PartitionCosignAttestation, PartitionCosignSignature, PartitionCosignVerificationOutcome,
+    PublishRequest, PublishResponse, compute_s2_policy_digest, encode_standard_base64,
+    parse_genesis_attestation_from_pr_body, parse_partition_cosign_attestations_from_pr_body,
+    partition_cosign_signing_bytes, sha256_prefixed_hex, verify_partition_cosign_attestations,
 };
 pub use kernel_watch::{
     KERNEL_APPLICATION_NAME, KernelAppObservation, KernelAppSyncTracker, LeaderCheckFn,

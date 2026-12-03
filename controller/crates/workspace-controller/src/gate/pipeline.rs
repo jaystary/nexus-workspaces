@@ -78,18 +78,21 @@ use workspace_model::strict_yaml::{
 };
 use workspace_model::validate::{
     DeclarationSet, LoadedAdapterSlot, LoadedDoc, LoadedSchedulerSlot, StreamEntry,
-    ValidationOptions, sort_findings, validate_declaration_pr,
+    ValidationOptions, collect_base_b3a_partitions, sort_findings,
+    validate_declaration_pr_with_verified_partitions,
 };
 
 use crate::check::{
     CheckReport, CheckStatus, MAX_DECLARATION_FILE_BYTES, MAX_KERNEL_GENERATED_FILE_BYTES,
-    verify_adapter_keys_ed25519, verify_approval_keys_ed25519,
+    verify_adapter_keys_ed25519, verify_approval_keys_ed25519, verify_partition_keys_ed25519,
 };
 use crate::gate::client::{
     AuthorityChangeBody, AuthorityGateRequest, AuthorityGenesisAttestation, CellKeyList,
     CodeChangeBody, CodeGateRequest, CodeGateResponse, DEFAULT_KERNEL_GATE_TIMEOUT,
-    KernelGateClient, KernelGateError, MtlsHttpKernelGateClient, PublishResponse,
-    parse_genesis_attestation_from_pr_body, sha256_prefixed_hex,
+    KernelGateClient, KernelGateError, MtlsHttpKernelGateClient, PartitionCosignAttestation,
+    PublishResponse, compute_s2_policy_digest, parse_genesis_attestation_from_pr_body,
+    parse_partition_cosign_attestations_from_pr_body, sha256_prefixed_hex,
+    verify_partition_cosign_attestations,
 };
 use crate::gate::kernel_watch::{LeaderCheckFn, spawn_kernel_application_watcher_with_leader};
 use crate::gate::mtls::MtlsError;
@@ -1117,12 +1120,18 @@ where
             }
         };
 
-        // 5. Run deterministic WS4b declaration validation over authoritative base & head trees.
-        let (mut check_report, transition_reqs, gate_ctx) = validate_declaration_trees_with_context(
-            &base_tree,
-            &head_tree,
-            &self.validation_options,
-        );
+        // 5. Run deterministic WS4b + MF-7 declaration validation over authoritative base & head
+        //    trees, cryptographically verifying any PR-body `nexus-partition-cosign-v1` attestations
+        //    strictly against merge `base`'s declared `B3A` partition `cosign_keys` (`SPEC.md` §8.4).
+        let eval_time_ms = self.next_eval_time_ms();
+        let (mut check_report, transition_reqs, gate_ctx, evaluated_partition_cosigns) =
+            validate_declaration_trees_with_context_and_cosign(
+                &base_tree,
+                &head_tree,
+                &self.validation_options,
+                meta.body.as_deref().unwrap_or(""),
+                eval_time_ms,
+            );
 
         // 5b. Board rule (`SPEC.md` §4.3): live, after the offline form passed. An unreachable
         //     board is `error`, never `success`, and stays until the next event re-evaluates.
@@ -1593,7 +1602,6 @@ where
                 None,
             )
         } else if let Some(ctx) = gate_ctx {
-            let eval_time_ms = self.next_eval_time_ms();
             match CodeChangeBody::from_declaration_repo(
                 &meta.repository,
                 meta.pr_number,
@@ -1882,9 +1890,9 @@ where
             )
         };
 
-        // 9. Before publishing `success`, re-verify PR `base_sha`, `head_sha`, and `merge_base`
-        //    have not moved during evaluation (closes cross-replica, base-push, and mergeability
-        //    races, H1, `SPEC.md` §8.4).
+        // 9. Before publishing `success`, re-verify PR `base_sha`, `head_sha`, `merge_base`,
+        //    genesis attestation, and `B3A` partition co-signatures have not moved during evaluation
+        //    (closes cross-replica, base-push, and mergeability races, H1, `SPEC.md` §8.4, `MF-7`).
         if gate_open {
             match self.git.fetch_pull_request_metadata(pr_number).await {
                 Ok(fresh)
@@ -1898,12 +1906,20 @@ where
                             .ok()
                             .as_ref()
                                 == Some(expected)
+                        })
+                        && evaluated_partition_cosigns.as_ref().is_none_or(|expected| {
+                            parse_partition_cosign_attestations_from_pr_body(
+                                fresh.body.as_deref().unwrap_or(""),
+                            )
+                            .ok()
+                            .as_ref()
+                                == Some(expected)
                         }) => {}
                 Ok(_) => {
                     gate_open = false;
                     gate_status = CommitStatusState::Pending;
                     gate_description =
-                        "Pull request base, head, merge_base, or genesis attestation changed during evaluation; re-evaluation required"
+                        "Pull request base, head, merge_base, or attestation changed during evaluation; re-evaluation required"
                             .to_owned();
                 }
                 Err(err) => {
@@ -2133,18 +2149,22 @@ pub fn validate_declaration_trees(
     head: &DeclarationTreeSnapshot,
     opts: &ValidationOptions,
 ) -> (CheckReport, PreGateTransitionRequirements) {
-    let (report, reqs, _) = validate_declaration_trees_with_context(base, head, opts);
+    let (report, reqs, _, _) =
+        validate_declaration_trees_with_context_and_cosign(base, head, opts, "", 0);
     (report, reqs)
 }
 
-fn validate_declaration_trees_with_context(
+fn validate_declaration_trees_with_context_and_cosign(
     base: &DeclarationTreeSnapshot,
     head: &DeclarationTreeSnapshot,
     opts: &ValidationOptions,
+    pr_body: &str,
+    eval_time_ms: u64,
 ) -> (
     CheckReport,
     PreGateTransitionRequirements,
     Option<GateChangeContext>,
+    Option<Vec<PartitionCosignAttestation>>,
 ) {
     let mut findings = Vec::new();
     let (base_set, base_files_checked, base_raw_kernel) =
@@ -2152,7 +2172,78 @@ fn validate_declaration_trees_with_context(
     let (head_set, head_files_checked, head_raw_kernel) =
         load_snapshot_tree(head, TreeSide::Head, &mut findings);
 
-    let cross_findings = validate_declaration_pr(&base_set, &head_set, opts);
+    let enterprise_file_path = head_set
+        .enterprise
+        .as_ref()
+        .or(base_set.enterprise.as_ref())
+        .map_or("enterprise", |e| e.path.as_str());
+
+    let mut verified_b3a_partitions: BTreeSet<String> = BTreeSet::new();
+    let mut evaluated_cosigns: Option<Vec<PartitionCosignAttestation>> = None;
+    if !pr_body.is_empty() {
+        match parse_partition_cosign_attestations_from_pr_body(pr_body) {
+            Err(err) => {
+                findings.push(ValidationFinding::new(
+                    "b3a-partition-cosign-invalid",
+                    TreeSide::Head,
+                    enterprise_file_path,
+                    1,
+                    1,
+                    "MF-7",
+                    format!("{err}"),
+                ));
+            }
+            Ok(attestations) => {
+                if !attestations.is_empty() {
+                    let base_partitions = collect_base_b3a_partitions(&base_set);
+                    let before_s2_digest = compute_s2_policy_digest(
+                        base_set
+                            .enterprise
+                            .as_ref()
+                            .map(|e| e.doc.canonical_bytes.as_slice()),
+                        base_set
+                            .kernel_generated
+                            .as_ref()
+                            .map(|k| k.doc.authority_canonical_bytes.as_slice()),
+                    );
+                    let after_s2_digest = compute_s2_policy_digest(
+                        head_set
+                            .enterprise
+                            .as_ref()
+                            .map(|e| e.doc.canonical_bytes.as_slice()),
+                        head_set
+                            .kernel_generated
+                            .as_ref()
+                            .map(|k| k.doc.authority_canonical_bytes.as_slice()),
+                    );
+                    let factory = base_set
+                        .installation
+                        .as_ref()
+                        .or(head_set.installation.as_ref())
+                        .map_or("", |i| i.doc.installation.factory.as_str());
+                    let outcome = verify_partition_cosign_attestations(
+                        &attestations,
+                        factory,
+                        &before_s2_digest,
+                        &after_s2_digest,
+                        &base_partitions,
+                        eval_time_ms,
+                        enterprise_file_path,
+                    );
+                    findings.extend(outcome.findings);
+                    verified_b3a_partitions = outcome.verified_partitions;
+                    evaluated_cosigns = Some(attestations);
+                }
+            }
+        }
+    }
+
+    let cross_findings = validate_declaration_pr_with_verified_partitions(
+        &base_set,
+        &head_set,
+        opts,
+        &verified_b3a_partitions,
+    );
     findings.extend(cross_findings);
     sort_findings(&mut findings);
 
@@ -2173,7 +2264,7 @@ fn validate_declaration_trees_with_context(
         head_files_checked,
         findings,
     };
-    (report, transition_reqs, gate_ctx)
+    (report, transition_reqs, gate_ctx, evaluated_cosigns)
 }
 
 /// Applies the `installation.board` defaults (`SPEC.md` §4.2): `repo` from the declaration
@@ -2938,6 +3029,14 @@ fn load_snapshot_tree(
                             "enterprise-approval-key-weak-public",
                             findings,
                         );
+                        let _ = verify_partition_keys_ed25519(
+                            doc.all_partition_keys(),
+                            &spans,
+                            &rel,
+                            side,
+                            "enterprise-partition-key-weak-public",
+                            findings,
+                        );
                         set.enterprise = Some(LoadedDoc {
                             path: rel,
                             doc,
@@ -3039,6 +3138,14 @@ fn load_snapshot_tree(
                             &rel,
                             side,
                             "authority-approval-key-weak-public",
+                            findings,
+                        );
+                        let _ = verify_partition_keys_ed25519(
+                            doc.all_partition_keys(),
+                            &spans,
+                            &rel,
+                            side,
+                            "authority-partition-key-weak-public",
                             findings,
                         );
                         set.kernel_generated = Some(LoadedDoc {

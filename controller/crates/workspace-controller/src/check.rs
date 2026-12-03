@@ -28,8 +28,8 @@ use workspace_model::declarations::{
     validate_installation_value, validate_stream_value, validate_tombstones_value,
 };
 use workspace_model::enterprise::{
-    AccountApprovalKey, KERNEL_GENERATED_FILENAME, validate_enterprise_binding_value,
-    validate_kernel_generated_value,
+    AccountApprovalKey, KERNEL_GENERATED_FILENAME, PartitionKeySpec,
+    validate_enterprise_binding_value, validate_kernel_generated_value,
 };
 use workspace_model::error::ModelError;
 use workspace_model::quantities::{is_adapter_name, is_scheduler_name, parse_k8s_minor};
@@ -646,6 +646,14 @@ fn load_enterprise_dir(
                     "enterprise-approval-key-weak-public",
                     findings,
                 );
+                let _ = verify_partition_keys_ed25519(
+                    doc.all_partition_keys(),
+                    &spans,
+                    &rel,
+                    side,
+                    "enterprise-partition-key-weak-public",
+                    findings,
+                );
                 set.enterprise = Some(LoadedDoc {
                     path: rel,
                     doc,
@@ -773,6 +781,14 @@ fn load_kernel_dir(
                     "authority-approval-key-weak-public",
                     findings,
                 );
+                let _ = verify_partition_keys_ed25519(
+                    doc.all_partition_keys(),
+                    &spans,
+                    &rel,
+                    side,
+                    "authority-partition-key-weak-public",
+                    findings,
+                );
                 set.kernel_generated = Some(LoadedDoc {
                     path: rel,
                     doc,
@@ -814,6 +830,43 @@ pub fn verify_approval_keys_ed25519<'a>(
                 "W6",
                 format!(
                     "`{}` (key id `{}`) is not a valid non-weak Ed25519 verifying key (`SPEC.md` §8.4, `nexus_v2#350`)",
+                    entry.pointer, entry.id
+                ),
+            ));
+        }
+    }
+    all_ok
+}
+
+/// Cryptographically verifies every decoded Ed25519 partition key (`statutoryPartitions.*.cosign_keys[]`,
+/// `wahlvorstand_keys[]`, and inline `roles.*.partition_keys[]`) using
+/// `ed25519_dalek::VerifyingKey::from_bytes` + `!is_weak()` (`SPEC.md` §8.4, `MF-7`, `SF-8`;
+/// shared between offline `check` and webhook `PrGatePipeline`).
+pub fn verify_partition_keys_ed25519<'a>(
+    keys: impl IntoIterator<Item = &'a PartitionKeySpec>,
+    spans: &SpanMap,
+    file_path: &str,
+    side: TreeSide,
+    code: &'static str,
+    findings: &mut Vec<CheckFinding>,
+) -> bool {
+    let mut all_ok = true;
+    for entry in keys {
+        let valid = DalekVerifyingKey::from_bytes(&entry.public)
+            .ok()
+            .is_some_and(|vk| !vk.is_weak());
+        if !valid {
+            all_ok = false;
+            let (line, column) = spans.value_span(&entry.pointer);
+            findings.push(CheckFinding::new(
+                code,
+                side,
+                file_path,
+                line,
+                column,
+                "MF-7",
+                format!(
+                    "`{}` (partition key id `{}`) is not a valid non-weak Ed25519 verifying key (`SPEC.md` §8.4, `MF-7`)",
                     entry.pointer, entry.id
                 ),
             ));

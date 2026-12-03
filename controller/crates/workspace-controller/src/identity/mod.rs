@@ -10,6 +10,7 @@
 //! RFC 7523 (zero static secrets).
 
 pub mod adapter;
+pub mod e_auth;
 pub mod groups;
 pub mod jwks;
 pub mod keycloak;
@@ -27,12 +28,26 @@ pub use adapter::{
     MCP_KERNEL_EXCHANGE_CLIENT_SUFFIX, MCP_MANAGED_CLIENT_SUFFIX, StreamClientIdTemplate,
     StreamMcpRegistration, UpsertOutcome,
 };
+pub use e_auth::{
+    AUTHORITY_DIRECTORY_ROUTE_NAME, AUTHORITY_DIRECTORY_SCHEMA_VERSION,
+    AuthorityDirectoryAccountEntry, AuthorityDirectoryMembershipEntry, AuthorityDirectoryRequest,
+    AuthorityDirectoryResponse, AuthorityDirectoryRoleEntry, AuthorityProjectionError,
+    AuthorityProjectionSource, HttpKernelAuthorityProjectionClient, StreamAuthorityGroupProjection,
+    parse_and_validate_directory_projection, pseudonymous_subject_hash,
+};
 pub use groups::{
-    CANONICAL_REALM_GROUP_SCHEME, CanonicalRealmGroup, DENIED_REALM_GROUP_SEGMENTS,
-    PLATFORM_BOOTSTRAP_ROLES, RealmGroupReconcilePlan, assert_group_mutation_allowed,
-    assert_raw_group_path_not_denied, derive_canonical_realm_group, is_denied_realm_group_segment,
-    is_platform_bootstrap_role, is_valid_canonical_stream_prefix, match_canonical_stream_role,
-    plan_stream_realm_groups, stream_canonical_group_prefix, validate_canonical_group_scheme,
+    CANONICAL_REALM_GROUP_SCHEME, CanonicalRealmGroup, DEFAULT_MAX_GROUP_PRUNES_PER_PASS,
+    DEFAULT_MAX_MEMBERSHIP_PRUNES_PER_PASS, DENIED_REALM_GROUP_SEGMENTS, ExistingStreamChildGroup,
+    GroupProtectionClass, GroupProtectionPolicy, MAX_ALLOWED_GROUP_PRUNES_PER_PASS,
+    MAX_ALLOWED_MEMBERSHIP_PRUNES_PER_PASS, PLATFORM_BOOTSTRAP_ROLES, RealmGroupDesiredSetPlan,
+    RealmGroupReconcilePlan, STATUTORY_B3A_ROLES, TIER0_B4_PROTECTED_ROLES,
+    assert_group_membership_sync_allowed, assert_group_mutation_allowed,
+    assert_group_prune_allowed, assert_raw_group_path_not_denied, derive_canonical_realm_group,
+    is_denied_realm_group_segment, is_platform_bootstrap_role,
+    is_realm_group_membership_sync_permitted, is_realm_group_prune_permitted,
+    is_valid_canonical_stream_prefix, match_canonical_stream_role,
+    plan_stream_realm_group_desired_set, plan_stream_realm_groups, stream_canonical_group_prefix,
+    validate_canonical_group_scheme,
 };
 pub use jwks::{
     FORBIDDEN_PRIVATE_JWK_FIELDS, JwkKeyMaterial, KubeVirtualJwksFetcher, MAX_JWKS_BODY_BYTES,
@@ -81,6 +96,7 @@ pub use reconciler::{
     ReconcileOutcome, ReconcilePassSummary, StreamIdentitySource, StreamIdentityTarget,
     build_in_cluster_identity_worker, build_keycloak_identity_prune_checker, seed_access,
     send_access_changes, spawn_kube_identity_reconciler,
+    spawn_kube_identity_reconciler_with_authority_projection,
 };
 
 /// Maximum `entry.domain` length so `https://sa.<35-char-stream>.<domain>` stays within 261 bytes

@@ -32,6 +32,8 @@
     reason = "integration test harness helpers and assertions"
 )]
 
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
@@ -795,6 +797,11 @@ struct MockKeycloakMetrics {
     idp_deletes: usize,
     group_lookups: usize,
     group_creates: usize,
+    group_deletes: usize,
+    group_member_adds: usize,
+    group_member_removes: usize,
+    deleted_group_paths: Vec<String>,
+    membership_touched_group_paths: Vec<String>,
     saw_client_secret_param: bool,
     saw_secret_field_in_client_write: bool,
 }
@@ -836,6 +843,8 @@ struct MockKeycloakState {
     client_roles: BTreeMap<String, Vec<Map<String, Value>>>,
     scope_mappings: BTreeMap<(String, String), Vec<Map<String, Value>>>,
     groups: BTreeMap<String, Map<String, Value>>,
+    users: BTreeMap<String, Map<String, Value>>,
+    group_members: BTreeMap<String, BTreeSet<String>>,
     idps: BTreeMap<String, Map<String, Value>>,
     used_jtis: BTreeSet<String>,
     metrics: MockKeycloakMetrics,
@@ -911,6 +920,8 @@ impl MockKeycloakServer {
             client_roles: BTreeMap::new(),
             scope_mappings: BTreeMap::new(),
             groups: BTreeMap::new(),
+            users: BTreeMap::new(),
+            group_members: BTreeMap::new(),
             idps: BTreeMap::new(),
             used_jtis: BTreeSet::new(),
             metrics: MockKeycloakMetrics::default(),
@@ -1113,6 +1124,45 @@ impl MockKeycloakServer {
 
     fn set_fgap_v2_hide_children(&self, hide: bool) {
         self.state.lock().unwrap().fgap_v2_hide_children = hide;
+    }
+
+    fn seed_user(&self, id: &str, username: &str) {
+        let mut obj = Map::new();
+        obj.insert("id".to_owned(), Value::String(id.to_owned()));
+        obj.insert("username".to_owned(), Value::String(username.to_owned()));
+        self.state.lock().unwrap().users.insert(id.to_owned(), obj);
+    }
+
+    fn add_user_to_group_path(&self, full_path: &str, user_id: &str) {
+        let mut st = self.state.lock().unwrap();
+        let gid = st
+            .groups
+            .get(full_path)
+            .and_then(|g| g.get("id"))
+            .and_then(Value::as_str)
+            .expect("group path must be seeded before adding member")
+            .to_owned();
+        st.group_members
+            .entry(gid)
+            .or_default()
+            .insert(user_id.to_owned());
+    }
+
+    fn get_group_member_ids(&self, full_path: &str) -> BTreeSet<String> {
+        let st = self.state.lock().unwrap();
+        let Some(gid) = st
+            .groups
+            .get(full_path)
+            .and_then(|g| g.get("id"))
+            .and_then(Value::as_str)
+        else {
+            return BTreeSet::new();
+        };
+        st.group_members.get(gid).cloned().unwrap_or_default()
+    }
+
+    fn has_group_path(&self, full_path: &str) -> bool {
+        self.state.lock().unwrap().groups.contains_key(full_path)
     }
 
     fn insert_legacy_client_role(&self, client_id: &str, role_name: &str) -> Map<String, Value> {
@@ -1640,76 +1690,226 @@ fn route_mock_keycloak(
     }
 
     let groups_prefix = format!("{admin_prefix}groups/");
-    if let Some(rest) = path.strip_prefix(&groups_prefix)
-        && let Some((raw_gid, sub)) = rest.split_once('/')
-        && sub == "children"
-    {
-        let gid = url_decode(raw_gid);
-        let Some(parent_path) = st
-            .groups
-            .values()
-            .find(|g| g.get("id").and_then(Value::as_str) == Some(gid.as_str()))
-            .and_then(|g| g.get("path").and_then(Value::as_str))
-            .map(str::to_owned)
-        else {
-            return (
-                "404 Not Found",
-                json!({"error": "Could not find group"}).to_string(),
-            );
-        };
-        if method == "GET" {
-            st.metrics.group_lookups += 1;
-            if st.fgap_v2_hide_children {
-                return ("200 OK", "[]".to_owned());
-            }
-            let prefix = format!("{parent_path}/");
-            let children: Vec<Value> = st
+    if let Some(rest) = path.strip_prefix(&groups_prefix) {
+        if let Some((raw_gid, sub)) = rest.split_once('/') {
+            let gid = url_decode(raw_gid);
+            let Some(parent_path) = st
                 .groups
-                .iter()
-                .filter_map(|(full_path, obj)| {
-                    let tail = full_path.strip_prefix(&prefix)?;
-                    (!tail.contains('/') && !tail.is_empty()).then(|| Value::Object(obj.clone()))
-                })
-                .collect();
-            return ("200 OK", Value::Array(children).to_string());
-        }
-        if method == "POST" {
-            if let Some(forced) = st.force_group_create_status {
-                return (forced, json!({"error": "forced_group_error"}).to_string());
-            }
-            let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(body) else {
-                return (
-                    "400 Bad Request",
-                    json!({"error": "invalid_json"}).to_string(),
-                );
-            };
-            let Some(name) = obj
-                .get("name")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
+                .values()
+                .find(|g| g.get("id").and_then(Value::as_str) == Some(gid.as_str()))
+                .and_then(|g| g.get("path").and_then(Value::as_str))
+                .map(str::to_owned)
             else {
                 return (
-                    "400 Bad Request",
-                    json!({"error": "missing_group_name"}).to_string(),
+                    "404 Not Found",
+                    json!({"error": "Could not find group"}).to_string(),
                 );
             };
-            let child_path = format!("{parent_path}/{name}");
-            if st.groups.contains_key(&child_path) {
-                return (
-                    "409 Conflict",
-                    json!({"errorMessage": format!("Sibling group named '{name}' already exists.")})
-                        .to_string(),
-                );
+            if sub == "children" {
+                if method == "GET" {
+                    st.metrics.group_lookups += 1;
+                    if st.fgap_v2_hide_children {
+                        return ("200 OK", "[]".to_owned());
+                    }
+                    let q = parse_form_urlencoded(query);
+                    let first = q
+                        .get("first")
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    let max = q
+                        .get("max")
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(usize::MAX);
+                    let prefix = format!("{parent_path}/");
+                    let mut children: Vec<Value> = st
+                        .groups
+                        .iter()
+                        .filter_map(|(full_path, obj)| {
+                            let tail = full_path.strip_prefix(&prefix)?;
+                            if tail.contains('/') || tail.is_empty() {
+                                return None;
+                            }
+                            let mut cloned = obj.clone();
+                            cloned
+                                .entry("parentId".to_owned())
+                                .or_insert_with(|| Value::String(gid.clone()));
+                            let sub_prefix = format!("{full_path}/");
+                            let sub_count = st
+                                .groups
+                                .keys()
+                                .filter(|k| k.starts_with(&sub_prefix))
+                                .count();
+                            cloned.insert(
+                                "subGroupCount".to_owned(),
+                                Value::Number(serde_json::Number::from(sub_count as u64)),
+                            );
+                            Some(Value::Object(cloned))
+                        })
+                        .collect();
+                    let sliced: Vec<Value> = children.drain(..).skip(first).take(max).collect();
+                    return ("200 OK", Value::Array(sliced).to_string());
+                }
+                if method == "POST" {
+                    if let Some(forced) = st.force_group_create_status {
+                        return (forced, json!({"error": "forced_group_error"}).to_string());
+                    }
+                    let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(body) else {
+                        return (
+                            "400 Bad Request",
+                            json!({"error": "invalid_json"}).to_string(),
+                        );
+                    };
+                    let Some(name) = obj
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        return (
+                            "400 Bad Request",
+                            json!({"error": "missing_group_name"}).to_string(),
+                        );
+                    };
+                    let child_path = format!("{parent_path}/{name}");
+                    if st.groups.contains_key(&child_path) {
+                        return (
+                            "409 Conflict",
+                            json!({"errorMessage": format!("Sibling group named '{name}' already exists.")})
+                                .to_string(),
+                        );
+                    }
+                    let child_gid = format!("kc-group-uuid-{}", st.next_group_uuid_seq);
+                    st.next_group_uuid_seq += 1;
+                    let mut child = Map::new();
+                    child.insert("id".to_owned(), Value::String(child_gid));
+                    child.insert("name".to_owned(), Value::String(name.to_owned()));
+                    child.insert("path".to_owned(), Value::String(child_path.clone()));
+                    child.insert("parentId".to_owned(), Value::String(gid));
+                    st.groups.insert(child_path, child.clone());
+                    st.metrics.group_creates += 1;
+                    return ("201 Created", Value::Object(child).to_string());
+                }
             }
-            let child_gid = format!("kc-group-uuid-{}", st.next_group_uuid_seq);
-            st.next_group_uuid_seq += 1;
-            let mut child = Map::new();
-            child.insert("id".to_owned(), Value::String(child_gid));
-            child.insert("name".to_owned(), Value::String(name.to_owned()));
-            child.insert("path".to_owned(), Value::String(child_path.clone()));
-            st.groups.insert(child_path, child.clone());
-            st.metrics.group_creates += 1;
-            return ("201 Created", Value::Object(child).to_string());
+            if sub == "members" && method == "GET" {
+                let q = parse_form_urlencoded(query);
+                let first = q
+                    .get("first")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(0);
+                let max = q
+                    .get("max")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(usize::MAX);
+                let member_ids: Vec<String> = st
+                    .group_members
+                    .get(&gid)
+                    .map(|set| set.iter().cloned().collect())
+                    .unwrap_or_default();
+                let items: Vec<Value> = member_ids
+                    .into_iter()
+                    .skip(first)
+                    .take(max)
+                    .map(|uid| {
+                        st.users
+                            .get(&uid)
+                            .map(|u| Value::Object(u.clone()))
+                            .unwrap_or_else(|| json!({"id": uid, "username": uid}))
+                    })
+                    .collect();
+                return ("200 OK", Value::Array(items).to_string());
+            }
+        } else if method == "DELETE" && !rest.is_empty() {
+            let gid = url_decode(rest);
+            let found_path = st
+                .groups
+                .iter()
+                .find(|(_, g)| g.get("id").and_then(Value::as_str) == Some(gid.as_str()))
+                .map(|(p, _)| p.clone());
+            let Some(group_path) = found_path else {
+                return (
+                    "404 Not Found",
+                    json!({"error": "Could not find group"}).to_string(),
+                );
+            };
+            st.groups.remove(&group_path);
+            st.group_members.remove(&gid);
+            st.metrics.group_deletes += 1;
+            st.metrics.deleted_group_paths.push(group_path);
+            return ("204 No Content", String::new());
+        }
+    }
+
+    let users_path = format!("{admin_prefix}users");
+    if method == "GET" && path == users_path {
+        let q = parse_form_urlencoded(query);
+        let target_username = q.get("username").map(String::as_str);
+        let exact = q.get("exact").is_some_and(|v| v == "true");
+        let matched: Vec<Value> = st
+            .users
+            .values()
+            .filter(|u| match target_username {
+                Some(want) => u
+                    .get("username")
+                    .and_then(Value::as_str)
+                    .is_some_and(|got| {
+                        if exact {
+                            got == want
+                        } else {
+                            got.contains(want)
+                        }
+                    }),
+                None => true,
+            })
+            .map(|u| Value::Object(u.clone()))
+            .collect();
+        return ("200 OK", Value::Array(matched).to_string());
+    }
+    let users_prefix = format!("{admin_prefix}users/");
+    if let Some(rest) = path.strip_prefix(&users_prefix) {
+        if let Some((raw_uid, sub)) = rest.split_once('/') {
+            let uid = url_decode(raw_uid);
+            if let Some(raw_gid) = sub.strip_prefix("groups/") {
+                let gid = url_decode(raw_gid);
+                let Some(group_path) = st
+                    .groups
+                    .iter()
+                    .find(|(_, g)| g.get("id").and_then(Value::as_str) == Some(gid.as_str()))
+                    .map(|(p, _)| p.clone())
+                else {
+                    return (
+                        "404 Not Found",
+                        json!({"error": "Could not find group"}).to_string(),
+                    );
+                };
+                if !st.users.contains_key(&uid) {
+                    return (
+                        "404 Not Found",
+                        json!({"error": "Could not find user"}).to_string(),
+                    );
+                }
+                if method == "PUT" {
+                    st.group_members.entry(gid).or_default().insert(uid);
+                    st.metrics.group_member_adds += 1;
+                    st.metrics.membership_touched_group_paths.push(group_path);
+                    return ("204 No Content", String::new());
+                }
+                if method == "DELETE" {
+                    if let Some(set) = st.group_members.get_mut(&gid) {
+                        set.remove(&uid);
+                    }
+                    st.metrics.group_member_removes += 1;
+                    st.metrics.membership_touched_group_paths.push(group_path);
+                    return ("204 No Content", String::new());
+                }
+            }
+        } else if method == "GET" && !rest.is_empty() {
+            let uid = url_decode(rest);
+            return match st.users.get(&uid) {
+                Some(user_obj) => ("200 OK", Value::Object(user_obj.clone()).to_string()),
+                None => (
+                    "404 Not Found",
+                    json!({"error": "Could not find user"}).to_string(),
+                ),
+            };
         }
     }
 
@@ -8675,14 +8875,23 @@ async fn ux1a_mcp_clients_lifecycle_drift_repair_scopes_roles_isolation_and_remo
             .unwrap()["attributes"][ATTR_X509_SUBJECTDN],
         "CN=managed-desktop-v2.nordwerk.example.org"
     );
-    // Group reconciliation is strictly additive create-only (`bearbeiter` is never deleted),
-    // and legacy `stream-alpha` client roles / scope-mappings stay empty (#209).
+    // D-12 (#218): FGAP v2 desired-set pruning cleanly removes stale non-B3A/non-B4 leaf group
+    // `bearbeiter` when narrowed out of `application_roles`, while preserving protected platform /
+    // B4 groups (`admin`, `gitops`, `lead`) and legacy client roles / scope-mappings stay empty.
     assert!(
-        server
+        !server
             .get_child_group_names("nordwerk", "alpha")
             .contains("bearbeiter"),
-        "controller must never destructively delete canonical Realm Groups"
+        "D-12 desired-set pruning must remove stale non-B3A/non-B4 leaf group `bearbeiter`"
     );
+    for protected in ["admin", "gitops", "lead"] {
+        assert!(
+            server
+                .get_child_group_names("nordwerk", "alpha")
+                .contains(protected),
+            "protected platform/B4 group `{protected}` must never be pruned"
+        );
+    }
     assert!(server.get_client_role_names("stream-alpha").is_empty());
     assert!(
         server
@@ -12293,4 +12502,701 @@ async fn kernel_exchange_host_service_audiences_scoping_drift_repair_and_refusal
     );
 
     let _ = fs::remove_dir_all(sa_path.parent().unwrap());
+}
+
+#[tokio::test]
+async fn d12_fgap_v2_desired_set_group_pruning_preserves_b3a_b4_subgroups_and_denylist() {
+    let ctrl_key = TestRsaKeypair::from_prime_offsets("ctrl-d12-1", KEY_PAIR_CONTROLLER);
+    let key_a = TestRsaKeypair::from_prime_offsets("d12-alpha-k1", KEY_PAIR_STREAM_A_V1);
+    let host_issuer = "https://kubernetes.default.svc.cluster.local";
+    let entry_domain = "streams.werkhof.example.org";
+    let app_domain = "apps.werkhof.example.org";
+
+    let server = MockKeycloakServer::start(
+        "werkhof-d12",
+        "workspace-controller-d12",
+        &ctrl_key,
+        host_issuer,
+        false,
+    )
+    .await;
+    server.seed_stream_realm_group_parent("werkhof", "alpha");
+    for path in [
+        "/werkhof/alpha/betriebsrat",
+        "/werkhof/alpha/sbv",
+        "/werkhof/alpha/jav",
+        "/werkhof/alpha/governance",
+        "/werkhof/alpha/systemverwaltung",
+        "/werkhof/alpha/legacy-analyst",
+        "/werkhof/alpha/old-operator",
+        "/werkhof/alpha/nested-parent",
+        "/werkhof/alpha/nested-parent/child",
+        "/forgejo",
+        "/realm-management",
+    ] {
+        server.seed_realm_group(path);
+    }
+
+    let ctrl_jwt =
+        make_controller_sa_jwt(&ctrl_key, host_issuer, &server.realm_issuer(), "d12-001");
+    let sa_path = write_temp_sa_token("ws-d12-prune", &ctrl_jwt);
+    let mut cfg = server.adapter_config(sa_path.clone(), StreamClientIdTemplate::default());
+    cfg.app_domain = Some(app_domain.to_owned());
+    cfg.factory_name = Some("werkhof".to_owned());
+    cfg.group_scheme = CANONICAL_REALM_GROUP_SCHEME.to_owned();
+    assert!(
+        cfg.prune_stale_realm_groups,
+        "D-12 pruning defaults to true"
+    );
+
+    let fetcher = MapJwksFetcher::default();
+    fetcher.set_keys("alpha", &[&key_a]);
+    let alpha = StreamName::parse("alpha").unwrap();
+    let target = StreamIdentityTarget::new(alpha.clone(), Lifecycle::Active)
+        .with_applications(true)
+        .with_application_roles(vec!["admin".to_owned(), "operator".to_owned()]);
+
+    // 1. Blast-radius cap guard: when 2 stale groups exist (`legacy-analyst`, `old-operator`)
+    //    and max_group_prunes_per_pass == 1, MUST fail closed with ZERO deletions!
+    let mut capped_cfg = cfg.clone();
+    capped_cfg.max_group_prunes_per_pass = 1;
+    let capped_reconciler = IdentityReconciler::new(
+        IdentityReconcilerConfig::new(entry_domain).unwrap(),
+        fetcher.clone(),
+        KeycloakIdentityAdapter::new(capped_cfg).unwrap(),
+    );
+    let cap_err = capped_reconciler
+        .reconcile_stream(&target)
+        .await
+        .unwrap_err();
+    assert_eq!(cap_err.code(), "identity-admin-api-failed");
+    assert_eq!(
+        server.metrics().group_deletes,
+        0,
+        "blast-radius cap breach must abort BEFORE deleting any group"
+    );
+    assert!(server.has_group_path("/werkhof/alpha/legacy-analyst"));
+    assert!(server.has_group_path("/werkhof/alpha/old-operator"));
+
+    // 2. Normal D-12 desired-set pass: creates `operator`, prunes ONLY stale non-B3A/non-B4
+    //    leaf groups (`legacy-analyst`, `old-operator`), and NEVER deletes B3A, B4, platform,
+    //    non-leaf subgroups, `/forgejo`, or `/realm-management`.
+    let reconciler = IdentityReconciler::new(
+        IdentityReconcilerConfig::new(entry_domain).unwrap(),
+        fetcher.clone(),
+        KeycloakIdentityAdapter::new(cfg.clone()).unwrap(),
+    );
+    let outcome = reconciler.reconcile_stream(&target).await.unwrap();
+    assert!(matches!(
+        outcome.action,
+        ReconcileAction::Created | ReconcileAction::Updated
+    ));
+
+    let children = server.get_child_group_names("werkhof", "alpha");
+    assert!(
+        children.contains("operator"),
+        "desired role must be created"
+    );
+    assert!(
+        !children.contains("legacy-analyst"),
+        "stale non-B3A group must be pruned"
+    );
+    assert!(
+        !children.contains("old-operator"),
+        "stale non-B3A group must be pruned"
+    );
+    for preserved in [
+        "admin",
+        "gitops",
+        "lead",
+        "governance",
+        "systemverwaltung",
+        "betriebsrat",
+        "sbv",
+        "jav",
+        "nested-parent",
+    ] {
+        assert!(
+            children.contains(preserved),
+            "protected or non-leaf group `{preserved}` must never be pruned"
+        );
+    }
+    assert!(server.has_group_path("/werkhof/alpha/nested-parent/child"));
+    assert!(server.has_group_path("/forgejo"));
+    assert!(server.has_group_path("/realm-management"));
+    assert_eq!(
+        server
+            .metrics()
+            .deleted_group_paths
+            .iter()
+            .cloned()
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([
+            "/werkhof/alpha/legacy-analyst".to_owned(),
+            "/werkhof/alpha/old-operator".to_owned(),
+        ])
+    );
+
+    // 3. Re-running with same desired set is strictly idempotent (`Unchanged`, zero extra deletes).
+    let deletes_before = server.metrics().group_deletes;
+    assert_eq!(
+        reconciler.reconcile_stream(&target).await.unwrap().action,
+        ReconcileAction::Unchanged
+    );
+    assert_eq!(server.metrics().group_deletes, deletes_before);
+
+    // 4. Opting out via `prune_stale_realm_groups = false` preserves stale groups cleanly.
+    server.seed_realm_group("/werkhof/alpha/extra-keep");
+    let mut no_prune_cfg = cfg;
+    no_prune_cfg.prune_stale_realm_groups = false;
+    let no_prune_reconciler = IdentityReconciler::new(
+        IdentityReconcilerConfig::new(entry_domain).unwrap(),
+        fetcher,
+        KeycloakIdentityAdapter::new(no_prune_cfg).unwrap(),
+    );
+    let _ = no_prune_reconciler.reconcile_stream(&target).await.unwrap();
+    assert!(server.has_group_path("/werkhof/alpha/extra-keep"));
+    assert_eq!(server.metrics().group_deletes, deletes_before);
+
+    let _ = fs::remove_dir_all(sa_path.parent().unwrap());
+}
+
+#[tokio::test]
+async fn d12_live_e_auth_spiffe_mtls_group_projection_sync_and_fail_closed_guards() {
+    use workspace_controller::gate::{AsyncTlsServerStream, verify_exact_spiffe_uri_san};
+    use workspace_controller::identity::HttpKernelAuthorityProjectionClient;
+    use workspace_controller::kernel_transport::{HttpKernelTransport, KernelTransportConfig};
+
+    #[derive(Clone)]
+    struct MockDirectoryReply {
+        status_line: &'static str,
+        header_auth_epoch: Option<u64>,
+        body: Value,
+    }
+
+    let tmp_pki = common::TempDirGuard::new("d12-eauth-spiffe");
+    let server_spiffe = "spiffe://werkhof.example.org/kernel/node";
+    let client_spiffe =
+        "spiffe://werkhof.example.org/ns/workspace-controller/sa/workspace-controller-sa";
+    let pki = common::EphemeralSpiffePki::generate("Werkhof Test CA", server_spiffe, client_spiffe);
+    let server_tls_cfg = pki.build_tls13_mtls_server_config();
+
+    let next_reply: Arc<Mutex<MockDirectoryReply>> = Arc::new(Mutex::new(MockDirectoryReply {
+        status_line: "200 OK",
+        header_auth_epoch: Some(7),
+        body: json!({
+            "schema_version": "kernel-authority-directory/v1",
+            "factory": "werkhof",
+            "auth_epoch": 7,
+            "policy_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            "ledger_merkle_root": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+            "reference_date": "2026-12-03",
+            "group_scheme": "/{factory}/{stream}/{role}",
+            "longest_term": 365,
+            "self_only": false,
+            "streams": ["alpha"],
+            "emergency_subjects": [],
+            "units": [],
+            "sod_rules": [],
+            "roles": [
+                {"role": "operator", "stream": "alpha", "group_path": "/werkhof/alpha/operator", "bucket": "B2_Discretionary"},
+                {"role": "reviewer", "stream": "alpha", "group_path": "/werkhof/alpha/reviewer", "bucket": "B2_Discretionary"},
+                {"role": "betriebsrat", "stream": "alpha", "group_path": "/werkhof/alpha/betriebsrat", "bucket": "B3A_ElectedStatutory", "statutory_partition": "betriebsrat"},
+                {"role": "sbv", "stream": "alpha", "group_path": "/werkhof/alpha/sbv", "bucket": "B3A_ElectedStatutory", "statutory_partition": "sbv"},
+                {"role": "jav", "stream": "alpha", "group_path": "/werkhof/alpha/jav", "bucket": "B3A_ElectedStatutory", "statutory_partition": "jav"},
+                {"role": "custom-b3a", "stream": "alpha", "group_path": "/werkhof/alpha/custom-b3a", "bucket": "B3A_ElectedStatutory", "statutory_partition": "betriebsrat"},
+                {"role": "admin", "stream": "alpha", "group_path": "/werkhof/alpha/admin", "bucket": "B4_Tier0ControlPlane"},
+                {"role": "custom-b4", "stream": "alpha", "group_path": "/werkhof/alpha/custom-b4", "bucket": "B4_Tier0ControlPlane"}
+            ],
+            "accounts": [
+                {
+                    "account": "alice-sub",
+                    "self": false,
+                    "human": true,
+                    "tier0_dedicated": false,
+                    "home_unit": "werkstatt-nord",
+                    "units": ["werkstatt-nord"],
+                    "active_b3a_partitions": ["betriebsrat"],
+                    "memberships": [
+                        {"role": "operator", "stream": "alpha", "group_path": "/werkhof/alpha/operator", "bucket": "B2_Discretionary"},
+                        {"role": "betriebsrat", "stream": "alpha", "group_path": "/werkhof/alpha/betriebsrat", "bucket": "B3A_ElectedStatutory"},
+                        {"role": "admin", "stream": "alpha", "group_path": "/werkhof/alpha/admin", "bucket": "B4_Tier0ControlPlane"},
+                        {"role": "custom-b3a", "stream": "alpha", "group_path": "/werkhof/alpha/custom-b3a", "bucket": "B3A_ElectedStatutory"},
+                        {"role": "custom-b4", "stream": "alpha", "group_path": "/werkhof/alpha/custom-b4", "bucket": "B4_Tier0ControlPlane"}
+                    ]
+                },
+                {
+                    "account": "carol-sub",
+                    "idp_subject": "carol-sub",
+                    "self": false,
+                    "human": false,
+                    "tier0_dedicated": false,
+                    "units": [],
+                    "memberships": [
+                        {"role": "reviewer", "stream": "alpha", "group_path": "/werkhof/alpha/reviewer", "bucket": "B2_Discretionary"}
+                    ]
+                }
+            ]
+        }),
+    }));
+    type ObservedDirRequest = (String, String, BTreeMap<String, String>);
+    let observed_requests: Arc<Mutex<Vec<ObservedDirRequest>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let kernel_addr = listener.local_addr().unwrap();
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    let reply_state = Arc::clone(&next_reply);
+    let req_log = Arc::clone(&observed_requests);
+    let expected_client_id = client_spiffe.to_owned();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((tcp, _)) = accepted else { continue };
+                    let tls_cfg = Arc::clone(&server_tls_cfg);
+                    let reply_state = Arc::clone(&reply_state);
+                    let req_log = Arc::clone(&req_log);
+                    let expected_client_id = expected_client_id.clone();
+                    tokio::spawn(async move {
+                        let Ok(mut tls) = AsyncTlsServerStream::accept(tcp, tls_cfg).await else { return };
+                        let peer_certs = tls.peer_certificates().unwrap_or(&[]);
+                        assert!(
+                            verify_exact_spiffe_uri_san(&peer_certs[0], &expected_client_id).is_ok(),
+                            "mock kernel must verify exact client SPIFFE URI SAN"
+                        );
+                        let Ok((method, path, headers, _body)) = common::read_tls_http1_request(&mut tls).await else { return };
+                        assert!(
+                            !headers.contains_key("authorization"),
+                            "K2 violation: SPIFFE mTLS kernel request must carry zero Authorization header"
+                        );
+                        req_log.lock().unwrap().push((method, path, headers));
+                        let rep = reply_state.lock().unwrap().clone();
+                        let body_bytes = serde_json::to_vec(&rep.body).unwrap();
+                        let mut head = format!(
+                            "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                            rep.status_line,
+                            body_bytes.len()
+                        );
+                        if let Some(ep) = rep.header_auth_epoch {
+                            head.push_str(&format!("X-Nexus-Auth-Epoch: {ep}\r\n"));
+                        }
+                        head.push_str("\r\n");
+                        let _ = tls.write_all_plaintext(head.as_bytes()).await;
+                        let _ = tls.write_all_plaintext(&body_bytes).await;
+                        tls.shutdown().await;
+                    });
+                }
+            }
+        }
+    });
+
+    let spiffe_cfg = pki.client_spiffe_config(tmp_pki.path(), client_spiffe, server_spiffe);
+    let kcfg = KernelTransportConfig::spiffe_mtls(
+        format!("https://127.0.0.1:{}", kernel_addr.port()),
+        spiffe_cfg,
+        Duration::from_secs(4),
+    )
+    .unwrap();
+    let transport = HttpKernelTransport::from_config(&kcfg).unwrap();
+    let projection_client = Arc::new(HttpKernelAuthorityProjectionClient::new(transport));
+
+    let ctrl_key = TestRsaKeypair::from_prime_offsets("ctrl-eauth-1", KEY_PAIR_CONTROLLER);
+    let key_a = TestRsaKeypair::from_prime_offsets("eauth-alpha-k1", KEY_PAIR_STREAM_A_V1);
+    let host_issuer = "https://kubernetes.default.svc.cluster.local";
+    let entry_domain = "streams.werkhof.example.org";
+    let app_domain = "apps.werkhof.example.org";
+    let kc = MockKeycloakServer::start(
+        "werkhof-eauth",
+        "workspace-controller-eauth",
+        &ctrl_key,
+        host_issuer,
+        false,
+    )
+    .await;
+    kc.seed_stream_realm_group_parent("werkhof", "alpha");
+    for path in [
+        "/werkhof/alpha/operator",
+        "/werkhof/alpha/retired-role",
+        "/werkhof/alpha/betriebsrat",
+        "/werkhof/alpha/sbv",
+        "/werkhof/alpha/jav",
+        "/werkhof/alpha/custom-b3a",
+        "/werkhof/alpha/custom-b4",
+        "/werkhof/alpha/governance",
+        "/forgejo",
+    ] {
+        kc.seed_realm_group(path);
+    }
+    kc.seed_user("uid-alice", "alice-sub");
+    kc.seed_user("uid-bob", "bob-sub");
+    kc.seed_user("uid-carol", "carol-sub");
+    kc.seed_user("uid-br-chair", "br-chair");
+
+    kc.add_user_to_group_path("/werkhof/alpha/operator", "uid-bob");
+    kc.add_user_to_group_path("/werkhof/alpha/betriebsrat", "uid-br-chair");
+    kc.add_user_to_group_path("/werkhof/alpha/custom-b3a", "uid-br-chair");
+    kc.add_user_to_group_path("/werkhof/alpha/admin", "uid-bob");
+    kc.add_user_to_group_path("/werkhof/alpha/custom-b4", "uid-bob");
+
+    let ctrl_jwt = make_controller_sa_jwt(&ctrl_key, host_issuer, &kc.realm_issuer(), "eauth-001");
+    let sa_path = write_temp_sa_token("ws-d12-eauth", &ctrl_jwt);
+    let mut cfg = kc.adapter_config(sa_path.clone(), StreamClientIdTemplate::default());
+    cfg.app_domain = Some(app_domain.to_owned());
+    cfg.factory_name = Some("werkhof".to_owned());
+    cfg.kernel_audience = Some("werkhof-kernel".to_owned());
+    cfg.group_scheme = CANONICAL_REALM_GROUP_SCHEME.to_owned();
+    cfg.e_auth_sync_enabled = true;
+
+    let adapter = KeycloakIdentityAdapter::new(cfg.clone())
+        .unwrap()
+        .with_authority_projection_source(Arc::clone(&projection_client) as Arc<_>);
+    let fetcher = MapJwksFetcher::default();
+    fetcher.set_keys("alpha", &[&key_a]);
+    let reconciler = IdentityReconciler::new(
+        IdentityReconcilerConfig::new(entry_domain).unwrap(),
+        fetcher.clone(),
+        adapter,
+    );
+    let alpha = StreamName::parse("alpha").unwrap();
+    let target = StreamIdentityTarget::new(alpha.clone(), Lifecycle::Active)
+        .with_uses_kernel(true)
+        .with_applications(true)
+        .with_application_roles(vec![
+            "admin".to_owned(),
+            "operator".to_owned(),
+            "reviewer".to_owned(),
+        ]);
+
+    // 1. Live e_auth sync pass over real TLS 1.3 SPIFFE mTLS:
+    let outcome = reconciler.reconcile_stream(&target).await.unwrap();
+    assert!(matches!(
+        outcome.action,
+        ReconcileAction::Created | ReconcileAction::Updated
+    ));
+
+    {
+        let reqs = observed_requests.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].0, "POST");
+        assert_eq!(reqs[0].1, "/v1/authority/directory");
+    }
+
+    assert!(!kc.has_group_path("/werkhof/alpha/retired-role"));
+    assert!(kc.has_group_path("/werkhof/alpha/reviewer"));
+    assert_eq!(
+        kc.get_group_member_ids("/werkhof/alpha/operator"),
+        BTreeSet::from(["uid-alice".to_owned()]),
+        "alice added and stale bob removed from managed non-B3A group `operator`"
+    );
+    assert_eq!(
+        kc.get_group_member_ids("/werkhof/alpha/reviewer"),
+        BTreeSet::from(["uid-carol".to_owned()]),
+        "carol added to managed non-B3A group `reviewer`"
+    );
+
+    for protected_path in [
+        "/werkhof/alpha/betriebsrat",
+        "/werkhof/alpha/sbv",
+        "/werkhof/alpha/jav",
+        "/werkhof/alpha/custom-b3a",
+        "/werkhof/alpha/admin",
+        "/werkhof/alpha/gitops",
+        "/werkhof/alpha/lead",
+        "/werkhof/alpha/governance",
+        "/werkhof/alpha/custom-b4",
+        "/forgejo",
+    ] {
+        assert!(
+            kc.has_group_path(protected_path),
+            "{protected_path} must never be pruned"
+        );
+        assert!(
+            !kc.metrics()
+                .membership_touched_group_paths
+                .iter()
+                .any(|p| p == protected_path),
+            "protected group `{protected_path}` memberships must NEVER be mutated by e_auth sync"
+        );
+    }
+    assert_eq!(
+        kc.get_group_member_ids("/werkhof/alpha/betriebsrat"),
+        BTreeSet::from(["uid-br-chair".to_owned()])
+    );
+    assert_eq!(
+        kc.get_group_member_ids("/werkhof/alpha/custom-b3a"),
+        BTreeSet::from(["uid-br-chair".to_owned()])
+    );
+    assert_eq!(
+        kc.get_group_member_ids("/werkhof/alpha/admin"),
+        BTreeSet::from(["uid-bob".to_owned()])
+    );
+    assert_eq!(
+        kc.get_group_member_ids("/werkhof/alpha/custom-b4"),
+        BTreeSet::from(["uid-bob".to_owned()])
+    );
+
+    // 2. Subsequent pass sends monotonic `X-Nexus-Min-Epoch: 7` header and fails closed on
+    //    rollback, header/body mismatch, self_only, or empty accounts!
+    kc.seed_realm_group("/werkhof/alpha/should-not-prune-on-error");
+    let deletes_before = kc.metrics().group_deletes;
+    let member_removes_before = kc.metrics().group_member_removes;
+
+    let fail_closed_replies = vec![
+        (
+            "auth-epoch-rollback",
+            MockDirectoryReply {
+                status_line: "200 OK",
+                header_auth_epoch: Some(6),
+                body: json!({
+                    "schema_version": "kernel-authority-directory/v1",
+                    "factory": "werkhof",
+                    "auth_epoch": 6,
+                    "self_only": false,
+                    "roles": [{"role": "operator", "stream": "alpha", "bucket": "B2_Discretionary"}],
+                    "accounts": [{"account": "alice-sub", "memberships": [{"role": "operator", "stream": "alpha"}]}]
+                }),
+            },
+        ),
+        (
+            "header-body-epoch-mismatch",
+            MockDirectoryReply {
+                status_line: "200 OK",
+                header_auth_epoch: Some(9),
+                body: json!({
+                    "schema_version": "kernel-authority-directory/v1",
+                    "factory": "werkhof",
+                    "auth_epoch": 8,
+                    "self_only": false,
+                    "roles": [{"role": "operator", "stream": "alpha", "bucket": "B2_Discretionary"}],
+                    "accounts": [{"account": "alice-sub", "memberships": [{"role": "operator", "stream": "alpha"}]}]
+                }),
+            },
+        ),
+        (
+            "self-only-non-authoritative",
+            MockDirectoryReply {
+                status_line: "200 OK",
+                header_auth_epoch: Some(8),
+                body: json!({
+                    "schema_version": "kernel-authority-directory/v1",
+                    "factory": "werkhof",
+                    "auth_epoch": 8,
+                    "self_only": true,
+                    "roles": [{"role": "operator", "stream": "alpha", "bucket": "B2_Discretionary"}],
+                    "accounts": [{"account": "alice-sub", "memberships": [{"role": "operator", "stream": "alpha"}]}]
+                }),
+            },
+        ),
+        (
+            "empty-accounts-against-non-empty-groups",
+            MockDirectoryReply {
+                status_line: "200 OK",
+                header_auth_epoch: Some(8),
+                body: json!({
+                    "schema_version": "kernel-authority-directory/v1",
+                    "factory": "werkhof",
+                    "auth_epoch": 8,
+                    "self_only": false,
+                    "roles": [{"role": "operator", "stream": "alpha", "bucket": "B2_Discretionary"}],
+                    "accounts": []
+                }),
+            },
+        ),
+    ];
+
+    for (label, reply) in fail_closed_replies {
+        *next_reply.lock().unwrap() = reply;
+        let err = reconciler.reconcile_stream(&target).await.unwrap_err();
+        assert!(!err.code().is_empty(), "{label} must fail closed");
+        assert_eq!(
+            kc.metrics().group_deletes,
+            deletes_before,
+            "{label} must perform ZERO group deletions"
+        );
+        assert_eq!(
+            kc.metrics().group_member_removes,
+            member_removes_before,
+            "{label} must perform ZERO membership removals"
+        );
+        assert!(kc.has_group_path("/werkhof/alpha/should-not-prune-on-error"));
+    }
+
+    {
+        let reqs = observed_requests.lock().unwrap();
+        assert!(
+            reqs.iter()
+                .skip(1)
+                .any(|(_, _, hdrs)| hdrs.get("x-nexus-min-epoch").map(String::as_str) == Some("7")),
+            "controller must send monotonic X-Nexus-Min-Epoch header on subsequent directory syncs"
+        );
+    }
+
+    // 3. Blast-radius cap on membership prunes (`max_membership_prunes_per_pass = 1` when 2 stale
+    //    members exist in `operator`) MUST fail closed with ZERO membership removals!
+    kc.add_user_to_group_path("/werkhof/alpha/operator", "uid-bob");
+    kc.add_user_to_group_path("/werkhof/alpha/operator", "uid-carol");
+    *next_reply.lock().unwrap() = MockDirectoryReply {
+        status_line: "200 OK",
+        header_auth_epoch: Some(8),
+        body: json!({
+            "schema_version": "kernel-authority-directory/v1",
+            "factory": "werkhof",
+            "auth_epoch": 8,
+            "self_only": false,
+            "roles": [{"role": "operator", "stream": "alpha", "bucket": "B2_Discretionary"}],
+            "accounts": [{"account": "alice-sub", "memberships": [{"role": "operator", "stream": "alpha"}]}]
+        }),
+    };
+    let mut member_cap_cfg = cfg;
+    member_cap_cfg.max_membership_prunes_per_pass = 1;
+    let member_cap_adapter = KeycloakIdentityAdapter::new(member_cap_cfg)
+        .unwrap()
+        .with_authority_projection_source(Arc::clone(&projection_client) as Arc<_>);
+    let member_cap_reconciler = IdentityReconciler::new(
+        IdentityReconcilerConfig::new(entry_domain).unwrap(),
+        fetcher,
+        member_cap_adapter,
+    );
+    let mcap_err = member_cap_reconciler
+        .reconcile_stream(&target)
+        .await
+        .unwrap_err();
+    assert_eq!(mcap_err.code(), "identity-admin-api-failed");
+    assert_eq!(
+        kc.metrics().group_member_removes,
+        member_removes_before,
+        "membership prune blast-radius cap must abort BEFORE removing any member"
+    );
+
+    let _ = stop_tx.send(());
+    let _ = fs::remove_dir_all(sa_path.parent().unwrap());
+}
+
+#[test]
+fn d12_runtime_config_env_vars_and_standalone_e_auth_fail_closed() {
+    use workspace_controller::serve::ServeSubsystemsConfig;
+
+    let ctrl_cfg = ControllerConfig {
+        namespace: DnsLabel::parse("ws-ctrl", "namespace").unwrap(),
+        lease_name: DnsLabel::parse("ws-lease", "leaseName").unwrap(),
+        holder_identity: "d12-env-replica".to_owned(),
+        lease_duration_secs: 15,
+        lease_renew_interval_secs: 1,
+        probe_listen_addr: "127.0.0.1:0".parse().unwrap(),
+        shutdown_grace_secs: 5,
+        log_level: LogLevel::Info,
+        otel_endpoint: None,
+        otel_service_name: "d12-test".to_owned(),
+        otel_headers: Redacted::new(Vec::new()),
+        installation_name: Some(DnsLabel::parse("d12-inst", "installationName").unwrap()),
+        webhook_hmac_secret: None,
+    };
+
+    let base_env = |extra: &[(&'static str, &'static str)]| {
+        let mut map = BTreeMap::from([
+            (
+                "WORKSPACE_CONTROLLER_IDENTITY_ADMIN_URL",
+                "https://id.werkhof.example.org/admin/realms/werkhof",
+            ),
+            (
+                "WORKSPACE_CONTROLLER_IDENTITY_ISSUER",
+                "https://id.werkhof.example.org/realms/werkhof",
+            ),
+            (
+                "WORKSPACE_CONTROLLER_LABEL_PREFIX",
+                "ws.werkhof.example.org",
+            ),
+            (
+                "WORKSPACE_CONTROLLER_ENTRY_DOMAIN",
+                "streams.werkhof.example.org",
+            ),
+            (
+                "WORKSPACE_CONTROLLER_IDENTITY_CLIENT_ID",
+                "workspace-controller",
+            ),
+        ]);
+        for &(k, v) in extra {
+            map.insert(k, v);
+        }
+        move |k: &str| map.get(k).map(|v| (*v).to_owned())
+    };
+
+    let parsed = IdentityRuntimeConfig::from_controller_config_and_env(
+        &ctrl_cfg,
+        base_env(&[
+            ("WORKSPACE_CONTROLLER_IDENTITY_PRUNE_STALE_GROUPS", "false"),
+            (
+                "WORKSPACE_CONTROLLER_IDENTITY_MAX_GROUP_PRUNES_PER_PASS",
+                "100",
+            ),
+            ("WORKSPACE_CONTROLLER_IDENTITY_E_AUTH_SYNC_ENABLED", "true"),
+            (
+                "WORKSPACE_CONTROLLER_IDENTITY_MAX_MEMBERSHIP_PRUNES_PER_PASS",
+                "500",
+            ),
+        ]),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(!parsed.keycloak().prune_stale_realm_groups);
+    assert_eq!(parsed.keycloak().max_group_prunes_per_pass, 100);
+    assert!(parsed.keycloak().e_auth_sync_enabled);
+    assert_eq!(parsed.keycloak().max_membership_prunes_per_pass, 500);
+
+    for (bad, expected_substr) in [
+        (
+            ("WORKSPACE_CONTROLLER_IDENTITY_PRUNE_STALE_GROUPS", "maybe"),
+            "boolean",
+        ),
+        (
+            (
+                "WORKSPACE_CONTROLLER_IDENTITY_MAX_GROUP_PRUNES_PER_PASS",
+                "0",
+            ),
+            "1..=100",
+        ),
+        (
+            (
+                "WORKSPACE_CONTROLLER_IDENTITY_MAX_GROUP_PRUNES_PER_PASS",
+                "101",
+            ),
+            "1..=100",
+        ),
+        (
+            ("WORKSPACE_CONTROLLER_IDENTITY_E_AUTH_SYNC_ENABLED", "yes"),
+            "boolean",
+        ),
+        (
+            (
+                "WORKSPACE_CONTROLLER_IDENTITY_MAX_MEMBERSHIP_PRUNES_PER_PASS",
+                "0",
+            ),
+            "1..=500",
+        ),
+        (
+            (
+                "WORKSPACE_CONTROLLER_IDENTITY_MAX_MEMBERSHIP_PRUNES_PER_PASS",
+                "501",
+            ),
+            "1..=500",
+        ),
+    ] {
+        let err =
+            IdentityRuntimeConfig::from_controller_config_and_env(&ctrl_cfg, base_env(&[bad]))
+                .unwrap_err();
+        assert!(
+            err.to_string().contains(expected_substr),
+            "expected fail-closed config rejection `{expected_substr}` for {bad:?}, got `{err}`"
+        );
+    }
+
+    assert!(
+        ServeSubsystemsConfig::from_controller_config_and_env(
+            &ctrl_cfg,
+            base_env(&[("WORKSPACE_CONTROLLER_IDENTITY_E_AUTH_SYNC_ENABLED", "true")]),
+        )
+        .is_err(),
+        "standalone mode must fail closed when WORKSPACE_CONTROLLER_IDENTITY_E_AUTH_SYNC_ENABLED=true"
+    );
 }

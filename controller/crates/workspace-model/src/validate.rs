@@ -19,9 +19,13 @@ use crate::declarations::{
 };
 use crate::domain::{AccessMode, Lifecycle, PoolKind, RuntimeKind, validate_rfc1035_label};
 use crate::enterprise::{
-    AuthoritySubjectContext, EnterpriseBindingFile, KERNEL_GENERATED_REPO_PATH,
-    KernelGeneratedFile, is_valid_authority_entity_subject, is_valid_authority_row_subject,
-    match_group_subject_against_scheme, match_role_path_against_scheme, split_optional_unit_suffix,
+    AuthoritySubjectContext, B3aRoleTransitionVerdict, DelegMode, DynamicUnitPlacementVerdict,
+    DynamicUnitTemplateSpec, EnterpriseBindingFile, KERNEL_GENERATED_REPO_PATH,
+    KernelGeneratedFile, PartitionDeclarationSpec, PartitionKeySpec, RoleBucket, RolePolicySpec,
+    UnitPolicySpec, classify_b3a_role_transition, classify_dynamic_unit_placement,
+    is_canonical_b3a_role, is_canonical_b4_root_unit, is_valid_authority_entity_subject,
+    is_valid_authority_row_subject, match_group_subject_against_scheme,
+    match_role_path_against_scheme, split_optional_unit_suffix,
 };
 use crate::quantities::{
     CpuMillicores, ExactBytes, is_derived_mcp_resource_uri_for_app_domain, is_ipv4_literal_host,
@@ -138,12 +142,116 @@ pub struct ValidationOptions {
     pub host_k8s_minor: Option<(u64, u64)>,
 }
 
-/// Runs all cross-file and `base`-vs-`head` PR validation rules deterministically.
+/// Trusted `B3A` statutory partition co-signature policy extracted strictly from merge `base`
+/// (`MF-7`, `SF-8`, `SPEC.md` §8.4).
+///
+/// Public keys from `head` are NEVER admitted into this policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaseB3aPartitionPolicy {
+    pub partition_id: String,
+    pub cosign_keys: Vec<PartitionKeySpec>,
+    pub min_signatures: u64,
+}
+
+/// Extracts all trusted `B3A` statutory partition verification policies strictly from merge `base`
+/// (`MF-7`, `SF-8`, `SPEC.md` §8.4).
+#[must_use]
+pub fn collect_base_b3a_partitions(
+    base: &DeclarationSet,
+) -> BTreeMap<String, BaseB3aPartitionPolicy> {
+    let mut out: BTreeMap<String, BaseB3aPartitionPolicy> = BTreeMap::new();
+    if base.is_empty_bootstrap() {
+        return out;
+    }
+
+    fn register_partition(
+        out: &mut BTreeMap<String, BaseB3aPartitionPolicy>,
+        pid: &str,
+        keys: &[PartitionKeySpec],
+        min_sigs: u64,
+        authoritative: bool,
+    ) {
+        let entry = out
+            .entry(pid.to_owned())
+            .or_insert_with(|| BaseB3aPartitionPolicy {
+                partition_id: pid.to_owned(),
+                cosign_keys: Vec::new(),
+                min_signatures: min_sigs.max(1),
+            });
+        if authoritative {
+            entry.min_signatures = entry.min_signatures.max(min_sigs.max(1));
+        }
+        for k in keys {
+            if !entry
+                .cosign_keys
+                .iter()
+                .any(|e| e.id == k.id || e.public == k.public)
+            {
+                entry.cosign_keys.push(k.clone());
+            }
+        }
+    }
+
+    if let Some(ref ent_doc) = base.enterprise {
+        let ent = &ent_doc.doc;
+        for (pid, part) in &ent.statutory_partitions {
+            if part.bucket.is_b3a() {
+                register_partition(&mut out, pid, &part.cosign_keys, part.min_signatures, true);
+            }
+        }
+        for (role_name, spec) in &ent.role_specs {
+            if spec.effective_bucket(role_name, &ent.statutory_partitions)
+                == Some(RoleBucket::B3aElectedStatutory)
+            {
+                let pid = spec.effective_partition_id(role_name);
+                register_partition(&mut out, &pid, &spec.partition_keys, 1, false);
+            }
+        }
+    }
+
+    if let Some(ref kgen_doc) = base.kernel_generated {
+        let kgen = &kgen_doc.doc;
+        for (pid, part) in &kgen.authority_statutory_partitions {
+            if part.bucket.is_b3a() && !out.contains_key(pid) {
+                register_partition(&mut out, pid, &part.cosign_keys, part.min_signatures, true);
+            }
+        }
+        for (role_name, spec) in &kgen.authority_role_specs {
+            if spec.effective_bucket(role_name, &kgen.authority_statutory_partitions)
+                == Some(RoleBucket::B3aElectedStatutory)
+            {
+                let pid = spec.effective_partition_id(role_name);
+                if !out.contains_key(&pid) {
+                    register_partition(&mut out, &pid, &spec.partition_keys, 1, false);
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Runs all cross-file and `base`-vs-`head` PR validation rules deterministically without any
+/// verified `B3A` partition co-signatures (fail-closed offline default).
 #[must_use]
 pub fn validate_declaration_pr(
     base: &DeclarationSet,
     head: &DeclarationSet,
     opts: &ValidationOptions,
+) -> Vec<ValidationFinding> {
+    validate_declaration_pr_with_verified_partitions(base, head, opts, &BTreeSet::new())
+}
+
+/// Runs all cross-file and `base`-vs-`head` PR validation rules deterministically, admitting
+/// `B3A` statutory partition changes strictly for partition IDs present in
+/// `verified_b3a_partitions` (cryptographically verified against merge `base` keys by the PR
+/// gate pipeline, `SPEC.md` §8.4, `MF-7`, `SF-8`).
+#[must_use]
+pub fn validate_declaration_pr_with_verified_partitions(
+    base: &DeclarationSet,
+    head: &DeclarationSet,
+    opts: &ValidationOptions,
+    verified_b3a_partitions: &BTreeSet<String>,
 ) -> Vec<ValidationFinding> {
     let mut findings = Vec::new();
     check_required_files(base, head, &mut findings);
@@ -157,6 +265,7 @@ pub fn validate_declaration_pr(
     check_stream_refs_offers_and_reaches(head, &mut findings);
     check_installation_consistency_and_w31(head, &mut findings);
     check_enterprise_and_kernel_slots(base, head, &mut findings);
+    check_b3a_partition_lock_and_dynamic_units(base, head, verified_b3a_partitions, &mut findings);
     check_binding_adapters_slots(base, head, &mut findings);
     check_core_schedulers(base, head, &mut findings);
     check_stream_push_broker(head, &mut findings);
@@ -4829,6 +4938,940 @@ fn check_enterprise_and_kernel_for_side(
                         "`declarations.adapters.{adapter_name}.id` must be distinct from controller and kernel SPIFFE IDs (`SPEC.md` §8.4)"
                     ),
                 );
+            }
+        }
+    }
+}
+
+/// Enforces the `MF-7` / `SF-8` `B3A` elected statutory role partition lock and the unconditional
+/// dynamic project-unit prohibition under `B3A` and `B4`/`alle` (`SPEC.md` §8.4).
+fn check_b3a_partition_lock_and_dynamic_units(
+    base: &DeclarationSet,
+    head: &DeclarationSet,
+    verified_b3a_partitions: &BTreeSet<String>,
+    findings: &mut Vec<ValidationFinding>,
+) {
+    // 1. Enterprise role & statutory partition lock (`base` vs `head`) + `head` structural S2 invariants.
+    check_b3a_roles_and_partitions_for_enterprise(base, head, verified_b3a_partitions, findings);
+
+    // 2. Generated kernel `declarations.authority` B3A lock (`base` vs `head`) + cross-file parity.
+    check_b3a_roles_and_partitions_for_authority(base, head, verified_b3a_partitions, findings);
+
+    // 3. Unconditional dynamic project-unit guard (`FORBID_STATUTORY_PARTITION` & `FORBID_TIER0_ROOT`)
+    //    across both `enterprise/<enterprise>.yaml` and `kernel/enterprise.generated.yaml`.
+    if let Some(ref head_ent) = head.enterprise {
+        check_dynamic_units_for_tree(
+            head_ent,
+            &head_ent.doc.unit_specs,
+            &head_ent.doc.statutory_partitions,
+            &head_ent.doc.dynamic_unit_templates,
+            &[],
+            findings,
+        );
+    }
+    if let Some(ref head_kgen) = head.kernel_generated {
+        let mut combined_partitions = head_kgen.doc.authority_statutory_partitions.clone();
+        if let Some(ref head_ent) = head.enterprise {
+            for (k, v) in &head_ent.doc.statutory_partitions {
+                combined_partitions
+                    .entry(k.clone())
+                    .or_insert_with(|| v.clone());
+            }
+        }
+        check_dynamic_units_for_tree(
+            head_kgen,
+            &head_kgen.doc.authority_unit_specs,
+            &combined_partitions,
+            &head_kgen.doc.authority_dynamic_unit_templates,
+            &head_kgen.doc.authority_rows,
+            findings,
+        );
+    }
+}
+
+fn check_b3a_roles_and_partitions_for_enterprise(
+    base: &DeclarationSet,
+    head: &DeclarationSet,
+    verified_b3a_partitions: &BTreeSet<String>,
+    findings: &mut Vec<ValidationFinding>,
+) {
+    let base_ent = (!base.is_empty_bootstrap())
+        .then_some(base.enterprise.as_ref())
+        .flatten();
+    let head_ent = head.enterprise.as_ref();
+
+    let mut base_b3a_roles: BTreeMap<&str, (&RolePolicySpec, String)> = BTreeMap::new();
+    if let Some(b_ent) = base_ent {
+        for (role_name, spec) in &b_ent.doc.role_specs {
+            if spec.effective_bucket(role_name, &b_ent.doc.statutory_partitions)
+                == Some(RoleBucket::B3aElectedStatutory)
+            {
+                let pid = spec.effective_partition_id(role_name);
+                base_b3a_roles.insert(role_name.as_str(), (spec, pid));
+            }
+        }
+    }
+
+    // If `enterprise/<enterprise>.yaml` was removed while `base` declared B3A roles or partitions,
+    // fail closed unless every affected B3A partition is co-signed.
+    if let (Some(b_ent), None) = (base_ent, head_ent) {
+        let mut reported = BTreeSet::new();
+        for (role_name, (_, pid)) in &base_b3a_roles {
+            if !verified_b3a_partitions.contains(pid) && reported.insert(pid.clone()) {
+                findings.push(ValidationFinding::new(
+                    "b3a-partition-cosign-required",
+                    TreeSide::Head,
+                    &b_ent.path,
+                    1,
+                    1,
+                    "MF-7",
+                    format!(
+                        "removing `B3A` elected statutory role `{role_name}` (partition `{pid}`) requires a verified `nexus-partition-cosign-v1` attestation signed by merge `base` partition keys (`SPEC.md` §8.4)"
+                    ),
+                ));
+            }
+        }
+        for (pid, part) in &b_ent.doc.statutory_partitions {
+            if part.bucket.is_b3a()
+                && !verified_b3a_partitions.contains(pid)
+                && reported.insert(pid.clone())
+            {
+                findings.push(ValidationFinding::new(
+                    "b3a-partition-cosign-required",
+                    TreeSide::Head,
+                    &b_ent.path,
+                    1,
+                    1,
+                    "MF-7",
+                    format!(
+                        "removing `B3A` statutory partition `{pid}` requires a verified `nexus-partition-cosign-v1` attestation signed by merge `base` partition keys (`SPEC.md` §8.4)"
+                    ),
+                ));
+            }
+        }
+        return;
+    }
+
+    let Some(h_ent) = head_ent else {
+        return;
+    };
+
+    let mut all_role_names: BTreeSet<&str> = BTreeSet::new();
+    all_role_names.extend(base_b3a_roles.keys().copied());
+    all_role_names.extend(h_ent.doc.role_specs.keys().map(String::as_str));
+
+    for role_name in all_role_names {
+        let base_entry = base_b3a_roles.get(role_name);
+        let existed_in_base_as_b3a = base_entry.is_some();
+        let base_spec = base_entry.map(|(s, _)| *s);
+        let base_explicit_b3a =
+            base_spec.is_some_and(|s| s.bucket == Some(RoleBucket::B3aElectedStatutory));
+        let head_spec = h_ent.doc.role_specs.get(role_name);
+        let partition_id = base_entry
+            .map(|(_, pid)| pid.clone())
+            .or_else(|| head_spec.map(|s| s.effective_partition_id(role_name)))
+            .unwrap_or_else(|| role_name.to_owned());
+
+        let head_bucket_for_classifier = match head_spec {
+            None => None,
+            Some(hs) if hs.bucket.is_some() => hs.bucket,
+            Some(_) if base_explicit_b3a => None,
+            Some(hs) => hs.effective_bucket(role_name, &h_ent.doc.statutory_partitions),
+        };
+        let role_spec_mutated = base_spec.is_some() && head_spec != base_spec;
+        let partition_cosigned = verified_b3a_partitions.contains(&partition_id);
+
+        let verdict = classify_b3a_role_transition(
+            is_canonical_b3a_role(role_name),
+            existed_in_base_as_b3a,
+            head_spec.is_some(),
+            base_explicit_b3a,
+            head_bucket_for_classifier,
+            head_spec.and_then(|s| s.delegable),
+            head_spec.and_then(|s| s.deleg_mode),
+            head_spec.and_then(|s| s.max_deleg_days),
+            head_spec.and_then(|s| s.exempt_from_longest_term),
+            role_spec_mutated,
+            partition_cosigned,
+        );
+
+        let role_ptr = if head_spec.is_some() {
+            join_pointer("/enterprise/roles", role_name)
+        } else {
+            "/enterprise/roles".to_owned()
+        };
+
+        match verdict {
+            B3aRoleTransitionVerdict::Admitted => {}
+            B3aRoleTransitionVerdict::RejectedCosignRequired => {
+                push_head(
+                    findings,
+                    h_ent,
+                    &role_ptr,
+                    "b3a-partition-cosign-required",
+                    "MF-7",
+                    format!(
+                        "`B3A` elected statutory role `{role_name}` (partition `{partition_id}`) cannot be re-bucketed, weakened, modified, or removed without a verified `nexus-partition-cosign-v1` attestation signed by merge `base` partition keys (`SPEC.md` §8.4, `MF-7`, `SF-8`)"
+                    ),
+                );
+                if is_canonical_b3a_role(role_name)
+                    && head_spec
+                        .and_then(|s| s.bucket)
+                        .is_some_and(|b| !b.is_b3a())
+                {
+                    push_head(
+                        findings,
+                        h_ent,
+                        &join_pointer(&role_ptr, "bucket"),
+                        "b3a-canonical-role-bucket-invalid",
+                        "MF-7",
+                        format!(
+                            "canonical `B3A` elected statutory role `{role_name}` must declare `bucket: B3A_ElectedStatutory` (`SPEC.md` §8.4, `MF-7`, `SF-8`)"
+                        ),
+                    );
+                }
+            }
+            B3aRoleTransitionVerdict::RejectedCanonicalBucketInvalid => {
+                push_head(
+                    findings,
+                    h_ent,
+                    &join_pointer(&role_ptr, "bucket"),
+                    "b3a-canonical-role-bucket-invalid",
+                    "MF-7",
+                    format!(
+                        "canonical `B3A` elected statutory role `{role_name}` must declare `bucket: B3A_ElectedStatutory` (`SPEC.md` §8.4, `MF-7`, `SF-8`)"
+                    ),
+                );
+            }
+            B3aRoleTransitionVerdict::RejectedB3aInvariantViolation => {
+                push_head(
+                    findings,
+                    h_ent,
+                    &role_ptr,
+                    "b3a-role-invariant-violation",
+                    "MF-7",
+                    format!(
+                        "`B3A` elected statutory role `{role_name}` must keep `delegable: false`, `deleg_mode: None`, `max_deleg_days: 0`, and `exempt_from_longest_term: true` (`SPEC.md` §8.4, `MF-7`, `SF-8`)"
+                    ),
+                );
+            }
+        }
+
+        // Structural non-delegability check for `B3B_AppointedOversight` and `B4_Tier0ControlPlane` (`SF-8`).
+        if let Some(hs) = head_spec
+            && let Some(eff) = hs.effective_bucket(role_name, &h_ent.doc.statutory_partitions)
+            && matches!(
+                eff,
+                RoleBucket::B3bAppointedOversight | RoleBucket::B4Tier0ControlPlane
+            )
+            && is_spec_delegable(hs)
+        {
+            push_head(
+                findings,
+                h_ent,
+                &role_ptr,
+                "non-delegable-bucket-violation",
+                "SF-8",
+                format!(
+                    "role `{role_name}` in bucket `{}` is strictly non-delegable (`delegable: false`, `deleg_mode: None`, `max_deleg_days: 0`; `SPEC.md` §8.4, `SF-8`)",
+                    eff.as_str()
+                ),
+            );
+        }
+    }
+
+    // Statutory partition mutations (`enterprise.statutoryPartitions.<p>`) on any `base` B3A partition.
+    if let Some(b_ent) = base_ent {
+        for (pid, b_part) in &b_ent.doc.statutory_partitions {
+            if !b_part.bucket.is_b3a() {
+                continue;
+            }
+            let h_part = h_ent.doc.statutory_partitions.get(pid);
+            if h_part != Some(b_part) && !verified_b3a_partitions.contains(pid) {
+                let ptr = if h_part.is_some() {
+                    join_pointer("/enterprise/statutoryPartitions", pid)
+                } else {
+                    "/enterprise/statutoryPartitions".to_owned()
+                };
+                push_head(
+                    findings,
+                    h_ent,
+                    &ptr,
+                    "b3a-partition-cosign-required",
+                    "MF-7",
+                    format!(
+                        "modifying or removing `B3A` statutory partition `{pid}` requires a verified `nexus-partition-cosign-v1` attestation signed by merge `base` partition keys (`SPEC.md` §8.4, `MF-7`)"
+                    ),
+                );
+            }
+        }
+
+        // Guard against injecting a new `statutoryPartitions.<p>` block for a `B3A` role that
+        // already existed on `base` without one (prevents 2-PR key-injection bypass).
+        let base_b3a_pids: BTreeSet<&str> = base_b3a_roles
+            .values()
+            .map(|(_, pid)| pid.as_str())
+            .collect();
+        for (pid, h_part) in &h_ent.doc.statutory_partitions {
+            if base_b3a_pids.contains(pid.as_str())
+                && !b_ent.doc.statutory_partitions.contains_key(pid)
+                && !verified_b3a_partitions.contains(pid)
+            {
+                let _ = h_part;
+                push_head(
+                    findings,
+                    h_ent,
+                    &join_pointer("/enterprise/statutoryPartitions", pid),
+                    "b3a-partition-cosign-required",
+                    "MF-7",
+                    format!(
+                        "attaching `statutoryPartitions.{pid}` to existing merge-`base` `B3A` partition `{pid}` requires a verified `nexus-partition-cosign-v1` attestation (`SPEC.md` §8.4, `MF-7`)"
+                    ),
+                );
+            }
+        }
+
+        // Enterprise account membership mutations touching any merge-`base` `B3A` role.
+        if !base_b3a_roles.is_empty() {
+            let base_mems = collect_enterprise_b3a_memberships(&b_ent.doc, &base_b3a_roles);
+            let head_mems = collect_enterprise_b3a_memberships(&h_ent.doc, &base_b3a_roles);
+            for (role_name, (_, pid)) in &base_b3a_roles {
+                if base_mems.get(*role_name) != head_mems.get(*role_name)
+                    && !verified_b3a_partitions.contains(pid)
+                {
+                    push_head(
+                        findings,
+                        h_ent,
+                        "/enterprise/accounts",
+                        "b3a-partition-cosign-required",
+                        "MF-7",
+                        format!(
+                            "mutating account memberships for `B3A` elected statutory role `{role_name}` (partition `{pid}`) requires a verified `nexus-partition-cosign-v1` attestation signed by merge `base` partition keys (`SPEC.md` §8.4, `MF-7`)"
+                        ),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn check_b3a_roles_and_partitions_for_authority(
+    base: &DeclarationSet,
+    head: &DeclarationSet,
+    verified_b3a_partitions: &BTreeSet<String>,
+    findings: &mut Vec<ValidationFinding>,
+) {
+    let base_kgen = (!base.is_empty_bootstrap())
+        .then_some(base.kernel_generated.as_ref())
+        .flatten();
+    let head_kgen = head.kernel_generated.as_ref();
+
+    // Build complete map of `base` B3A roles across `enterprise` and `declarations.authority`.
+    let mut base_b3a_role_to_pid: BTreeMap<String, String> = BTreeMap::new();
+    if !base.is_empty_bootstrap() {
+        if let Some(ref b_ent) = base.enterprise {
+            for (r, spec) in &b_ent.doc.role_specs {
+                if spec.effective_bucket(r, &b_ent.doc.statutory_partitions)
+                    == Some(RoleBucket::B3aElectedStatutory)
+                {
+                    base_b3a_role_to_pid.insert(r.clone(), spec.effective_partition_id(r));
+                }
+            }
+        }
+        if let Some(b_kgen) = base_kgen {
+            for (r, spec) in &b_kgen.doc.authority_role_specs {
+                if spec.effective_bucket(r, &b_kgen.doc.authority_statutory_partitions)
+                    == Some(RoleBucket::B3aElectedStatutory)
+                {
+                    base_b3a_role_to_pid
+                        .entry(r.clone())
+                        .or_insert_with(|| spec.effective_partition_id(r));
+                }
+            }
+        }
+    }
+
+    let Some(h_kgen) = head_kgen else {
+        if let Some(b_kgen) = base_kgen {
+            let mut reported = BTreeSet::new();
+            for (r, spec) in &b_kgen.doc.authority_role_specs {
+                if spec.effective_bucket(r, &b_kgen.doc.authority_statutory_partitions)
+                    == Some(RoleBucket::B3aElectedStatutory)
+                {
+                    let pid = spec.effective_partition_id(r);
+                    if !verified_b3a_partitions.contains(&pid) && reported.insert(pid.clone()) {
+                        findings.push(ValidationFinding::new(
+                            "b3a-partition-cosign-required",
+                            TreeSide::Head,
+                            &b_kgen.path,
+                            1,
+                            1,
+                            "MF-7",
+                            format!(
+                                "removing `kernel/enterprise.generated.yaml` containing `B3A` role `{r}` (partition `{pid}`) requires a verified `nexus-partition-cosign-v1` attestation (`SPEC.md` §8.4)"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        return;
+    };
+
+    // 1. `declarations.authority.role_specs` B3A transitions.
+    let mut base_auth_b3a_roles: BTreeMap<&str, (&RolePolicySpec, String)> = BTreeMap::new();
+    if let Some(b_kgen) = base_kgen {
+        for (r, spec) in &b_kgen.doc.authority_role_specs {
+            if spec.effective_bucket(r, &b_kgen.doc.authority_statutory_partitions)
+                == Some(RoleBucket::B3aElectedStatutory)
+            {
+                base_auth_b3a_roles.insert(r.as_str(), (spec, spec.effective_partition_id(r)));
+            }
+        }
+    }
+
+    let mut all_auth_roles: BTreeSet<&str> = BTreeSet::new();
+    all_auth_roles.extend(base_auth_b3a_roles.keys().copied());
+    all_auth_roles.extend(h_kgen.doc.authority_role_specs.keys().map(String::as_str));
+
+    for role_name in all_auth_roles {
+        let base_entry = base_auth_b3a_roles.get(role_name);
+        let existed_in_base_as_b3a = base_entry.is_some();
+        let base_spec = base_entry.map(|(s, _)| *s);
+        let base_explicit_b3a =
+            base_spec.is_some_and(|s| s.bucket == Some(RoleBucket::B3aElectedStatutory));
+        let head_spec = h_kgen.doc.authority_role_specs.get(role_name);
+        let partition_id = base_entry
+            .map(|(_, pid)| pid.clone())
+            .or_else(|| base_b3a_role_to_pid.get(role_name).cloned())
+            .or_else(|| head_spec.map(|s| s.effective_partition_id(role_name)))
+            .unwrap_or_else(|| role_name.to_owned());
+
+        let head_bucket_for_classifier = match head_spec {
+            None => None,
+            Some(hs) if hs.bucket.is_some() => hs.bucket,
+            Some(_) if base_explicit_b3a => None,
+            Some(hs) => hs.effective_bucket(role_name, &h_kgen.doc.authority_statutory_partitions),
+        };
+        let role_spec_mutated = base_spec.is_some() && head_spec != base_spec;
+        let partition_cosigned = verified_b3a_partitions.contains(&partition_id);
+
+        let verdict = classify_b3a_role_transition(
+            is_canonical_b3a_role(role_name),
+            existed_in_base_as_b3a,
+            head_spec.is_some(),
+            base_explicit_b3a,
+            head_bucket_for_classifier,
+            head_spec.and_then(|s| s.delegable),
+            head_spec.and_then(|s| s.deleg_mode),
+            head_spec.and_then(|s| s.max_deleg_days),
+            head_spec.and_then(|s| s.exempt_from_longest_term),
+            role_spec_mutated,
+            partition_cosigned,
+        );
+
+        let ptr = if head_spec.is_some() {
+            join_pointer("/declarations/authority/role_specs", role_name)
+        } else {
+            "/declarations/authority/role_specs".to_owned()
+        };
+
+        match verdict {
+            B3aRoleTransitionVerdict::Admitted => {}
+            B3aRoleTransitionVerdict::RejectedCosignRequired => {
+                push_head(
+                    findings,
+                    h_kgen,
+                    &ptr,
+                    "b3a-partition-cosign-required",
+                    "MF-7",
+                    format!(
+                        "`declarations.authority.role_specs.{role_name}` (partition `{partition_id}`) cannot re-bucket, weaken, modify, or remove a `B3A` role without a verified `nexus-partition-cosign-v1` attestation (`SPEC.md` §8.4, `MF-7`)"
+                    ),
+                );
+                if is_canonical_b3a_role(role_name)
+                    && head_spec
+                        .and_then(|s| s.bucket)
+                        .is_some_and(|b| !b.is_b3a())
+                {
+                    push_head(
+                        findings,
+                        h_kgen,
+                        &join_pointer(&ptr, "bucket"),
+                        "b3a-canonical-role-bucket-invalid",
+                        "MF-7",
+                        format!(
+                            "`declarations.authority.role_specs.{role_name}` must declare `bucket: B3A_ElectedStatutory` (`SPEC.md` §8.4, `MF-7`)"
+                        ),
+                    );
+                }
+            }
+            B3aRoleTransitionVerdict::RejectedCanonicalBucketInvalid => push_head(
+                findings,
+                h_kgen,
+                &join_pointer(&ptr, "bucket"),
+                "b3a-canonical-role-bucket-invalid",
+                "MF-7",
+                format!(
+                    "`declarations.authority.role_specs.{role_name}` must declare `bucket: B3A_ElectedStatutory` (`SPEC.md` §8.4, `MF-7`)"
+                ),
+            ),
+            B3aRoleTransitionVerdict::RejectedB3aInvariantViolation => push_head(
+                findings,
+                h_kgen,
+                &ptr,
+                "b3a-role-invariant-violation",
+                "MF-7",
+                format!(
+                    "`declarations.authority.role_specs.{role_name}` violates `B3A` non-delegability or longest-term exemption (`SPEC.md` §8.4, `MF-7`)"
+                ),
+            ),
+        }
+
+        if let Some(hs) = head_spec
+            && let Some(eff) =
+                hs.effective_bucket(role_name, &h_kgen.doc.authority_statutory_partitions)
+            && matches!(
+                eff,
+                RoleBucket::B3bAppointedOversight | RoleBucket::B4Tier0ControlPlane
+            )
+            && is_spec_delegable(hs)
+        {
+            push_head(
+                findings,
+                h_kgen,
+                &ptr,
+                "non-delegable-bucket-violation",
+                "SF-8",
+                format!(
+                    "`declarations.authority.role_specs.{role_name}` in bucket `{}` is strictly non-delegable (`SPEC.md` §8.4, `SF-8`)",
+                    eff.as_str()
+                ),
+            );
+        }
+    }
+
+    // Cross-file parity on `head`: `declarations.authority.role_specs` must never re-bucket a
+    // `B3A` role declared in `enterprise/<enterprise>.yaml`.
+    if let Some(ref h_ent) = head.enterprise {
+        for (role_name, ent_spec) in &h_ent.doc.role_specs {
+            let ent_eff = ent_spec.effective_bucket(role_name, &h_ent.doc.statutory_partitions);
+            if ent_eff == Some(RoleBucket::B3aElectedStatutory)
+                && let Some(auth_spec) = h_kgen.doc.authority_role_specs.get(role_name)
+                && auth_spec.effective_bucket(role_name, &h_kgen.doc.authority_statutory_partitions)
+                    != Some(RoleBucket::B3aElectedStatutory)
+            {
+                push_head(
+                    findings,
+                    h_kgen,
+                    &join_pointer("/declarations/authority/role_specs", role_name),
+                    "authority-b3a-role-bucket-mismatch",
+                    "MF-7",
+                    format!(
+                        "`declarations.authority.role_specs.{role_name}` re-buckets `B3A` role `{role_name}` declared in `enterprise.roles` (`SPEC.md` §8.4, `MF-7`)"
+                    ),
+                );
+            }
+        }
+    }
+
+    // 2. `declarations.authority.statutory_partitions` mutations.
+    if let Some(b_kgen) = base_kgen {
+        for (pid, b_part) in &b_kgen.doc.authority_statutory_partitions {
+            if !b_part.bucket.is_b3a() {
+                continue;
+            }
+            let h_part = h_kgen.doc.authority_statutory_partitions.get(pid);
+            if h_part != Some(b_part) && !verified_b3a_partitions.contains(pid) {
+                let ptr = if h_part.is_some() {
+                    join_pointer("/declarations/authority/statutory_partitions", pid)
+                } else {
+                    "/declarations/authority/statutory_partitions".to_owned()
+                };
+                push_head(
+                    findings,
+                    h_kgen,
+                    &ptr,
+                    "b3a-partition-cosign-required",
+                    "MF-7",
+                    format!(
+                        "modifying or removing `declarations.authority.statutory_partitions.{pid}` requires a verified `nexus-partition-cosign-v1` attestation (`SPEC.md` §8.4, `MF-7`)"
+                    ),
+                );
+            }
+        }
+
+        // 3. `declarations.authority` rows, groups, limits, and memberships referencing any `base` B3A role.
+        if !base_b3a_role_to_pid.is_empty() {
+            let base_scheme = base
+                .installation
+                .as_ref()
+                .map(|i| i.doc.installation.identity.group_scheme.as_str())
+                .unwrap_or("/{factory}/{stream}/{role}");
+            let head_scheme = head
+                .installation
+                .as_ref()
+                .map(|i| i.doc.installation.identity.group_scheme.as_str())
+                .unwrap_or(base_scheme);
+
+            let base_refs =
+                collect_authority_b3a_surface(&b_kgen.doc, base_scheme, &base_b3a_role_to_pid);
+            let head_refs =
+                collect_authority_b3a_surface(&h_kgen.doc, head_scheme, &base_b3a_role_to_pid);
+            for (role_name, pid) in &base_b3a_role_to_pid {
+                if base_refs.get(role_name) != head_refs.get(role_name)
+                    && !verified_b3a_partitions.contains(pid)
+                {
+                    push_head(
+                        findings,
+                        h_kgen,
+                        "/declarations/authority",
+                        "b3a-partition-cosign-required",
+                        "MF-7",
+                        format!(
+                            "mutating `declarations.authority` rows/groups/memberships for `B3A` elected statutory role `{role_name}` (partition `{pid}`) requires a verified `nexus-partition-cosign-v1` attestation (`SPEC.md` §8.4, `MF-7`)"
+                        ),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn is_spec_delegable(spec: &RolePolicySpec) -> bool {
+    spec.delegable == Some(true)
+        || matches!(
+            spec.deleg_mode,
+            Some(DelegMode::Transfer | DelegMode::DualNotifiedGrant)
+        )
+        || spec.max_deleg_days.is_some_and(|d| d > 0)
+}
+
+type EnterpriseMembershipKey = (String, String, String, String, Option<String>);
+
+fn collect_enterprise_b3a_memberships<'a>(
+    ent: &'a EnterpriseBindingFile,
+    b3a_roles: &BTreeMap<&'a str, (&RolePolicySpec, String)>,
+) -> BTreeMap<&'a str, BTreeSet<EnterpriseMembershipKey>> {
+    let mut out: BTreeMap<&'a str, BTreeSet<EnterpriseMembershipKey>> = BTreeMap::new();
+    for acc in &ent.accounts {
+        for mem in &acc.memberships {
+            if let Some((&role_key, _)) = b3a_roles.get_key_value(mem.role.as_str()) {
+                out.entry(role_key).or_default().insert((
+                    acc.id.clone(),
+                    mem.from.clone(),
+                    mem.until.clone(),
+                    mem.record.clone(),
+                    mem.unit.clone(),
+                ));
+            }
+        }
+    }
+    out
+}
+
+fn extract_role_from_subject<'a>(subject: &'a str, group_scheme: &str) -> Option<&'a str> {
+    let (base, _) = split_optional_unit_suffix(subject)?;
+    match_group_subject_against_scheme(base, group_scheme)
+        .or_else(|| match_role_path_against_scheme(base, group_scheme))
+        .map(|(_, _, role)| role)
+}
+
+fn extract_role_from_row_target<'a>(raw: &'a str, group_scheme: &str) -> Option<&'a str> {
+    if let Some(inner) = raw
+        .strip_prefix("Membership(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        return extract_role_from_subject(inner, group_scheme).or(Some(inner));
+    }
+    if let Some(inner) = raw.strip_prefix("membership:") {
+        return extract_role_from_subject(inner, group_scheme).or(Some(inner));
+    }
+    extract_role_from_subject(raw, group_scheme).or(Some(raw))
+}
+
+fn collect_authority_b3a_surface(
+    kgen: &KernelGeneratedFile,
+    group_scheme: &str,
+    b3a_roles: &BTreeMap<String, String>,
+) -> BTreeMap<String, BTreeSet<Vec<u8>>> {
+    let mut out: BTreeMap<String, BTreeSet<Vec<u8>>> = BTreeMap::new();
+    for row in &kgen.authority_rows {
+        let mut matched_roles: BTreeSet<&str> = BTreeSet::new();
+        if let Some(role) = extract_role_from_subject(&row.subject, group_scheme)
+            && b3a_roles.contains_key(role)
+        {
+            matched_roles.insert(role);
+        }
+        if let Some(ref tr) = row.target_role
+            && let Some(role) = extract_role_from_row_target(tr, group_scheme)
+            && b3a_roles.contains_key(role)
+        {
+            matched_roles.insert(role);
+        }
+        for role in matched_roles {
+            let mut key = b"row:".to_vec();
+            key.extend_from_slice(&row.canonical_bytes);
+            out.entry(role.to_owned()).or_default().insert(key);
+        }
+    }
+    for subj in &kgen.authority_subjects {
+        if matches!(
+            subj.kind,
+            AuthoritySubjectContext::GroupTarget | AuthoritySubjectContext::Limit
+        ) && let Some(role) = extract_role_from_subject(&subj.subject, group_scheme)
+            && b3a_roles.contains_key(role)
+        {
+            let tag = match subj.kind {
+                AuthoritySubjectContext::GroupTarget => "group:",
+                AuthoritySubjectContext::Limit => "limit:",
+                _ => "subj:",
+            };
+            let mut key = tag.as_bytes().to_vec();
+            key.extend_from_slice(subj.subject.as_bytes());
+            out.entry(role.to_owned()).or_default().insert(key);
+        }
+    }
+    if let Some(accounts) = kgen
+        .authority_value
+        .get("accounts")
+        .and_then(serde_json::Value::as_array)
+    {
+        for acc in accounts {
+            let acc_id = acc
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let acc_forge = acc
+                .get("forge")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let Some(mems) = acc.get("memberships").and_then(serde_json::Value::as_array) else {
+                continue;
+            };
+            for mem in mems {
+                let Some(subj) = mem.get("subject").and_then(serde_json::Value::as_str) else {
+                    continue;
+                };
+                if let Some(role) = extract_role_from_subject(subj, group_scheme)
+                    && b3a_roles.contains_key(role)
+                {
+                    let mut rec = serde_json::Map::with_capacity(3);
+                    rec.insert(
+                        "account".to_owned(),
+                        serde_json::Value::String(acc_id.to_owned()),
+                    );
+                    rec.insert(
+                        "forge".to_owned(),
+                        serde_json::Value::String(acc_forge.to_owned()),
+                    );
+                    rec.insert("membership".to_owned(), mem.clone());
+                    let val = serde_json::Value::Object(rec);
+                    let encoded = crate::canonical::canonical_json_bytes(&val)
+                        .unwrap_or_else(|_| serde_json::to_vec(&val).unwrap_or_default());
+                    let mut key = b"acct_mem:".to_vec();
+                    key.extend_from_slice(&encoded);
+                    out.entry(role.to_owned()).or_default().insert(key);
+                }
+            }
+        }
+    }
+    for mem in &kgen.authority_membership_subjects {
+        if let Some(role) = extract_role_from_subject(&mem.subject, group_scheme)
+            && b3a_roles.contains_key(role)
+        {
+            let mut key = b"mem:".to_vec();
+            key.extend_from_slice(mem.subject.as_bytes());
+            out.entry(role.to_owned()).or_default().insert(key);
+        }
+    }
+    out
+}
+
+fn unit_is_privileged_root(unit_id: &str, unit_specs: &BTreeMap<String, UnitPolicySpec>) -> bool {
+    is_canonical_b4_root_unit(unit_id)
+        || unit_specs
+            .get(unit_id)
+            .is_some_and(|spec| spec.privileged_root)
+}
+
+fn unit_subtree_flags(
+    unit_id: &str,
+    unit_specs: &BTreeMap<String, UnitPolicySpec>,
+    statutory_partitions: &BTreeMap<String, PartitionDeclarationSpec>,
+) -> (bool, bool) {
+    let mut in_b3a = false;
+    let mut in_b4 = false;
+    let mut current = Some(unit_id);
+    let max_hops = unit_specs.len().saturating_add(2);
+    for _ in 0..max_hops {
+        let Some(id) = current else {
+            break;
+        };
+        let spec = unit_specs.get(id);
+        let node_is_b3a = is_canonical_b3a_role(id)
+            || spec.is_some_and(|s| {
+                s.bucket == Some(RoleBucket::B3aElectedStatutory)
+                    || s.statutory_partition.as_ref().is_some_and(|pid| {
+                        statutory_partitions
+                            .get(pid)
+                            .is_none_or(|p| p.bucket.is_b3a())
+                    })
+            });
+        if node_is_b3a {
+            in_b3a = true;
+        }
+        if spec.is_some_and(|s| s.bucket == Some(RoleBucket::B4Tier0ControlPlane)) {
+            in_b4 = true;
+        }
+        current = spec.and_then(|s| s.parent.as_deref());
+    }
+    (in_b3a, in_b4)
+}
+
+fn check_dynamic_units_for_tree<T>(
+    doc: &LoadedDoc<T>,
+    unit_specs: &BTreeMap<String, UnitPolicySpec>,
+    statutory_partitions: &BTreeMap<String, PartitionDeclarationSpec>,
+    templates: &[DynamicUnitTemplateSpec],
+    authority_rows: &[crate::enterprise::KernelAuthorityRowSummary],
+    findings: &mut Vec<ValidationFinding>,
+) {
+    // 1. Declared units with `kind: project` or `dynamic_children_allowed: true`.
+    for (unit_id, spec) in unit_specs {
+        let (in_b3a, in_b4) = unit_subtree_flags(unit_id, unit_specs, statutory_partitions);
+        if spec.kind.is_project() {
+            let parent_or_self_root = unit_is_privileged_root(unit_id, unit_specs)
+                || spec
+                    .parent
+                    .as_deref()
+                    .is_some_and(|p| unit_is_privileged_root(p, unit_specs));
+            match classify_dynamic_unit_placement(true, in_b3a, in_b4, parent_or_self_root) {
+                DynamicUnitPlacementVerdict::Admitted => {}
+                DynamicUnitPlacementVerdict::ForbiddenUnderB3a => push_head(
+                    findings,
+                    doc,
+                    &spec.pointer,
+                    "dynamic-unit-forbidden-under-b3a",
+                    "MF-7",
+                    format!(
+                        "dynamic project unit `{unit_id}` is strictly forbidden under a `B3A` elected statutory partition subtree (`FORBID_STATUTORY_PARTITION`, `SPEC.md` §8.4, `MF-7`)"
+                    ),
+                ),
+                DynamicUnitPlacementVerdict::ForbiddenUnderB4OrRoot => push_head(
+                    findings,
+                    doc,
+                    &spec.pointer,
+                    "dynamic-unit-forbidden-under-b4",
+                    "MF-7",
+                    format!(
+                        "dynamic project unit `{unit_id}` is strictly forbidden under a `B4` / Tier-0 or privileged root unit (`FORBID_TIER0_ROOT`, `SPEC.md` §8.4, `MF-7`)"
+                    ),
+                ),
+            }
+        }
+        if spec.dynamic_children_allowed {
+            let self_root = unit_is_privileged_root(unit_id, unit_specs);
+            match classify_dynamic_unit_placement(true, in_b3a, in_b4, self_root) {
+                DynamicUnitPlacementVerdict::Admitted => {}
+                DynamicUnitPlacementVerdict::ForbiddenUnderB3a => push_head(
+                    findings,
+                    doc,
+                    &join_pointer(&spec.pointer, "dynamic_children_allowed"),
+                    "dynamic-unit-forbidden-under-b3a",
+                    "MF-7",
+                    format!(
+                        "unit `{unit_id}` in a `B3A` elected statutory partition subtree must not enable `dynamic_children_allowed: true` (`FORBID_STATUTORY_PARTITION`, `SPEC.md` §8.4, `MF-7`)"
+                    ),
+                ),
+                DynamicUnitPlacementVerdict::ForbiddenUnderB4OrRoot => push_head(
+                    findings,
+                    doc,
+                    &join_pointer(&spec.pointer, "dynamic_children_allowed"),
+                    "dynamic-unit-forbidden-under-b4",
+                    "MF-7",
+                    format!(
+                        "unit `{unit_id}` (`B4` / Tier-0 or privileged root) must not enable `dynamic_children_allowed: true` (`FORBID_TIER0_ROOT`, `SPEC.md` §8.4, `MF-7`)"
+                    ),
+                ),
+            }
+        }
+    }
+
+    // 2. Dynamic project-unit templates (`dynamicUnitTemplates[]` / `dynamic_unit_templates[]`).
+    for tpl in templates {
+        let (in_b3a, in_b4) =
+            unit_subtree_flags(&tpl.parent_unit, unit_specs, statutory_partitions);
+        let parent_is_root = unit_is_privileged_root(&tpl.parent_unit, unit_specs);
+        match classify_dynamic_unit_placement(true, in_b3a, in_b4, parent_is_root) {
+            DynamicUnitPlacementVerdict::Admitted => {}
+            DynamicUnitPlacementVerdict::ForbiddenUnderB3a => push_head(
+                findings,
+                doc,
+                &join_pointer(&tpl.pointer, "parent_unit"),
+                "dynamic-unit-forbidden-under-b3a",
+                "MF-7",
+                format!(
+                    "dynamic unit template `{}` targets `parent_unit` `{}` inside a `B3A` elected statutory partition subtree (`FORBID_STATUTORY_PARTITION`, `SPEC.md` §8.4, `MF-7`)",
+                    tpl.id, tpl.parent_unit
+                ),
+            ),
+            DynamicUnitPlacementVerdict::ForbiddenUnderB4OrRoot => push_head(
+                findings,
+                doc,
+                &join_pointer(&tpl.pointer, "parent_unit"),
+                "dynamic-unit-forbidden-under-b4",
+                "MF-7",
+                format!(
+                    "dynamic unit template `{}` targets `parent_unit` `{}` under a `B4` / Tier-0 or privileged root unit (`FORBID_TIER0_ROOT`, `SPEC.md` §8.4, `MF-7`)",
+                    tpl.id, tpl.parent_unit
+                ),
+            ),
+        }
+    }
+
+    // 3. `AdminUnitCreate` / `AdminUnitClose` rows targeting a `B3A` or `B4`/`alle` unit.
+    for row in authority_rows {
+        let is_unit_admin = row.action.as_deref().is_some_and(|a| {
+            matches!(
+                a,
+                "AdminUnitCreate" | "AdminUnitClose" | "unit_create" | "unit_close"
+            )
+        });
+        if !is_unit_admin {
+            continue;
+        }
+        let target_unit = row
+            .target_unit
+            .as_deref()
+            .or_else(|| split_optional_unit_suffix(&row.subject).and_then(|(_, unit)| unit));
+        if let Some(unit_id) = target_unit {
+            let (in_b3a, in_b4) = unit_subtree_flags(unit_id, unit_specs, statutory_partitions);
+            let is_root = unit_is_privileged_root(unit_id, unit_specs);
+            match classify_dynamic_unit_placement(true, in_b3a, in_b4, is_root) {
+                DynamicUnitPlacementVerdict::Admitted => {}
+                DynamicUnitPlacementVerdict::ForbiddenUnderB3a => push_head(
+                    findings,
+                    doc,
+                    &row.pointer,
+                    "dynamic-unit-forbidden-under-b3a",
+                    "MF-7",
+                    format!(
+                        "`{}` row targeting unit `{unit_id}` inside a `B3A` statutory partition subtree is strictly forbidden (`FORBID_STATUTORY_PARTITION`, `SPEC.md` §8.4, `MF-7`)",
+                        row.action.as_deref().unwrap_or("AdminUnitCreate")
+                    ),
+                ),
+                DynamicUnitPlacementVerdict::ForbiddenUnderB4OrRoot => push_head(
+                    findings,
+                    doc,
+                    &row.pointer,
+                    "dynamic-unit-forbidden-under-b4",
+                    "MF-7",
+                    format!(
+                        "`{}` row targeting `B4` / Tier-0 or privileged root unit `{unit_id}` is strictly forbidden (`FORBID_TIER0_ROOT`, `SPEC.md` §8.4, `MF-7`)",
+                        row.action.as_deref().unwrap_or("AdminUnitCreate")
+                    ),
+                ),
             }
         }
     }
