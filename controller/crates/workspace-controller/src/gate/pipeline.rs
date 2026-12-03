@@ -576,6 +576,7 @@ pub struct PrGatePipeline<G, K, H = FailClosedPreGateHook> {
     validation_options: ValidationOptions,
     pr_locks: Mutex<BTreeMap<u64, Arc<tokio::sync::Mutex<()>>>>,
     last_eval_time_ms: AtomicU64,
+    forgejo_revocation_hub: Option<crate::git::ForgejoRevocationTriggerHub>,
 }
 
 impl<G, K> PrGatePipeline<G, K, FailClosedPreGateHook>
@@ -594,6 +595,7 @@ where
             validation_options: ValidationOptions::default(),
             pr_locks: Mutex::new(BTreeMap::new()),
             last_eval_time_ms: AtomicU64::new(0),
+            forgejo_revocation_hub: None,
         }
     }
 }
@@ -615,6 +617,7 @@ where
             validation_options,
             pr_locks: Mutex::new(BTreeMap::new()),
             last_eval_time_ms: AtomicU64::new(0),
+            forgejo_revocation_hub: None,
         }
     }
 }
@@ -641,7 +644,20 @@ where
             validation_options,
             pr_locks: Mutex::new(BTreeMap::new()),
             last_eval_time_ms: AtomicU64::new(0),
+            forgejo_revocation_hub: None,
         }
+    }
+
+    /// Attaches an active [`crate::git::ForgejoRevocationTriggerHub`] so authenticated
+    /// declaration-repo pushes and `Application/kernel` sync completions immediately trigger a
+    /// Forgejo leaver revocation pass (`SPEC.md` §7.2, `D-05`).
+    #[must_use]
+    pub fn with_forgejo_revocation_hub(
+        mut self,
+        hub: crate::git::ForgejoRevocationTriggerHub,
+    ) -> Self {
+        self.forgejo_revocation_hub = Some(hub);
+        self
     }
 
     /// Returns a strictly monotonic Unix-millisecond timestamp within `0..=2^53-1` so consecutive
@@ -2027,6 +2043,9 @@ where
     pub async fn recompute_all_open_pull_requests(
         &self,
     ) -> Result<Vec<Result<PrGateOutcome, PipelineError>>, PipelineError> {
+        if let Some(ref hub) = self.forgejo_revocation_hub {
+            hub.trigger_reconcile_now("kernel-application-synced");
+        }
         let open_prs = self
             .git
             .list_all_open_pull_requests()
@@ -2062,6 +2081,9 @@ where
                 }
             }
             WebhookTrigger::BaseBranchPush { branch, .. } => {
+                if let Some(ref hub) = self.forgejo_revocation_hub {
+                    hub.trigger_reconcile_now("declaration-branch-push");
+                }
                 match self.recompute_open_pull_requests_for_base(&branch).await {
                     Ok(results) => {
                         // Return 503 if any PR re-evaluation failed so Git knows the base-push
@@ -4133,6 +4155,36 @@ pub async fn start_git_gate_webhook_server_with_kernel_watch_and_leader(
     quiesce_context: Option<QuiesceConfig>,
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<WebhookServer, PipelineError> {
+    start_git_gate_webhook_server_with_kernel_watch_leader_and_revocation_hub(
+        config,
+        kube_prune_context,
+        kernel_watch_context,
+        kernel_watch_leader_check,
+        identity_checker,
+        quiesce_context,
+        None,
+        shutdown_rx,
+    )
+    .await
+}
+
+/// Spawns the production `WS8a`/`WS-ENT-2` Git webhook server together with a leadership-gated
+/// `Application/kernel` watcher and optional [`crate::git::ForgejoRevocationTriggerHub`] push
+/// hook (`SPEC.md` §§5.6, 7.2, 8.4).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "public runtime entrypoint wires distinct validated optional subsystem contexts"
+)]
+pub async fn start_git_gate_webhook_server_with_kernel_watch_leader_and_revocation_hub(
+    config: GitGateRuntimeConfig,
+    kube_prune_context: Option<(kube::Client, LifecycleConfig)>,
+    kernel_watch_context: Option<(kube::Client, DnsLabel)>,
+    kernel_watch_leader_check: Option<LeaderCheckFn>,
+    identity_checker: Option<IdentityPruneCheckFn>,
+    quiesce_context: Option<QuiesceConfig>,
+    forgejo_revocation_hub: Option<crate::git::ForgejoRevocationTriggerHub>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<WebhookServer, PipelineError> {
     let kernel_client = match config.kernel_gate {
         Some(kernel_cfg) => {
             let key_list =
@@ -4201,6 +4253,7 @@ pub async fn start_git_gate_webhook_server_with_kernel_watch_and_leader(
                 kernel_watch_leader_check,
                 identity_checker,
                 effective_quiesce,
+                forgejo_revocation_hub,
                 shutdown_rx,
             )
             .await
@@ -4219,6 +4272,7 @@ pub async fn start_git_gate_webhook_server_with_kernel_watch_and_leader(
                 kernel_watch_leader_check,
                 identity_checker,
                 effective_quiesce,
+                forgejo_revocation_hub,
                 shutdown_rx,
             )
             .await
@@ -4241,6 +4295,7 @@ async fn start_with_hook<G>(
     kernel_watch_leader_check: Option<LeaderCheckFn>,
     identity_checker: Option<IdentityPruneCheckFn>,
     quiesce_context: Option<QuiesceConfig>,
+    forgejo_revocation_hub: Option<crate::git::ForgejoRevocationTriggerHub>,
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<WebhookServer, PipelineError>
 where
@@ -4274,12 +4329,16 @@ where
     let hook = LivePreGateHook::new(prune_reporter, quiesce_verifier);
     match kernel_client {
         Some(client) => {
-            let pipeline = Arc::new(PrGatePipeline::with_hook_and_options(
+            let mut pipeline = PrGatePipeline::with_hook_and_options(
                 git_adapter,
                 client,
                 hook,
                 validation_options,
-            ));
+            );
+            if let Some(hub) = forgejo_revocation_hub {
+                pipeline = pipeline.with_forgejo_revocation_hub(hub);
+            }
+            let pipeline = Arc::new(pipeline);
             let mut server = start_with_secrets(
                 webhook_cfg,
                 secret_source,
@@ -4303,11 +4362,12 @@ where
             Ok(server)
         }
         None => {
-            let pipeline = Arc::new(PrGatePipeline::new_standalone(
-                git_adapter,
-                hook,
-                validation_options,
-            ));
+            let mut pipeline =
+                PrGatePipeline::new_standalone(git_adapter, hook, validation_options);
+            if let Some(hub) = forgejo_revocation_hub {
+                pipeline = pipeline.with_forgejo_revocation_hub(hub);
+            }
+            let pipeline = Arc::new(pipeline);
             start_with_secrets(webhook_cfg, secret_source, pipeline, shutdown_rx).await
         }
     }

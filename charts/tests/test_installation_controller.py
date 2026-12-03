@@ -2330,6 +2330,7 @@ class InstallationControllerChartTests(unittest.TestCase):
                     "--cookie-csrf-per-request=true",
                     "--cookie-csrf-per-request-limit=5",
                     "--cookie-csrf-expire=15m",
+                    "--cookie-expire=15m",
                     "--approval-prompt=auto",
                     "--custom-templates-dir=/etc/oauth2-proxy/templates",
                     "--reverse-proxy=true",
@@ -2338,6 +2339,9 @@ class InstallationControllerChartTests(unittest.TestCase):
                 ):
                     self.assertIn(required_arg, args, f"{label}: missing oauth2-proxy flag {required_arg}")
                 self.assertNotIn("--cookie-csrf-expire=5m", args)
+                # D-05 (#217): Connect Portal uses --session-cookie-minimal=true (zero OAuth tokens in cookies),
+                # which oauth2-proxy v7.15.6 forbids combining with --cookie-refresh > 0; instead cookieExpire is capped <= 15m.
+                self.assertFalse(any(a.startswith("--cookie-refresh") for a in args))
                 # Credentials mounted read-only mode 0440 (288) and custom error.html templates mounted read-only mode 0444 (292) ONLY on oauth2-proxy sidecar.
                 pod_vols = {v["name"]: v for v in pod_spec["volumes"]}
                 self.assertEqual(pod_vols["oauth2-secrets"]["secret"]["defaultMode"], 288)
@@ -2798,7 +2802,10 @@ class InstallationControllerChartTests(unittest.TestCase):
             ("cookie-expire-empty", ["connect.proxy.cookieExpire="]),
             ("cookie-expire-zero", ["connect.proxy.cookieExpire=0m"]),
             ("cookie-expire-too-short", ["connect.proxy.cookieExpire=30s"]),
-            ("cookie-expire-too-long", ["connect.proxy.cookieExpire=25h"]),
+            ("cookie-expire-exceeds-15m-minutes", ["connect.proxy.cookieExpire=16m"]),
+            ("cookie-expire-exceeds-15m-seconds", ["connect.proxy.cookieExpire=901s"]),
+            ("cookie-expire-exceeds-15m-hours", ["connect.proxy.cookieExpire=1h"]),
+            ("cookie-expire-exceeds-15m-25h", ["connect.proxy.cookieExpire=25h"]),
             ("cookie-expire-bad", ["connect.proxy.cookieExpire=notaduration"]),
         )
         for label, set_args in bad_chart_sets:
@@ -2808,6 +2815,249 @@ class InstallationControllerChartTests(unittest.TestCase):
                     extra.extend(["--set", arg])
                 with self.assertRaises(RuntimeError, msg=f"expected fail-closed for {label}"):
                     render_mutated(sa_with_connect, extra_args=extra)
+
+    def test_connect_sidecar_cookie_expire_bounds_and_minimal_session_hygiene(self) -> None:
+        # D-05 (#217): Connect Portal oauth2-proxy sidecar uses --session-cookie-minimal=true
+        # (stripping OAuth tokens from cookies; incompatible with --cookie-refresh > 0 in oauth2-proxy v7.15.6)
+        # and strictly bounds --cookie-expire to 60s..=15m (default 15m).
+        sa_with_connect = copy.deepcopy(self.standalone_doc)
+        sa_with_connect["installation"]["connect"] = {"clientId": "workspace-connect"}
+
+        for valid_val in ("60s", "2m", "900s", "15m"):
+            with self.subTest(valid_cookie_expire=valid_val):
+                docs = render_mutated(
+                    sa_with_connect,
+                    extra_args=["--set", f"connect.proxy.cookieExpire={valid_val}"],
+                )
+                dep = one_by_kind(docs, "Deployment")
+                containers = {c["name"]: c for c in dep["spec"]["template"]["spec"]["containers"]}
+                args = containers["oauth2-proxy"]["args"]
+                self.assertEqual(
+                    [a for a in args if a.startswith("--cookie-expire=")],
+                    [f"--cookie-expire={valid_val}"],
+                )
+                self.assertIn("--session-cookie-minimal=true", args)
+                self.assertIn("--pass-access-token=false", args)
+                self.assertIn("--pass-authorization-header=false", args)
+                self.assertIn("--pass-basic-auth=false", args)
+                self.assertIn("--skip-auth-strip-headers=true", args)
+                self.assertFalse(any(a.startswith("--cookie-refresh") for a in args))
+                ctrl_mounts = {vm["name"] for vm in containers["workspace-controller"]["volumeMounts"]}
+                self.assertNotIn("oauth2-secrets", ctrl_mounts)
+
+    def test_forgejo_revocation_reconciler_chart_wiring_and_fail_closed_guards(self) -> None:
+        # D-05 (#217): controller.forgejoRevocation is dormant by default and renders every
+        # WORKSPACE_CONTROLLER_FORGEJO_REVOCATION_* env var + optional 0440 token mount when enabled.
+        default_docs = render_chart(self.standalone_path, release_name="rev-default")
+        default_dep = one_by_kind(default_docs, "Deployment")
+        default_ctrl = default_dep["spec"]["template"]["spec"]["containers"][0]
+        default_env_names = {e["name"] for e in default_ctrl["env"]}
+        self.assertFalse(
+            any(n.startswith("WORKSPACE_CONTROLLER_FORGEJO_REVOCATION_") for n in default_env_names)
+        )
+        self.assertNotIn(
+            "forgejo-revocation-token",
+            {vm["name"] for vm in default_ctrl["volumeMounts"]},
+        )
+
+        # 1. Enabled with keycloak-group source + dedicated OIDC scope (distinct from controller.oidcScope).
+        oidc_docs = render_mutated(
+            self.standalone_doc,
+            extra_args=[
+                "--set", "controller.oidcScope=forgejo-api",
+                "--set", "controller.forgejoRevocation.enabled=true",
+                "--set", "controller.forgejoRevocation.source=keycloak-group",
+                "--set", "controller.forgejoRevocation.keycloakGroupPath=/forgejo",
+                "--set", "controller.forgejoRevocation.org=acme-org",
+                "--set", "controller.forgejoRevocation.managedTeams={platform,developers,Platform}",
+                "--set", "controller.forgejoRevocation.authSourceId=2",
+                "--set", "controller.forgejoRevocation.protectedUsernames={svc-mirror}",
+                "--set", "controller.forgejoRevocation.intervalSeconds=4",
+                "--set", "controller.forgejoRevocation.confirmationDelayMs=500",
+                "--set", "controller.forgejoRevocation.maxRevocationsPerPass=5",
+                "--set", "controller.forgejoRevocation.suspendUsers=true",
+                "--set", "controller.forgejoRevocation.oidcScope=forgejo-revocation-admin",
+            ],
+        )
+        oidc_dep = one_by_kind(oidc_docs, "Deployment")
+        oidc_ctrl = oidc_dep["spec"]["template"]["spec"]["containers"][0]
+        oidc_env = {e["name"]: e["value"] for e in oidc_ctrl["env"] if "value" in e}
+        self.assertEqual(oidc_env["WORKSPACE_CONTROLLER_FORGEJO_REVOCATION_ENABLED"], "true")
+        self.assertEqual(oidc_env["WORKSPACE_CONTROLLER_FORGEJO_REVOCATION_SOURCE"], "keycloak-group")
+        self.assertEqual(
+            oidc_env["WORKSPACE_CONTROLLER_FORGEJO_REVOCATION_KEYCLOAK_GROUP_PATH"], "/forgejo"
+        )
+        self.assertEqual(oidc_env["WORKSPACE_CONTROLLER_FORGEJO_REVOCATION_ORG"], "acme-org")
+        self.assertEqual(
+            oidc_env["WORKSPACE_CONTROLLER_FORGEJO_REVOCATION_MANAGED_TEAMS"], "platform,developers"
+        )
+        self.assertEqual(oidc_env["WORKSPACE_CONTROLLER_FORGEJO_REVOCATION_AUTH_SOURCE_ID"], "2")
+        self.assertEqual(
+            oidc_env["WORKSPACE_CONTROLLER_FORGEJO_REVOCATION_PROTECTED_USERS"], "svc-mirror"
+        )
+        self.assertEqual(oidc_env["WORKSPACE_CONTROLLER_FORGEJO_REVOCATION_INTERVAL_SECS"], "4")
+        self.assertEqual(
+            oidc_env["WORKSPACE_CONTROLLER_FORGEJO_REVOCATION_CONFIRMATION_DELAY_MS"], "500"
+        )
+        self.assertEqual(oidc_env["WORKSPACE_CONTROLLER_FORGEJO_REVOCATION_MAX_PER_PASS"], "5")
+        self.assertEqual(oidc_env["WORKSPACE_CONTROLLER_FORGEJO_REVOCATION_SUSPEND_USERS"], "true")
+        self.assertEqual(
+            oidc_env["WORKSPACE_CONTROLLER_FORGEJO_REVOCATION_OIDC_SCOPE"],
+            "forgejo-revocation-admin",
+        )
+        self.assertNotIn("WORKSPACE_CONTROLLER_FORGEJO_REVOCATION_TOKEN_FILE", oidc_env)
+        self.assertNotIn(
+            "forgejo-revocation-token",
+            {vm["name"] for vm in oidc_ctrl["volumeMounts"]},
+        )
+
+        # 2. Enabled with declaration-authority source + dedicated 0440 token Secret mount.
+        tok_docs = render_mutated(
+            self.standalone_doc,
+            extra_args=[
+                "--set", "controller.forgejoRevocation.enabled=true",
+                "--set", "controller.forgejoRevocation.source=declaration-authority",
+                "--set", "controller.forgejoRevocation.declarationBranch=main",
+                "--set", "controller.forgejoRevocation.org=acme-org",
+                "--set", "controller.forgejoRevocation.managedTeams={developers}",
+                "--set", "controller.forgejoRevocation.authSourceId=3",
+                "--set", "controller.forgejoRevocation.suspendUsers=false",
+                "--set", "controller.forgejoRevocation.tokenSecret.name=forgejo-revocation-admin",
+                "--set", "controller.forgejoRevocation.tokenSecret.key=admin-token",
+            ],
+        )
+        tok_dep = one_by_kind(tok_docs, "Deployment")
+        tok_pod = tok_dep["spec"]["template"]["spec"]
+        tok_ctrl = tok_pod["containers"][0]
+        tok_env = {e["name"]: e["value"] for e in tok_ctrl["env"] if "value" in e}
+        self.assertEqual(
+            tok_env["WORKSPACE_CONTROLLER_FORGEJO_REVOCATION_SOURCE"], "declaration-authority"
+        )
+        self.assertEqual(
+            tok_env["WORKSPACE_CONTROLLER_FORGEJO_REVOCATION_DECLARATION_BRANCH"], "main"
+        )
+        self.assertEqual(
+            tok_env["WORKSPACE_CONTROLLER_FORGEJO_REVOCATION_TOKEN_FILE"],
+            "/var/run/nexus/forgejo-revocation-token/token",
+        )
+        self.assertEqual(tok_env["WORKSPACE_CONTROLLER_FORGEJO_REVOCATION_SUSPEND_USERS"], "false")
+        self.assertNotIn("WORKSPACE_CONTROLLER_FORGEJO_REVOCATION_OIDC_SCOPE", tok_env)
+        rev_mounts = [
+            vm for vm in tok_ctrl["volumeMounts"] if vm["name"] == "forgejo-revocation-token"
+        ]
+        self.assertEqual(len(rev_mounts), 1)
+        self.assertEqual(rev_mounts[0]["mountPath"], "/var/run/nexus/forgejo-revocation-token")
+        self.assertTrue(rev_mounts[0]["readOnly"])
+        rev_vols = [v for v in tok_pod["volumes"] if v["name"] == "forgejo-revocation-token"]
+        self.assertEqual(len(rev_vols), 1)
+        self.assertEqual(rev_vols[0]["secret"]["secretName"], "forgejo-revocation-admin")
+        self.assertEqual(rev_vols[0]["secret"]["defaultMode"], 0o440)
+        self.assertEqual(
+            rev_vols[0]["secret"]["items"], [{"key": "admin-token", "path": "token"}]
+        )
+
+        # 3. Fail-closed validation matrix.
+        base_valid = [
+            "controller.forgejoRevocation.enabled=true",
+            "controller.forgejoRevocation.source=keycloak-group",
+            "controller.forgejoRevocation.keycloakGroupPath=/forgejo",
+            "controller.forgejoRevocation.org=acme-org",
+            "controller.forgejoRevocation.managedTeams={developers}",
+            "controller.forgejoRevocation.authSourceId=2",
+            "controller.forgejoRevocation.oidcScope=forgejo-revocation-admin",
+        ]
+        bad_cases = (
+            ("configured-while-disabled", ["controller.forgejoRevocation.org=acme-org"], "enabled is false"),
+            ("unknown-key", [*base_valid, "controller.forgejoRevocation.extraFlag=true"], "unexpected key"),
+            ("missing-org", [a for a in base_valid if not a.endswith("org=acme-org")], "org must be a valid"),
+            ("traversal-org", [*base_valid, "controller.forgejoRevocation.org=../escape"], "org must be a valid"),
+            ("empty-teams", [a for a in base_valid if "managedTeams=" not in a], "managedTeams must be a list of 1..=32"),
+            ("blank-team-entry", [*base_valid, "controller.forgejoRevocation.managedTeams={}"], "managedTeams[0] must be a non-empty printable team name"),
+            ("owners-team-forbidden", [*base_valid, "controller.forgejoRevocation.managedTeams={Owners}"], "Owners"),
+            ("zero-auth-source-id", [*base_valid, "controller.forgejoRevocation.authSourceId=0"], "authSourceId must be an integer >= 1"),
+            ("interval-exceeds-8s", [*base_valid, "controller.forgejoRevocation.intervalSeconds=9"], "intervalSeconds must be an integer in 1..=8"),
+            ("confirm-exceeds-2s", [*base_valid, "controller.forgejoRevocation.confirmationDelayMs=2001"], "confirmationDelayMs must be an integer in 50..=2000"),
+            (
+                "sla-headroom-budget-exceeded",
+                [
+                    *base_valid,
+                    "controller.forgejoRevocation.intervalSeconds=8",
+                    "controller.forgejoRevocation.confirmationDelayMs=1500",
+                ],
+                "<= 9000ms",
+            ),
+            ("max-per-pass-zero", [*base_valid, "controller.forgejoRevocation.maxRevocationsPerPass=0"], "maxRevocationsPerPass must be an integer in 1..=50"),
+            ("max-per-pass-over-50", [*base_valid, "controller.forgejoRevocation.maxRevocationsPerPass=51"], "maxRevocationsPerPass must be an integer in 1..=50"),
+            ("bad-group-path", [*base_valid, "controller.forgejoRevocation.keycloakGroupPath=forgejo"], "keycloakGroupPath must be a canonical"),
+            (
+                "missing-dedicated-credential",
+                [a for a in base_valid if "oidcScope=" not in a],
+                "dedicated credential",
+            ),
+            (
+                "both-oidc-and-token-secret",
+                [*base_valid, "controller.forgejoRevocation.tokenSecret.name=rev-tok"],
+                "mutually exclusive",
+            ),
+            (
+                "kc-admin-scope-forbidden",
+                [*base_valid, "controller.forgejoRevocation.oidcScope=kc-admin-api"],
+                "kc-admin-api",
+            ),
+            (
+                "realm-management-scope-forbidden",
+                [*base_valid, "controller.forgejoRevocation.oidcScope=realm-management"],
+                "kc-admin-api / realm-management",
+            ),
+            (
+                "reused-gate-oidc-scope",
+                [*base_valid, "controller.oidcScope=forgejo-revocation-admin"],
+                "distinct from controller.oidcScope",
+            ),
+            (
+                "token-collides-webhook-secret",
+                [
+                    *[a for a in base_valid if "oidcScope=" not in a],
+                    "controller.forgejoRevocation.tokenSecret.name="
+                    + self.standalone_doc["installation"]["controller"]["webhookSecretName"],
+                ],
+                "distinct from installation.controller.webhookSecretName",
+            ),
+            (
+                "token-collides-git-token-secret",
+                [
+                    *[a for a in base_valid if "oidcScope=" not in a],
+                    "controller.gitTokenSecret.name=shared-git-tok",
+                    "controller.forgejoRevocation.tokenSecret.name=shared-git-tok",
+                ],
+                "distinct from controller.gitTokenSecret.name",
+            ),
+        )
+        for label, set_args, expected_err in bad_cases:
+            with self.subTest(bad_forgejo_revocation=label):
+                extra: list[str] = []
+                for arg in set_args:
+                    extra.extend(["--set", arg])
+                with self.assertRaises(RuntimeError, msg=f"expected fail-closed for {label}") as ctx:
+                    render_mutated(self.standalone_doc, extra_args=extra)
+                self.assertIn(expected_err, str(ctx.exception))
+
+        # Token secret collision with connect.credentialsSecret.name must also fail closed.
+        sa_with_connect = copy.deepcopy(self.standalone_doc)
+        sa_with_connect["installation"]["connect"] = {"clientId": "workspace-connect"}
+        with self.assertRaises(RuntimeError) as ctx:
+            render_mutated(
+                sa_with_connect,
+                extra_args=[
+                    "--set", "controller.forgejoRevocation.enabled=true",
+                    "--set", "controller.forgejoRevocation.keycloakGroupPath=/forgejo",
+                    "--set", "controller.forgejoRevocation.org=acme-org",
+                    "--set", "controller.forgejoRevocation.managedTeams={developers}",
+                    "--set", "controller.forgejoRevocation.authSourceId=2",
+                    "--set", "controller.forgejoRevocation.tokenSecret.name=workspace-connect-oauth2",
+                ],
+            )
+        self.assertIn("distinct from controller.forgejoRevocation.tokenSecret.name", str(ctx.exception))
 
     def test_controller_topology_spread_constraints_default_and_rendered(self) -> None:
         # Default renders identically to before: no topologySpreadConstraints key, preferred anti-affinity intact.

@@ -3348,6 +3348,7 @@ async fn lifecycle_reconciler_wired_with_identity_checker_and_unwired_fail_close
         metering: None,
         connect: None,
         budget: None,
+        forgejo_revocation: None,
     };
     let (wired_spawner, wired_loops) =
         build_in_cluster_leader_spawner_with_probes(k8s.kube_client(), &wired_subsystems, None);
@@ -3380,6 +3381,7 @@ async fn lifecycle_reconciler_wired_with_identity_checker_and_unwired_fail_close
         metering: None,
         connect: None,
         budget: None,
+        forgejo_revocation: None,
     };
     let (unwired_spawner, unwired_loops) =
         build_in_cluster_leader_spawner_with_probes(k8s.kube_client(), &unwired_subsystems, None);

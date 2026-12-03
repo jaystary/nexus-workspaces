@@ -818,6 +818,12 @@ pub fn validate_short_lived_jwt(token: &str) -> Result<(), GitError> {
     parse_short_lived_jwt_claims(token).map(|_| ())
 }
 
+/// Validates a short-lived JWT (`exp > iat` and `exp - iat <= 900s`) and returns `(iat, exp)`.
+pub(crate) fn validate_short_lived_jwt_bounds(token: &str) -> Result<(u64, u64), GitError> {
+    let (_, iat, exp) = parse_short_lived_jwt_claims(token)?;
+    Ok((iat, exp))
+}
+
 /// Validates an exchanged Git API OIDC Bearer JWT (`SPEC.md` §§7.1–7.2, `U24`): enforces
 /// [`validate_short_lived_jwt`] (`exp - iat <= 900s`) AND refuses tokens carrying privileged
 /// Keycloak admin scopes (`kc-admin-api`), `realm-management` client roles, or malformed non-null

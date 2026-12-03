@@ -1572,7 +1572,7 @@ false
 Fail-closed validation for chart-level `connect.*` values when `installation.connect` is enabled.
 Enforces closed keys, mutual distinctness across all four controller-pod ports (`webhook`, `probes`,
 `connect.controllerPort`, `connect.proxyPort`), pinned proxy image & pull policy, bounded cookie
-lifetime (`60s..=24h`), optional gateway sectionName, and distinct credentials Secret & keys.
+lifetime (`60s..=15m`), optional gateway sectionName, and distinct credentials Secret & keys.
 */ -}}
 {{- define "installation.validateConnectChartValues" -}}
 {{- $inst := .Values.installation -}}
@@ -1624,8 +1624,8 @@ lifetime (`60s..=24h`), optional gateway sectionName, and distinct credentials S
 {{- $ceNum := atoi (substr 0 $ceLast $cookieExpire) -}}
 {{- $ceSecs := $ceNum -}}
 {{- if eq $ceUnit "m" -}}{{- $ceSecs = mul $ceNum 60 -}}{{- else if eq $ceUnit "h" -}}{{- $ceSecs = mul $ceNum 3600 -}}{{- end -}}
-{{- if or (lt (int64 $ceSecs) (int64 60)) (gt (int64 $ceSecs) (int64 86400)) -}}
-  {{- fail (printf "connect.proxy.cookieExpire must be between 60s (1m) and 24h (86400s), got %q" $cookieExpire) -}}
+{{- if or (lt (int64 $ceSecs) (int64 60)) (gt (int64 $ceSecs) (int64 900)) -}}
+  {{- fail (printf "connect.proxy.cookieExpire must be between 60s (1m) and 15m (900s), got %q" $cookieExpire) -}}
 {{- end -}}
 {{- $gwSectionName := $proxyCfg.gatewaySectionName | default "" -}}
 {{- if not (empty $gwSectionName) -}}
@@ -1655,6 +1655,10 @@ lifetime (`60s..=24h`), optional gateway sectionName, and distinct credentials S
 {{- $gitTokenSecretName := (($ctrlVals.gitTokenSecret | default dict).name | default "") -}}
 {{- if and (not (empty $gitTokenSecretName)) (eq $credSecretName $gitTokenSecretName) -}}
   {{- fail (printf "connect.credentialsSecret.name (%q) must be distinct from controller.gitTokenSecret.name" $credSecretName) -}}
+{{- end -}}
+{{- $revTokenSecretName := (((($ctrlVals.forgejoRevocation | default dict).tokenSecret) | default dict).name | default "") -}}
+{{- if and (not (empty $revTokenSecretName)) (eq $credSecretName $revTokenSecretName) -}}
+  {{- fail (printf "connect.credentialsSecret.name (%q) must be distinct from controller.forgejoRevocation.tokenSecret.name" $credSecretName) -}}
 {{- end -}}
 {{- $clientSecretKey := "client-secret" -}}
 {{- if hasKey $credCfg "clientSecretKey" -}}

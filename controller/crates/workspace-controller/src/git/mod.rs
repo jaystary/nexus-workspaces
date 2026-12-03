@@ -5,6 +5,7 @@
 
 pub mod adapter;
 pub mod forgejo;
+pub mod revocation;
 pub mod webhook;
 
 pub use adapter::{
@@ -19,6 +20,27 @@ pub use adapter::{
 pub use forgejo::{
     DEFAULT_GIT_HTTP_TIMEOUT, ForgejoConfig, ForgejoGitAdapter, MAX_GIT_JSON_RESPONSE_BYTES,
     OidcClientAssertionTokenProvider,
+};
+pub use revocation::{
+    AuthorizedForgejoSet, DEFAULT_CONFIRMATION_DELAY, DEFAULT_DECLARATION_BRANCH,
+    DEFAULT_MAX_REVOCATIONS_PER_PASS, DEFAULT_RETRY_BACKOFF, DEFAULT_REVOCATION_HTTP_TIMEOUT,
+    DEFAULT_REVOCATION_INTERVAL, DeclarationAuthorityAccessSource, ENV_REVOCATION_AUTH_SOURCE_ID,
+    ENV_REVOCATION_CONFIRMATION_DELAY_MS, ENV_REVOCATION_DECLARATION_BRANCH,
+    ENV_REVOCATION_ENABLED, ENV_REVOCATION_INTERVAL_SECS, ENV_REVOCATION_KEYCLOAK_GROUP_PATH,
+    ENV_REVOCATION_MANAGED_TEAMS, ENV_REVOCATION_MAX_PER_PASS, ENV_REVOCATION_OIDC_SCOPE,
+    ENV_REVOCATION_OIDC_TOKEN_ENDPOINT, ENV_REVOCATION_ORG, ENV_REVOCATION_PROTECTED_USERS,
+    ENV_REVOCATION_SOURCE, ENV_REVOCATION_SUSPEND_USERS, ENV_REVOCATION_TOKEN_FILE,
+    ForgejoAccessSource, ForgejoAdminClient, ForgejoAdminHttpClient, ForgejoPatSummary,
+    ForgejoRevocationAuthConfig, ForgejoRevocationConfig, ForgejoRevocationError,
+    ForgejoRevocationErrorClass, ForgejoRevocationReconciler, ForgejoRevocationRuntimeConfig,
+    ForgejoRevocationSourceConfig, ForgejoRevocationTrigger, ForgejoRevocationTriggerHub,
+    ForgejoSshKeySummary, ForgejoTeam, ForgejoTeamMember, ForgejoUserAccount,
+    KeycloakGroupAccessSource, MAX_CONFIGURABLE_REVOCATIONS_PER_PASS, MAX_CONFIRMATION_DELAY,
+    MAX_RETRY_BACKOFF, MAX_REVOCATION_HTTP_TIMEOUT, MAX_REVOCATION_INTERVAL,
+    MAX_REVOCATION_SCHEDULE_BUDGET, MAX_REVOCATION_SLA, MIN_CONFIRMATION_DELAY,
+    MIN_REVOCATION_INTERVAL, PreparedForgejoRevocationRuntime, RevocationPassReport,
+    TriggerHubRegistrationGuard, UserRevocationReport,
+    parse_authorized_forge_logins_from_generated_yaml, pseudonymize_subject,
 };
 pub use webhook::{
     DEFAULT_WEBHOOK_IO_TIMEOUT, DEFAULT_WEBHOOK_PATH, DEFAULT_WEBHOOK_SIGNATURE_HEADER,

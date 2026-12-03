@@ -28,8 +28,9 @@ Each eligible Stream can expose a multi-person interactive TUI workspace at `htt
   ┌─────────────────────────────────────────────────────────────────────────┐
   │ stream-<name>/Deployment/apps-login (oauth2-proxy v7.15.6 -> Keycloak)  │
   │   --skip-auth-strip-headers=true, --proxy-websockets=true,              │
-  │   --cookie-expire=15m, --cookie-csrf-expire=15m, --approval-prompt=auto │
-  │   dark zero-JS error.html templates, Exact / 302 redirect (non-root),   │
+  │   --cookie-expire=15m, --cookie-refresh=2m, --cookie-csrf-expire=15m,   │
+  │   --approval-prompt=auto, dark zero-JS error.html templates,            │
+  │   Exact / 302 redirect (non-root),                                      │
   │   --skip-auth-route for /ws/attach/<session_id>                         │
   └──────────────────────────────────┬──────────────────────────────────────┘
                                      ▼ (vCluster toHost Service app-terminal-broker)
@@ -211,7 +212,7 @@ When `stream.terminal.desktop.enabled: true`, `terminal-broker` serves a 100% sa
 - **Pod `/work` volume (`desktop.workVolume.mode`):**
   - `ephemeral` (default): claims clean throwaway pods from the standing warm pool (`< 200 ms` *(Vorschlag)* on warm hit).
   - `persistent-per-user` (`size: 1Gi..100Gi`): provisions a per-person `ReadWriteOnce` / `ReadWriteOncePod` PVC (`work-<owner-sub-hash>`) strictly inside `terminal.namespace` via narrow namespace-scoped PVC RBAC (`warmPoolSize: 0`, `maxSessionsPerUser: 1`; supply a host-provisioned encrypted `StorageClass` with `reclaimPolicy: Delete` so user-initiated wipes release the backing volume). **Reset VM** recycles the Kata pod while preserving `work-<owner-sub-hash>`; **Wipe `/work`** (`POST /desktop/api/work-volume/wipe`) requires the explicit confirmation phrase `WIPE work-<owner-sub-hash>` and tears down the caller's sessions before deleting the PVC. Cross-user access returns uniform `404`.
-- **Surviving the 15-minute WebSocket lifetime cap:** At `T = 13m` (`780 s` of the `900 s` cap matching `apps-login` `--cookie-expire=15m`), `desktop.js` performs same-origin `GET /desktop/api/auth/ping` through `apps-login`. When `apps-login` returns `200 OK`, it opens a second authenticated WebSocket (`/desktop/ws/wisp/<session_id>?epoch=N+1&handover=<prev_conn_id>`) and runs a bidirectional-fenced dual-socket `HANDOVER` (`handover_client_fence` -> `handover_server_fence` -> `handover_ack`), atomically migrating all open `nexus-exec` and `9p2000.L` streams with zero dropped bytes before retiring the old socket. Revoked sessions fail the ping and still hard-close at `15m`. *(Note: multi-cycle renewal beyond a single `15m` `--cookie-expire` window requires `--cookie-refresh` on `apps-login` / `oauth2-proxy` and remains `(unverified)` on a live cluster.)*
+- **Surviving the 15-minute WebSocket lifetime cap:** At `T = 13m` (`780 s` of the `900 s` cap matching `apps-login` `--cookie-expire=15m`), `desktop.js` performs same-origin `GET /desktop/api/auth/ping` through `apps-login`. When `apps-login` returns `200 OK`, it opens a second authenticated WebSocket (`/desktop/ws/wisp/<session_id>?epoch=N+1&handover=<prev_conn_id>`) and runs a bidirectional-fenced dual-socket `HANDOVER` (`handover_client_fence` -> `handover_server_fence` -> `handover_ack`), atomically migrating all open `nexus-exec` and `9p2000.L` streams with zero dropped bytes before retiring the old socket. Revoked sessions fail the ping and still hard-close at `15m`. `apps-login` configures `--cookie-refresh=2m` alongside `--cookie-expire=15m` (`#217`, `D-05`) so revoked browser sessions and removed group memberships are revalidated against Keycloak within `<= 2m` worst-case fallback while active sessions slide cleanly across the 13-minute handover cycle *(live multi-cycle renewal and `invalid_grant` cookie clearing against Keycloak `26.8.2` remain `(unverified)` on a live cluster; `stream-<name>-apps` must keep refresh-token rotation disabled)*.
 
 ### Coding-agent execution (`codexMode`: `pod` default vs `tab` opt-in)
 

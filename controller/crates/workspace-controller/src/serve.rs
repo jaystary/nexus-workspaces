@@ -33,7 +33,11 @@ use crate::delivery::{DeliveryConfig, DeliveryError, spawn_kube_delivery_reconci
 use crate::error::ControllerError;
 use crate::gate::{
     GitGateRuntimeConfig, PipelineError,
-    start_git_gate_webhook_server_with_kernel_watch_and_leader, stop_webhook_server,
+    start_git_gate_webhook_server_with_kernel_watch_leader_and_revocation_hub, stop_webhook_server,
+};
+use crate::git::{
+    ForgejoRevocationError, ForgejoRevocationRuntimeConfig, ForgejoRevocationTriggerHub,
+    PreparedForgejoRevocationRuntime,
 };
 use crate::identity::{
     IdentityError, IdentityRuntimeConfig, build_keycloak_identity_prune_checker,
@@ -207,6 +211,7 @@ pub struct ServeSubsystemsConfig {
     pub metering: Option<MeteringConfig>,
     pub connect: Option<ConnectConfig>,
     pub budget: Option<BudgetConfig>,
+    pub forgejo_revocation: Option<ForgejoRevocationRuntimeConfig>,
 }
 
 impl ServeSubsystemsConfig {
@@ -425,6 +430,26 @@ impl ServeSubsystemsConfig {
                 }
             })?;
 
+        let forgejo_revocation =
+            ForgejoRevocationRuntimeConfig::from_env(&env_lookup).map_err(|err| {
+                tracing::error!(
+                    event = "forgejo_revocation_config_invalid",
+                    error_code = err.code(),
+                    error_class = err.class().as_str(),
+                    detail = %err,
+                );
+                match err {
+                    ForgejoRevocationError::InvalidConfig { field, reason }
+                    | ForgejoRevocationError::InvalidIdentifier { field, reason } => {
+                        ControllerError::Model(ModelError::ConfigInvalid { field, reason })
+                    }
+                    _ => ControllerError::Model(ModelError::ConfigInvalid {
+                        field: "forgejoRevocation",
+                        reason: "invalid Forgejo leaver revocation reconciler configuration",
+                    }),
+                }
+            })?;
+
         // Fail closed at startup when Git/Gate kernel mode contradicts WS8b quiesce or WS8c
         // metering kernel settings so mismatched standalone/kernel deployments never silently drop
         // K4 verification or strand PRs in error state.
@@ -563,6 +588,7 @@ impl ServeSubsystemsConfig {
             metering,
             connect,
             budget,
+            forgejo_revocation,
         })
     }
 
@@ -588,6 +614,7 @@ impl ServeSubsystemsConfig {
             || self.quiesce.is_some()
             || self.metering.is_some()
             || self.budget.is_some()
+            || self.forgejo_revocation.is_some()
     }
 
     /// Stable names of enabled runtime subsystems for diagnostics and verification.
@@ -624,6 +651,9 @@ impl ServeSubsystemsConfig {
         }
         if self.budget.is_some() {
             names.push("budget");
+        }
+        if self.forgejo_revocation.is_some() {
+            names.push("forgejo-revocation");
         }
         names
     }
@@ -720,12 +750,28 @@ pub fn build_in_cluster_leader_spawner_with_probes(
     subsystems: &ServeSubsystemsConfig,
     probe_state: Option<ProbeState>,
 ) -> (Option<LeaderTaskSpawner>, Vec<&'static str>) {
+    let prebuilt_revocation = subsystems.forgejo_revocation.clone().and_then(|cfg| {
+        match PreparedForgejoRevocationRuntime::build(cfg) {
+            Ok(rt) => Some((rt, ForgejoRevocationTriggerHub::new())),
+            Err(err) => {
+                tracing::error!(
+                    event = "forgejo_revocation_spawner_init_failed",
+                    task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                    error_code = err.code(),
+                    error_class = err.class().as_str(),
+                    detail = %err,
+                );
+                None
+            }
+        }
+    });
     build_in_cluster_leader_spawner_inner(
         client,
         subsystems,
         probe_state,
         None,
         BudgetStatusCache::new(),
+        prebuilt_revocation,
     )
 }
 
@@ -735,6 +781,10 @@ fn build_in_cluster_leader_spawner_inner(
     probe_state: Option<ProbeState>,
     prebuilt_identity_checker: Option<IdentityPruneCheckFn>,
     budget_status_cache: BudgetStatusCache,
+    prebuilt_forgejo_revocation: Option<(
+        PreparedForgejoRevocationRuntime,
+        ForgejoRevocationTriggerHub,
+    )>,
 ) -> (Option<LeaderTaskSpawner>, Vec<&'static str>) {
     let mut spawners: Vec<LeaderTaskSpawner> = Vec::new();
     let mut wired_loops: Vec<&'static str> = Vec::new();
@@ -921,6 +971,13 @@ fn build_in_cluster_leader_spawner_inner(
         ));
     }
 
+    if let Some((prepared_revocation, trigger_hub)) = prebuilt_forgejo_revocation {
+        wired_loops.push("forgejo-revocation");
+        spawners.push(Box::new(move |stop_rx| {
+            prepared_revocation.spawn_leader_term(trigger_hub.clone(), stop_rx)
+        }));
+    }
+
     (compose_leader_spawners(spawners), wired_loops)
 }
 
@@ -951,6 +1008,7 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
         quiesce = subsystems.quiesce.is_some(),
         metering = subsystems.metering.is_some(),
         budget = subsystems.budget.is_some(),
+        forgejo_revocation = subsystems.forgejo_revocation.is_some(),
         connect = subsystems.connect.is_some(),
     );
 
@@ -1034,12 +1092,37 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
         None
     };
     let quiesce_context_for_gate = subsystems.quiesce.clone();
+    // Eagerly construct and validate the Forgejo revocation reconciler runtime at startup
+    // BEFORE leader election so bad URLs / CA bundles / token providers fail startup closed
+    // immediately instead of degrading silently at leadership acquisition (SPEC.md §7.2).
+    let prebuilt_forgejo_revocation = match subsystems.forgejo_revocation.as_ref() {
+        Some(rev_cfg) => {
+            let prepared =
+                PreparedForgejoRevocationRuntime::build(rev_cfg.clone()).map_err(|err| {
+                    tracing::error!(
+                        event = "forgejo_revocation_init_failed",
+                        task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+                        error_code = err.code(),
+                        error_class = err.class().as_str(),
+                        detail = %err,
+                    );
+                    ControllerError::RuntimeInitFailed
+                })?;
+            Some((prepared, ForgejoRevocationTriggerHub::new()))
+        }
+        None => None,
+    };
+    let revocation_hub_for_webhook = prebuilt_forgejo_revocation
+        .as_ref()
+        .map(|(_, hub)| hub.clone());
+
     let (leader_spawner, _) = build_in_cluster_leader_spawner_inner(
         client.clone(),
         &subsystems,
         Some(probe_state.clone()),
         identity_prune_checker.clone(),
         budget_status_cache.clone(),
+        prebuilt_forgejo_revocation,
     );
     let budget_observer_handle = match budget_observer_inputs {
         Some((budget_cfg, git_gate_cfg)) => {
@@ -1074,13 +1157,14 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
             let (stop_tx, stop_rx) = watch::channel(false);
             let probe_for_watch = probe_state.clone();
             let leader_check = Arc::new(move || probe_for_watch.is_leader());
-            let server = start_git_gate_webhook_server_with_kernel_watch_and_leader(
+            let server = start_git_gate_webhook_server_with_kernel_watch_leader_and_revocation_hub(
                 cfg,
                 kube_prune_context,
                 kernel_watch_context,
                 Some(leader_check),
                 identity_prune_checker,
                 quiesce_context_for_gate,
+                revocation_hub_for_webhook,
                 stop_rx,
             )
             .await

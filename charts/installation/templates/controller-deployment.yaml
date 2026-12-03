@@ -284,6 +284,252 @@ native RFC 7523 OIDC Bearer JWT exchange (with optional controller.oidcScope tar
     {{- $oidcTokenEndpoint = printf "%s/protocol/openid-connect/token" (trimSuffix "/" $identityIssuer) -}}
   {{- end -}}
 {{- end -}}
+{{- /*
+Opt-in leader-gated active Forgejo push-reconciler (`controller.forgejoRevocation`, SPEC.md §7.2,
+D-05, #217). Dormant when `enabled: false`; fails closed on unknown keys, invalid bounds,
+`Owners` team, zero `authSourceId`, or credential reuse with Gate / webhook / Connect secrets.
+*/ -}}
+{{- $revCfg := dict -}}
+{{- if hasKey $ctrlVals "forgejoRevocation" -}}
+  {{- $rawRev := index $ctrlVals "forgejoRevocation" -}}
+  {{- if not (kindIs "invalid" $rawRev) -}}
+    {{- if not (kindIs "map" $rawRev) -}}
+      {{- fail (printf "controller.forgejoRevocation must be a map, got %T" $rawRev) -}}
+    {{- end -}}
+    {{- $revCfg = $rawRev -}}
+  {{- end -}}
+{{- end -}}
+{{- $allowedRevKeys := list "enabled" "source" "keycloakGroupPath" "declarationBranch" "org" "managedTeams" "authSourceId" "protectedUsernames" "intervalSeconds" "confirmationDelayMs" "maxRevocationsPerPass" "suspendUsers" "oidcScope" "oidcTokenEndpoint" "tokenSecret" -}}
+{{- range $rk, $_ := $revCfg -}}
+  {{- if not (has $rk $allowedRevKeys) -}}
+    {{- fail (printf "unexpected key %q in controller.forgejoRevocation" $rk) -}}
+  {{- end -}}
+{{- end -}}
+{{- $revEnabled := false -}}
+{{- if hasKey $revCfg "enabled" -}}
+  {{- $rawRevEnabled := index $revCfg "enabled" -}}
+  {{- if not (kindIs "bool" $rawRevEnabled) -}}
+    {{- fail (printf "controller.forgejoRevocation.enabled must be a boolean, got %v (%T)" $rawRevEnabled $rawRevEnabled) -}}
+  {{- end -}}
+  {{- $revEnabled = $rawRevEnabled -}}
+{{- end -}}
+{{- $revSource := "keycloak-group" -}}
+{{- $revKcGroupPath := "" -}}
+{{- $revDeclBranch := "main" -}}
+{{- $revOrg := "" -}}
+{{- $revTeams := list -}}
+{{- $revAuthSourceId := int64 0 -}}
+{{- $revProtected := list -}}
+{{- $revIntervalSecs := int64 4 -}}
+{{- $revConfirmMs := int64 500 -}}
+{{- $revMaxPerPass := int64 5 -}}
+{{- $revSuspend := true -}}
+{{- $revOidcScope := "" -}}
+{{- $revOidcEndpoint := "" -}}
+{{- $revTokenSecretName := "" -}}
+{{- $revTokenSecretKey := "token" -}}
+{{- if not $revEnabled -}}
+  {{- if or (not (empty ($revCfg.org | default ""))) (gt (len ($revCfg.managedTeams | default list)) 0) (not (empty ($revCfg.oidcScope | default ""))) (not (empty ((($revCfg.tokenSecret | default dict).name) | default ""))) -}}
+    {{- fail "controller.forgejoRevocation has org/managedTeams/credentials configured while enabled is false; set controller.forgejoRevocation.enabled=true or clear the fields" -}}
+  {{- end -}}
+{{- else -}}
+  {{- if hasKey $revCfg "source" -}}
+    {{- $rawSrc := index $revCfg "source" -}}
+    {{- if not (kindIs "string" $rawSrc) -}}
+      {{- fail (printf "controller.forgejoRevocation.source must be a string, got %T" $rawSrc) -}}
+    {{- end -}}
+    {{- $revSource = $rawSrc -}}
+  {{- end -}}
+  {{- if not (has $revSource (list "keycloak-group" "declaration-authority")) -}}
+    {{- fail (printf "controller.forgejoRevocation.source must be keycloak-group or declaration-authority, got %q" $revSource) -}}
+  {{- end -}}
+  {{- if hasKey $revCfg "org" -}}
+    {{- $rawOrg := index $revCfg "org" -}}
+    {{- if not (kindIs "string" $rawOrg) -}}
+      {{- fail (printf "controller.forgejoRevocation.org must be a string, got %T" $rawOrg) -}}
+    {{- end -}}
+    {{- $revOrg = trim $rawOrg -}}
+  {{- end -}}
+  {{- if or (empty $revOrg) (gt (len $revOrg) 128) (not (regexMatch "^[A-Za-z0-9._-]+$" $revOrg)) (eq $revOrg ".") (contains ".." $revOrg) -}}
+    {{- fail (printf "controller.forgejoRevocation.org must be a valid Forgejo organization slug, got %q" $revOrg) -}}
+  {{- end -}}
+  {{- if not (hasKey $revCfg "managedTeams") -}}
+    {{- fail "controller.forgejoRevocation.managedTeams must be a non-empty list of team names" -}}
+  {{- end -}}
+  {{- $rawTeams := index $revCfg "managedTeams" -}}
+  {{- if or (not (kindIs "slice" $rawTeams)) (lt (len $rawTeams) 1) (gt (len $rawTeams) 32) -}}
+    {{- fail "controller.forgejoRevocation.managedTeams must be a list of 1..=32 team names" -}}
+  {{- end -}}
+  {{- $seenTeams := dict -}}
+  {{- range $idx, $t := $rawTeams -}}
+    {{- if or (not (kindIs "string" $t)) (empty (trim $t)) (gt (len (trim $t)) 128) (regexMatch "[[:cntrl:],]" $t) -}}
+      {{- fail (printf "controller.forgejoRevocation.managedTeams[%d] must be a non-empty printable team name without commas, got %v" $idx $t) -}}
+    {{- end -}}
+    {{- $tt := trim $t -}}
+    {{- if eq (lower $tt) "owners" -}}
+      {{- fail "controller.forgejoRevocation.managedTeams must never include Forgejo built-in Owners team" -}}
+    {{- end -}}
+    {{- if not (hasKey $seenTeams (lower $tt)) -}}
+      {{- $_ := set $seenTeams (lower $tt) true -}}
+      {{- $revTeams = append $revTeams $tt -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $rawAuthSrcId := index $revCfg "authSourceId" -}}
+  {{- if or (kindIs "invalid" $rawAuthSrcId) (kindIs "bool" $rawAuthSrcId) (kindIs "string" $rawAuthSrcId) (kindIs "map" $rawAuthSrcId) (kindIs "slice" $rawAuthSrcId) -}}
+    {{- fail (printf "controller.forgejoRevocation.authSourceId must be an integer >= 1, got %v" $rawAuthSrcId) -}}
+  {{- end -}}
+  {{- $revAuthSourceId = int64 $rawAuthSrcId -}}
+  {{- if or (ne (float64 $revAuthSourceId) (float64 $rawAuthSrcId)) (lt $revAuthSourceId 1) -}}
+    {{- fail (printf "controller.forgejoRevocation.authSourceId must be an integer >= 1 (external OIDC auth source_id), got %v" $rawAuthSrcId) -}}
+  {{- end -}}
+  {{- if hasKey $revCfg "protectedUsernames" -}}
+    {{- $rawProt := index $revCfg "protectedUsernames" -}}
+    {{- if not (kindIs "slice" $rawProt) -}}
+      {{- fail (printf "controller.forgejoRevocation.protectedUsernames must be a list, got %T" $rawProt) -}}
+    {{- end -}}
+    {{- range $idx, $u := $rawProt -}}
+      {{- if or (not (kindIs "string" $u)) (empty (trim $u)) (gt (len (trim $u)) 128) (not (regexMatch "^[A-Za-z0-9._-]+$" (trim $u))) (eq (trim $u) ".") (contains ".." $u) -}}
+        {{- fail (printf "controller.forgejoRevocation.protectedUsernames[%d] must be a valid Forgejo username, got %v" $idx $u) -}}
+      {{- end -}}
+      {{- $revProtected = append $revProtected (trim $u) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if hasKey $revCfg "intervalSeconds" -}}
+    {{- $rawInt := index $revCfg "intervalSeconds" -}}
+    {{- if or (kindIs "invalid" $rawInt) (kindIs "bool" $rawInt) (kindIs "string" $rawInt) (kindIs "map" $rawInt) (kindIs "slice" $rawInt) -}}
+      {{- fail (printf "controller.forgejoRevocation.intervalSeconds must be an integer in 1..=8, got %v" $rawInt) -}}
+    {{- end -}}
+    {{- $revIntervalSecs = int64 $rawInt -}}
+    {{- if or (ne (float64 $revIntervalSecs) (float64 $rawInt)) (lt $revIntervalSecs 1) (gt $revIntervalSecs 8) -}}
+      {{- fail (printf "controller.forgejoRevocation.intervalSeconds must be an integer in 1..=8, got %v" $rawInt) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if hasKey $revCfg "confirmationDelayMs" -}}
+    {{- $rawCdm := index $revCfg "confirmationDelayMs" -}}
+    {{- if or (kindIs "invalid" $rawCdm) (kindIs "bool" $rawCdm) (kindIs "string" $rawCdm) (kindIs "map" $rawCdm) (kindIs "slice" $rawCdm) -}}
+      {{- fail (printf "controller.forgejoRevocation.confirmationDelayMs must be an integer in 50..=2000, got %v" $rawCdm) -}}
+    {{- end -}}
+    {{- $revConfirmMs = int64 $rawCdm -}}
+    {{- if or (ne (float64 $revConfirmMs) (float64 $rawCdm)) (lt $revConfirmMs 50) (gt $revConfirmMs 2000) -}}
+      {{- fail (printf "controller.forgejoRevocation.confirmationDelayMs must be an integer in 50..=2000, got %v" $rawCdm) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if gt (add (mul $revIntervalSecs 1000) $revConfirmMs) 9000 -}}
+    {{- fail (printf "controller.forgejoRevocation intervalSeconds*1000 + confirmationDelayMs must be <= 9000ms (leaving >= 1s execution headroom in 10s SLA), got %dms" (add (mul $revIntervalSecs 1000) $revConfirmMs)) -}}
+  {{- end -}}
+  {{- if hasKey $revCfg "maxRevocationsPerPass" -}}
+    {{- $rawMax := index $revCfg "maxRevocationsPerPass" -}}
+    {{- if or (kindIs "invalid" $rawMax) (kindIs "bool" $rawMax) (kindIs "string" $rawMax) (kindIs "map" $rawMax) (kindIs "slice" $rawMax) -}}
+      {{- fail (printf "controller.forgejoRevocation.maxRevocationsPerPass must be an integer in 1..=50, got %v" $rawMax) -}}
+    {{- end -}}
+    {{- $revMaxPerPass = int64 $rawMax -}}
+    {{- if or (ne (float64 $revMaxPerPass) (float64 $rawMax)) (lt $revMaxPerPass 1) (gt $revMaxPerPass 50) -}}
+      {{- fail (printf "controller.forgejoRevocation.maxRevocationsPerPass must be an integer in 1..=50, got %v" $rawMax) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if hasKey $revCfg "suspendUsers" -}}
+    {{- $rawSusp := index $revCfg "suspendUsers" -}}
+    {{- if not (kindIs "bool" $rawSusp) -}}
+      {{- fail (printf "controller.forgejoRevocation.suspendUsers must be a boolean, got %T" $rawSusp) -}}
+    {{- end -}}
+    {{- $revSuspend = $rawSusp -}}
+  {{- end -}}
+  {{- if eq $revSource "keycloak-group" -}}
+    {{- $rawGp := $revCfg.keycloakGroupPath | default "" -}}
+    {{- if or (not (kindIs "string" $rawGp)) (not (regexMatch "^/[A-Za-z0-9._/-]{1,255}$" $rawGp)) (hasSuffix "/" $rawGp) (contains "//" $rawGp) (contains "/.." $rawGp) (contains "../" $rawGp) (eq $rawGp "/.") -}}
+      {{- fail (printf "controller.forgejoRevocation.keycloakGroupPath must be a canonical Keycloak group path starting with '/' (e.g. /forgejo), got %v" $rawGp) -}}
+    {{- end -}}
+    {{- $revKcGroupPath = $rawGp -}}
+  {{- else -}}
+    {{- $rawBr := $revCfg.declarationBranch | default "main" -}}
+    {{- if or (not (kindIs "string" $rawBr)) (empty (trim $rawBr)) (gt (len (trim $rawBr)) 128) (contains ".." $rawBr) (regexMatch "[[:space:][:cntrl:]]" $rawBr) -}}
+      {{- fail (printf "controller.forgejoRevocation.declarationBranch must be a valid Git branch name, got %v" $rawBr) -}}
+    {{- end -}}
+    {{- $revDeclBranch = trim $rawBr -}}
+  {{- end -}}
+  {{- if hasKey $revCfg "oidcScope" -}}
+    {{- $rawRs := index $revCfg "oidcScope" -}}
+    {{- if not (kindIs "invalid" $rawRs) -}}
+      {{- if not (kindIs "string" $rawRs) -}}
+        {{- fail (printf "controller.forgejoRevocation.oidcScope must be a string, got %T" $rawRs) -}}
+      {{- end -}}
+      {{- $revOidcScope = trim $rawRs -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if hasKey $revCfg "oidcTokenEndpoint" -}}
+    {{- $rawRe := index $revCfg "oidcTokenEndpoint" -}}
+    {{- if not (kindIs "invalid" $rawRe) -}}
+      {{- if not (kindIs "string" $rawRe) -}}
+        {{- fail (printf "controller.forgejoRevocation.oidcTokenEndpoint must be a string, got %T" $rawRe) -}}
+      {{- end -}}
+      {{- $revOidcEndpoint = trim $rawRe -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $revTsCfg := dict -}}
+  {{- if hasKey $revCfg "tokenSecret" -}}
+    {{- $rawRts := index $revCfg "tokenSecret" -}}
+    {{- if not (kindIs "invalid" $rawRts) -}}
+      {{- if not (kindIs "map" $rawRts) -}}
+        {{- fail (printf "controller.forgejoRevocation.tokenSecret must be a map, got %T" $rawRts) -}}
+      {{- end -}}
+      {{- $revTsCfg = $rawRts -}}
+    {{- end -}}
+  {{- end -}}
+  {{- range $tk, $_ := $revTsCfg -}}
+    {{- if not (has $tk (list "name" "key")) -}}
+      {{- fail (printf "unexpected key %q in controller.forgejoRevocation.tokenSecret (only name and key allowed)" $tk) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if hasKey $revTsCfg "name" -}}
+    {{- $rawTsn := index $revTsCfg "name" -}}
+    {{- if not (kindIs "invalid" $rawTsn) -}}
+      {{- if not (kindIs "string" $rawTsn) -}}
+        {{- fail (printf "controller.forgejoRevocation.tokenSecret.name must be a string, got %T" $rawTsn) -}}
+      {{- end -}}
+      {{- $revTokenSecretName = trim $rawTsn -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if hasKey $revTsCfg "key" -}}
+    {{- $rawTsk := index $revTsCfg "key" -}}
+    {{- if or (not (kindIs "string" $rawTsk)) (empty $rawTsk) (gt (len $rawTsk) 253) (not (regexMatch "^[A-Za-z0-9._-]+$" $rawTsk)) (contains ".." $rawTsk) (eq $rawTsk ".") -}}
+      {{- fail (printf "controller.forgejoRevocation.tokenSecret.key must be a valid Kubernetes Secret key, got %v" $rawTsk) -}}
+    {{- end -}}
+    {{- $revTokenSecretKey = $rawTsk -}}
+  {{- end -}}
+  {{- if and (empty $revOidcScope) (empty $revTokenSecretName) -}}
+    {{- fail "controller.forgejoRevocation requires a dedicated credential: set either oidcScope or tokenSecret.name (never reuses controller.oidcScope or controller.gitTokenSecret)" -}}
+  {{- end -}}
+  {{- if and (not (empty $revTokenSecretName)) (or (not (empty $revOidcScope)) (not (empty $revOidcEndpoint))) -}}
+    {{- fail "controller.forgejoRevocation.tokenSecret.name is mutually exclusive with oidcScope and oidcTokenEndpoint" -}}
+  {{- end -}}
+  {{- if not (empty $revOidcScope) -}}
+    {{- if or (gt (len $revOidcScope) 256) (not (regexMatch "^[A-Za-z0-9._:/-]+(?: [A-Za-z0-9._:/-]+)*$" $revOidcScope)) -}}
+      {{- fail (printf "controller.forgejoRevocation.oidcScope must be space-separated OAuth2 scope tokens (<= 256 chars), got %q" $revOidcScope) -}}
+    {{- end -}}
+    {{- range $_, $tok := splitList " " $revOidcScope -}}
+      {{- if or (eq (lower $tok) "kc-admin-api") (eq (lower $tok) "realm-management") -}}
+        {{- fail "controller.forgejoRevocation.oidcScope must never include reserved Keycloak admin scopes (kc-admin-api / realm-management)" -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if and (not (empty $oidcScopeRaw)) (eq $revOidcScope $oidcScopeRaw) -}}
+      {{- fail "controller.forgejoRevocation.oidcScope must be a dedicated admin scope distinct from controller.oidcScope" -}}
+    {{- end -}}
+    {{- if not (empty $revOidcEndpoint) -}}
+      {{- if not (hasPrefix "https://" $revOidcEndpoint) -}}
+        {{- fail (printf "controller.forgejoRevocation.oidcTokenEndpoint must use https://, got %q" $revOidcEndpoint) -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if not (empty $revTokenSecretName) -}}
+    {{- include "installation.validateDnsSubdomain" (dict "name" "controller.forgejoRevocation.tokenSecret.name" "value" $revTokenSecretName) -}}
+    {{- if eq $revTokenSecretName $webhookSecret -}}
+      {{- fail (printf "controller.forgejoRevocation.tokenSecret.name (%q) must be distinct from installation.controller.webhookSecretName" $revTokenSecretName) -}}
+    {{- end -}}
+    {{- if and (not (empty $gitTokenSecretName)) (eq $revTokenSecretName $gitTokenSecretName) -}}
+      {{- fail (printf "controller.forgejoRevocation.tokenSecret.name (%q) must be distinct from controller.gitTokenSecret.name" $revTokenSecretName) -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
 {{- $caBundles := $ctrlVals.caBundles | default dict -}}
 {{- $gitCaCm := $caBundles.gitConfigMap | default "" -}}
 {{- if not (empty $gitCaCm) -}}
@@ -651,6 +897,48 @@ spec:
               value: {{ $gitDeclRepo | quote }}
             - name: WORKSPACE_CONTROLLER_GIT_STATUS_CONTEXT
               value: {{ $gitStatusContext | quote }}
+            {{- if $revEnabled }}
+            - name: WORKSPACE_CONTROLLER_FORGEJO_REVOCATION_ENABLED
+              value: "true"
+            - name: WORKSPACE_CONTROLLER_FORGEJO_REVOCATION_SOURCE
+              value: {{ $revSource | quote }}
+            {{- if eq $revSource "keycloak-group" }}
+            - name: WORKSPACE_CONTROLLER_FORGEJO_REVOCATION_KEYCLOAK_GROUP_PATH
+              value: {{ $revKcGroupPath | quote }}
+            {{- else }}
+            - name: WORKSPACE_CONTROLLER_FORGEJO_REVOCATION_DECLARATION_BRANCH
+              value: {{ $revDeclBranch | quote }}
+            {{- end }}
+            - name: WORKSPACE_CONTROLLER_FORGEJO_REVOCATION_ORG
+              value: {{ $revOrg | quote }}
+            - name: WORKSPACE_CONTROLLER_FORGEJO_REVOCATION_MANAGED_TEAMS
+              value: {{ join "," $revTeams | quote }}
+            - name: WORKSPACE_CONTROLLER_FORGEJO_REVOCATION_AUTH_SOURCE_ID
+              value: {{ printf "%d" $revAuthSourceId | quote }}
+            {{- if gt (len $revProtected) 0 }}
+            - name: WORKSPACE_CONTROLLER_FORGEJO_REVOCATION_PROTECTED_USERS
+              value: {{ join "," $revProtected | quote }}
+            {{- end }}
+            - name: WORKSPACE_CONTROLLER_FORGEJO_REVOCATION_INTERVAL_SECS
+              value: {{ printf "%d" $revIntervalSecs | quote }}
+            - name: WORKSPACE_CONTROLLER_FORGEJO_REVOCATION_CONFIRMATION_DELAY_MS
+              value: {{ printf "%d" $revConfirmMs | quote }}
+            - name: WORKSPACE_CONTROLLER_FORGEJO_REVOCATION_MAX_PER_PASS
+              value: {{ printf "%d" $revMaxPerPass | quote }}
+            - name: WORKSPACE_CONTROLLER_FORGEJO_REVOCATION_SUSPEND_USERS
+              value: {{ ternary "true" "false" $revSuspend | quote }}
+            {{- if not (empty $revTokenSecretName) }}
+            - name: WORKSPACE_CONTROLLER_FORGEJO_REVOCATION_TOKEN_FILE
+              value: /var/run/nexus/forgejo-revocation-token/token
+            {{- else }}
+            - name: WORKSPACE_CONTROLLER_FORGEJO_REVOCATION_OIDC_SCOPE
+              value: {{ $revOidcScope | quote }}
+            {{- if not (empty $revOidcEndpoint) }}
+            - name: WORKSPACE_CONTROLLER_FORGEJO_REVOCATION_OIDC_TOKEN_ENDPOINT
+              value: {{ $revOidcEndpoint | quote }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
             {{- if $hasConnect }}
             - name: WORKSPACE_CONTROLLER_GIT_PROVIDER
               value: {{ required "installation.git.provider is required" $inst.git.provider | quote }}
@@ -805,6 +1093,11 @@ spec:
               mountPath: /var/run/nexus/git-token
               readOnly: true
             {{- end }}
+            {{- if and $revEnabled (not (empty $revTokenSecretName)) }}
+            - name: forgejo-revocation-token
+              mountPath: /var/run/nexus/forgejo-revocation-token
+              readOnly: true
+            {{- end }}
             {{- if not (empty $gitCaCm) }}
             - name: git-ca-bundle
               mountPath: /var/run/nexus/ca/git
@@ -903,6 +1196,7 @@ spec:
             - --cookie-csrf-per-request=true
             - --cookie-csrf-per-request-limit=5
             - --cookie-csrf-expire=15m
+            # Bounded <= 15m (60s..=900s); --session-cookie-minimal=true strips OAuth tokens from cookies so oauth2-proxy forbids --cookie-refresh > 0 (SPEC.md section 5.8, #217).
             - {{ printf "--cookie-expire=%s" $cookieExpire | quote }}
             - {{ printf "--http-address=0.0.0.0:%d" $proxyPort | quote }}
             - --ping-path=/ping
@@ -974,6 +1268,16 @@ spec:
             defaultMode: 288
             items:
               - key: {{ $gitTokenSecretKey | quote }}
+                path: token
+        {{- end }}
+        {{- if and $revEnabled (not (empty $revTokenSecretName)) }}
+        - name: forgejo-revocation-token
+          secret:
+            secretName: {{ $revTokenSecretName | quote }}
+            # 0440 (owner root + fsGroup 65532 read-only, zero world read; matches Pod securityContext)
+            defaultMode: 288
+            items:
+              - key: {{ $revTokenSecretKey | quote }}
                 path: token
         {{- end }}
         {{- if not (empty $gitCaCm) }}
