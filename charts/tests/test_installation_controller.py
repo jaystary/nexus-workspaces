@@ -3520,6 +3520,61 @@ class InstallationControllerChartTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError, msg=f"expected fail-closed for {bad_label}"):
                     render_mutated(bad)
 
+    def test_d12_identity_group_sync_envs_and_fail_closed(self) -> None:
+        # 1. Default standalone rendering enables D-12 desired-set pruning with default cap 25
+        #    and keeps live e_auth sync dormant (omitting e_auth env vars).
+        sa_docs = render_chart(self.standalone_path, release_name="d12-default")
+        sa_dep = one_by_kind(sa_docs, "Deployment")
+        sa_ctrl = next(
+            c for c in sa_dep["spec"]["template"]["spec"]["containers"] if c["name"] == "workspace-controller"
+        )
+        sa_envs = env_map(sa_ctrl)
+        self.assertEqual(sorted(set(sa_envs.keys()) - self.rust_env_vars), [])
+        self.assertEqual(sa_envs["WORKSPACE_CONTROLLER_IDENTITY_PRUNE_STALE_GROUPS"]["value"], "true")
+        self.assertEqual(sa_envs["WORKSPACE_CONTROLLER_IDENTITY_MAX_GROUP_PRUNES_PER_PASS"]["value"], "25")
+        self.assertNotIn("WORKSPACE_CONTROLLER_IDENTITY_E_AUTH_SYNC_ENABLED", sa_envs)
+        self.assertNotIn("WORKSPACE_CONTROLLER_IDENTITY_MAX_MEMBERSHIP_PRUNES_PER_PASS", sa_envs)
+
+        # 2. Kernel-integrated rendering with live e_auth sync enabled renders all 4 env vars
+        #    and matches Rust env-var parity.
+        nw_docs = render_mutated(
+            self.nordwerk_doc,
+            extra_args=[
+                "--set", "controller.identityGroupSync.pruneStaleGroups=true",
+                "--set", "controller.identityGroupSync.maxGroupPrunesPerPass=40",
+                "--set", "controller.identityGroupSync.eAuthSyncEnabled=true",
+                "--set", "controller.identityGroupSync.maxMembershipPrunesPerPass=80",
+            ],
+        )
+        nw_dep = one_by_kind(nw_docs, "Deployment")
+        nw_ctrl = next(
+            c for c in nw_dep["spec"]["template"]["spec"]["containers"] if c["name"] == "workspace-controller"
+        )
+        nw_envs = env_map(nw_ctrl)
+        self.assertEqual(sorted(set(nw_envs.keys()) - self.rust_env_vars), [])
+        self.assertEqual(nw_envs["WORKSPACE_CONTROLLER_IDENTITY_PRUNE_STALE_GROUPS"]["value"], "true")
+        self.assertEqual(nw_envs["WORKSPACE_CONTROLLER_IDENTITY_MAX_GROUP_PRUNES_PER_PASS"]["value"], "40")
+        self.assertEqual(nw_envs["WORKSPACE_CONTROLLER_IDENTITY_E_AUTH_SYNC_ENABLED"]["value"], "true")
+        self.assertEqual(nw_envs["WORKSPACE_CONTROLLER_IDENTITY_MAX_MEMBERSHIP_PRUNES_PER_PASS"]["value"], "80")
+
+        # 3. Standalone fail-closed when eAuthSyncEnabled=true without installation.core, plus bad bounds/keys.
+        bad_cases = (
+            ("standalone-e-auth-forbidden", self.standalone_doc, ["controller.identityGroupSync.eAuthSyncEnabled=true"], "requires installation.core"),
+            ("unknown-key", self.standalone_doc, ["controller.identityGroupSync.extraKey=true"], "unexpected key"),
+            ("max-group-prunes-zero", self.standalone_doc, ["controller.identityGroupSync.maxGroupPrunesPerPass=0"], "1..=256"),
+            ("max-group-prunes-overflow", self.standalone_doc, ["controller.identityGroupSync.maxGroupPrunesPerPass=257"], "1..=256"),
+            ("max-member-prunes-zero", self.nordwerk_doc, ["controller.identityGroupSync.maxMembershipPrunesPerPass=0"], "1..=512"),
+            ("max-member-prunes-overflow", self.nordwerk_doc, ["controller.identityGroupSync.maxMembershipPrunesPerPass=513"], "1..=512"),
+        )
+        for label, doc, set_args, expected_err in bad_cases:
+            with self.subTest(bad_identity_group_sync=label):
+                extra: list[str] = []
+                for arg in set_args:
+                    extra.extend(["--set", arg])
+                with self.assertRaises(RuntimeError, msg=f"expected fail-closed for {label}") as ctx:
+                    render_mutated(doc, extra_args=extra)
+                self.assertIn(expected_err, str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

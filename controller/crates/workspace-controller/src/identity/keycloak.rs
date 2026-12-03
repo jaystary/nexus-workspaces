@@ -10,11 +10,11 @@
 
 use core::fmt;
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Read as _;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -37,9 +37,15 @@ use crate::identity::adapter::{
     DeleteOutcome, IdentityAdapter, MAX_CLIENT_ID_LEN, StreamClientIdTemplate,
     StreamMcpRegistration, UpsertOutcome,
 };
+use crate::identity::e_auth::{
+    AuthorityProjectionSource, StreamAuthorityGroupProjection, pseudonymous_subject_hash,
+};
 use crate::identity::groups::{
-    CANONICAL_REALM_GROUP_SCHEME, assert_group_mutation_allowed, is_denied_realm_group_segment,
-    is_platform_bootstrap_role, plan_stream_realm_groups,
+    CANONICAL_REALM_GROUP_SCHEME, DEFAULT_MAX_GROUP_PRUNES_PER_PASS,
+    DEFAULT_MAX_MEMBERSHIP_PRUNES_PER_PASS, ExistingStreamChildGroup, GroupProtectionPolicy,
+    MAX_ALLOWED_GROUP_PRUNES_PER_PASS, MAX_ALLOWED_MEMBERSHIP_PRUNES_PER_PASS,
+    assert_group_membership_sync_allowed, assert_group_mutation_allowed,
+    assert_group_prune_allowed, is_denied_realm_group_segment, plan_stream_realm_group_desired_set,
 };
 use crate::identity::jwks::{PublicJwks, is_valid_base64url};
 use crate::identity::{IdentityError, StreamSaIssuer};
@@ -517,10 +523,31 @@ pub struct KeycloakAdapterConfig {
     /// Universal group path template (`installation.identity.groupScheme`, default
     /// `"/{factory}/{stream}/{role}"`).
     pub group_scheme: String,
-    /// Whether `workspace-controller` declaratively creates non-platform canonical
+    /// Whether `workspace-controller` declaratively reconciles non-protected canonical
     /// `/{factory}/{stream}/{role}` Keycloak Realm Groups under pre-existing OpenTofu-owned
     /// `/{factory}/{stream}` parent groups (`true` by default; `WORKSPACE_CONTROLLER_IDENTITY_RECONCILE_GROUPS`).
     pub reconcile_realm_groups: bool,
+    /// Whether FGAP v2 desired-set group pruning (`DELETE /groups/{id}` for stale non-B3A/non-B4
+    /// leaf groups under `/{factory}/{stream}`) is enabled (`true` by default; `D-12`,
+    /// `WORKSPACE_CONTROLLER_IDENTITY_PRUNE_STALE_GROUPS`).
+    pub prune_stale_realm_groups: bool,
+    /// Blast-radius cap on stale leaf Realm Groups pruned in one Stream reconcile pass
+    /// (`1..=100`, default `25`; `WORKSPACE_CONTROLLER_IDENTITY_MAX_GROUP_PRUNES_PER_PASS`).
+    pub max_group_prunes_per_pass: usize,
+    /// Blast-radius cap on stale user memberships removed across managed groups in one Stream
+    /// reconcile pass (`1..=500`, default `50`;
+    /// `WORKSPACE_CONTROLLER_IDENTITY_MAX_MEMBERSHIP_PRUNES_PER_PASS`).
+    pub max_membership_prunes_per_pass: usize,
+    /// Opt-in flag enabling live `e_auth` group & membership projection sync
+    /// (`POST /v1/authority/directory` over SPIFFE mTLS, `false` by default; `D-12`,
+    /// `WORKSPACE_CONTROLLER_IDENTITY_E_AUTH_SYNC_ENABLED`).
+    pub e_auth_sync_enabled: bool,
+    /// Additional installation-configured `B3A` statutory role slugs protected from pruning and
+    /// membership sync (merged on top of canonical `betriebsrat`/`sbv`/`jav`).
+    pub extra_protected_b3a_roles: BTreeSet<String>,
+    /// Additional installation-configured `B4` Tier-0 role slugs protected from pruning and
+    /// membership sync.
+    pub extra_protected_b4_roles: BTreeSet<String>,
     /// OAuth 2.0 redirect URIs configured on each Stream's public PKCE login client
     /// (`installation.identity.loginRedirectUris`, defaulting to [`DEFAULT_LOGIN_REDIRECT_URIS`]).
     pub login_redirect_uris: Vec<String>,
@@ -574,6 +601,12 @@ impl KeycloakAdapterConfig {
             factory_name: None,
             group_scheme: DEFAULT_GROUP_SCHEME.to_owned(),
             reconcile_realm_groups: true,
+            prune_stale_realm_groups: true,
+            max_group_prunes_per_pass: DEFAULT_MAX_GROUP_PRUNES_PER_PASS,
+            max_membership_prunes_per_pass: DEFAULT_MAX_MEMBERSHIP_PRUNES_PER_PASS,
+            e_auth_sync_enabled: false,
+            extra_protected_b3a_roles: BTreeSet::new(),
+            extra_protected_b4_roles: BTreeSet::new(),
             login_redirect_uris: DEFAULT_LOGIN_REDIRECT_URIS
                 .iter()
                 .map(|uri| (*uri).to_owned())
@@ -701,6 +734,22 @@ impl KeycloakAdapterConfig {
                 reason: "must be between 1 and 65535",
             });
         }
+        if self.max_group_prunes_per_pass == 0
+            || self.max_group_prunes_per_pass > MAX_ALLOWED_GROUP_PRUNES_PER_PASS
+        {
+            return Err(IdentityError::InvalidConfig {
+                field: "maxGroupPrunesPerPass",
+                reason: "must be between 1 and 100",
+            });
+        }
+        if self.max_membership_prunes_per_pass == 0
+            || self.max_membership_prunes_per_pass > MAX_ALLOWED_MEMBERSHIP_PRUNES_PER_PASS
+        {
+            return Err(IdentityError::InvalidConfig {
+                field: "maxMembershipPrunesPerPass",
+                reason: "must be between 1 and 500",
+            });
+        }
         validate_host_service_audiences(
             &self.host_service_audiences,
             self.kernel_audience.as_deref(),
@@ -783,6 +832,13 @@ impl fmt::Debug for KeycloakAdapterConfig {
             .field("hosted_model_clearance", &self.hosted_model_clearance)
             .field("group_claim", &self.group_claim)
             .field("reconcile_realm_groups", &self.reconcile_realm_groups)
+            .field("prune_stale_realm_groups", &self.prune_stale_realm_groups)
+            .field("max_group_prunes_per_pass", &self.max_group_prunes_per_pass)
+            .field(
+                "max_membership_prunes_per_pass",
+                &self.max_membership_prunes_per_pass,
+            )
+            .field("e_auth_sync_enabled", &self.e_auth_sync_enabled)
             .field("login_redirect_uris", &self.login_redirect_uris)
             .field("kernel_audience", &self.kernel_audience)
             .field("has_custom_ca", &self.ca_cert_pem.is_some())
@@ -830,6 +886,11 @@ pub struct KeycloakIdentityAdapter {
     factory_name: Option<String>,
     group_scheme: String,
     reconcile_realm_groups: bool,
+    prune_stale_realm_groups: bool,
+    max_group_prunes_per_pass: usize,
+    max_membership_prunes_per_pass: usize,
+    protection_policy: GroupProtectionPolicy,
+    authority_projection: Option<Arc<dyn AuthorityProjectionSource>>,
     login_redirect_uris: Vec<String>,
     kernel_audience: Option<String>,
     host_service_audiences: Vec<HostServiceAudienceRule>,
@@ -892,6 +953,22 @@ impl KeycloakIdentityAdapter {
             return Err(IdentityError::InvalidConfig {
                 field: "appEntryPort",
                 reason: "must be between 1 and 65535",
+            });
+        }
+        if config.max_group_prunes_per_pass == 0
+            || config.max_group_prunes_per_pass > MAX_ALLOWED_GROUP_PRUNES_PER_PASS
+        {
+            return Err(IdentityError::InvalidConfig {
+                field: "maxGroupPrunesPerPass",
+                reason: "must be between 1 and 100",
+            });
+        }
+        if config.max_membership_prunes_per_pass == 0
+            || config.max_membership_prunes_per_pass > MAX_ALLOWED_MEMBERSHIP_PRUNES_PER_PASS
+        {
+            return Err(IdentityError::InvalidConfig {
+                field: "maxMembershipPrunesPerPass",
+                reason: "must be between 1 and 500",
             });
         }
         validate_host_service_audiences(
@@ -984,6 +1061,14 @@ impl KeycloakIdentityAdapter {
             factory_name: config.factory_name,
             group_scheme: config.group_scheme,
             reconcile_realm_groups: config.reconcile_realm_groups,
+            prune_stale_realm_groups: config.prune_stale_realm_groups,
+            max_group_prunes_per_pass: config.max_group_prunes_per_pass,
+            max_membership_prunes_per_pass: config.max_membership_prunes_per_pass,
+            protection_policy: GroupProtectionPolicy {
+                extra_b3a_roles: config.extra_protected_b3a_roles,
+                extra_b4_roles: config.extra_protected_b4_roles,
+            },
+            authority_projection: None,
             login_redirect_uris: config.login_redirect_uris,
             kernel_audience: config.kernel_audience,
             host_service_audiences: config.host_service_audiences,
@@ -994,6 +1079,17 @@ impl KeycloakIdentityAdapter {
             token_cache: Mutex::new(None),
             token_refresh_lock: tokio::sync::Mutex::new(()),
         })
+    }
+
+    /// Attaches a replaceable live `e_auth` group projection source (`POST /v1/authority/directory`)
+    /// for `D-12` desired-set group reconciliation and non-`B3A`/non-`B4` membership sync (`SPEC.md` §7.1).
+    #[must_use]
+    pub fn with_authority_projection_source(
+        mut self,
+        source: Arc<dyn AuthorityProjectionSource>,
+    ) -> Self {
+        self.authority_projection = Some(source);
+        self
     }
 
     /// Renders the Keycloak workload `clientId` bound exclusively to `stream`.
@@ -2243,44 +2339,44 @@ impl KeycloakIdentityAdapter {
         Ok(mutated)
     }
 
-    /// Declaratively ensures canonical `/{factory}/{stream}/{role}` Keycloak Realm Groups exist
-    /// under the pre-existing installation-base-owned `/{factory}/{stream}` Stream parent group
-    /// for every non-platform role declared on `stream` (`#209`, `SPEC.md` §§5.7, 7.1).
+    /// Declaratively reconciles canonical `/{factory}/{stream}/{role}` Keycloak Realm Groups under
+    /// the pre-existing installation-base-owned `/{factory}/{stream}` Stream parent group using
+    /// FGAP v2 desired-set creation + pruning (`#209`, `#218`, `D-12`, `SPEC.md` §§5.7, 7.1) plus
+    /// optional live `e_auth` (`POST /v1/authority/directory`) group & non-`B3A`/non-`B4`
+    /// membership synchronization.
     ///
     /// Security & rollout invariants:
     /// - Validates every declared role as a strict lowercase RFC 1123 slug and enforces the
-    ///   client-side defense-in-depth denylist (`/forgejo`, `realm-management`, and platform
-    ///   bootstrap roles `admin`, `gitops`, `lead`) BEFORE issuing any Admin API request.
+    ///   client-side defense-in-depth denylist (`/forgejo`, `realm-management`, platform bootstrap
+    ///   `admin`/`gitops`/`lead`, `B3A` statutory `betriebsrat`/`sbv`/`jav`, `B4` Tier-0 roles,
+    ///   and live `e_auth` `B3A`/`B4` roles) BEFORE issuing any Admin API mutation.
     /// - Treats non-canonical `groupScheme` (`!= "/{factory}/{stream}/{role}"`) or unset
     ///   `factoryName` as not applicable (`Ok(false)` + warning) so installations using custom
     ///   schemes keep reconciling JWKS and OIDC clients cleanly.
-    /// - Makes ZERO `/groups` API calls when `declared_roles` contains only platform bootstrap
-    ///   roles (`admin`, `gitops`, `lead`) or is empty, or when `reconcile_realm_groups` is `false`.
-    /// - Strictly additive create-only (`POST /groups/{parent_id}/children {"name": role}`):
-    ///   never creates top-level `/<factory>` or `/<factory>/<stream>` parents, never modifies or
-    ///   deletes groups, and never touches user memberships.
+    /// - Makes ZERO `/groups` API calls when `reconcile_realm_groups` is `false`, when
+    ///   `declared_roles` is empty (and no `e_auth` projection is attached), or when only platform
+    ///   bootstrap roles are declared and pruning is disabled.
     /// - Verifies `path == "/{factory}/{stream}"`, `name == stream`, AND non-empty `parentId` on
-    ///   the `group-by-path` lookup response before posting any child group.
-    /// - Treats HTTP `409 Conflict` on child creation as idempotent `AlreadyExists` (`Ok(false)`),
-    ///   matching Keycloak `26.8.2` FGAP v2 where `view` on the Stream parent does not cascade to
-    ///   child groups (`GET /groups/{parent_id}/children` returns `200 []`).
+    ///   the `group-by-path` lookup response before reading/mutating any child group.
+    /// - Treats HTTP `409 Conflict` on child creation as idempotent `AlreadyExists`, preserving
+    ///   compatibility with Keycloak `26.8.2` FGAP v2 setups where `GET /children` returns `[]`.
+    /// - Prunes ONLY stale non-protected leaf groups (`subGroupCount == 0`, matching `parentId`,
+    ///   exact canonical path) up to `max_group_prunes_per_pass` (failing closed if exceeded).
+    /// - When live `e_auth` projection is attached on a `usesKernel: true` Stream, fails closed
+    ///   (ZERO pruning or membership mutations) on kernel outage, `self_only=true`, epoch
+    ///   rollback, empty accounts against non-empty groups, or `max_membership_prunes_per_pass`
+    ///   exceeded, and NEVER touches `B3A` or `B4` memberships.
     async fn reconcile_stream_realm_groups(
         &self,
         stream: &StreamName,
         declared_roles: &[String],
+        uses_kernel: bool,
     ) -> Result<bool, IdentityError> {
         // Always enforce slug validation and denylist even when group reconciliation is disabled
         // or no non-platform roles remain.
         validate_declared_stream_roles(stream, declared_roles)?;
 
         if !self.reconcile_realm_groups {
-            return Ok(false);
-        }
-
-        let has_non_platform_role = declared_roles
-            .iter()
-            .any(|role| !is_platform_bootstrap_role(role));
-        if !has_non_platform_role {
             return Ok(false);
         }
 
@@ -2304,17 +2400,79 @@ impl KeycloakIdentityAdapter {
             return Ok(false);
         };
 
-        let plan = plan_stream_realm_groups(&self.group_scheme, factory, stream, declared_roles)?;
-        if plan.controller_groups.is_empty() {
+        // Fetch optional live `e_auth` group & membership projection for kernel-integrated Streams.
+        // Any `e_auth` fetch/validation failure aborts pruning & membership sync fail-closed!
+        let live_projection: Option<StreamAuthorityGroupProjection> = if uses_kernel
+            && let Some(ref source) = self.authority_projection
+        {
+            match source.fetch_stream_projection(factory, stream).await {
+                Ok(proj) => Some(proj),
+                Err(err) => {
+                    tracing::warn!(
+                        event = "identity_e_auth_projection_failed",
+                        stream = %stream.as_str(),
+                        error_code = err.code(),
+                        detail = %err,
+                        "failing closed on e_auth projection sync; skipping Realm Group pruning and membership mutations"
+                    );
+                    return Err(IdentityError::AdminApiFailed {
+                        operation: "fetch_e_auth_directory",
+                        status_code: match err {
+                            crate::identity::e_auth::AuthorityProjectionError::Refused {
+                                status_code,
+                                ..
+                            }
+                            | crate::identity::e_auth::AuthorityProjectionError::KernelFailure {
+                                status_code,
+                                ..
+                            }
+                            | crate::identity::e_auth::AuthorityProjectionError::HttpStatus {
+                                status_code,
+                            } => Some(status_code),
+                            _ => None,
+                        },
+                        retryable: err.is_retryable(),
+                    });
+                }
+            }
+        } else {
+            None
+        };
+
+        let effective_protection = match live_projection.as_ref() {
+            Some(proj) => self.protection_policy.with_dynamic_protected(
+                proj.protected_b3a_roles.iter().cloned(),
+                proj.protected_b4_roles.iter().cloned(),
+            ),
+            None => self.protection_policy.clone(),
+        };
+
+        // Combine Stream-declared roles with live `e_auth` managed roles (deduplicated & sorted).
+        let mut effective_roles_set: BTreeSet<String> = declared_roles.iter().cloned().collect();
+        if let Some(ref proj) = live_projection {
+            for role in &proj.managed_roles {
+                effective_roles_set.insert(role.clone());
+            }
+        }
+        let effective_roles: Vec<String> = effective_roles_set.into_iter().collect();
+
+        if effective_roles.is_empty() && live_projection.is_none() {
+            return Ok(false);
+        }
+        let has_managed_role = effective_roles
+            .iter()
+            .any(|role| !effective_protection.classify(role).is_protected());
+        if !has_managed_role && !self.prune_stale_realm_groups && live_projection.is_none() {
             return Ok(false);
         }
 
         // Resolve the pre-existing installation-base-owned `/{factory}/{stream}` parent group.
+        let parent_path = format!("/{factory}/{}", stream.as_str());
         let lookup_path = format!(
             "{}/group-by-path/{}/{}",
             self.admin_base_path,
-            percent_encode_component(&plan.factory),
-            percent_encode_component(&plan.stream),
+            percent_encode_component(factory),
+            percent_encode_component(stream.as_str()),
         );
         let (lookup_status, lookup_body) = self
             .send_admin_request(
@@ -2325,8 +2483,6 @@ impl KeycloakIdentityAdapter {
             )
             .await?;
         if lookup_status == http::StatusCode::NOT_FOUND {
-            // Installation base may still be bootstrapping the Stream parent group for a newly
-            // declared Stream: retry with bounded backoff rather than parking for an hour.
             return Err(IdentityError::AdminApiFailed {
                 operation: "lookup_stream_realm_group",
                 status_code: Some(404),
@@ -2351,8 +2507,8 @@ impl KeycloakIdentityAdapter {
             .get("parentId")
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty());
-        if returned_path != Some(plan.parent_path.as_str())
-            || returned_name != Some(plan.stream.as_str())
+        if returned_path != Some(parent_path.as_str())
+            || returned_name != Some(stream.as_str())
             || returned_parent_id.is_none()
         {
             return Err(IdentityError::ForbiddenRealmGroup {
@@ -2362,37 +2518,44 @@ impl KeycloakIdentityAdapter {
         }
         let parent_gid = extract_safe_client_uuid(&parent_obj, "lookup_stream_realm_group")?;
 
-        // Read visible child groups under the Stream parent. Under Keycloak 26.8.2 FGAP v2,
-        // `view` on the Stream parent does not cascade to child groups, so this returns `200 []`
-        // and idempotency is completed by treating `409 Conflict` on `POST` as already-present.
+        // Read all visible child groups under `/{factory}/{stream}` with deterministic pagination.
+        let existing_children = self
+            .list_stream_realm_group_children(factory, stream, &parent_gid)
+            .await?;
+        let mut known_child_ids: BTreeMap<String, String> = existing_children
+            .iter()
+            .map(|c| (c.name.clone(), c.id.clone()))
+            .collect();
+
+        let plan = plan_stream_realm_group_desired_set(
+            &self.group_scheme,
+            factory,
+            stream,
+            &parent_gid,
+            &effective_roles,
+            &existing_children,
+            &effective_protection,
+            self.prune_stale_realm_groups,
+        )?;
+
         let children_base = format!(
             "{}/groups/{}/children",
             self.admin_base_path,
             percent_encode_component(&parent_gid),
         );
-        let list_children_path = format!("{children_base}?max=1000&briefRepresentation=true");
-        let existing_children = self
-            .list_admin_objects(&list_children_path, "list_stream_realm_group_children")
-            .await?;
-        let existing_names: BTreeSet<String> = existing_children
-            .iter()
-            .filter_map(|child| child.get("name").and_then(Value::as_str).map(str::to_owned))
-            .collect();
 
         let mut mutated = false;
-        for group in &plan.controller_groups {
-            // Defense-in-depth client-side guard immediately before every group write.
+
+        // 1. Create missing desired non-protected leaf groups (`POST /groups/{parent_id}/children`).
+        for group in &plan.to_create {
             assert_group_mutation_allowed(group)?;
-            if existing_names.contains(group.role()) {
-                continue;
-            }
             let mut payload = Map::new();
             payload.insert("name".to_owned(), Value::String(group.role().to_owned()));
             let body =
                 serde_json::to_vec(&payload).map_err(|_| IdentityError::SerializationFailed {
                     context: "Keycloak realm group create payload",
                 })?;
-            let (status, _) = self
+            let (status, resp_body) = self
                 .send_admin_request(
                     http::Method::POST,
                     &children_base,
@@ -2403,9 +2566,15 @@ impl KeycloakIdentityAdapter {
             match status {
                 http::StatusCode::CREATED | http::StatusCode::OK | http::StatusCode::NO_CONTENT => {
                     mutated = true;
+                    if let Ok(Value::Object(created_obj)) =
+                        serde_json::from_slice::<Value>(&resp_body)
+                        && let Ok(created_id) =
+                            extract_safe_client_uuid(&created_obj, "create_stream_realm_group")
+                    {
+                        known_child_ids.insert(group.role().to_owned(), created_id);
+                    }
                 }
                 http::StatusCode::CONFLICT => {
-                    // Already exists (Keycloak 26.8.2 FGAP v2 hides child groups from `GET /children`).
                     tracing::debug!(
                         stream = %stream.as_str(),
                         group_path = %group.full_path(),
@@ -2418,7 +2587,553 @@ impl KeycloakIdentityAdapter {
             }
         }
 
+        // 2. FGAP v2 desired-set pruning (`D-12`): prune stale non-protected leaf groups up to the
+        //    configured blast-radius cap (`max_group_prunes_per_pass`), NEVER touching B3A, B4,
+        //    platform bootstrap, `/forgejo`, `realm-management`, or subgroup parents.
+        if let Some(ref proj) = live_projection
+            && proj.total_accounts_observed == 0
+            && !plan.to_prune.is_empty()
+        {
+            tracing::warn!(
+                event = "identity_e_auth_empty_accounts_group_prune_blocked",
+                stream = %stream.as_str(),
+                auth_epoch = proj.auth_epoch,
+                blocked_prunes = plan.to_prune.len(),
+                "failing closed: refusing to prune Realm Groups when e_auth returned zero accounts"
+            );
+            return Err(IdentityError::AdminApiFailed {
+                operation: "prune_stream_realm_groups_empty_e_auth_accounts",
+                status_code: None,
+                retryable: true,
+            });
+        }
+        if plan.to_prune.len() > self.max_group_prunes_per_pass {
+            tracing::warn!(
+                event = "identity_realm_group_prune_cap_exceeded",
+                stream = %stream.as_str(),
+                planned_prunes = plan.to_prune.len(),
+                max_group_prunes_per_pass = self.max_group_prunes_per_pass,
+                "refusing Realm Group pruning pass because stale group count exceeds blast-radius ceiling"
+            );
+            return Err(IdentityError::AdminApiFailed {
+                operation: "prune_stream_realm_groups_cap_exceeded",
+                status_code: None,
+                retryable: false,
+            });
+        }
+        for stale_child in &plan.to_prune {
+            assert_group_prune_allowed(
+                factory,
+                stream,
+                &parent_gid,
+                stale_child,
+                &effective_protection,
+            )?;
+            let delete_path = format!(
+                "{}/groups/{}",
+                self.admin_base_path,
+                percent_encode_component(&stale_child.id),
+            );
+            let (status, _) = self
+                .send_admin_request(
+                    http::Method::DELETE,
+                    &delete_path,
+                    None,
+                    "delete_stream_realm_group",
+                )
+                .await?;
+            match status {
+                http::StatusCode::NO_CONTENT | http::StatusCode::OK => {
+                    mutated = true;
+                    known_child_ids.remove(&stale_child.name);
+                    tracing::info!(
+                        event = "identity_realm_group_pruned",
+                        stream = %stream.as_str(),
+                        group_path = %stale_child.path,
+                        "pruned stale non-protected Stream Realm Group"
+                    );
+                }
+                http::StatusCode::NOT_FOUND => {
+                    known_child_ids.remove(&stale_child.name);
+                }
+                other => {
+                    return Err(classify_admin_status("delete_stream_realm_group", other));
+                }
+            }
+        }
+
+        // 3. Live `e_auth` managed group membership projection sync (`D-12`): syncs user
+        //    memberships strictly for managed non-B3A/non-B4 groups (NEVER touching B3A/B4).
+        if let Some(ref proj) = live_projection
+            && self
+                .sync_e_auth_managed_group_memberships(
+                    factory,
+                    stream,
+                    &parent_gid,
+                    proj,
+                    &effective_protection,
+                    &mut known_child_ids,
+                )
+                .await?
+        {
+            mutated = true;
+        }
+
         Ok(mutated)
+    }
+
+    /// Reads all direct child Realm Groups under `/{factory}/{stream}` using bounded pagination
+    /// (`first`/`max=100`, capped at 2,000 children) and parses canonical leaf metadata fail-closed.
+    async fn list_stream_realm_group_children(
+        &self,
+        factory: &str,
+        stream: &StreamName,
+        parent_gid: &str,
+    ) -> Result<Vec<ExistingStreamChildGroup>, IdentityError> {
+        const PAGE_SIZE: usize = 100;
+        const MAX_CHILDREN: usize = 2_000;
+
+        let children_base = format!(
+            "{}/groups/{}/children",
+            self.admin_base_path,
+            percent_encode_component(parent_gid),
+        );
+        let parent_prefix = format!("/{factory}/{}/", stream.as_str());
+        let mut seen_ids = BTreeSet::new();
+        let mut out = Vec::new();
+        let mut first = 0usize;
+
+        while out.len() < MAX_CHILDREN {
+            let page_path =
+                format!("{children_base}?first={first}&max={PAGE_SIZE}&briefRepresentation=true");
+            let page = self
+                .list_admin_objects(&page_path, "list_stream_realm_group_children")
+                .await?;
+            let page_len = page.len();
+            let mut added_any = false;
+
+            for child in page {
+                let Ok(id) = extract_safe_client_uuid(&child, "list_stream_realm_group_children")
+                else {
+                    continue;
+                };
+                if !seen_ids.insert(id.clone()) {
+                    continue;
+                }
+                let Some(name) = child
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                else {
+                    continue;
+                };
+                let path = child
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                // Honor explicit `parentId` when present (failing closed on mismatch); when brief
+                // representations omit `parentId`, bind to `parent_gid` ONLY if `path` matches the
+                // exact canonical child leaf path under `/{factory}/{stream}/{name}`.
+                let expected_leaf_path = format!("{parent_prefix}{name}");
+                let parent_id = match child.get("parentId").and_then(Value::as_str) {
+                    Some(pid) if !pid.is_empty() => Some(pid.to_owned()),
+                    _ if path == expected_leaf_path => Some(parent_gid.to_owned()),
+                    _ => None,
+                };
+                let count_field = child
+                    .get("subGroupCount")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let arr_count = child
+                    .get("subGroups")
+                    .and_then(Value::as_array)
+                    .map_or(0, |arr| arr.len() as u64);
+                let sub_group_count = count_field.max(arr_count);
+
+                out.push(ExistingStreamChildGroup {
+                    id,
+                    name,
+                    path,
+                    parent_id,
+                    sub_group_count,
+                });
+                added_any = true;
+                if out.len() >= MAX_CHILDREN {
+                    break;
+                }
+            }
+
+            if page_len < PAGE_SIZE || !added_any {
+                break;
+            }
+            first = first.saturating_add(page_len);
+        }
+
+        out.sort();
+        Ok(out)
+    }
+
+    /// Synchronizes Keycloak user group memberships for managed non-`B3A`/non-`B4` groups from a
+    /// validated live `e_auth` projection (`SPEC.md` §7.1, `D-12`).
+    async fn sync_e_auth_managed_group_memberships(
+        &self,
+        factory: &str,
+        stream: &StreamName,
+        parent_gid: &str,
+        projection: &StreamAuthorityGroupProjection,
+        protection: &GroupProtectionPolicy,
+        known_child_ids: &mut BTreeMap<String, String>,
+    ) -> Result<bool, IdentityError> {
+        struct PlannedMemberOp {
+            group_id: String,
+            role: String,
+            group_path: String,
+            user_id: String,
+            subject_hash: String,
+        }
+
+        let mut planned_adds: Vec<PlannedMemberOp> = Vec::new();
+        let mut planned_removals: Vec<PlannedMemberOp> = Vec::new();
+
+        for (role, desired_subjects) in &projection.managed_group_members {
+            if protection.classify(role).is_protected() {
+                continue;
+            }
+            let group_path = format!("/{factory}/{}/{role}", stream.as_str());
+            assert_group_membership_sync_allowed(factory, stream, role, &group_path, protection)?;
+
+            let group_id = match known_child_ids.get(role).cloned() {
+                Some(gid) => gid,
+                None => {
+                    let Some(resolved) = self
+                        .lookup_canonical_leaf_group_id(factory, stream, role, parent_gid)
+                        .await?
+                    else {
+                        continue;
+                    };
+                    known_child_ids.insert(role.clone(), resolved.clone());
+                    resolved
+                }
+            };
+
+            let current_members = self.list_group_members_paginated(&group_id).await?;
+            let mut present_keys: BTreeSet<String> = BTreeSet::new();
+            for (uid, username) in &current_members {
+                present_keys.insert(uid.clone());
+                if let Some(uname) = username {
+                    present_keys.insert(uname.clone());
+                }
+                let still_desired = desired_subjects.contains(uid)
+                    || username
+                        .as_deref()
+                        .is_some_and(|uname| desired_subjects.contains(uname));
+                if !still_desired {
+                    let subject_label = username.as_deref().unwrap_or(uid.as_str());
+                    planned_removals.push(PlannedMemberOp {
+                        group_id: group_id.clone(),
+                        role: role.clone(),
+                        group_path: group_path.clone(),
+                        user_id: uid.clone(),
+                        subject_hash: pseudonymous_subject_hash(subject_label),
+                    });
+                }
+            }
+
+            for desired_subject in desired_subjects {
+                if present_keys.contains(desired_subject) {
+                    continue;
+                }
+                let Some(user_id) = self.lookup_keycloak_user_id(desired_subject).await? else {
+                    tracing::warn!(
+                        event = "identity_e_auth_member_user_not_found",
+                        stream = %stream.as_str(),
+                        group_path = %group_path,
+                        auth_epoch = projection.auth_epoch,
+                        subject_hash = %pseudonymous_subject_hash(desired_subject),
+                        "skipping e_auth group membership add because Keycloak user does not exist yet"
+                    );
+                    continue;
+                };
+                if current_members.iter().any(|(uid, _)| uid == &user_id) {
+                    continue;
+                }
+                planned_adds.push(PlannedMemberOp {
+                    group_id: group_id.clone(),
+                    role: role.clone(),
+                    group_path: group_path.clone(),
+                    user_id,
+                    subject_hash: pseudonymous_subject_hash(desired_subject),
+                });
+            }
+        }
+
+        // Blast-radius guard 1: refuse membership removals if e_auth returned zero accounts while
+        // managed Keycloak groups still have active members.
+        if projection.total_accounts_observed == 0 && !planned_removals.is_empty() {
+            tracing::warn!(
+                event = "identity_e_auth_empty_accounts_prune_blocked",
+                stream = %stream.as_str(),
+                auth_epoch = projection.auth_epoch,
+                blocked_removals = planned_removals.len(),
+                "failing closed: refusing to remove managed group memberships when e_auth returned zero accounts"
+            );
+            return Err(IdentityError::AdminApiFailed {
+                operation: "sync_e_auth_group_memberships_empty_accounts",
+                status_code: None,
+                retryable: true,
+            });
+        }
+
+        // Blast-radius guard 2: refuse mass membership pruning above `max_membership_prunes_per_pass`.
+        if planned_removals.len() > self.max_membership_prunes_per_pass {
+            tracing::warn!(
+                event = "identity_e_auth_membership_prune_cap_exceeded",
+                stream = %stream.as_str(),
+                auth_epoch = projection.auth_epoch,
+                planned_removals = planned_removals.len(),
+                max_membership_prunes_per_pass = self.max_membership_prunes_per_pass,
+                "failing closed: planned e_auth membership removals exceed blast-radius ceiling"
+            );
+            return Err(IdentityError::AdminApiFailed {
+                operation: "sync_e_auth_group_memberships_cap_exceeded",
+                status_code: None,
+                retryable: false,
+            });
+        }
+
+        let mut mutated = false;
+        for add in &planned_adds {
+            assert_group_membership_sync_allowed(
+                factory,
+                stream,
+                &add.role,
+                &add.group_path,
+                protection,
+            )?;
+            let put_path = format!(
+                "{}/users/{}/groups/{}",
+                self.admin_base_path,
+                percent_encode_component(&add.user_id),
+                percent_encode_component(&add.group_id),
+            );
+            let (status, _) = self
+                .send_admin_request(
+                    http::Method::PUT,
+                    &put_path,
+                    None,
+                    "add_user_to_realm_group",
+                )
+                .await?;
+            match status {
+                http::StatusCode::NO_CONTENT | http::StatusCode::OK | http::StatusCode::CREATED => {
+                    mutated = true;
+                    tracing::info!(
+                        event = "identity_e_auth_group_member_added",
+                        stream = %stream.as_str(),
+                        group_path = %add.group_path,
+                        auth_epoch = projection.auth_epoch,
+                        subject_hash = %add.subject_hash,
+                        "added managed Realm Group membership from e_auth projection"
+                    );
+                }
+                other => {
+                    return Err(classify_admin_status("add_user_to_realm_group", other));
+                }
+            }
+        }
+
+        for rem in &planned_removals {
+            assert_group_membership_sync_allowed(
+                factory,
+                stream,
+                &rem.role,
+                &rem.group_path,
+                protection,
+            )?;
+            let del_path = format!(
+                "{}/users/{}/groups/{}",
+                self.admin_base_path,
+                percent_encode_component(&rem.user_id),
+                percent_encode_component(&rem.group_id),
+            );
+            let (status, _) = self
+                .send_admin_request(
+                    http::Method::DELETE,
+                    &del_path,
+                    None,
+                    "remove_user_from_realm_group",
+                )
+                .await?;
+            match status {
+                http::StatusCode::NO_CONTENT | http::StatusCode::OK => {
+                    mutated = true;
+                    tracing::info!(
+                        event = "identity_e_auth_group_member_removed",
+                        stream = %stream.as_str(),
+                        group_path = %rem.group_path,
+                        auth_epoch = projection.auth_epoch,
+                        subject_hash = %rem.subject_hash,
+                        "pruned stale managed Realm Group membership from e_auth projection"
+                    );
+                }
+                http::StatusCode::NOT_FOUND => {}
+                other => {
+                    return Err(classify_admin_status("remove_user_from_realm_group", other));
+                }
+            }
+        }
+
+        Ok(mutated)
+    }
+
+    async fn lookup_canonical_leaf_group_id(
+        &self,
+        factory: &str,
+        stream: &StreamName,
+        role: &str,
+        expected_parent_gid: &str,
+    ) -> Result<Option<String>, IdentityError> {
+        let expected_path = format!("/{factory}/{}/{role}", stream.as_str());
+        let lookup_path = format!(
+            "{}/group-by-path/{}/{}/{}",
+            self.admin_base_path,
+            percent_encode_component(factory),
+            percent_encode_component(stream.as_str()),
+            percent_encode_component(role),
+        );
+        let (status, body) = self
+            .send_admin_request(
+                http::Method::GET,
+                &lookup_path,
+                None,
+                "lookup_leaf_realm_group",
+            )
+            .await?;
+        if status == http::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if status != http::StatusCode::OK {
+            return Err(classify_admin_status("lookup_leaf_realm_group", status));
+        }
+        let obj: Map<String, Value> =
+            serde_json::from_slice(&body).map_err(|_| IdentityError::AdminApiFailed {
+                operation: "lookup_leaf_realm_group",
+                status_code: Some(status.as_u16()),
+                retryable: false,
+            })?;
+        let returned_path = obj.get("path").and_then(Value::as_str);
+        let returned_name = obj.get("name").and_then(Value::as_str);
+        let parent_ok = match obj.get("parentId").and_then(Value::as_str) {
+            Some(pid) if !pid.is_empty() => pid == expected_parent_gid,
+            _ => true,
+        };
+        if returned_path != Some(expected_path.as_str())
+            || returned_name != Some(role)
+            || !parent_ok
+        {
+            return Err(IdentityError::ForbiddenRealmGroup {
+                target: returned_path.unwrap_or("<missing>").to_owned(),
+                reason: "Keycloak group-by-path returned a leaf group failing canonical path, name, or parentId checks",
+            });
+        }
+        extract_safe_client_uuid(&obj, "lookup_leaf_realm_group").map(Some)
+    }
+
+    async fn list_group_members_paginated(
+        &self,
+        group_id: &str,
+    ) -> Result<Vec<(String, Option<String>)>, IdentityError> {
+        const PAGE_SIZE: usize = 100;
+        const MAX_MEMBERS: usize = 5_000;
+
+        let members_base = format!(
+            "{}/groups/{}/members",
+            self.admin_base_path,
+            percent_encode_component(group_id),
+        );
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        let mut first = 0usize;
+
+        while out.len() < MAX_MEMBERS {
+            let page_path = format!("{members_base}?first={first}&max={PAGE_SIZE}");
+            let page = self
+                .list_admin_objects(&page_path, "list_realm_group_members")
+                .await?;
+            let page_len = page.len();
+            let mut added_any = false;
+            for user in page {
+                let Ok(uid) = extract_safe_client_uuid(&user, "list_realm_group_members") else {
+                    continue;
+                };
+                if !seen.insert(uid.clone()) {
+                    continue;
+                }
+                let username = user
+                    .get("username")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                out.push((uid, username));
+                added_any = true;
+                if out.len() >= MAX_MEMBERS {
+                    break;
+                }
+            }
+            if page_len < PAGE_SIZE || !added_any {
+                break;
+            }
+            first = first.saturating_add(page_len);
+        }
+
+        out.sort();
+        Ok(out)
+    }
+
+    async fn lookup_keycloak_user_id(
+        &self,
+        subject: &str,
+    ) -> Result<Option<String>, IdentityError> {
+        let query_path = format!(
+            "{}/users?username={}&exact=true",
+            self.admin_base_path,
+            percent_encode_component(subject),
+        );
+        let users = self
+            .list_admin_objects(&query_path, "lookup_keycloak_user")
+            .await?;
+        for user in users {
+            if user.get("username").and_then(Value::as_str) == Some(subject) {
+                return extract_safe_client_uuid(&user, "lookup_keycloak_user").map(Some);
+            }
+        }
+        // Fallback: `subject` may already be a Keycloak user UUID (`sub`).
+        if is_safe_uuid_segment(subject) {
+            let by_id_path = format!(
+                "{}/users/{}",
+                self.admin_base_path,
+                percent_encode_component(subject),
+            );
+            let (status, body) = self
+                .send_admin_request(
+                    http::Method::GET,
+                    &by_id_path,
+                    None,
+                    "lookup_keycloak_user_by_id",
+                )
+                .await?;
+            if status == http::StatusCode::OK
+                && let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(&body)
+            {
+                return extract_safe_client_uuid(&obj, "lookup_keycloak_user_by_id").map(Some);
+            }
+            if status != http::StatusCode::NOT_FOUND && status != http::StatusCode::OK {
+                return Err(classify_admin_status("lookup_keycloak_user_by_id", status));
+            }
+        }
+        Ok(None)
     }
 
     /// Reads the Stream's identity provider, workload client, public PKCE human login client,
@@ -2953,15 +3668,14 @@ impl IdentityAdapter for KeycloakIdentityAdapter {
 
         let mut outcomes: Vec<UpsertOutcome> = Vec::new();
 
-        // 0. Canonical `/{factory}/{stream}/{role}` Realm Groups FIRST (non-destructive additive
-        //    creation of non-platform roles under the installation-base-owned `/{factory}/{stream}`
-        //    parent group, ensuring target groups exist before Web/MCP OIDC mappers read them;
-        //    `#209`). Never short-circuit Steps 1–6d on a group error (e.g. 404 while the
-        //    installation base bootstraps the parent group or 403 before FGAP v2 rollout) so
-        //    vCluster JWKS rotation and workload federation never stall; surface the error after
-        //    client upsert for bounded retry.
+        // 0. Canonical `/{factory}/{stream}/{role}` Realm Groups FIRST (FGAP v2 desired-set
+        //    creation + pruning of stale non-B3A/non-B4 leaf groups plus optional live `e_auth`
+        //    projection sync; `#209`, `#218`, `D-12`). Never short-circuit Steps 1–6d on a group
+        //    error (e.g. 404 while the installation base bootstraps the parent group or transient
+        //    `e_auth` outage) so vCluster JWKS rotation and workload federation never stall;
+        //    surface the error after client upsert for bounded retry.
         let group_reconcile_res = self
-            .reconcile_stream_realm_groups(stream, &combined_roles)
+            .reconcile_stream_realm_groups(stream, &combined_roles, uses_kernel)
             .await;
         match &group_reconcile_res {
             Ok(true) => outcomes.push(UpsertOutcome::Updated),
@@ -5024,6 +5738,20 @@ fn idp_matches_desired(
             .is_some_and(|existing| &existing == desired_jwks)
 }
 
+fn is_safe_uuid_segment(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id != "."
+        && id != ".."
+        && !id.contains('/')
+        && !id.contains('\\')
+        && !id.contains('?')
+        && !id.contains('#')
+        && !id
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+}
+
 fn extract_safe_client_uuid(
     obj: &Map<String, Value>,
     operation: &'static str,
@@ -5035,18 +5763,7 @@ fn extract_safe_client_uuid(
             retryable: false,
         });
     };
-    if id.is_empty()
-        || id.len() > 128
-        || id == "."
-        || id == ".."
-        || id.contains('/')
-        || id.contains('\\')
-        || id.contains('?')
-        || id.contains('#')
-        || id
-            .bytes()
-            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-    {
+    if !is_safe_uuid_segment(id) {
         return Err(IdentityError::AdminApiFailed {
             operation,
             status_code: None,

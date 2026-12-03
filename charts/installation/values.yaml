@@ -187,6 +187,15 @@ controller:
   saTokenExpirationSeconds: 600
   # Full identity resync: how often every Stream's key set is re-read without a change (1..=86400s; SPEC.md §7.1).
   identityResyncSeconds: 3600
+  # FGAP v2 desired-set Realm Group pruning and optional live `e_auth` projection sync (SPEC.md §7.1, D-12, #218).
+  # Desired-set pruning is active by default and never touches protected B3A (`betriebsrat`, `sbv`, `jav`),
+  # B4 / platform (`admin`, `gitops`, `lead`, `governance`, `systemverwaltung`), or denied (`/forgejo`,
+  # `realm-management`) groups. Live `e_auth` sync (`eAuthSyncEnabled`) is opt-in and requires `installation.core`.
+  identityGroupSync:
+    pruneStaleGroups: true
+    maxGroupPrunesPerPass: 25
+    eAuthSyncEnabled: false
+    maxMembershipPrunesPerPass: 50
   terminationGracePeriodSeconds: 30
   resources:
     requests:

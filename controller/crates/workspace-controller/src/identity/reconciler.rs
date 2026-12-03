@@ -45,6 +45,10 @@ use crate::delivery::adapter::validate_dns_subdomain;
 use crate::identity::adapter::{
     DeleteOutcome, IdentityAdapter, StreamClientIdTemplate, StreamMcpRegistration, UpsertOutcome,
 };
+use crate::identity::e_auth::AuthorityProjectionSource;
+use crate::identity::groups::{
+    MAX_ALLOWED_GROUP_PRUNES_PER_PASS, MAX_ALLOWED_MEMBERSHIP_PRUNES_PER_PASS,
+};
 use crate::identity::jwks::{KubeVirtualJwksFetcher, VirtualJwksFetcher};
 use crate::identity::keycloak::{
     DEFAULT_SA_TOKEN_PATH, HostServiceAudienceRule, KeycloakAdapterConfig, KeycloakIdentityAdapter,
@@ -1718,6 +1722,61 @@ impl IdentityRuntimeConfig {
                 }
             };
         }
+        if let Some(raw_prune_groups) =
+            non_empty("WORKSPACE_CONTROLLER_IDENTITY_PRUNE_STALE_GROUPS")
+        {
+            keycloak.prune_stale_realm_groups = match raw_prune_groups.to_ascii_lowercase().as_str()
+            {
+                "true" | "1" => true,
+                "false" | "0" => false,
+                _ => {
+                    return Err(IdentityError::InvalidConfig {
+                        field: "pruneStaleRealmGroups",
+                        reason: "WORKSPACE_CONTROLLER_IDENTITY_PRUNE_STALE_GROUPS must be a boolean (`true` or `false`)",
+                    });
+                }
+            };
+        }
+        if let Some(raw_max_prunes) =
+            non_empty("WORKSPACE_CONTROLLER_IDENTITY_MAX_GROUP_PRUNES_PER_PASS")
+        {
+            let parsed = raw_max_prunes
+                .parse::<usize>()
+                .ok()
+                .filter(|v| (1..=MAX_ALLOWED_GROUP_PRUNES_PER_PASS).contains(v))
+                .ok_or(IdentityError::InvalidConfig {
+                    field: "maxGroupPrunesPerPass",
+                    reason: "WORKSPACE_CONTROLLER_IDENTITY_MAX_GROUP_PRUNES_PER_PASS must be an integer in 1..=256",
+                })?;
+            keycloak.max_group_prunes_per_pass = parsed;
+        }
+        if let Some(raw_e_auth_sync) =
+            non_empty("WORKSPACE_CONTROLLER_IDENTITY_E_AUTH_SYNC_ENABLED")
+        {
+            keycloak.e_auth_sync_enabled = match raw_e_auth_sync.to_ascii_lowercase().as_str() {
+                "true" | "1" => true,
+                "false" | "0" => false,
+                _ => {
+                    return Err(IdentityError::InvalidConfig {
+                        field: "eAuthSyncEnabled",
+                        reason: "WORKSPACE_CONTROLLER_IDENTITY_E_AUTH_SYNC_ENABLED must be a boolean (`true` or `false`)",
+                    });
+                }
+            };
+        }
+        if let Some(raw_max_member_prunes) =
+            non_empty("WORKSPACE_CONTROLLER_IDENTITY_MAX_MEMBERSHIP_PRUNES_PER_PASS")
+        {
+            let parsed = raw_max_member_prunes
+                .parse::<usize>()
+                .ok()
+                .filter(|v| (1..=MAX_ALLOWED_MEMBERSHIP_PRUNES_PER_PASS).contains(v))
+                .ok_or(IdentityError::InvalidConfig {
+                    field: "maxMembershipPrunesPerPass",
+                    reason: "WORKSPACE_CONTROLLER_IDENTITY_MAX_MEMBERSHIP_PRUNES_PER_PASS must be an integer in 1..=512",
+                })?;
+            keycloak.max_membership_prunes_per_pass = parsed;
+        }
 
         if let Some(raw_redirect_uris) =
             non_empty("WORKSPACE_CONTROLLER_IDENTITY_LOGIN_REDIRECT_URIS_JSON")
@@ -1939,11 +1998,34 @@ pub fn build_keycloak_identity_prune_checker(
 pub fn spawn_kube_identity_reconciler(
     host_client: kube::Client,
     config: IdentityRuntimeConfig,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<JoinHandle<()>, IdentityError> {
+    spawn_kube_identity_reconciler_with_authority_projection(host_client, config, None, shutdown_rx)
+}
+
+/// Spawns the leader-scoped Kubernetes `WS6` identity JWKS reconciler task with an optional live
+/// `e_auth` authority projection client (`POST /v1/authority/directory`, `SPEC.md` §7.1, `D-12`).
+///
+/// Fails closed if `config.keycloak().e_auth_sync_enabled` is `true` while `authority_projection`
+/// is `None`.
+pub fn spawn_kube_identity_reconciler_with_authority_projection(
+    host_client: kube::Client,
+    config: IdentityRuntimeConfig,
+    authority_projection: Option<Arc<dyn AuthorityProjectionSource>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<JoinHandle<()>, IdentityError> {
+    if config.keycloak().e_auth_sync_enabled && authority_projection.is_none() {
+        return Err(IdentityError::InvalidConfig {
+            field: "eAuthSyncEnabled",
+            reason: "e_auth group projection sync requires an authority projection client",
+        });
+    }
     let source = KubeStreamNamespaceSource::new(host_client.clone(), config.label_prefix())?;
     let fetcher = KubeVirtualJwksFetcher::new(host_client);
-    let adapter = KeycloakIdentityAdapter::new(config.keycloak().clone())?;
+    let mut adapter = KeycloakIdentityAdapter::new(config.keycloak().clone())?;
+    if let Some(projection_source) = authority_projection {
+        adapter = adapter.with_authority_projection_source(projection_source);
+    }
     let reconciler = IdentityReconciler::new(config.reconciler().clone(), fetcher, adapter);
     let (trigger_tx, mut trigger_rx) = mpsc::channel(config.trigger_buffer().max(1));
     let mut poll_cancel_rx = shutdown_rx.clone();
@@ -1953,6 +2035,8 @@ pub fn spawn_kube_identity_reconciler(
         task_id = LOCAL_OPERATIONAL_TASK_LABEL,
         entry_domain = %config.reconciler().entry_domain,
         resync_secs = config.reconciler().resync_interval.as_secs(),
+        prune_stale_realm_groups = config.keycloak().prune_stale_realm_groups,
+        e_auth_sync_enabled = config.keycloak().e_auth_sync_enabled,
     );
 
     Ok(tokio::spawn(async move {

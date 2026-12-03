@@ -40,11 +40,12 @@ use crate::git::{
     PreparedForgejoRevocationRuntime,
 };
 use crate::identity::{
-    IdentityError, IdentityRuntimeConfig, build_keycloak_identity_prune_checker,
-    spawn_kube_identity_reconciler,
+    AuthorityProjectionSource, HttpKernelAuthorityProjectionClient, IdentityError,
+    IdentityRuntimeConfig, build_keycloak_identity_prune_checker,
+    spawn_kube_identity_reconciler_with_authority_projection,
 };
 use crate::kernel_transport::{
-    KernelTransportConfig, KernelTransportError, RETIRED_KERNEL_BEARER_ENVS,
+    HttpKernelTransport, KernelTransportConfig, KernelTransportError, RETIRED_KERNEL_BEARER_ENVS,
 };
 use crate::leader::{KubeLeaseStore, LeaseElector, LeaseStepOutcome, LeaseStore};
 use crate::lifecycle::{
@@ -484,6 +485,15 @@ impl ServeSubsystemsConfig {
             && metering.is_none()
             && git_gate.as_ref().is_none_or(|g| g.kernel_gate.is_none());
         if standalone {
+            if identity
+                .as_ref()
+                .is_some_and(|id| id.keycloak().e_auth_sync_enabled)
+            {
+                return Err(ControllerError::Model(ModelError::ConfigInvalid {
+                    field: "eAuthSyncEnabled",
+                    reason: "WORKSPACE_CONTROLLER_IDENTITY_E_AUTH_SYNC_ENABLED requires a configured kernel SPIFFE mTLS transport (`installation.core`)",
+                }));
+            }
             const KERNEL_OR_SPIFFE_ENVS: &[&str] = &[
                 "WORKSPACE_CONTROLLER_KERNEL_API_URL",
                 "WORKSPACE_CONTROLLER_KERNEL_URL",
@@ -590,6 +600,18 @@ impl ServeSubsystemsConfig {
             budget,
             forgejo_revocation,
         })
+    }
+
+    /// Returns the shared SPIFFE mTLS [`KernelTransportConfig`] when at least one kernel
+    /// subsystem (`WS8a`, `WS8b`, or `WS8c`) is configured.
+    #[must_use]
+    pub fn kernel_transport_config(&self) -> Option<&KernelTransportConfig> {
+        self.git_gate
+            .as_ref()
+            .and_then(|g| g.kernel_gate.as_ref())
+            .map(|kg| &kg.kernel_transport)
+            .or_else(|| self.quiesce.as_ref().map(QuiesceConfig::kernel_transport))
+            .or_else(|| self.metering.as_ref().map(MeteringConfig::kernel_transport))
     }
 
     /// Returns `true` when zero kernel subsystems (`WS8b`, `WS8c`, or kernel Gate endpoint on
@@ -741,6 +763,36 @@ pub fn build_in_cluster_leader_spawner(
     build_in_cluster_leader_spawner_with_probes(client, subsystems, None)
 }
 
+fn build_identity_authority_projection(
+    subsystems: &ServeSubsystemsConfig,
+) -> Result<Option<Arc<dyn AuthorityProjectionSource>>, ControllerError> {
+    let Some(ref id_cfg) = subsystems.identity else {
+        return Ok(None);
+    };
+    if !id_cfg.keycloak().e_auth_sync_enabled {
+        return Ok(None);
+    }
+    let Some(kcfg) = subsystems.kernel_transport_config() else {
+        return Err(ControllerError::Model(ModelError::ConfigInvalid {
+            field: "eAuthSyncEnabled",
+            reason: "WORKSPACE_CONTROLLER_IDENTITY_E_AUTH_SYNC_ENABLED requires a configured kernel SPIFFE mTLS transport (`installation.core`)",
+        }));
+    };
+    let transport = HttpKernelTransport::from_config(kcfg).map_err(|err| {
+        tracing::error!(
+            event = "identity_authority_projection_init_failed",
+            task_id = LOCAL_OPERATIONAL_TASK_LABEL,
+            error_code = err.code(),
+            error_class = err.class().as_str(),
+            detail = %err,
+        );
+        ControllerError::RuntimeInitFailed
+    })?;
+    Ok(Some(Arc::new(HttpKernelAuthorityProjectionClient::new(
+        transport,
+    ))))
+}
+
 /// Builds the production leader-scoped reconciler spawner with optional shared [`ProbeState`] so
 /// persistent `WS8c` metering `401` credential configuration errors degrade `/readyz` and update
 /// `/metrics` immediately.
@@ -765,11 +817,14 @@ pub fn build_in_cluster_leader_spawner_with_probes(
             }
         }
     });
+    let prebuilt_authority_projection =
+        build_identity_authority_projection(subsystems).unwrap_or(None);
     build_in_cluster_leader_spawner_inner(
         client,
         subsystems,
         probe_state,
         None,
+        prebuilt_authority_projection,
         BudgetStatusCache::new(),
         prebuilt_revocation,
     )
@@ -780,6 +835,7 @@ fn build_in_cluster_leader_spawner_inner(
     subsystems: &ServeSubsystemsConfig,
     probe_state: Option<ProbeState>,
     prebuilt_identity_checker: Option<IdentityPruneCheckFn>,
+    prebuilt_authority_projection: Option<Arc<dyn AuthorityProjectionSource>>,
     budget_status_cache: BudgetStatusCache,
     prebuilt_forgejo_revocation: Option<(
         PreparedForgejoRevocationRuntime,
@@ -814,10 +870,16 @@ fn build_in_cluster_leader_spawner_inner(
     if let Some(identity_cfg) = subsystems.identity.clone() {
         wired_loops.push("identity");
         let client_for_identity = client.clone();
+        let authority_projection = prebuilt_authority_projection;
         spawners.push(Box::new(move |stop_rx| {
             let client_cloned = client_for_identity.clone();
             let cfg = identity_cfg.clone();
-            match spawn_kube_identity_reconciler(client_cloned, cfg, stop_rx) {
+            match spawn_kube_identity_reconciler_with_authority_projection(
+                client_cloned,
+                cfg,
+                authority_projection.clone(),
+                stop_rx,
+            ) {
                 Ok(handle) => handle,
                 Err(err) => {
                     tracing::error!(
@@ -1116,11 +1178,14 @@ pub async fn run_serve_in_cluster(config: ControllerConfig) -> Result<(), Contro
         .as_ref()
         .map(|(_, hub)| hub.clone());
 
+    let prebuilt_authority_projection = build_identity_authority_projection(&subsystems)?;
+
     let (leader_spawner, _) = build_in_cluster_leader_spawner_inner(
         client.clone(),
         &subsystems,
         Some(probe_state.clone()),
         identity_prune_checker.clone(),
+        prebuilt_authority_projection,
         budget_status_cache.clone(),
         prebuilt_forgejo_revocation,
     );

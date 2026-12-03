@@ -302,4 +302,168 @@ mod proofs {
         assert!(validate_dns_label(non_ascii, 4) == Err(DnsLabelReason::InvalidCharacter));
         assert!(validate_rfc1035_label(non_ascii, 4) == Err(DnsLabelReason::InvalidCharacter));
     }
+
+    fn any_optional_bucket() -> Option<crate::enterprise::RoleBucket> {
+        use crate::enterprise::RoleBucket;
+        let idx: u8 = kani::any();
+        kani::assume(idx < 6);
+        match idx {
+            0 => None,
+            1 => Some(RoleBucket::B1Birthright),
+            2 => Some(RoleBucket::B2Discretionary),
+            3 => Some(RoleBucket::B3aElectedStatutory),
+            4 => Some(RoleBucket::B3bAppointedOversight),
+            _ => Some(RoleBucket::B4Tier0ControlPlane),
+        }
+    }
+
+    fn any_optional_deleg_mode() -> Option<crate::enterprise::DelegMode> {
+        use crate::enterprise::DelegMode;
+        let idx: u8 = kani::any();
+        kani::assume(idx < 4);
+        match idx {
+            0 => None,
+            1 => Some(DelegMode::None),
+            2 => Some(DelegMode::Transfer),
+            _ => Some(DelegMode::DualNotifiedGrant),
+        }
+    }
+
+    /// Formally proves `MF-7`/`SF-8` B3A partition lock fail-closed invariants directly on
+    /// production `classify_b3a_role_transition`:
+    /// 1. Any merge-`base` B3A role that is re-bucketed (including `betriebsrat` `B3A -> B2`),
+    ///    has its explicit B3A bucket stripped, is weakened (`delegable: true`, `deleg_mode != None`,
+    ///    `max_deleg_days > 0`, `exempt_from_longest_term: false`), is mutated, or is removed
+    ///    WITHOUT verified partition co-signature ALWAYS fails closed (`RejectedCosignRequired`).
+    /// 2. Newly introduced canonical B3A roles (`betriebsrat`, `sbv`, `jav`) NEVER pass in a
+    ///    non-B3A bucket.
+    /// 3. Any role in B3A on `head` NEVER passes with `delegable: true`, non-`None` `deleg_mode`,
+    ///    positive `max_deleg_days`, or `exempt_from_longest_term: false`.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn verify_mf7_b3a_partition_lock_fail_closed() {
+        use crate::enterprise::{
+            B3aRoleTransitionVerdict, DelegMode, RoleBucket, classify_b3a_role_transition,
+        };
+
+        let is_canonical_b3a: bool = kani::any();
+        let existed_in_base_as_b3a: bool = kani::any();
+        let exists_in_head: bool = kani::any();
+        let base_explicit_b3a: bool = kani::any();
+        let head_bucket = any_optional_bucket();
+        let head_delegable: Option<bool> = if kani::any() { Some(kani::any()) } else { None };
+        let head_deleg_mode = any_optional_deleg_mode();
+        let head_max_deleg_days: Option<u64> = if kani::any() { Some(kani::any()) } else { None };
+        let head_exempt_from_longest_term: Option<bool> =
+            if kani::any() { Some(kani::any()) } else { None };
+        let role_spec_mutated: bool = kani::any();
+        let partition_cosigned: bool = kani::any();
+
+        let verdict = classify_b3a_role_transition(
+            is_canonical_b3a,
+            existed_in_base_as_b3a,
+            exists_in_head,
+            base_explicit_b3a,
+            head_bucket,
+            head_delegable,
+            head_deleg_mode,
+            head_max_deleg_days,
+            head_exempt_from_longest_term,
+            role_spec_mutated,
+            partition_cosigned,
+        );
+
+        // Determinism.
+        assert!(
+            verdict
+                == classify_b3a_role_transition(
+                    is_canonical_b3a,
+                    existed_in_base_as_b3a,
+                    exists_in_head,
+                    base_explicit_b3a,
+                    head_bucket,
+                    head_delegable,
+                    head_deleg_mode,
+                    head_max_deleg_days,
+                    head_exempt_from_longest_term,
+                    role_spec_mutated,
+                    partition_cosigned,
+                )
+        );
+
+        // Invariant 1: unsigned removal, rebucketing (e.g. B3A -> B2), stripping explicit B3A,
+        // weakening, or mutation of any base B3A role MUST fail closed.
+        if existed_in_base_as_b3a && !partition_cosigned {
+            let rebucketed = match head_bucket {
+                Some(RoleBucket::B3aElectedStatutory) => false,
+                Some(_) => true,
+                None => base_explicit_b3a || !is_canonical_b3a,
+            };
+            let weakened = matches!(head_delegable, Some(true))
+                || matches!(
+                    head_deleg_mode,
+                    Some(DelegMode::Transfer | DelegMode::DualNotifiedGrant)
+                )
+                || matches!(head_max_deleg_days, Some(d) if d > 0)
+                || matches!(head_exempt_from_longest_term, Some(false));
+            if !exists_in_head || rebucketed || weakened || role_spec_mutated {
+                assert!(verdict == B3aRoleTransitionVerdict::RejectedCosignRequired);
+            }
+        }
+
+        // Invariant 2: canonical B3A roles (`betriebsrat`, `sbv`, `jav`) MUST NEVER be admitted
+        // in any non-B3A bucket, even with a partition co-signature.
+        if exists_in_head
+            && is_canonical_b3a
+            && !matches!(head_bucket, None | Some(RoleBucket::B3aElectedStatutory))
+        {
+            assert!(verdict != B3aRoleTransitionVerdict::Admitted);
+            if !existed_in_base_as_b3a || partition_cosigned {
+                assert!(verdict == B3aRoleTransitionVerdict::RejectedCanonicalBucketInvalid);
+            }
+        }
+
+        // Invariant 3: any head B3A role violating non-delegability or longest-term exemption
+        // MUST NEVER be admitted.
+        let head_is_b3a = matches!(head_bucket, Some(RoleBucket::B3aElectedStatutory))
+            || (head_bucket.is_none() && is_canonical_b3a);
+        if exists_in_head
+            && head_is_b3a
+            && (matches!(head_delegable, Some(true))
+                || matches!(
+                    head_deleg_mode,
+                    Some(DelegMode::Transfer | DelegMode::DualNotifiedGrant)
+                )
+                || matches!(head_max_deleg_days, Some(d) if d > 0)
+                || matches!(head_exempt_from_longest_term, Some(false)))
+        {
+            assert!(verdict != B3aRoleTransitionVerdict::Admitted);
+        }
+    }
+
+    /// Formally proves `MF-7` (`FORBID_STATUTORY_PARTITION` & `FORBID_TIER0_ROOT`) directly on
+    /// production `classify_dynamic_unit_placement`: dynamic project units or dynamic-children
+    /// enablement under ANY `B3A` statutory subtree, `B4` Tier-0 subtree, or privileged root
+    /// (`alle`) ALWAYS fails closed.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn verify_mf7_dynamic_unit_b3a_b4_prohibition() {
+        use crate::enterprise::{DynamicUnitPlacementVerdict, classify_dynamic_unit_placement};
+
+        let is_dynamic: bool = kani::any();
+        let in_b3a: bool = kani::any();
+        let in_b4: bool = kani::any();
+        let is_root: bool = kani::any();
+
+        let verdict = classify_dynamic_unit_placement(is_dynamic, in_b3a, in_b4, is_root);
+        if !is_dynamic {
+            assert!(verdict == DynamicUnitPlacementVerdict::Admitted);
+        } else if in_b3a {
+            assert!(verdict == DynamicUnitPlacementVerdict::ForbiddenUnderB3a);
+        } else if in_b4 || is_root {
+            assert!(verdict == DynamicUnitPlacementVerdict::ForbiddenUnderB4OrRoot);
+        } else {
+            assert!(verdict == DynamicUnitPlacementVerdict::Admitted);
+        }
+    }
 }

@@ -67,7 +67,8 @@ pub const ALLOWED_KERNEL_GENERATED_DECLARATION_KEYS: &[&str] = &[
     "tables",
 ];
 
-/// Allowed top-level keys inside `declarations.authority` (`nexus_v2` `kernel-load/src/authority.rs`).
+/// Allowed top-level keys inside `declarations.authority` (`nexus_v2` `kernel-load/src/authority.rs`,
+/// extended with S2 Org-Derived Authority keys per `SPEC.md` §8.4, `MF-7`, `SF-8`).
 pub const ALLOWED_AUTHORITY_KEYS: &[&str] = &[
     "capabilities",
     "rows",
@@ -77,7 +78,395 @@ pub const ALLOWED_AUTHORITY_KEYS: &[&str] = &[
     "exceptions",
     "longest_term",
     "units",
+    "role_specs",
+    "statutory_partitions",
+    "dynamic_unit_templates",
+    "birthright_rules",
+    "sod_rules",
 ];
+
+/// Canonical `B3A` elected statutory roles protected by the `MF-7`/`SF-8` partition lock
+/// (`BetrVG` / `SGB IX`, `SPEC.md` §8.4).
+pub const CANONICAL_B3A_ROLES: &[&str] = &["betriebsrat", "sbv", "jav"];
+
+/// Canonical `B3B` appointed oversight roles (`SF-8`, `SPEC.md` §8.4).
+pub const CANONICAL_B3B_ROLES: &[&str] = &["datenschutzbeauftragter", "interne-revision"];
+
+/// Canonical `B4` / Tier-0 root organizational units under which dynamic project units are
+/// strictly forbidden (`MF-7`, `FORBID_TIER0_ROOT`, `SPEC.md` §8.4).
+pub const CANONICAL_B4_ROOT_UNITS: &[&str] = &["alle"];
+
+/// Returns `true` iff `role` is one of the canonical `B3A` elected statutory roles
+/// (`betriebsrat`, `sbv`, `jav`).
+#[must_use]
+pub fn is_canonical_b3a_role(role: &str) -> bool {
+    CANONICAL_B3A_ROLES.contains(&role)
+}
+
+/// Returns `true` iff `role` is one of the canonical `B3B` appointed oversight roles
+/// (`datenschutzbeauftragter`, `interne-revision`).
+#[must_use]
+pub fn is_canonical_b3b_role(role: &str) -> bool {
+    CANONICAL_B3B_ROLES.contains(&role)
+}
+
+/// Returns `true` iff `unit` is a canonical Tier-0 root unit (`alle`).
+#[must_use]
+pub fn is_canonical_b4_root_unit(unit: &str) -> bool {
+    CANONICAL_B4_ROOT_UNITS.contains(&unit)
+}
+
+/// Four-bucket S2 Org-Derived Authority classification (`MF-7`, `SF-8`, `SPEC.md` §8.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RoleBucket {
+    B1Birthright,
+    B2Discretionary,
+    B3aElectedStatutory,
+    B3bAppointedOversight,
+    B4Tier0ControlPlane,
+}
+
+impl RoleBucket {
+    /// Parses canonical S2 bucket names (`B1_Birthright` .. `B4_Tier0ControlPlane`) and short
+    /// aliases (`B1` .. `B4`).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "B1_Birthright" | "B1" => Some(Self::B1Birthright),
+            "B2_Discretionary" | "B2" => Some(Self::B2Discretionary),
+            "B3A_ElectedStatutory" | "B3A" => Some(Self::B3aElectedStatutory),
+            "B3B_AppointedOversight" | "B3B" => Some(Self::B3bAppointedOversight),
+            "B4_Tier0ControlPlane" | "B4" => Some(Self::B4Tier0ControlPlane),
+            _ => None,
+        }
+    }
+
+    /// Canonical serialized bucket string (`SPEC.md` §8.4).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::B1Birthright => "B1_Birthright",
+            Self::B2Discretionary => "B2_Discretionary",
+            Self::B3aElectedStatutory => "B3A_ElectedStatutory",
+            Self::B3bAppointedOversight => "B3B_AppointedOversight",
+            Self::B4Tier0ControlPlane => "B4_Tier0ControlPlane",
+        }
+    }
+
+    /// Returns `true` for `B3A_ElectedStatutory`.
+    #[must_use]
+    pub const fn is_b3a(self) -> bool {
+        matches!(self, Self::B3aElectedStatutory)
+    }
+
+    /// Returns `true` for `B4_Tier0ControlPlane`.
+    #[must_use]
+    pub const fn is_b4(self) -> bool {
+        matches!(self, Self::B4Tier0ControlPlane)
+    }
+
+    /// Returns `true` for buckets that are strictly non-delegable (`B3A`, `B3B`, `B4`).
+    #[must_use]
+    pub const fn is_non_delegable(self) -> bool {
+        matches!(
+            self,
+            Self::B3aElectedStatutory | Self::B3bAppointedOversight | Self::B4Tier0ControlPlane
+        )
+    }
+}
+
+/// Delegation transfer mode declared on an S2 role (`MF-7`, `SPEC.md` §8.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DelegMode {
+    None,
+    Transfer,
+    DualNotifiedGrant,
+}
+
+impl DelegMode {
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "None" | "none" => Some(Self::None),
+            "Transfer" | "transfer" => Some(Self::Transfer),
+            "DualNotifiedGrant" | "dual_notified_grant" => Some(Self::DualNotifiedGrant),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Transfer => "Transfer",
+            Self::DualNotifiedGrant => "DualNotifiedGrant",
+        }
+    }
+}
+
+/// Organizational unit kind (`N42`, `MF-7`, `SF-8`, `SPEC.md` §8.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnitKind {
+    Static,
+    Project,
+    Service,
+}
+
+impl UnitKind {
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "static" => Some(Self::Static),
+            "project" => Some(Self::Project),
+            "service" => Some(Self::Service),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Static => "static",
+            Self::Project => "project",
+            Self::Service => "service",
+        }
+    }
+
+    /// Returns `true` when this unit kind represents a dynamic project unit (`MF-7`).
+    #[must_use]
+    pub const fn is_project(self) -> bool {
+        matches!(self, Self::Project)
+    }
+}
+
+/// One validated Ed25519 partition co-signature public key inside
+/// `enterprise.statutoryPartitions.<partition>.{cosign_keys,wahlvorstand_keys}[]` or
+/// `enterprise.roles.<role>.partition_keys[]` (`MF-7`, `SF-8`, `SPEC.md` §8.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartitionKeySpec {
+    /// JSON Pointer to the `public` field for accurate span reporting during cryptographic checks.
+    pub pointer: String,
+    pub id: String,
+    pub public: [u8; 32],
+}
+
+/// Validated S2 role specification inside `enterprise.roles.<role>` or
+/// `declarations.authority.role_specs.<role>` (`MF-7`, `SF-8`, `SPEC.md` §8.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RolePolicySpec {
+    pub stream: Option<String>,
+    pub bucket: Option<RoleBucket>,
+    pub max_data_class: Option<String>,
+    pub delegable: Option<bool>,
+    pub deleg_mode: Option<DelegMode>,
+    pub max_deleg_days: Option<u64>,
+    pub max_total_deleg_days: Option<u64>,
+    pub scoped_to_unit: Option<bool>,
+    pub exempt_from_longest_term: Option<bool>,
+    pub statutory_partition: Option<String>,
+    pub steward_role: Option<String>,
+    pub min_holders: Option<u64>,
+    pub partition_keys: Vec<PartitionKeySpec>,
+}
+
+impl RolePolicySpec {
+    /// Effective authority bucket for `role_name`, resolving explicit `bucket`, declared
+    /// `statutory_partition`, or canonical statutory/oversight role defaults (`MF-7`, `SF-8`).
+    #[must_use]
+    pub fn effective_bucket(
+        &self,
+        role_name: &str,
+        partitions: &BTreeMap<String, PartitionDeclarationSpec>,
+    ) -> Option<RoleBucket> {
+        if let Some(bucket) = self.bucket {
+            return Some(bucket);
+        }
+        if let Some(ref pid) = self.statutory_partition
+            && let Some(part) = partitions.get(pid)
+        {
+            return Some(part.bucket);
+        }
+        if is_canonical_b3a_role(role_name) {
+            return Some(RoleBucket::B3aElectedStatutory);
+        }
+        if is_canonical_b3b_role(role_name) {
+            return Some(RoleBucket::B3bAppointedOversight);
+        }
+        None
+    }
+
+    /// Effective `B3A` partition identifier owning `role_name`.
+    #[must_use]
+    pub fn effective_partition_id(&self, role_name: &str) -> String {
+        self.statutory_partition
+            .clone()
+            .unwrap_or_else(|| role_name.to_owned())
+    }
+}
+
+/// Validated `enterprise.statutoryPartitions.<partition_id>` /
+/// `declarations.authority.statutory_partitions.<partition_id>` block (`MF-7`, `SF-8`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartitionDeclarationSpec {
+    pub id: String,
+    pub pointer: String,
+    pub bucket: RoleBucket,
+    pub cosign_keys: Vec<PartitionKeySpec>,
+    pub wahlvorstand_keys: Vec<PartitionKeySpec>,
+    pub statutory_term_days: Option<u64>,
+    pub min_signatures: u64,
+}
+
+/// Validated organizational unit policy entry inside `enterprise.units[]` or
+/// `declarations.authority.units[]` (`N42`, `MF-7`, `SF-8`, `SPEC.md` §8.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitPolicySpec {
+    pub id: String,
+    pub pointer: String,
+    pub parent: Option<String>,
+    pub status: Option<String>,
+    pub kind: UnitKind,
+    pub dynamic_children_allowed: bool,
+    pub statutory_partition: Option<String>,
+    pub bucket: Option<RoleBucket>,
+    pub privileged_root: bool,
+    pub valid_from: Option<String>,
+    pub valid_until: Option<String>,
+}
+
+/// Validated dynamic project-unit template inside `enterprise.dynamicUnitTemplates[]` or
+/// `declarations.authority.dynamic_unit_templates[]` (`MF-7`, `SF-8`, `SPEC.md` §8.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DynamicUnitTemplateSpec {
+    pub id: String,
+    pub pointer: String,
+    pub parent_unit: String,
+    pub unit_kind: UnitKind,
+    pub allowed_roles: Vec<String>,
+    pub max_duration_days: Option<u64>,
+    pub require_valid_until: Option<bool>,
+    pub atomic_revoke_on_close: Option<bool>,
+}
+
+/// One validated `declarations.authority.rows[]` entry summarized for `MF-7` B3A lock and
+/// dynamic-unit checks (`SPEC.md` §8.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelAuthorityRowSummary {
+    pub pointer: String,
+    pub subject: String,
+    pub action: Option<String>,
+    pub target_role: Option<String>,
+    pub target_unit: Option<String>,
+    pub canonical_bytes: Vec<u8>,
+}
+
+/// Verdict of the `MF-7`/`SF-8` B3A role transition lock (`SPEC.md` §8.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum B3aRoleTransitionVerdict {
+    Admitted,
+    RejectedCosignRequired,
+    RejectedCanonicalBucketInvalid,
+    RejectedB3aInvariantViolation,
+}
+
+/// Pure total classifier for `B3A` elected statutory role creation, rebucketing, weakening,
+/// and removal (`MF-7`, `SF-8`, `SPEC.md` §8.4).
+///
+/// Called directly by production `validate_declaration_pr_with_verified_partitions` and formally
+/// verified symbolically over all input axes by Kani (`verify_mf7_b3a_partition_lock_fail_closed`).
+#[must_use]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "models every orthogonal MF-7 B3A role transition axis cleanly without heap allocation"
+)]
+pub const fn classify_b3a_role_transition(
+    is_canonical_b3a: bool,
+    existed_in_base_as_b3a: bool,
+    exists_in_head: bool,
+    base_explicit_b3a: bool,
+    head_bucket: Option<RoleBucket>,
+    head_delegable: Option<bool>,
+    head_deleg_mode: Option<DelegMode>,
+    head_max_deleg_days: Option<u64>,
+    head_exempt_from_longest_term: Option<bool>,
+    role_spec_mutated: bool,
+    partition_cosigned: bool,
+) -> B3aRoleTransitionVerdict {
+    if existed_in_base_as_b3a {
+        let rebucketed = match head_bucket {
+            Some(RoleBucket::B3aElectedStatutory) => false,
+            Some(_) => true,
+            None => base_explicit_b3a || !is_canonical_b3a,
+        };
+        let weakened = matches!(head_delegable, Some(true))
+            || matches!(
+                head_deleg_mode,
+                Some(DelegMode::Transfer | DelegMode::DualNotifiedGrant)
+            )
+            || matches!(head_max_deleg_days, Some(d) if d > 0)
+            || matches!(head_exempt_from_longest_term, Some(false));
+        if (!exists_in_head || rebucketed || weakened || role_spec_mutated) && !partition_cosigned {
+            return B3aRoleTransitionVerdict::RejectedCosignRequired;
+        }
+    }
+
+    if !exists_in_head {
+        return B3aRoleTransitionVerdict::Admitted;
+    }
+
+    if is_canonical_b3a && !matches!(head_bucket, None | Some(RoleBucket::B3aElectedStatutory)) {
+        return B3aRoleTransitionVerdict::RejectedCanonicalBucketInvalid;
+    }
+
+    let head_is_b3a = matches!(head_bucket, Some(RoleBucket::B3aElectedStatutory))
+        || (head_bucket.is_none() && is_canonical_b3a);
+    if head_is_b3a {
+        let violates_invariant = matches!(head_delegable, Some(true))
+            || matches!(
+                head_deleg_mode,
+                Some(DelegMode::Transfer | DelegMode::DualNotifiedGrant)
+            )
+            || matches!(head_max_deleg_days, Some(d) if d > 0)
+            || matches!(head_exempt_from_longest_term, Some(false));
+        if violates_invariant {
+            return B3aRoleTransitionVerdict::RejectedB3aInvariantViolation;
+        }
+    }
+
+    B3aRoleTransitionVerdict::Admitted
+}
+
+/// Verdict of the `MF-7`/`SF-8` dynamic project-unit placement guard (`SPEC.md` §8.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DynamicUnitPlacementVerdict {
+    Admitted,
+    ForbiddenUnderB3a,
+    ForbiddenUnderB4OrRoot,
+}
+
+/// Pure total classifier for dynamic project units, `dynamic_children_allowed`,
+/// `dynamicUnitTemplates[]`, and `AdminUnitCreate`/`AdminUnitClose` targets (`MF-7`, `SF-8`).
+///
+/// Called directly by production `validate_declaration_pr_with_verified_partitions` and formally
+/// verified symbolically by Kani (`verify_mf7_dynamic_unit_b3a_b4_prohibition`).
+#[must_use]
+pub const fn classify_dynamic_unit_placement(
+    is_dynamic_unit_or_allows_dynamic_children: bool,
+    in_b3a_subtree: bool,
+    in_b4_subtree: bool,
+    parent_or_self_is_privileged_root: bool,
+) -> DynamicUnitPlacementVerdict {
+    if !is_dynamic_unit_or_allows_dynamic_children {
+        return DynamicUnitPlacementVerdict::Admitted;
+    }
+    if in_b3a_subtree {
+        return DynamicUnitPlacementVerdict::ForbiddenUnderB3a;
+    }
+    if in_b4_subtree || parent_or_self_is_privileged_root {
+        return DynamicUnitPlacementVerdict::ForbiddenUnderB4OrRoot;
+    }
+    DynamicUnitPlacementVerdict::Admitted
+}
 
 /// Allowed capability-scoped enterprise calls in `declarations.calls` (`capability != ""`,
 /// `object_type == ""`, `SPEC.md` §8.4).
@@ -121,13 +510,24 @@ pub struct EnterpriseBindingFile {
     pub capabilities: BTreeMap<String, String>,
     /// Map of role name -> target Stream name.
     pub roles: BTreeMap<String, String>,
+    /// Full validated S2 role policy specifications from `enterprise.roles.<role>` (`MF-7`, `SF-8`).
+    pub role_specs: BTreeMap<String, RolePolicySpec>,
+    /// Validated `enterprise.statutoryPartitions.<partition_id>` blocks (`MF-7`, `SF-8`).
+    pub statutory_partitions: BTreeMap<String, PartitionDeclarationSpec>,
     /// Declared organizational unit IDs from `enterprise.units[]` (`nexus_v2` `N42`).
     pub declared_units: BTreeSet<String>,
+    /// Full validated S2 organizational unit specifications keyed by unit ID (`MF-7`, `SF-8`).
+    pub unit_specs: BTreeMap<String, UnitPolicySpec>,
+    /// Validated `enterprise.dynamicUnitTemplates[]` templates (`MF-7`, `SF-8`).
+    pub dynamic_unit_templates: Vec<DynamicUnitTemplateSpec>,
     pub accounts: Vec<EnterpriseAccountSpec>,
     pub longest_term: Option<u64>,
     pub has_principles: bool,
     pub emergency: Vec<String>,
     pub adapters: BTreeMap<String, EnterpriseAdapterSpec>,
+    /// Deterministic RFC 8785 canonical JSON bytes of the full `enterprise/<enterprise>.yaml`
+    /// document (used for cryptographic `nexus-partition-cosign-v1` digest binding, `MF-7`).
+    pub canonical_bytes: Vec<u8>,
 }
 
 /// One validated direct organizational-unit assignment inside `accounts[].units[]`,
@@ -219,6 +619,8 @@ pub struct EnterpriseAccountSpec {
     pub forge: Option<String>,
     pub approval_keys: Vec<AccountApprovalKey>,
     pub person: Option<String>,
+    pub tier0_dedicated: bool,
+    pub funktionsrolle: Option<String>,
     pub units: Vec<AccountUnitAssignment>,
     pub memberships: Vec<EnterpriseMembershipSpec>,
 }
@@ -230,6 +632,7 @@ pub struct EnterpriseMembershipSpec {
     pub from: String,
     pub until: String,
     pub record: String,
+    pub unit: Option<String>,
 }
 
 /// One validated adapter binding entry inside `enterprise.adapters.*`.
@@ -297,8 +700,18 @@ pub struct KernelGeneratedFile {
     pub authority_canonical_bytes: Vec<u8>,
     pub authority_subjects: Vec<KernelAuthoritySubject>,
     pub authority_membership_subjects: Vec<KernelAuthorityMembershipSubject>,
+    /// Summarized `declarations.authority.rows[]` entries for `MF-7` B3A lock and dynamic-unit checks.
+    pub authority_rows: Vec<KernelAuthorityRowSummary>,
     /// Declared organizational unit IDs from `declarations.authority.units[]` (`nexus_v2` `N42`).
     pub authority_units: BTreeSet<String>,
+    /// Full validated S2 organizational unit specs from `declarations.authority.units[]` (`MF-7`).
+    pub authority_unit_specs: BTreeMap<String, UnitPolicySpec>,
+    /// Validated S2 role specs from `declarations.authority.role_specs` (`MF-7`, `SF-8`).
+    pub authority_role_specs: BTreeMap<String, RolePolicySpec>,
+    /// Validated S2 statutory partitions from `declarations.authority.statutory_partitions` (`MF-7`).
+    pub authority_statutory_partitions: BTreeMap<String, PartitionDeclarationSpec>,
+    /// Validated S2 dynamic unit templates from `declarations.authority.dynamic_unit_templates[]`.
+    pub authority_dynamic_unit_templates: Vec<DynamicUnitTemplateSpec>,
     /// Validated per-account direct unit assignments from `declarations.authority.accounts[].units[]`
     /// (`nexus_v2` `N42` / `N63a`), keyed by account `id`.
     pub authority_account_units: BTreeMap<String, Vec<AccountUnitAssignment>>,
@@ -1050,7 +1463,20 @@ pub fn validate_enterprise_binding_value(
 
     let capabilities =
         validate_enterprise_stream_map(&mut ctx, ent_obj, "/enterprise", "capabilities");
-    let roles = validate_enterprise_stream_map(&mut ctx, ent_obj, "/enterprise", "roles");
+    let (roles, role_specs) = validate_enterprise_roles_map(&mut ctx, ent_obj, "/enterprise");
+
+    let statutory_partitions = match ent_obj.get("statutoryPartitions") {
+        None => BTreeMap::new(),
+        Some(v) if v.is_null() => BTreeMap::new(),
+        Some(v) => validate_statutory_partitions_section(
+            &mut ctx,
+            v,
+            "/enterprise/statutoryPartitions",
+            "enterprise-partition-key-weak-public",
+            "enterprise-duplicate-partition-key-id",
+            "enterprise-duplicate-partition-public-key",
+        ),
+    };
 
     let mut longest_term = None;
     if let Some(term_val) = ent_obj.get("longestTerm") {
@@ -1074,10 +1500,10 @@ pub fn validate_enterprise_binding_value(
         }
     }
 
-    let declared_units = match ent_obj.get("units") {
-        None => Some(BTreeSet::new()),
-        Some(units_val) if units_val.is_null() => None,
-        Some(units_val) => validate_declared_units_section(
+    let (declared_units, unit_specs) = match ent_obj.get("units") {
+        None => (Some(BTreeSet::new()), BTreeMap::new()),
+        Some(units_val) if units_val.is_null() => (None, BTreeMap::new()),
+        Some(units_val) => match validate_declared_units_section(
             &mut ctx,
             units_val,
             &UnitsTreeContext {
@@ -1089,6 +1515,22 @@ pub fn validate_enterprise_binding_value(
                 cycle_code: "enterprise-unit-cycle",
                 limit_code: "enterprise-unit-tree-limit",
             },
+        ) {
+            Some((ids, specs)) => (Some(ids), specs),
+            None => (None, BTreeMap::new()),
+        },
+    };
+
+    let dynamic_unit_templates = match ent_obj.get("dynamicUnitTemplates") {
+        None => Vec::new(),
+        Some(v) if v.is_null() => Vec::new(),
+        Some(v) => validate_dynamic_unit_templates_section(
+            &mut ctx,
+            v,
+            "/enterprise/dynamicUnitTemplates",
+            declared_units.as_ref(),
+            "enterprise-spiffe-subject-forbidden",
+            "enterprise-unknown-unit",
         ),
     };
 
@@ -1115,6 +1557,8 @@ pub fn validate_enterprise_binding_value(
                             "approval_keys",
                             "person",
                             "units",
+                            "tier0_dedicated",
+                            "funktionsrolle",
                         ],
                         "schema-unknown-field",
                         "schema",
@@ -1196,6 +1640,37 @@ pub fn validate_enterprise_binding_value(
                         }
                     }
 
+                    let mut tier0_dedicated = false;
+                    if let Some(t0_val) = acc_obj.get("tier0_dedicated") {
+                        let t0_ptr = join_pointer(&item_ptr, "tier0_dedicated");
+                        match t0_val.as_bool() {
+                            Some(b) => tier0_dedicated = b,
+                            None => ctx.err_val(
+                                &t0_ptr,
+                                "schema-invalid-type",
+                                "schema",
+                                format!("`{}` must be a boolean", display_ptr(&t0_ptr)),
+                            ),
+                        }
+                    }
+
+                    let mut funktionsrolle = None;
+                    if let Some(fr_val) = acc_obj.get("funktionsrolle") {
+                        let fr_ptr = join_pointer(&item_ptr, "funktionsrolle");
+                        if let Some(fr_str) = ctx.as_trimmed_non_empty_string(fr_val, &fr_ptr) {
+                            if contains_spiffe_scheme_ci(&fr_str) {
+                                ctx.err_val(
+                                    &fr_ptr,
+                                    "enterprise-spiffe-subject-forbidden",
+                                    "W6",
+                                    "`enterprise.accounts[].funktionsrolle` must not carry a `spiffe://` subject (`SPEC.md` §8.4)",
+                                );
+                            } else {
+                                funktionsrolle = Some(fr_str);
+                            }
+                        }
+                    }
+
                     let mut approval_keys = Vec::new();
                     if let Some(ak_val) = acc_obj.get("approval_keys") {
                         approval_keys = validate_account_approval_keys(
@@ -1242,10 +1717,21 @@ pub fn validate_enterprise_binding_value(
                                     ctx.check_closed_keys(
                                         m_obj,
                                         &mp,
-                                        &["role", "from", "until", "record", "unit"],
+                                        &[
+                                            "role",
+                                            "from",
+                                            "until",
+                                            "record",
+                                            "unit",
+                                            "kind",
+                                            "principle",
+                                            "first",
+                                            "source_account",
+                                        ],
                                         "schema-unknown-field",
                                         "schema",
                                     );
+                                    let mut mem_unit: Option<String> = None;
                                     if let Some(unit_val) = m_obj.get("unit") {
                                         let unit_ptr = join_pointer(&mp, "unit");
                                         if let Some(unit_str) =
@@ -1280,7 +1766,65 @@ pub fn validate_enterprise_binding_value(
                                                         display_ptr(&unit_ptr)
                                                     ),
                                                 );
+                                            } else {
+                                                mem_unit = Some(unit_str);
                                             }
+                                        }
+                                    }
+                                    if let Some(kind_val) = m_obj.get("kind") {
+                                        let kind_ptr = join_pointer(&mp, "kind");
+                                        if let Some(kind_str) =
+                                            ctx.as_trimmed_non_empty_string(kind_val, &kind_ptr)
+                                            && !matches!(
+                                                kind_str.as_str(),
+                                                "regular"
+                                                    | "temporary"
+                                                    | "birthright"
+                                                    | "statutory"
+                                            )
+                                        {
+                                            ctx.err_val(
+                                                &kind_ptr,
+                                                "schema-invalid-format",
+                                                "schema",
+                                                format!(
+                                                    "`{}` must be `regular`, `temporary`, `birthright`, or `statutory`",
+                                                    display_ptr(&kind_ptr)
+                                                ),
+                                            );
+                                        }
+                                    }
+                                    if let Some(prin_val) = m_obj.get("principle") {
+                                        let prin_ptr = join_pointer(&mp, "principle");
+                                        let _ =
+                                            ctx.as_trimmed_non_empty_string(prin_val, &prin_ptr);
+                                    }
+                                    if let Some(first_val) = m_obj.get("first")
+                                        && !first_val.is_boolean()
+                                    {
+                                        let first_ptr = join_pointer(&mp, "first");
+                                        ctx.err_val(
+                                            &first_ptr,
+                                            "schema-invalid-type",
+                                            "schema",
+                                            format!(
+                                                "`{}` must be a boolean",
+                                                display_ptr(&first_ptr)
+                                            ),
+                                        );
+                                    }
+                                    if let Some(sa_val) = m_obj.get("source_account") {
+                                        let sa_ptr = join_pointer(&mp, "source_account");
+                                        if let Some(sa_str) =
+                                            ctx.as_trimmed_non_empty_string(sa_val, &sa_ptr)
+                                            && contains_spiffe_scheme_ci(&sa_str)
+                                        {
+                                            ctx.err_val(
+                                                &sa_ptr,
+                                                "enterprise-spiffe-subject-forbidden",
+                                                "W6",
+                                                "`enterprise.accounts[].memberships[].source_account` must not carry a `spiffe://` subject (`SPEC.md` §8.4)",
+                                            );
                                         }
                                     }
                                     let role = ctx.require_non_empty_string(m_obj, &mp, "role");
@@ -1344,6 +1888,7 @@ pub fn validate_enterprise_binding_value(
                                             from,
                                             until,
                                             record,
+                                            unit: mem_unit,
                                         });
                                     }
                                 }
@@ -1363,6 +1908,8 @@ pub fn validate_enterprise_binding_value(
                             forge,
                             approval_keys,
                             person,
+                            tier0_dedicated,
+                            funktionsrolle,
                             units,
                             memberships,
                         });
@@ -1480,23 +2027,808 @@ pub fn validate_enterprise_binding_value(
     }
 
     if ctx.findings.is_empty() {
+        let canonical_bytes = canonical_json_bytes(value)
+            .unwrap_or_else(|_| serde_json::to_vec(value).unwrap_or_default());
         (
             Some(EnterpriseBindingFile {
                 enterprise_name: enterprise_name.to_owned(),
                 capabilities,
                 roles,
+                role_specs,
+                statutory_partitions,
                 declared_units: declared_units.unwrap_or_default(),
+                unit_specs,
+                dynamic_unit_templates,
                 accounts,
                 longest_term,
                 has_principles,
                 emergency,
                 adapters,
+                canonical_bytes,
             }),
             ctx.findings,
         )
     } else {
         (None, ctx.findings)
     }
+}
+
+impl EnterpriseBindingFile {
+    /// Collects every Ed25519 partition key (`cosign_keys`, `wahlvorstand_keys`, and inline
+    /// `roles.<role>.partition_keys`) for cryptographic curve/weak-key verification (`MF-7`).
+    #[must_use]
+    pub fn all_partition_keys(&self) -> Vec<&PartitionKeySpec> {
+        let mut out = Vec::new();
+        for part in self.statutory_partitions.values() {
+            out.extend(part.cosign_keys.iter());
+            out.extend(part.wahlvorstand_keys.iter());
+        }
+        for spec in self.role_specs.values() {
+            out.extend(spec.partition_keys.iter());
+        }
+        out
+    }
+}
+
+impl KernelGeneratedFile {
+    /// Collects every Ed25519 partition key declared inside `declarations.authority` for
+    /// cryptographic curve/weak-key verification (`MF-7`).
+    #[must_use]
+    pub fn all_partition_keys(&self) -> Vec<&PartitionKeySpec> {
+        let mut out = Vec::new();
+        for part in self.authority_statutory_partitions.values() {
+            out.extend(part.cosign_keys.iter());
+            out.extend(part.wahlvorstand_keys.iter());
+        }
+        for spec in self.authority_role_specs.values() {
+            out.extend(spec.partition_keys.iter());
+        }
+        out
+    }
+}
+
+const ALLOWED_ROLE_SPEC_KEYS: &[&str] = &[
+    "stream",
+    "bucket",
+    "max_data_class",
+    "delegable",
+    "deleg_mode",
+    "max_deleg_days",
+    "max_total_deleg_days",
+    "scoped_to_unit",
+    "exempt_from_longest_term",
+    "statutory_partition",
+    "steward_role",
+    "min_holders",
+    "partition_keys",
+];
+
+fn validate_enterprise_roles_map(
+    ctx: &mut EnterpriseValidatorCtx<'_>,
+    parent: &Map<String, Value>,
+    parent_ptr: &str,
+) -> (BTreeMap<String, String>, BTreeMap<String, RolePolicySpec>) {
+    let mut streams = BTreeMap::new();
+    let mut specs = BTreeMap::new();
+    let Some(val) = ctx.require_field(parent, parent_ptr, "roles") else {
+        return (streams, specs);
+    };
+    let ptr = join_pointer(parent_ptr, "roles");
+    let Some(map) = ctx.require_object(val, &ptr) else {
+        return (streams, specs);
+    };
+    for (name, entry) in map {
+        let entry_ptr = join_pointer(&ptr, name);
+        let Some(entry_obj) = ctx.require_object(entry, &entry_ptr) else {
+            continue;
+        };
+        if let Some(spec) = validate_role_policy_spec(
+            ctx,
+            entry_obj,
+            &entry_ptr,
+            true,
+            "enterprise-partition-key-weak-public",
+            "enterprise-duplicate-partition-key-id",
+            "enterprise-duplicate-partition-public-key",
+        ) {
+            if let Some(ref stream_name) = spec.stream {
+                streams.insert(name.clone(), stream_name.clone());
+            }
+            specs.insert(name.clone(), spec);
+        }
+    }
+    (streams, specs)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "reuses exact role policy schema validator across enterprise.yaml and declarations.authority"
+)]
+fn validate_role_policy_spec(
+    ctx: &mut EnterpriseValidatorCtx<'_>,
+    entry_obj: &Map<String, Value>,
+    entry_ptr: &str,
+    require_stream: bool,
+    weak_key_code: &str,
+    dup_key_id_code: &str,
+    dup_key_pub_code: &str,
+) -> Option<RolePolicySpec> {
+    ctx.check_closed_keys(
+        entry_obj,
+        entry_ptr,
+        ALLOWED_ROLE_SPEC_KEYS,
+        "schema-unknown-field",
+        "schema",
+    );
+
+    let mut stream: Option<String> = None;
+    if require_stream {
+        if let Some(stream_name) = ctx.require_non_empty_string(entry_obj, entry_ptr, "stream") {
+            if validate_rfc1035_label(&stream_name, MAX_DNS_LABEL_LEN).is_err() {
+                ctx.err_val(
+                    &join_pointer(entry_ptr, "stream"),
+                    "schema-invalid-format",
+                    "schema",
+                    "bound `stream` name must be a lowercase RFC 1035 DNS label",
+                );
+            } else {
+                stream = Some(stream_name);
+            }
+        }
+    } else if let Some(stream_val) = entry_obj.get("stream") {
+        let sp = join_pointer(entry_ptr, "stream");
+        if let Some(stream_name) = ctx.as_non_empty_string(stream_val, &sp) {
+            if validate_rfc1035_label(&stream_name, MAX_DNS_LABEL_LEN).is_err() {
+                ctx.err_val(
+                    &sp,
+                    "schema-invalid-format",
+                    "schema",
+                    "bound `stream` name must be a lowercase RFC 1035 DNS label",
+                );
+            } else {
+                stream = Some(stream_name);
+            }
+        }
+    }
+
+    let mut bucket = None;
+    if let Some(b_val) = entry_obj.get("bucket") {
+        let bp = join_pointer(entry_ptr, "bucket");
+        if let Some(raw) = ctx.as_trimmed_non_empty_string(b_val, &bp) {
+            match RoleBucket::parse(&raw) {
+                Some(parsed) => bucket = Some(parsed),
+                None => ctx.err_val(
+                    &bp,
+                    "schema-invalid-format",
+                    "schema",
+                    format!(
+                        "`{}` value `{raw}` must be one of `B1_Birthright`, `B2_Discretionary`, `B3A_ElectedStatutory`, `B3B_AppointedOversight`, or `B4_Tier0ControlPlane`",
+                        display_ptr(&bp)
+                    ),
+                ),
+            }
+        }
+    }
+
+    let mut max_data_class = None;
+    if let Some(dc_val) = entry_obj.get("max_data_class") {
+        let dp = join_pointer(entry_ptr, "max_data_class");
+        if let Some(raw) = ctx.as_trimmed_non_empty_string(dc_val, &dp) {
+            max_data_class = Some(raw);
+        }
+    }
+
+    let delegable = parse_optional_bool(ctx, entry_obj, entry_ptr, "delegable");
+
+    let mut deleg_mode = None;
+    if let Some(dm_val) = entry_obj.get("deleg_mode") {
+        let dmp = join_pointer(entry_ptr, "deleg_mode");
+        if let Some(raw) = ctx.as_trimmed_non_empty_string(dm_val, &dmp) {
+            match DelegMode::parse(&raw) {
+                Some(parsed) => deleg_mode = Some(parsed),
+                None => ctx.err_val(
+                    &dmp,
+                    "schema-invalid-format",
+                    "schema",
+                    format!(
+                        "`{}` value `{raw}` must be `None`, `Transfer`, or `DualNotifiedGrant`",
+                        display_ptr(&dmp)
+                    ),
+                ),
+            }
+        }
+    }
+
+    let max_deleg_days = parse_optional_nonneg_int(ctx, entry_obj, entry_ptr, "max_deleg_days", 0);
+    let max_total_deleg_days =
+        parse_optional_nonneg_int(ctx, entry_obj, entry_ptr, "max_total_deleg_days", 0);
+    let scoped_to_unit = parse_optional_bool(ctx, entry_obj, entry_ptr, "scoped_to_unit");
+    let exempt_from_longest_term =
+        parse_optional_bool(ctx, entry_obj, entry_ptr, "exempt_from_longest_term");
+
+    let mut statutory_partition = None;
+    if let Some(sp_val) = entry_obj.get("statutory_partition") {
+        let spp = join_pointer(entry_ptr, "statutory_partition");
+        if let Some(raw) = ctx.as_trimmed_non_empty_string(sp_val, &spp) {
+            if contains_spiffe_scheme_ci(&raw) {
+                ctx.err_val(
+                    &spp,
+                    "enterprise-spiffe-subject-forbidden",
+                    "W6",
+                    "`statutory_partition` must not carry a `spiffe://` subject (`SPEC.md` §8.4)",
+                );
+            } else if !is_valid_unit_id(&raw) {
+                ctx.err_val(
+                    &spp,
+                    "schema-invalid-format",
+                    "schema",
+                    format!(
+                        "`{}` must be a valid partition identifier",
+                        display_ptr(&spp)
+                    ),
+                );
+            } else {
+                statutory_partition = Some(raw);
+            }
+        }
+    }
+
+    let mut steward_role = None;
+    if let Some(sr_val) = entry_obj.get("steward_role") {
+        let srp = join_pointer(entry_ptr, "steward_role");
+        if let Some(raw) = ctx.as_trimmed_non_empty_string(sr_val, &srp) {
+            if contains_spiffe_scheme_ci(&raw) {
+                ctx.err_val(
+                    &srp,
+                    "enterprise-spiffe-subject-forbidden",
+                    "W6",
+                    "`steward_role` must not carry a `spiffe://` subject (`SPEC.md` §8.4)",
+                );
+            } else {
+                steward_role = Some(raw);
+            }
+        }
+    }
+
+    let min_holders = parse_optional_nonneg_int(ctx, entry_obj, entry_ptr, "min_holders", 1);
+
+    let mut partition_keys = Vec::new();
+    if let Some(pk_val) = entry_obj.get("partition_keys") {
+        let pkp = join_pointer(entry_ptr, "partition_keys");
+        partition_keys = validate_partition_keys_list(
+            ctx,
+            pk_val,
+            &pkp,
+            weak_key_code,
+            dup_key_id_code,
+            dup_key_pub_code,
+        );
+    }
+
+    if require_stream && stream.is_none() {
+        return None;
+    }
+
+    Some(RolePolicySpec {
+        stream,
+        bucket,
+        max_data_class,
+        delegable,
+        deleg_mode,
+        max_deleg_days,
+        max_total_deleg_days,
+        scoped_to_unit,
+        exempt_from_longest_term,
+        statutory_partition,
+        steward_role,
+        min_holders,
+        partition_keys,
+    })
+}
+
+fn parse_optional_bool(
+    ctx: &mut EnterpriseValidatorCtx<'_>,
+    obj: &Map<String, Value>,
+    parent_ptr: &str,
+    field: &str,
+) -> Option<bool> {
+    let val = obj.get(field)?;
+    let ptr = join_pointer(parent_ptr, field);
+    match val.as_bool() {
+        Some(b) => Some(b),
+        None => {
+            ctx.err_val(
+                &ptr,
+                "schema-invalid-type",
+                "schema",
+                format!("`{}` must be a boolean", display_ptr(&ptr)),
+            );
+            None
+        }
+    }
+}
+
+fn parse_optional_nonneg_int(
+    ctx: &mut EnterpriseValidatorCtx<'_>,
+    obj: &Map<String, Value>,
+    parent_ptr: &str,
+    field: &str,
+    min_val: i64,
+) -> Option<u64> {
+    let val = obj.get(field)?;
+    let ptr = join_pointer(parent_ptr, field);
+    match val.as_i64() {
+        Some(n) if (min_val..=MAX_CANONICAL_SIGNED_INT).contains(&n) => u64::try_from(n).ok(),
+        Some(_) => {
+            ctx.err_val(
+                &ptr,
+                "schema-invalid-format",
+                "schema",
+                format!(
+                    "`{}` must be an integer >= {min_val} within RFC 8785 range",
+                    display_ptr(&ptr)
+                ),
+            );
+            None
+        }
+        None => {
+            ctx.err_val(
+                &ptr,
+                "schema-invalid-type",
+                "schema",
+                format!("`{}` must be an integer >= {min_val}", display_ptr(&ptr)),
+            );
+            None
+        }
+    }
+}
+
+fn validate_partition_keys_list(
+    ctx: &mut EnterpriseValidatorCtx<'_>,
+    keys_val: &Value,
+    keys_ptr: &str,
+    weak_key_code: &str,
+    dup_key_id_code: &str,
+    dup_key_pub_code: &str,
+) -> Vec<PartitionKeySpec> {
+    let Some(items) = keys_val.as_array() else {
+        ctx.err_val(
+            keys_ptr,
+            "schema-invalid-type",
+            "schema",
+            format!("`{}` must be a YAML sequence", display_ptr(keys_ptr)),
+        );
+        return Vec::new();
+    };
+    let mut seen_ids = BTreeSet::new();
+    let mut seen_publics = BTreeSet::new();
+    let mut out = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        let kp = join_index(keys_ptr, idx);
+        let Some(k_obj) = ctx.require_object(item, &kp) else {
+            continue;
+        };
+        ctx.check_closed_keys(
+            k_obj,
+            &kp,
+            &["id", "scheme", "public"],
+            "schema-unknown-field",
+            "schema",
+        );
+        let valid_id = match ctx.require_trimmed_non_empty_string(k_obj, &kp, "id") {
+            Some(id_str) => {
+                let id_ptr = join_pointer(&kp, "id");
+                if !seen_ids.insert(id_str.clone()) {
+                    ctx.err_val(
+                        &id_ptr,
+                        dup_key_id_code,
+                        "MF-7",
+                        format!(
+                            "duplicate partition key `id` `{id_str}` within `{}` (`SPEC.md` §8.4)",
+                            display_ptr(keys_ptr)
+                        ),
+                    );
+                    None
+                } else {
+                    Some(id_str)
+                }
+            }
+            None => None,
+        };
+        let mut scheme_ok = false;
+        if let Some(scheme_val) = ctx.require_field(k_obj, &kp, "scheme") {
+            let sp = join_pointer(&kp, "scheme");
+            match scheme_val.as_str() {
+                Some("ed25519") => scheme_ok = true,
+                Some(_) => ctx.err_val(
+                    &sp,
+                    "schema-invalid-format",
+                    "schema",
+                    format!("`{}` must be `ed25519` (`MF-7`)", display_ptr(&sp)),
+                ),
+                None => ctx.err_val(
+                    &sp,
+                    "schema-invalid-type",
+                    "schema",
+                    format!("`{}` must be a string (`ed25519`)", display_ptr(&sp)),
+                ),
+            }
+        }
+        let pub_ptr = join_pointer(&kp, "public");
+        let mut decoded_pub: Option<[u8; 32]> = None;
+        if let Some(pub_val) = ctx.require_field(k_obj, &kp, "public") {
+            match pub_val.as_str() {
+                Some(hex) => match decode_hex_32(hex) {
+                    Some(bytes) if bytes == [0u8; 32] || is_known_weak_ed25519_point(&bytes) => {
+                        ctx.err_val(
+                            &pub_ptr,
+                            weak_key_code,
+                            "MF-7",
+                            format!(
+                                "`{}` must be a non-zero, non-weak Ed25519 public key (`SPEC.md` §8.4)",
+                                display_ptr(&pub_ptr)
+                            ),
+                        );
+                    }
+                    Some(bytes) => {
+                        if !seen_publics.insert(bytes) {
+                            ctx.err_val(
+                                &pub_ptr,
+                                dup_key_pub_code,
+                                "MF-7",
+                                format!(
+                                    "duplicate Ed25519 partition public key at `{}` (`SPEC.md` §8.4)",
+                                    display_ptr(&pub_ptr)
+                                ),
+                            );
+                        } else {
+                            decoded_pub = Some(bytes);
+                        }
+                    }
+                    None => ctx.err_val(
+                        &pub_ptr,
+                        "schema-invalid-format",
+                        "schema",
+                        format!(
+                            "`{}` must be exactly 64 lowercase hexadecimal characters (32-byte Ed25519 public key, `MF-7`)",
+                            display_ptr(&pub_ptr)
+                        ),
+                    ),
+                },
+                None => ctx.err_val(
+                    &pub_ptr,
+                    "schema-invalid-type",
+                    "schema",
+                    format!(
+                        "`{}` must be a 64-character lowercase hexadecimal string",
+                        display_ptr(&pub_ptr)
+                    ),
+                ),
+            }
+        }
+        if scheme_ok && let (Some(id), Some(public)) = (valid_id, decoded_pub) {
+            out.push(PartitionKeySpec {
+                pointer: pub_ptr,
+                id,
+                public,
+            });
+        }
+    }
+    out
+}
+
+fn validate_statutory_partitions_section(
+    ctx: &mut EnterpriseValidatorCtx<'_>,
+    val: &Value,
+    ptr: &str,
+    weak_key_code: &str,
+    dup_key_id_code: &str,
+    dup_key_pub_code: &str,
+) -> BTreeMap<String, PartitionDeclarationSpec> {
+    let mut out = BTreeMap::new();
+    let Some(map) = ctx.require_object(val, ptr) else {
+        return out;
+    };
+    for (part_id, entry) in map {
+        let ep = join_pointer(ptr, part_id);
+        if contains_spiffe_scheme_ci(part_id) || !is_valid_unit_id(part_id) {
+            ctx.err_key(
+                &ep,
+                "schema-invalid-format",
+                "schema",
+                format!(
+                    "statutory partition key `{part_id}` at `{}` must be a valid partition identifier",
+                    display_ptr(&ep)
+                ),
+            );
+        }
+        let Some(p_obj) = ctx.require_object(entry, &ep) else {
+            continue;
+        };
+        ctx.check_closed_keys(
+            p_obj,
+            &ep,
+            &[
+                "bucket",
+                "cosign_keys",
+                "wahlvorstand_keys",
+                "statutory_term_days",
+                "min_signatures",
+            ],
+            "schema-unknown-field",
+            "schema",
+        );
+
+        let mut bucket = None;
+        if let Some(b_val) = ctx.require_field(p_obj, &ep, "bucket") {
+            let bp = join_pointer(&ep, "bucket");
+            if let Some(raw) = ctx.as_trimmed_non_empty_string(b_val, &bp) {
+                match RoleBucket::parse(&raw) {
+                    Some(
+                        parsed @ (RoleBucket::B3aElectedStatutory
+                        | RoleBucket::B3bAppointedOversight),
+                    ) => {
+                        bucket = Some(parsed);
+                    }
+                    _ => ctx.err_val(
+                        &bp,
+                        "schema-invalid-format",
+                        "MF-7",
+                        format!(
+                            "`{}` must be `B3A_ElectedStatutory` or `B3B_AppointedOversight` (`SF-8`)",
+                            display_ptr(&bp)
+                        ),
+                    ),
+                }
+            }
+        }
+
+        let cosign_keys = match p_obj.get("cosign_keys") {
+            Some(ck_val) => validate_partition_keys_list(
+                ctx,
+                ck_val,
+                &join_pointer(&ep, "cosign_keys"),
+                weak_key_code,
+                dup_key_id_code,
+                dup_key_pub_code,
+            ),
+            None => Vec::new(),
+        };
+        let wahlvorstand_keys = match p_obj.get("wahlvorstand_keys") {
+            Some(wk_val) => validate_partition_keys_list(
+                ctx,
+                wk_val,
+                &join_pointer(&ep, "wahlvorstand_keys"),
+                weak_key_code,
+                dup_key_id_code,
+                dup_key_pub_code,
+            ),
+            None => Vec::new(),
+        };
+
+        let statutory_term_days =
+            parse_optional_nonneg_int(ctx, p_obj, &ep, "statutory_term_days", 1);
+        let min_signatures =
+            parse_optional_nonneg_int(ctx, p_obj, &ep, "min_signatures", 1).unwrap_or(1);
+
+        if !cosign_keys.is_empty() && min_signatures > cosign_keys.len() as u64 {
+            ctx.err_val(
+                &join_pointer(&ep, "min_signatures"),
+                "schema-invalid-format",
+                "MF-7",
+                format!(
+                    "`{}` ({min_signatures}) exceeds declared `cosign_keys` count ({})",
+                    display_ptr(&join_pointer(&ep, "min_signatures")),
+                    cosign_keys.len()
+                ),
+            );
+        }
+
+        if let Some(bucket) = bucket {
+            out.insert(
+                part_id.clone(),
+                PartitionDeclarationSpec {
+                    id: part_id.clone(),
+                    pointer: ep,
+                    bucket,
+                    cosign_keys,
+                    wahlvorstand_keys,
+                    statutory_term_days,
+                    min_signatures,
+                },
+            );
+        }
+    }
+    out
+}
+
+fn validate_dynamic_unit_templates_section(
+    ctx: &mut EnterpriseValidatorCtx<'_>,
+    val: &Value,
+    ptr: &str,
+    declared_units: Option<&BTreeSet<String>>,
+    spiffe_code: &str,
+    unknown_unit_code: &str,
+) -> Vec<DynamicUnitTemplateSpec> {
+    let mut out = Vec::new();
+    let Some(items) = val.as_array() else {
+        ctx.err_val(
+            ptr,
+            "schema-invalid-type",
+            "schema",
+            format!("`{ptr}` must be a YAML sequence"),
+        );
+        return out;
+    };
+    let mut seen_ids = BTreeSet::new();
+    for (idx, item) in items.iter().enumerate() {
+        let ip = join_index(ptr, idx);
+        let Some(obj) = ctx.require_object(item, &ip) else {
+            continue;
+        };
+        ctx.check_closed_keys(
+            obj,
+            &ip,
+            &[
+                "id",
+                "parent_unit",
+                "unit_kind",
+                "kind",
+                "allowed_roles",
+                "max_duration_days",
+                "require_valid_until",
+                "atomic_revoke_on_close",
+            ],
+            "schema-unknown-field",
+            "schema",
+        );
+
+        let id = ctx.require_trimmed_non_empty_string(obj, &ip, "id");
+        if let Some(ref id_str) = id {
+            let id_ptr = join_pointer(&ip, "id");
+            if contains_spiffe_scheme_ci(id_str) {
+                ctx.err_val(
+                    &id_ptr,
+                    spiffe_code,
+                    "W6",
+                    format!(
+                        "`{}` must not carry a `spiffe://` subject (`SPEC.md` §8.4)",
+                        display_ptr(&id_ptr)
+                    ),
+                );
+            } else if !is_valid_unit_id(id_str) {
+                ctx.err_val(
+                    &id_ptr,
+                    "schema-invalid-format",
+                    "schema",
+                    format!(
+                        "`{}` must be a valid template identifier",
+                        display_ptr(&id_ptr)
+                    ),
+                );
+            } else if !seen_ids.insert(id_str.clone()) {
+                ctx.err_val(
+                    &id_ptr,
+                    "schema-duplicate-entry",
+                    "schema",
+                    format!("duplicate dynamic unit template `id` `{id_str}` in `{ptr}`"),
+                );
+            }
+        }
+
+        let parent_unit = ctx.require_trimmed_non_empty_string(obj, &ip, "parent_unit");
+        if let Some(ref pu) = parent_unit {
+            let pup = join_pointer(&ip, "parent_unit");
+            if contains_spiffe_scheme_ci(pu) {
+                ctx.err_val(
+                    &pup,
+                    spiffe_code,
+                    "W6",
+                    format!(
+                        "`{}` must not carry a `spiffe://` subject (`SPEC.md` §8.4)",
+                        display_ptr(&pup)
+                    ),
+                );
+            } else if !is_valid_unit_id(pu) {
+                ctx.err_val(
+                    &pup,
+                    "schema-invalid-format",
+                    "schema",
+                    format!(
+                        "`{}` must be a valid organizational unit id",
+                        display_ptr(&pup)
+                    ),
+                );
+            } else if let Some(declared) = declared_units
+                && !declared.is_empty()
+                && !declared.contains(pu)
+            {
+                ctx.err_val(
+                    &pup,
+                    unknown_unit_code,
+                    "W6",
+                    format!(
+                        "`{}` references undeclared organizational unit `{pu}`",
+                        display_ptr(&pup)
+                    ),
+                );
+            }
+        }
+
+        let mut unit_kind = UnitKind::Project;
+        let kind_field = obj
+            .get("unit_kind")
+            .map(|v| ("unit_kind", v))
+            .or_else(|| obj.get("kind").map(|v| ("kind", v)));
+        if let Some((field_name, kind_val)) = kind_field {
+            let kp = join_pointer(&ip, field_name);
+            if let Some(raw) = ctx.as_trimmed_non_empty_string(kind_val, &kp) {
+                match UnitKind::parse(&raw) {
+                    Some(parsed @ (UnitKind::Project | UnitKind::Service)) => unit_kind = parsed,
+                    _ => ctx.err_val(
+                        &kp,
+                        "schema-invalid-format",
+                        "MF-7",
+                        format!(
+                            "`{}` must be `project` or `service` (`SPEC.md` §8.4)",
+                            display_ptr(&kp)
+                        ),
+                    ),
+                }
+            }
+        }
+
+        let mut allowed_roles = Vec::new();
+        if let Some(ar_val) = obj.get("allowed_roles") {
+            let arp = join_pointer(&ip, "allowed_roles");
+            match ar_val.as_array() {
+                Some(roles) => {
+                    for (r_idx, r_val) in roles.iter().enumerate() {
+                        let rip = join_index(&arp, r_idx);
+                        if let Some(r_str) = ctx.as_trimmed_non_empty_string(r_val, &rip) {
+                            if validate_rfc1035_label(&r_str, MAX_DNS_LABEL_LEN).is_err() {
+                                ctx.err_val(
+                                    &rip,
+                                    "schema-invalid-format",
+                                    "schema",
+                                    format!(
+                                        "`{}` role `{r_str}` must be a lowercase RFC 1035 DNS label",
+                                        display_ptr(&rip)
+                                    ),
+                                );
+                            } else {
+                                allowed_roles.push(r_str);
+                            }
+                        }
+                    }
+                }
+                None => ctx.err_val(
+                    &arp,
+                    "schema-invalid-type",
+                    "schema",
+                    format!("`{}` must be a YAML sequence", display_ptr(&arp)),
+                ),
+            }
+        }
+
+        let max_duration_days = parse_optional_nonneg_int(ctx, obj, &ip, "max_duration_days", 1);
+        let require_valid_until = parse_optional_bool(ctx, obj, &ip, "require_valid_until");
+        let atomic_revoke_on_close = parse_optional_bool(ctx, obj, &ip, "atomic_revoke_on_close");
+
+        if let (Some(id), Some(parent_unit)) = (id, parent_unit) {
+            out.push(DynamicUnitTemplateSpec {
+                id,
+                pointer: ip,
+                parent_unit,
+                unit_kind,
+                allowed_roles,
+                max_duration_days,
+                require_valid_until,
+                atomic_revoke_on_close,
+            });
+        }
+    }
+    out
 }
 
 fn validate_enterprise_stream_map(
@@ -2293,7 +3625,12 @@ pub fn validate_kernel_generated_value(
                 authority_canonical_bytes,
                 authority_subjects: authority_collected.subjects,
                 authority_membership_subjects: authority_collected.membership_subjects,
+                authority_rows: authority_collected.rows,
                 authority_units: authority_collected.units,
+                authority_unit_specs: authority_collected.unit_specs,
+                authority_role_specs: authority_collected.role_specs,
+                authority_statutory_partitions: authority_collected.statutory_partitions,
+                authority_dynamic_unit_templates: authority_collected.dynamic_unit_templates,
                 authority_account_units: authority_collected.account_units,
                 authority_approval_keys: authority_collected.approval_keys,
                 capability_token_roles,
@@ -3548,7 +4885,12 @@ fn validate_questions_section(
 struct AuthorityCollected {
     subjects: Vec<KernelAuthoritySubject>,
     membership_subjects: Vec<KernelAuthorityMembershipSubject>,
+    rows: Vec<KernelAuthorityRowSummary>,
     units: BTreeSet<String>,
+    unit_specs: BTreeMap<String, UnitPolicySpec>,
+    role_specs: BTreeMap<String, RolePolicySpec>,
+    statutory_partitions: BTreeMap<String, PartitionDeclarationSpec>,
+    dynamic_unit_templates: Vec<DynamicUnitTemplateSpec>,
     account_units: BTreeMap<String, Vec<AccountUnitAssignment>>,
     approval_keys: Vec<AccountApprovalKey>,
 }
@@ -3561,7 +4903,12 @@ fn validate_authority_section(
 ) -> Option<(Value, Vec<u8>)> {
     let authority_subjects = &mut collected.subjects;
     let membership_subjects = &mut collected.membership_subjects;
+    let authority_rows = &mut collected.rows;
     let authority_units = &mut collected.units;
+    let authority_unit_specs = &mut collected.unit_specs;
+    let authority_role_specs = &mut collected.role_specs;
+    let authority_statutory_partitions = &mut collected.statutory_partitions;
+    let authority_dynamic_unit_templates = &mut collected.dynamic_unit_templates;
     let authority_account_units = &mut collected.account_units;
     let authority_approval_keys = &mut collected.approval_keys;
     let ptr = "/declarations/authority";
@@ -3576,12 +4923,13 @@ fn validate_authority_section(
         "W6",
     );
 
-    // Validate `declarations.authority.units` first so `accounts[].units[]` can verify every
-    // referenced unit exists in the declared acyclic unit tree (`nexus_v2` `N42` / `N63a`).
+    // Validate `declarations.authority.units` first so `accounts[].units[]` and
+    // `dynamic_unit_templates[]` can verify every referenced unit exists in the declared acyclic
+    // unit tree (`nexus_v2` `N42` / `N63a` / `MF-7`).
     let declared_authority_units = match auth_obj.get("units") {
         None => Some(BTreeSet::new()),
         Some(units_val) if units_val.is_null() => None,
-        Some(units_val) => validate_declared_units_section(
+        Some(units_val) => match validate_declared_units_section(
             ctx,
             units_val,
             &UnitsTreeContext {
@@ -3593,10 +4941,86 @@ fn validate_authority_section(
                 cycle_code: "authority-unit-cycle",
                 limit_code: "authority-unit-tree-limit",
             },
-        ),
+        ) {
+            Some((ids, specs)) => {
+                authority_unit_specs.extend(specs);
+                Some(ids)
+            }
+            None => None,
+        },
     };
     if let Some(ref declared) = declared_authority_units {
         authority_units.extend(declared.iter().cloned());
+    }
+
+    if let Some(rs_val) = auth_obj.get("role_specs")
+        && let Some(rs_map) = ctx.require_object(rs_val, "/declarations/authority/role_specs")
+    {
+        for (role_name, entry) in rs_map {
+            let ep = join_pointer("/declarations/authority/role_specs", role_name);
+            let Some(entry_obj) = ctx.require_object(entry, &ep) else {
+                continue;
+            };
+            if let Some(spec) = validate_role_policy_spec(
+                ctx,
+                entry_obj,
+                &ep,
+                false,
+                "authority-partition-key-weak-public",
+                "authority-duplicate-partition-key-id",
+                "authority-duplicate-partition-public-key",
+            ) {
+                authority_role_specs.insert(role_name.clone(), spec);
+            }
+        }
+    }
+
+    if let Some(sp_val) = auth_obj.get("statutory_partitions") {
+        let parsed = validate_statutory_partitions_section(
+            ctx,
+            sp_val,
+            "/declarations/authority/statutory_partitions",
+            "authority-partition-key-weak-public",
+            "authority-duplicate-partition-key-id",
+            "authority-duplicate-partition-public-key",
+        );
+        authority_statutory_partitions.extend(parsed);
+    }
+
+    if let Some(dut_val) = auth_obj.get("dynamic_unit_templates") {
+        let parsed = validate_dynamic_unit_templates_section(
+            ctx,
+            dut_val,
+            "/declarations/authority/dynamic_unit_templates",
+            declared_authority_units.as_ref(),
+            "authority-spiffe-subject-forbidden",
+            "authority-unknown-unit",
+        );
+        authority_dynamic_unit_templates.extend(parsed);
+    }
+
+    for rule_list_key in ["birthright_rules", "sod_rules"] {
+        if let Some(rl_val) = auth_obj.get(rule_list_key) {
+            let rlp = join_pointer(ptr, rule_list_key);
+            match rl_val.as_array() {
+                Some(items) => {
+                    for (idx, item) in items.iter().enumerate() {
+                        let ip = join_index(&rlp, idx);
+                        if let Some(obj) = ctx.require_object(item, &ip) {
+                            for field in ["subject", "role", "unit", "funktionsrolle"] {
+                                check_subject_field_no_spiffe(ctx, obj, &ip, field);
+                            }
+                        }
+                    }
+                }
+                None => ctx.err_val(
+                    &rlp,
+                    "schema-invalid-type",
+                    "schema",
+                    format!("`{rlp}` must be a YAML sequence"),
+                ),
+            }
+        }
     }
 
     // Explicit `capabilities` and `rows` arrays are BOTH required so raw-file hashing matches
@@ -3628,6 +5052,7 @@ fn validate_authority_section(
                 for (idx, item) in items.iter().enumerate() {
                     let ip = join_index(rows_ptr, idx);
                     if let Some(obj) = ctx.require_object(item, &ip) {
+                        let before_len = authority_subjects.len();
                         collect_authority_subject(
                             ctx,
                             obj,
@@ -3636,6 +5061,39 @@ fn validate_authority_section(
                             AuthoritySubjectContext::Row,
                             authority_subjects,
                         );
+                        let subject = authority_subjects
+                            .get(before_len)
+                            .map(|s| s.subject.clone())
+                            .unwrap_or_default();
+                        let action = obj
+                            .get("action")
+                            .or_else(|| obj.get("kind"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        let target_role = obj
+                            .get("role")
+                            .or_else(|| obj.get("target_role"))
+                            .or_else(|| obj.get("membership"))
+                            .or_else(|| obj.get("object"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        let target_unit = obj
+                            .get("unit")
+                            .or_else(|| obj.get("parent_unit"))
+                            .or_else(|| obj.get("target_unit"))
+                            .or_else(|| obj.get("scope_unit"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        let canonical_bytes = canonical_json_bytes(item)
+                            .unwrap_or_else(|_| serde_json::to_vec(item).unwrap_or_default());
+                        authority_rows.push(KernelAuthorityRowSummary {
+                            pointer: ip,
+                            subject,
+                            action,
+                            target_role,
+                            target_unit,
+                            canonical_bytes,
+                        });
                     }
                 }
             }
@@ -3670,10 +5128,36 @@ fn validate_authority_section(
                             "approval_keys",
                             "person",
                             "units",
+                            "tier0_dedicated",
+                            "funktionsrolle",
                         ],
                         "schema-unknown-field",
                         "schema",
                     );
+                    if let Some(t0_val) = obj.get("tier0_dedicated")
+                        && !t0_val.is_boolean()
+                    {
+                        let t0_ptr = join_pointer(&ip, "tier0_dedicated");
+                        ctx.err_val(
+                            &t0_ptr,
+                            "schema-invalid-type",
+                            "schema",
+                            format!("`{}` must be a boolean", display_ptr(&t0_ptr)),
+                        );
+                    }
+                    if let Some(fr_val) = obj.get("funktionsrolle") {
+                        let fr_ptr = join_pointer(&ip, "funktionsrolle");
+                        if let Some(fr_str) = ctx.as_trimmed_non_empty_string(fr_val, &fr_ptr)
+                            && contains_spiffe_scheme_ci(&fr_str)
+                        {
+                            ctx.err_val(
+                                &fr_ptr,
+                                "authority-spiffe-subject-forbidden",
+                                "W6",
+                                "`declarations.authority.accounts[].funktionsrolle` must not carry a `spiffe://` subject (`SPEC.md` §8.4)",
+                            );
+                        }
+                    }
                     let mut valid_account_id: Option<String> = None;
                     if let Some(id_str) = ctx.require_trimmed_non_empty_string(obj, &ip, "id") {
                         let id_ptr = join_pointer(&ip, "id");
@@ -4155,7 +5639,7 @@ fn validate_declared_units_section(
     ctx: &mut EnterpriseValidatorCtx<'_>,
     units_val: &Value,
     tree_ctx: &UnitsTreeContext,
-) -> Option<BTreeSet<String>> {
+) -> Option<(BTreeSet<String>, BTreeMap<String, UnitPolicySpec>)> {
     let up = tree_ctx.units_ptr;
     let Some(items) = units_val.as_array() else {
         ctx.err_val(
@@ -4167,6 +5651,7 @@ fn validate_declared_units_section(
         return None;
     };
     let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+    let mut unit_specs: BTreeMap<String, UnitPolicySpec> = BTreeMap::new();
     let mut parent_links: Vec<(String, String, String)> = Vec::new();
     for (idx, item) in items.iter().enumerate() {
         let ip = join_index(up, idx);
@@ -4176,7 +5661,19 @@ fn validate_declared_units_section(
         ctx.check_closed_keys(
             obj,
             &ip,
-            &["id", "parent", "attributes"],
+            &[
+                "id",
+                "parent",
+                "attributes",
+                "status",
+                "kind",
+                "dynamic_children_allowed",
+                "statutory_partition",
+                "bucket",
+                "privileged_root",
+                "valid_from",
+                "valid_until",
+            ],
             "schema-unknown-field",
             "schema",
         );
@@ -4216,6 +5713,7 @@ fn validate_declared_units_section(
                 valid_id = Some(id_str);
             }
         }
+        let mut valid_parent: Option<String> = None;
         if let Some(parent_val) = obj.get("parent")
             && !(tree_ctx.allow_null_parent && parent_val.is_null())
         {
@@ -4242,6 +5740,7 @@ fn validate_declared_units_section(
                         ),
                     );
                 } else if let Some(ref unit_id) = valid_id {
+                    valid_parent = Some(parent_str.clone());
                     parent_links.push((unit_id.clone(), parent_str, parent_ptr));
                 }
             }
@@ -4278,6 +5777,138 @@ fn validate_declared_units_section(
                     }
                 }
             }
+        }
+        let mut status = None;
+        if let Some(st_val) = obj.get("status") {
+            let stp = join_pointer(&ip, "status");
+            if let Some(st_str) = ctx.as_trimmed_non_empty_string(st_val, &stp) {
+                if !matches!(st_str.as_str(), "active" | "closed" | "retired") {
+                    ctx.err_val(
+                        &stp,
+                        "schema-invalid-format",
+                        "schema",
+                        format!(
+                            "`{}` must be `active`, `closed`, or `retired`",
+                            display_ptr(&stp)
+                        ),
+                    );
+                } else {
+                    status = Some(st_str);
+                }
+            }
+        }
+        let mut kind = UnitKind::Static;
+        if let Some(kind_val) = obj.get("kind") {
+            let kp = join_pointer(&ip, "kind");
+            if let Some(k_str) = ctx.as_trimmed_non_empty_string(kind_val, &kp) {
+                match UnitKind::parse(&k_str) {
+                    Some(parsed) => kind = parsed,
+                    None => ctx.err_val(
+                        &kp,
+                        "schema-invalid-format",
+                        "schema",
+                        format!(
+                            "`{}` must be `static`, `project`, or `service` (`MF-7`)",
+                            display_ptr(&kp)
+                        ),
+                    ),
+                }
+            }
+        }
+        let dynamic_children_allowed =
+            parse_optional_bool(ctx, obj, &ip, "dynamic_children_allowed").unwrap_or(false);
+        let mut statutory_partition = None;
+        if let Some(sp_val) = obj.get("statutory_partition") {
+            let spp = join_pointer(&ip, "statutory_partition");
+            if let Some(sp_str) = ctx.as_trimmed_non_empty_string(sp_val, &spp) {
+                if contains_spiffe_scheme_ci(&sp_str) {
+                    ctx.err_val(
+                        &spp,
+                        tree_ctx.spiffe_code,
+                        "W6",
+                        format!(
+                            "`{}` must not carry a `spiffe://` subject (`SPEC.md` §8.4)",
+                            display_ptr(&spp)
+                        ),
+                    );
+                } else if !is_valid_unit_id(&sp_str) {
+                    ctx.err_val(
+                        &spp,
+                        "schema-invalid-format",
+                        "schema",
+                        format!(
+                            "`{}` must be a valid partition identifier",
+                            display_ptr(&spp)
+                        ),
+                    );
+                } else {
+                    statutory_partition = Some(sp_str);
+                }
+            }
+        }
+        let mut bucket = None;
+        if let Some(b_val) = obj.get("bucket") {
+            let bp = join_pointer(&ip, "bucket");
+            if let Some(raw) = ctx.as_trimmed_non_empty_string(b_val, &bp) {
+                match RoleBucket::parse(&raw) {
+                    Some(parsed) => bucket = Some(parsed),
+                    None => ctx.err_val(
+                        &bp,
+                        "schema-invalid-format",
+                        "schema",
+                        format!(
+                            "`{}` value `{raw}` must be a valid S2 role bucket (`MF-7`)",
+                            display_ptr(&bp)
+                        ),
+                    ),
+                }
+            }
+        }
+        let privileged_root =
+            parse_optional_bool(ctx, obj, &ip, "privileged_root").unwrap_or(false);
+        let (valid_from, vf_ok) = validate_optional_unit_assignment_date(
+            ctx,
+            obj,
+            &ip,
+            "valid_from",
+            tree_ctx.allow_null_parent,
+        );
+        let (valid_until, vu_ok) = validate_optional_unit_assignment_date(
+            ctx,
+            obj,
+            &ip,
+            "valid_until",
+            tree_ctx.allow_null_parent,
+        );
+        if vf_ok
+            && vu_ok
+            && let (Some(vf), Some(vu)) = (valid_from.as_deref(), valid_until.as_deref())
+            && vu < vf
+        {
+            ctx.err_val(
+                &join_pointer(&ip, "valid_until"),
+                "schema-invalid-format",
+                "schema",
+                "unit `valid_until` must not precede `valid_from`",
+            );
+        }
+        if let Some(id) = valid_id {
+            unit_specs.insert(
+                id.clone(),
+                UnitPolicySpec {
+                    id,
+                    pointer: ip,
+                    parent: valid_parent,
+                    status,
+                    kind,
+                    dynamic_children_allowed,
+                    statutory_partition,
+                    bucket,
+                    privileged_root,
+                    valid_from,
+                    valid_until,
+                },
+            );
         }
     }
     let mut parent_map: BTreeMap<&str, &str> = BTreeMap::new();
@@ -4329,7 +5960,7 @@ fn validate_declared_units_section(
             at = next;
         }
     }
-    Some(seen_ids)
+    Some((seen_ids, unit_specs))
 }
 
 struct AccountUnitsContext<'a> {
