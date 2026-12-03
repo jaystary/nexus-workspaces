@@ -2446,6 +2446,7 @@ async fn scheduler_runtime_removal_triggers_live_prune_pre_gate_hook_and_reporte
                 base_sha: base_sha.clone(),
                 head_sha,
                 merge_base: Some(base_sha),
+                body: None,
             })
         }
         async fn fetch_pull_request_trees(

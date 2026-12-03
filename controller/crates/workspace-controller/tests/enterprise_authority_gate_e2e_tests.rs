@@ -15,7 +15,7 @@
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -198,6 +198,7 @@ struct MockPrRecord {
     base_sha: String,
     head_sha: String,
     merge_base: Option<String>,
+    body: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -213,6 +214,9 @@ struct MockTreeEntry {
 struct MockForgejoState {
     expected_token: String,
     prs: BTreeMap<u64, MockPrRecord>,
+    /// Optional per-PR scripted `body` values consumed in FIFO order across successive
+    /// `GET /pulls/{n}` calls (falls back to `pr.body` once drained) to test TOCTOU races.
+    pr_body_queue: BTreeMap<u64, VecDeque<Option<String>>>,
     trees: BTreeMap<String, Vec<MockTreeEntry>>,
     raw_files: BTreeMap<String, BTreeMap<String, String>>,
     statuses: Vec<RecordedCommitStatus>,
@@ -333,6 +337,18 @@ impl MockForgejoServer {
         head_sha: &str,
         merge_base: Option<&str>,
     ) {
+        self.insert_pr_with_body(number, base_branch, base_sha, head_sha, merge_base, None);
+    }
+
+    fn insert_pr_with_body(
+        &self,
+        number: u64,
+        base_branch: &str,
+        base_sha: &str,
+        head_sha: &str,
+        merge_base: Option<&str>,
+        body: Option<&str>,
+    ) {
         self.state.lock().unwrap().prs.insert(
             number,
             MockPrRecord {
@@ -341,8 +357,17 @@ impl MockForgejoServer {
                 base_sha: base_sha.to_owned(),
                 head_sha: head_sha.to_owned(),
                 merge_base: merge_base.map(str::to_owned),
+                body: body.map(str::to_owned),
             },
         );
+    }
+
+    fn set_pr_body_sequence(&self, number: u64, bodies: impl IntoIterator<Item = Option<String>>) {
+        self.state
+            .lock()
+            .unwrap()
+            .pr_body_queue
+            .insert(number, bodies.into_iter().collect());
     }
 
     fn latest_status(&self, sha: &str, context: &str) -> Option<RecordedCommitStatus> {
@@ -441,9 +466,14 @@ fn handle_forgejo(
             let Ok(num) = num_str.parse::<u64>() else {
                 return ("400 Bad Request", "{}".to_owned());
             };
-            let Some(pr) = guard.prs.get(&num) else {
+            let Some(pr) = guard.prs.get(&num).cloned() else {
                 return ("404 Not Found", "{}".to_owned());
             };
+            let effective_body = guard
+                .pr_body_queue
+                .get_mut(&num)
+                .and_then(VecDeque::pop_front)
+                .unwrap_or_else(|| pr.body.clone());
             let mut doc = json!({
                 "number": pr.number,
                 "base": { "ref": pr.base_branch, "sha": pr.base_sha },
@@ -451,6 +481,9 @@ fn handle_forgejo(
             });
             if let Some(ref mb) = pr.merge_base {
                 doc["merge_base"] = json!(mb);
+            }
+            if let Some(ref pr_body) = effective_body {
+                doc["body"] = json!(pr_body);
             }
             ("200 OK", doc.to_string())
         }
@@ -1587,6 +1620,394 @@ async fn kernel_enabled_dual_gate_publish_authority_faults_and_kernel_watch_reco
     let _ = stop_tx.send(true);
     server.join(Duration::from_secs(2)).await;
     kube_watch.shutdown().await;
+    kernel.shutdown().await;
+    forge.shutdown().await;
+}
+
+// ===========================================================================
+// Test 3: `#216` / `nexus_v2#350` Genesis Attestation Forwarding & `approval_keys` E2E
+// ===========================================================================
+
+#[tokio::test]
+async fn w2_real_webhook_genesis_attestation_and_approval_keys_e2e() {
+    const PUB_ALICE: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+    const PUB_BOB: &str = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c";
+
+    let tmp = TempDirGuard::new("w2-genesis-e2e");
+    let token = "kernel-genesis-token-789";
+    let token_path = tmp.path().join("git-token");
+    fs::write(&token_path, token).unwrap();
+
+    let controller_spiffe = "spiffe://trust.nordwerk.example.org/core/workspace-controller";
+    let kernel_spiffe = "spiffe://trust.nordwerk.example.org/core/kernel";
+    let pki = EphemeralSpiffePki::generate("w2-genesis-ca", kernel_spiffe, controller_spiffe);
+    let (client_cert, client_key, bundle) = pki.write_client_files(tmp.path());
+
+    let forge = MockForgejoServer::start(token).await;
+    let kernel = MockKernelServer::start(&pki, tmp.path(), controller_spiffe).await;
+
+    let base_files = load_vocab_files("nordwerk");
+    let base_sha = "1".repeat(40);
+    forge.insert_tree(&base_sha, base_files.clone());
+
+    let subj = "group:/nordwerk/versand/stewards";
+    let ent_with_keys = format!(
+        r#"schema: enterprise/v1
+enterprise:
+  capabilities:
+    vertragsfrist:
+      stream: versand
+  roles:
+    stewards:
+      stream: versand
+  accounts:
+    - id: "sub-alice-001"
+      forge: "alice-forge"
+      person: "p-alice"
+      approval_keys:
+        - id: "yubikey-alice-1"
+          scheme: "ed25519"
+          public: "{PUB_ALICE}"
+      memberships:
+        - role: stewards
+          from: "2026-01-01"
+          until: "2027-01-01"
+          record: "E-101"
+    - id: "sub-bob-002"
+      forge: "bob-forge"
+      person: "p-bob"
+      approval_keys:
+        - id: "yubikey-bob-1"
+          scheme: "ed25519"
+          public: "{PUB_BOB}"
+      memberships: []
+  longestTerm: 365
+"#
+    );
+    let kgen_with_keys = format!(
+        r#"declarations:
+  authority:
+    accounts:
+      - approval_keys:
+          - id: "yubikey-alice-1"
+            public: "{PUB_ALICE}"
+            scheme: "ed25519"
+        forge: "alice-forge"
+        id: "sub-alice-001"
+        memberships:
+          - from: "2026-01-01"
+            record: "rec-1"
+            subject: "{subj}"
+            until: "2027-01-01"
+        person: "p-alice"
+      - approval_keys:
+          - id: "yubikey-bob-1"
+            public: "{PUB_BOB}"
+            scheme: "ed25519"
+        forge: "bob-forge"
+        id: "sub-bob-002"
+        memberships: []
+        person: "p-bob"
+    capabilities:
+      - id: "vertragsfrist"
+        run: "{subj}"
+    rows:
+      - action: "decide"
+        capability: "vertragsfrist"
+        class: 2
+        object_type: "contract"
+        row_rule: "r1"
+        state: "open"
+        subject: "{subj}"
+        way: "direct"
+  calls:
+    - call: "project"
+      capability: "vertragsfrist"
+      object_type: ""
+      subject: "{subj}"
+  capabilities:
+    - name: "vertragsfrist"
+      version: "7.0.0"
+      carrier: "dispatch/1"
+      table:
+        runData: null
+  flow:
+    classes: [public, normal, vertraulich, streng-vertraulich]
+    model: "normal"
+  rule_sets:
+    - name: "vertragsfrist"
+      verlaengerungsdauer: null
+streams:
+  reads:
+    - "vertragsfrist"
+"#
+    );
+
+    let mut head_files = base_files.clone();
+    head_files.insert("enterprise/nordwerk-ent.yaml".to_owned(), ent_with_keys);
+    head_files.insert(KERNEL_GENERATED_REPO_PATH.to_owned(), kgen_with_keys);
+
+    let sig1 = "a".repeat(128);
+    let sig2 = "b".repeat(128);
+
+    // PR 201: valid genesis PR with `accounts[].approval_keys` + fenced `nexus-authority-genesis-v1` block.
+    let sha201 = "2".repeat(40);
+    let genesis_pr_body = format!(
+        "Genesis identity migration (#350).\n\n```nexus-authority-genesis-v1\n{{\"expires_at\":1795496900000,\"signatures\":[{{\"key\":\"ka-sec-1\",\"sig\":\"{sig1}\"}},{{\"key\":\"ka-ops-1\",\"sig\":\"{sig2}\"}}]}}\n```\n"
+    );
+    forge.insert_tree(&sha201, head_files.clone());
+    forge.insert_pr_with_body(
+        201,
+        "main",
+        &base_sha,
+        &sha201,
+        Some(&base_sha),
+        Some(&genesis_pr_body),
+    );
+
+    // PR 202: malformed genesis JSON block -> MUST fail closed BEFORE `POST /v1/publish` or `kind: "authority"`.
+    let sha202 = "3".repeat(40);
+    let bad_genesis_body =
+        "```nexus-authority-genesis-v1\n{\"expires_at\":1795496900000,\"signatures\":[]}\n```\n";
+    forge.insert_tree(&sha202, head_files.clone());
+    forge.insert_pr_with_body(
+        202,
+        "main",
+        &base_sha,
+        &sha202,
+        Some(&base_sha),
+        Some(bad_genesis_body),
+    );
+
+    // PR 203: normal authority PR with `nexus-authority-approval-v1` author attestation -> MUST omit `body.genesis`.
+    let sha203 = "4".repeat(40);
+    let normal_approval_body = format!(
+        "Normal signed authority PR.\n\n```nexus-authority-approval-v1\n{{\"account\":\"sub-alice-001\",\"key\":\"yubikey-alice-1\",\"expires_at\":1795496900000,\"sig\":\"{sig1}\"}}\n```\n"
+    );
+    forge.insert_tree(&sha203, head_files.clone());
+    forge.insert_pr_with_body(
+        203,
+        "main",
+        &base_sha,
+        &sha203,
+        Some(&base_sha),
+        Some(&normal_approval_body),
+    );
+
+    // PR 204: Step-9 TOCTOU mutation — first `GET /pulls/204` serves valid genesis, second fetch
+    // serves a modified `expires_at` while `base_sha`/`head_sha` stay fixed -> MUST withhold
+    // `success` and publish `workspace/gate = pending`.
+    let sha204 = "5".repeat(40);
+    let mutated_genesis_body = format!(
+        "Genesis identity migration (#350).\n\n```nexus-authority-genesis-v1\n{{\"expires_at\":1795499999000,\"signatures\":[{{\"key\":\"ka-sec-1\",\"sig\":\"{sig1}\"}},{{\"key\":\"ka-ops-1\",\"sig\":\"{sig2}\"}}]}}\n```\n"
+    );
+    forge.insert_tree(&sha204, head_files.clone());
+    forge.insert_pr_with_body(
+        204,
+        "main",
+        &base_sha,
+        &sha204,
+        Some(&base_sha),
+        Some(&mutated_genesis_body),
+    );
+    forge.set_pr_body_sequence(
+        204,
+        [Some(genesis_pr_body.clone()), Some(mutated_genesis_body)],
+    );
+
+    // PR 205: Step-9 TOCTOU corruption — first `GET /pulls/205` serves valid genesis, second fetch
+    // serves malformed genesis JSON -> MUST withhold `success` and publish `workspace/gate = pending`.
+    let sha205 = "6".repeat(40);
+    forge.insert_tree(&sha205, head_files);
+    forge.insert_pr_with_body(
+        205,
+        "main",
+        &base_sha,
+        &sha205,
+        Some(&base_sha),
+        Some(bad_genesis_body),
+    );
+    forge.set_pr_body_sequence(
+        205,
+        [Some(genesis_pr_body), Some(bad_genesis_body.to_owned())],
+    );
+
+    let spiffe_cfg = SpiffeMtlsConfig::new(
+        client_cert,
+        client_key,
+        bundle,
+        controller_spiffe,
+        kernel_spiffe,
+    )
+    .unwrap();
+    let transport_cfg =
+        KernelTransportConfig::spiffe_mtls(kernel.base_url(), spiffe_cfg, Duration::from_secs(5))
+            .unwrap();
+    let secret = b"w2-genesis-hmac-secret";
+    let cfg = GitGateRuntimeConfig {
+        webhook: WebhookServerConfig::new("127.0.0.1:0".parse().unwrap()),
+        secret_source: WebhookSecretSourceConfig::Static(
+            WebhookSecretSet::new(secret.to_vec(), None).unwrap(),
+        ),
+        forgejo: ForgejoConfig::new_with_options(
+            &forge.api_url(),
+            "https://git.nordwerk.example.org/Nordwerk-Org/Declarations.git",
+            StatusContext::parse("workspace").unwrap(),
+            None,
+            true,
+            Duration::from_secs(5),
+        )
+        .unwrap(),
+        token_source: GitTokenSourceConfig::TokenFile(token_path),
+        kernel_gate: Some(KernelGateEndpointConfig {
+            kernel_transport: transport_cfg,
+            kernel_key_list_file: kernel.key_list_path.clone(),
+        }),
+        validation_options: ValidationOptions::default(),
+    };
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let server = start_git_gate_webhook_server(cfg, None, None, None, stop_rx)
+        .await
+        .unwrap();
+
+    // Case 1: PR 201 opens with exact `body.genesis` forwarded to kernel `POST /v1/gate` (`kind: "authority"`).
+    assert_eq!(
+        send_signed_pr_webhook(server.local_addr(), secret, 201).await,
+        200
+    );
+    assert_eq!(
+        forge
+            .latest_status(&sha201, "workspace/check")
+            .unwrap()
+            .state,
+        "success"
+    );
+    assert_eq!(
+        forge
+            .latest_status(&sha201, "workspace/gate")
+            .unwrap()
+            .state,
+        "success"
+    );
+    {
+        let kg = kernel.state.lock().unwrap();
+        assert_eq!(kg.publish_requests.len(), 1);
+        assert_eq!(kg.authority_requests.len(), 1);
+        let auth_req = &kg.authority_requests[0];
+        assert_eq!(
+            auth_req["body"]["genesis"],
+            json!({
+                "expires_at": 1_795_496_900_000u64,
+                "signatures": [
+                    {"key": "ka-sec-1", "sig": sig1},
+                    {"key": "ka-ops-1", "sig": sig2}
+                ]
+            })
+        );
+        assert!(auth_req["body"].get("author").is_none());
+    }
+
+    // Case 2: PR 202 with malformed genesis fails closed BEFORE `POST /v1/publish` or `kind: "authority"`.
+    assert_eq!(
+        send_signed_pr_webhook(server.local_addr(), secret, 202).await,
+        200
+    );
+    assert_eq!(
+        forge
+            .latest_status(&sha202, "workspace/check")
+            .unwrap()
+            .state,
+        "success"
+    );
+    let st_bad = forge.latest_status(&sha202, "workspace/gate").unwrap();
+    assert_eq!(st_bad.state, "failure");
+    assert!(
+        st_bad
+            .description
+            .contains("gate-authority-genesis-invalid"),
+        "expected gate-authority-genesis-invalid in status desc, got `{}`",
+        st_bad.description
+    );
+    {
+        let kg = kernel.state.lock().unwrap();
+        assert_eq!(
+            kg.publish_requests.len(),
+            1,
+            "malformed genesis MUST NOT invoke POST /v1/publish"
+        );
+        assert_eq!(
+            kg.authority_requests.len(),
+            1,
+            "malformed genesis MUST NOT invoke kind: authority"
+        );
+    }
+
+    // Case 3: PR 203 with `nexus-authority-approval-v1` omits `body.genesis` cleanly and opens.
+    assert_eq!(
+        send_signed_pr_webhook(server.local_addr(), secret, 203).await,
+        200
+    );
+    assert_eq!(
+        forge
+            .latest_status(&sha203, "workspace/gate")
+            .unwrap()
+            .state,
+        "success"
+    );
+    {
+        let kg = kernel.state.lock().unwrap();
+        assert_eq!(kg.publish_requests.len(), 2);
+        assert_eq!(kg.authority_requests.len(), 2);
+        assert!(
+            kg.authority_requests[1]["body"].get("genesis").is_none(),
+            "normal nexus-authority-approval-v1 PR MUST omit body.genesis"
+        );
+    }
+
+    // Case 4: PR 204 whose genesis block mutates before Step-9 re-fetch MUST NOT publish `success`.
+    assert_eq!(
+        send_signed_pr_webhook(server.local_addr(), secret, 204).await,
+        200
+    );
+    assert_eq!(
+        forge
+            .latest_status(&sha204, "workspace/gate")
+            .unwrap()
+            .state,
+        "pending",
+        "mutated genesis body between Step 1 and Step 9 must withhold success"
+    );
+    assert!(
+        forge
+            .statuses_for(&sha204, "workspace/gate")
+            .iter()
+            .all(|s| s.state != "success"),
+        "PR 204 must never publish workspace/gate = success"
+    );
+
+    // Case 5: PR 205 whose genesis block becomes malformed before Step-9 re-fetch MUST NOT publish `success`.
+    assert_eq!(
+        send_signed_pr_webhook(server.local_addr(), secret, 205).await,
+        200
+    );
+    assert_eq!(
+        forge
+            .latest_status(&sha205, "workspace/gate")
+            .unwrap()
+            .state,
+        "pending",
+        "corrupted genesis body between Step 1 and Step 9 must withhold success"
+    );
+    assert!(
+        forge
+            .statuses_for(&sha205, "workspace/gate")
+            .iter()
+            .all(|s| s.state != "success"),
+        "PR 205 must never publish workspace/gate = success"
+    );
+
+    let _ = stop_tx.send(true);
+    server.join(Duration::from_secs(2)).await;
     kernel.shutdown().await;
     forge.shutdown().await;
 }

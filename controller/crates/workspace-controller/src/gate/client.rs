@@ -26,7 +26,7 @@ use aws_lc_rs::digest;
 use ed25519_dalek::{Signature as DalekSignature, VerifyingKey as DalekVerifyingKey};
 use k8s_openapi::jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use workspace_model::canonical::MAX_CANONICAL_AUTHORITY_BYTES;
+use workspace_model::canonical::{MAX_CANONICAL_AUTHORITY_BYTES, parse_canonical_json};
 use workspace_model::error::ErrorClass;
 
 use crate::gate::mtls::{MtlsError, ReloadingSpiffeClientConfig};
@@ -72,6 +72,16 @@ const MAX_GATE_REASON_BYTES: usize = 200;
 
 /// Maximum permitted length of a `chain`, `key`, `rule`, or `outcome` identifier on the wire.
 const MAX_WIRE_IDENT_LEN: usize = 256;
+
+/// Markdown code-fence info string carrying a signed one-time authority genesis attestation block
+/// in a pull-request description (`SPEC.md` §8.4, `nexus_v2#350` `N13i`).
+pub const GENESIS_ATTESTATION_FENCE: &str = "nexus-authority-genesis-v1";
+
+/// Maximum permitted raw JSON payload size of a PR-body `genesis` attestation block (64 KiB).
+const MAX_GENESIS_BLOCK_BYTES: usize = 64 * 1024;
+
+/// Maximum permitted signature entries in `body.genesis.signatures[]` (matches `MAX_CELL_KEYS`).
+const MAX_GENESIS_SIGNATURES: usize = 64;
 
 /// Change identification payload carried inside `POST /v1/gate` `body` (`nexus_v2#140`).
 ///
@@ -386,12 +396,323 @@ impl PublishResponse {
     }
 }
 
-/// Change identification payload carried inside `POST /v1/gate` with `kind: "authority"`
-/// (`SPEC.md` §8.4, `nexus_v2#207`).
+/// One hardware `Kind::KeyAuthority` Ed25519 signature carried inside `body.genesis.signatures[]`
+/// (`SPEC.md` §8.4, `nexus_v2#350` `N13i`, `kernel-shell/src/gate.rs::parse_genesis_signatures`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorityGenesisSignature {
+    pub key: String,
+    pub sig: String,
+}
+
+/// Signed one-time identity genesis attestation forwarded in `AuthorityChangeBody.genesis`
+/// (`SPEC.md` §8.4, `nexus_v2#350` `N13i`, `kernel-shell/src/gate.rs::parse_genesis_signatures`).
 ///
-/// Carries strictly `{before, after, repository, pull_request, base_sha, head_sha}` — intentionally
-/// ZERO `author` field because `kernel-node` derives `author` and `merger` exclusively from forge
-/// pull-request facts mapped via `accounts[].forge`.
+/// Cryptographic verification of the hardware-backed distinct-team `Kind::KeyAuthority` quorum
+/// happens strictly inside `kernel-node`; `workspace-controller` validates only structural wire
+/// bounds and fails closed on malformed attestations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorityGenesisAttestation {
+    pub expires_at: u64,
+    pub signatures: Vec<AuthorityGenesisSignature>,
+}
+
+impl AuthorityGenesisAttestation {
+    /// Validates exact `nexus_v2` `parse_genesis_signatures` wire invariants.
+    pub fn validate(&self) -> Result<(), KernelGateError> {
+        if self.expires_at == 0 || self.expires_at > MAX_CANONICAL_INT {
+            return Err(KernelGateError::InvalidConfig {
+                field: "body.genesis.expires_at",
+                reason: "expires_at must be in 1..=2^53-1",
+            });
+        }
+        if self.signatures.is_empty() || self.signatures.len() > MAX_GENESIS_SIGNATURES {
+            return Err(KernelGateError::InvalidConfig {
+                field: "body.genesis.signatures",
+                reason: "signatures must contain 1..=64 entries",
+            });
+        }
+        let mut seen_keys = BTreeSet::new();
+        for entry in &self.signatures {
+            if entry.key.is_empty()
+                || entry.key != entry.key.trim()
+                || entry.key.len() > MAX_WIRE_IDENT_LEN
+                || entry.key.bytes().any(|b| b.is_ascii_control())
+            {
+                return Err(KernelGateError::InvalidConfig {
+                    field: "body.genesis.signatures[].key",
+                    reason: "key must be a trimmed non-empty printable identifier",
+                });
+            }
+            if !seen_keys.insert(entry.key.as_str()) {
+                return Err(KernelGateError::InvalidConfig {
+                    field: "body.genesis.signatures[].key",
+                    reason: "duplicate key id in genesis signatures",
+                });
+            }
+            if !is_valid_ed25519_sig_hex(&entry.sig) {
+                return Err(KernelGateError::InvalidConfig {
+                    field: "body.genesis.signatures[].sig",
+                    reason: "sig must be 128 lowercase hexadecimal characters",
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Extracts an optional signed `body.genesis` attestation block from a pull-request description
+/// (`SPEC.md` §8.4, `nexus_v2#350` `N13i`):
+///
+/// - Primary format: a single fenced ```` ```nexus-authority-genesis-v1 ```` JSON block containing
+///   strict canonical JSON `{"expires_at": <int>, "signatures": [{"key": <str>, "sig": <128-hex>}]}`.
+/// - Secondary format (mirroring `kernel-node/src/forge.rs`): a standalone raw JSON object PR body
+///   carrying `{"expires_at": ..., "signatures": [...]}` or `{"genesis": {"expires_at": ..., "signatures": [...]}}`.
+/// - Normal PR descriptions — including `nexus-authority-approval-v1` fenced blocks and raw
+///   `author_approval` JSON bodies (`{"account", "key", "expires_at", "sig"}`) read directly by
+///   `kernel-node` — return `Ok(None)`.
+/// - Any malformed, duplicate, unterminated, oversized, duplicate-key, or schema-invalid genesis
+///   attestation fails closed with [`KernelGateError::InvalidGenesisAttestation`].
+pub fn parse_genesis_attestation_from_pr_body(
+    body: &str,
+) -> Result<Option<AuthorityGenesisAttestation>, KernelGateError> {
+    if let Some(fenced_payload) = extract_fenced_genesis_payload(body)? {
+        let att = parse_genesis_json_str(&fenced_payload)?;
+        return Ok(Some(att));
+    }
+
+    let trimmed = body.trim();
+    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        let looks_like_genesis =
+            trimmed.contains("\"signatures\"") || trimmed.contains("\"genesis\"");
+        if trimmed.len() > MAX_GENESIS_BLOCK_BYTES {
+            if looks_like_genesis {
+                return Err(KernelGateError::InvalidGenesisAttestation {
+                    reason: "raw genesis attestation PR body exceeds 64 KiB size bound",
+                });
+            }
+            return Ok(None);
+        }
+        match parse_canonical_json(trimmed.as_bytes()) {
+            Ok(serde_json::Value::Object(map)) => {
+                if map.contains_key("genesis") {
+                    if map.len() != 1 {
+                        return Err(KernelGateError::InvalidGenesisAttestation {
+                            reason: "raw genesis wrapper object must contain only `genesis`",
+                        });
+                    }
+                    let inner =
+                        map.get("genesis")
+                            .ok_or(KernelGateError::InvalidGenesisAttestation {
+                                reason: "missing `genesis` field",
+                            })?;
+                    return parse_genesis_json_value(inner).map(Some);
+                }
+                if map.contains_key("signatures") {
+                    return parse_genesis_json_value(&serde_json::Value::Object(map)).map(Some);
+                }
+                // Unrelated JSON object (e.g. raw `author_approval` JSON body for `forge.rs`).
+                return Ok(None);
+            }
+            Ok(_) => return Ok(None),
+            Err(_) => {
+                if looks_like_genesis {
+                    return Err(KernelGateError::InvalidGenesisAttestation {
+                        reason: "malformed or non-canonical JSON in raw genesis attestation PR body",
+                    });
+                }
+                return Ok(None);
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+fn extract_fenced_genesis_payload(body: &str) -> Result<Option<String>, KernelGateError> {
+    let mut in_other_fence: Option<(char, usize)> = None;
+    let mut in_genesis_fence: Option<usize> = None;
+    let mut genesis_buf = String::new();
+    let mut found_payload: Option<String> = None;
+
+    for raw_line in body.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let indent_len = line.bytes().take(4).take_while(|&b| b == b' ').count();
+        let rest = if indent_len <= 3 {
+            &line[indent_len..]
+        } else {
+            ""
+        };
+
+        if let Some(open_ticks) = in_genesis_fence {
+            let close_ticks = rest.bytes().take_while(|&b| b == b'`').count();
+            if close_ticks >= open_ticks
+                && rest[close_ticks..].bytes().all(|b| b == b' ' || b == b'\t')
+            {
+                found_payload = Some(std::mem::take(&mut genesis_buf));
+                in_genesis_fence = None;
+            } else {
+                let extra = line
+                    .len()
+                    .saturating_add(usize::from(!genesis_buf.is_empty()));
+                if genesis_buf.len().saturating_add(extra) > MAX_GENESIS_BLOCK_BYTES {
+                    return Err(KernelGateError::InvalidGenesisAttestation {
+                        reason: "genesis attestation block exceeds 64 KiB size bound",
+                    });
+                }
+                if !genesis_buf.is_empty() {
+                    genesis_buf.push('\n');
+                }
+                genesis_buf.push_str(line);
+            }
+            continue;
+        }
+
+        if let Some((fence_ch, open_len)) = in_other_fence {
+            let close_len = rest.bytes().take_while(|&b| b == fence_ch as u8).count();
+            if close_len >= open_len && rest[close_len..].bytes().all(|b| b == b' ' || b == b'\t') {
+                in_other_fence = None;
+            }
+            continue;
+        }
+
+        if rest.starts_with("```") {
+            let ticks = rest.bytes().take_while(|&b| b == b'`').count();
+            let info = rest[ticks..].trim();
+            if info == GENESIS_ATTESTATION_FENCE {
+                if found_payload.is_some() {
+                    return Err(KernelGateError::InvalidGenesisAttestation {
+                        reason: "PR description contains multiple nexus-authority-genesis-v1 blocks",
+                    });
+                }
+                in_genesis_fence = Some(ticks);
+            } else if info.starts_with("nexus-authority-genesis") {
+                // Intentionally checked before `!info.contains('`')`: a single-line malformed
+                // fence such as ```` ```nexus-authority-genesis-v1 {...}``` ```` or a version typo
+                // fails closed rather than silently dropping `body.genesis`.
+                return Err(KernelGateError::InvalidGenesisAttestation {
+                    reason: "malformed or unsupported nexus-authority-genesis fence header",
+                });
+            } else if !info.contains('`') {
+                in_other_fence = Some(('`', ticks));
+            }
+        } else if rest.starts_with("~~~") {
+            let tildes = rest.bytes().take_while(|&b| b == b'~').count();
+            let info = rest[tildes..].trim();
+            if info.starts_with("nexus-authority-genesis") {
+                return Err(KernelGateError::InvalidGenesisAttestation {
+                    reason: "genesis attestation must use backtick fence nexus-authority-genesis-v1",
+                });
+            }
+            in_other_fence = Some(('~', tildes));
+        }
+    }
+
+    if in_genesis_fence.is_some() {
+        return Err(KernelGateError::InvalidGenesisAttestation {
+            reason: "unterminated nexus-authority-genesis-v1 block",
+        });
+    }
+
+    Ok(found_payload)
+}
+
+fn parse_genesis_json_str(payload: &str) -> Result<AuthorityGenesisAttestation, KernelGateError> {
+    let trimmed = payload.trim();
+    if trimmed.is_empty() {
+        return Err(KernelGateError::InvalidGenesisAttestation {
+            reason: "genesis attestation block is empty",
+        });
+    }
+    if trimmed.len() > MAX_GENESIS_BLOCK_BYTES {
+        return Err(KernelGateError::InvalidGenesisAttestation {
+            reason: "genesis attestation block exceeds 64 KiB size bound",
+        });
+    }
+    let parsed = parse_canonical_json(trimmed.as_bytes()).map_err(|_| {
+        KernelGateError::InvalidGenesisAttestation {
+            reason: "malformed or non-canonical JSON in genesis attestation block",
+        }
+    })?;
+    parse_genesis_json_value(&parsed)
+}
+
+fn parse_genesis_json_value(
+    value: &serde_json::Value,
+) -> Result<AuthorityGenesisAttestation, KernelGateError> {
+    let Some(obj) = value.as_object() else {
+        return Err(KernelGateError::InvalidGenesisAttestation {
+            reason: "genesis attestation must be a JSON object",
+        });
+    };
+    if obj.len() != 2 || !obj.contains_key("expires_at") || !obj.contains_key("signatures") {
+        return Err(KernelGateError::InvalidGenesisAttestation {
+            reason: "genesis attestation must contain strictly `expires_at` and `signatures`",
+        });
+    }
+    let Some(expires_at) = obj.get("expires_at").and_then(serde_json::Value::as_u64) else {
+        return Err(KernelGateError::InvalidGenesisAttestation {
+            reason: "genesis `expires_at` must be a non-negative integer",
+        });
+    };
+    let Some(sig_items) = obj.get("signatures").and_then(serde_json::Value::as_array) else {
+        return Err(KernelGateError::InvalidGenesisAttestation {
+            reason: "genesis `signatures` must be a JSON array",
+        });
+    };
+    if sig_items.is_empty() || sig_items.len() > MAX_GENESIS_SIGNATURES {
+        return Err(KernelGateError::InvalidGenesisAttestation {
+            reason: "genesis `signatures` must contain 1..=64 entries",
+        });
+    }
+    let mut signatures = Vec::with_capacity(sig_items.len());
+    for item in sig_items {
+        let Some(sig_obj) = item.as_object() else {
+            return Err(KernelGateError::InvalidGenesisAttestation {
+                reason: "each genesis signature entry must be a JSON object",
+            });
+        };
+        if sig_obj.len() != 2 || !sig_obj.contains_key("key") || !sig_obj.contains_key("sig") {
+            return Err(KernelGateError::InvalidGenesisAttestation {
+                reason: "each genesis signature entry must contain strictly `key` and `sig`",
+            });
+        }
+        let Some(key) = sig_obj.get("key").and_then(serde_json::Value::as_str) else {
+            return Err(KernelGateError::InvalidGenesisAttestation {
+                reason: "genesis signature `key` must be a string",
+            });
+        };
+        let Some(sig) = sig_obj.get("sig").and_then(serde_json::Value::as_str) else {
+            return Err(KernelGateError::InvalidGenesisAttestation {
+                reason: "genesis signature `sig` must be a string",
+            });
+        };
+        signatures.push(AuthorityGenesisSignature {
+            key: key.to_owned(),
+            sig: sig.to_owned(),
+        });
+    }
+    let att = AuthorityGenesisAttestation {
+        expires_at,
+        signatures,
+    };
+    att.validate().map_err(|err| match err {
+        KernelGateError::InvalidConfig { reason, .. } => {
+            KernelGateError::InvalidGenesisAttestation { reason }
+        }
+        other => other,
+    })?;
+    Ok(att)
+}
+
+/// Change identification payload carried inside `POST /v1/gate` with `kind: "authority"`
+/// (`SPEC.md` §8.4, `nexus_v2#207`, `nexus_v2#350`).
+///
+/// Carries strictly `{before, after, repository, pull_request, base_sha, head_sha}` plus optional
+/// `genesis` (for one-time audited hardware-quorum identity genesis) — intentionally ZERO `author`
+/// field because `kernel-node` derives `author` and `merger` exclusively from forge pull-request
+/// facts mapped via `accounts[].forge` and `accounts[].approval_keys`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthorityChangeBody {
@@ -401,6 +722,8 @@ pub struct AuthorityChangeBody {
     pub pull_request: u64,
     pub base_sha: String,
     pub head_sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub genesis: Option<AuthorityGenesisAttestation>,
 }
 
 impl AuthorityChangeBody {
@@ -422,12 +745,23 @@ impl AuthorityChangeBody {
             pull_request,
             base_sha: base_sha.into(),
             head_sha: head_sha.into(),
+            genesis: None,
         };
         body.validate()?;
         Ok(body)
     }
 
-    /// Validates exact `SPEC.md` §8.4 and `nexus_v2#207` `authority` body invariants.
+    /// Attaches and validates an optional signed [`AuthorityGenesisAttestation`] (`nexus_v2#350`).
+    pub fn with_optional_genesis(
+        mut self,
+        genesis: Option<AuthorityGenesisAttestation>,
+    ) -> Result<Self, KernelGateError> {
+        self.genesis = genesis;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Validates exact `SPEC.md` §8.4 and `nexus_v2#207`/`#350` `authority` body invariants.
     pub fn validate(&self) -> Result<(), KernelGateError> {
         if !is_valid_sha256_prefixed(&self.before) {
             return Err(KernelGateError::InvalidConfig {
@@ -464,6 +798,9 @@ impl AuthorityChangeBody {
                 field: "body.head_sha",
                 reason: "head_sha must be 40 or 64 lowercase hexadecimal characters",
             });
+        }
+        if let Some(ref genesis) = self.genesis {
+            genesis.validate()?;
         }
         Ok(())
     }
@@ -864,6 +1201,10 @@ pub enum CellKeyKind {
     Statement,
     RuleRelease,
     Witness,
+    Epoch,
+    ParamRelease,
+    TemplateRegistration,
+    KeyAuthority,
 }
 
 impl CellKeyKind {
@@ -878,6 +1219,10 @@ impl CellKeyKind {
             "statement" => Some(Self::Statement),
             "rule-release" => Some(Self::RuleRelease),
             "witness" => Some(Self::Witness),
+            "epoch" => Some(Self::Epoch),
+            "param-release" => Some(Self::ParamRelease),
+            "template-registration" => Some(Self::TemplateRegistration),
+            "key-authority" => Some(Self::KeyAuthority),
             _ => None,
         }
     }
@@ -1013,6 +1358,13 @@ where
     String::deserialize(deserializer).map(Some)
 }
 
+fn deserialize_non_null_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    bool::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawCellKeyList {
@@ -1035,6 +1387,24 @@ struct RawCellKeyEntry {
         deserialize_with = "deserialize_non_null_string"
     )]
     revoked_after: Option<String>,
+    #[serde(
+        default,
+        rename = "ownerRole",
+        deserialize_with = "deserialize_non_null_string"
+    )]
+    owner_role: Option<String>,
+    #[serde(
+        default,
+        rename = "ownerTeam",
+        deserialize_with = "deserialize_non_null_string"
+    )]
+    owner_team: Option<String>,
+    #[serde(
+        default,
+        rename = "hardwareBacked",
+        deserialize_with = "deserialize_non_null_bool"
+    )]
+    hardware_backed: Option<bool>,
 }
 
 impl CellKeyList {
@@ -1087,6 +1457,7 @@ impl CellKeyList {
                     reason: "key id must be non-empty and unique",
                 });
             }
+            // shortcut: ed25519-only, replace when the Cell key list carries ml-dsa-44 witness keys
             if entry.scheme != "ed25519" {
                 return Err(KernelGateError::InvalidConfig {
                     field: "cellKeyList.scheme",
@@ -1150,6 +1521,27 @@ impl CellKeyList {
                 }
                 None => None,
             };
+            if let Some(ref role) = entry.owner_role
+                && (role.is_empty()
+                    || role.trim() != role
+                    || role.bytes().any(|b| b.is_ascii_control()))
+            {
+                return Err(KernelGateError::InvalidConfig {
+                    field: "cellKeyList.ownerRole",
+                    reason: "`ownerRole` must be a trimmed non-empty printable string",
+                });
+            }
+            if let Some(ref team) = entry.owner_team
+                && (team.is_empty()
+                    || team.trim() != team
+                    || team.bytes().any(|b| b.is_ascii_control()))
+            {
+                return Err(KernelGateError::InvalidConfig {
+                    field: "cellKeyList.ownerTeam",
+                    reason: "`ownerTeam` must be a trimmed non-empty printable string",
+                });
+            }
+            let _ = entry.hardware_backed;
             keys.push(CellKeyEntry::new_with_revocation(
                 entry.id,
                 public,
@@ -1282,6 +1674,11 @@ pub enum KernelGateError {
         expected: String,
         actual: String,
     },
+    /// PR description contained a malformed, duplicate, unterminated, or schema-invalid
+    /// `nexus-authority-genesis-v1` attestation block (`SPEC.md` §8.4, `nexus_v2#350`).
+    InvalidGenesisAttestation {
+        reason: &'static str,
+    },
 }
 
 impl KernelGateError {
@@ -1302,6 +1699,7 @@ impl KernelGateError {
             Self::ReceiptKeyMismatch => "kernel-gate-receipt-key-mismatch",
             Self::SignatureInvalid { .. } => "kernel-gate-signature-invalid",
             Self::PublishDigestMismatch { .. } => "kernel-publish-digest-mismatch",
+            Self::InvalidGenesisAttestation { .. } => "gate-authority-genesis-invalid",
         }
     }
 
@@ -1329,7 +1727,8 @@ impl KernelGateError {
             | Self::AuthModeConflict
             | Self::ReceiptKeyMismatch
             | Self::SignatureInvalid { .. }
-            | Self::PublishDigestMismatch { .. } => ErrorClass::Invalid,
+            | Self::PublishDigestMismatch { .. }
+            | Self::InvalidGenesisAttestation { .. } => ErrorClass::Invalid,
             Self::Refused {
                 status_code,
                 refused,
@@ -1446,6 +1845,9 @@ impl fmt::Display for KernelGateError {
                     f,
                     "kernel publish response digest mismatch (expected `{expected}`, got `{actual}`)"
                 )
+            }
+            Self::InvalidGenesisAttestation { reason } => {
+                write!(f, "invalid authority genesis attestation: {reason}")
             }
         }
     }
@@ -1746,6 +2148,13 @@ fn is_valid_repository_slug(raw: &str) -> bool {
 
 fn is_valid_commit_sha_hex(raw: &str) -> bool {
     (raw.len() == 40 || raw.len() == 64)
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn is_valid_ed25519_sig_hex(raw: &str) -> bool {
+    raw.len() == 128
         && raw
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -2429,5 +2838,130 @@ mod tests {
             ),
             Err("key-time")
         );
+    }
+
+    #[test]
+    fn key_list_admits_n62c_key_authority_and_custody_metadata_fail_closed() {
+        let rng = SystemRandom::new();
+        let gate_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let gate_kp = Ed25519KeyPair::from_pkcs8(gate_pkcs8.as_ref()).unwrap();
+        let gate_pub = encode_lowercase_hex(gate_kp.public_key().as_ref());
+
+        let ka_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let ka_kp = Ed25519KeyPair::from_pkcs8(ka_pkcs8.as_ref()).unwrap();
+        let ka_pub = encode_lowercase_hex(ka_kp.public_key().as_ref());
+
+        let gov_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let gov_kp = Ed25519KeyPair::from_pkcs8(gov_pkcs8.as_ref()).unwrap();
+        let gov_pub = encode_lowercase_hex(gov_kp.public_key().as_ref());
+
+        // `ka-sec-1` keeps `kinds: ["key-authority"]` strictly isolated per kernel `KeyIsolation`
+        // (`kernel-shell/src/epoch.rs`), while `gov-rel-1` exercises the remaining N62c kinds.
+        let valid_json = format!(
+            r#"{{
+              "keys": [
+                {{
+                  "id": "node-gate-1",
+                  "scheme": "ed25519",
+                  "public": "{gate_pub}",
+                  "kinds": ["gate", "epoch"],
+                  "from": "2026-01-01T00:00:00Z"
+                }},
+                {{
+                  "id": "ka-sec-1",
+                  "scheme": "ed25519",
+                  "public": "{ka_pub}",
+                  "kinds": ["key-authority"],
+                  "from": "2026-01-01T00:00:00Z",
+                  "ownerRole": "tier0-custodian",
+                  "ownerTeam": "security",
+                  "hardwareBacked": true
+                }},
+                {{
+                  "id": "gov-rel-1",
+                  "scheme": "ed25519",
+                  "public": "{gov_pub}",
+                  "kinds": ["param-release", "template-registration"],
+                  "from": "2026-01-01T00:00:00Z",
+                  "ownerRole": "release-custodian",
+                  "ownerTeam": "platform",
+                  "hardwareBacked": true
+                }}
+              ]
+            }}"#
+        );
+        let list = CellKeyList::from_json_bytes(valid_json.as_bytes()).unwrap();
+        assert_eq!(list.keys.len(), 3);
+        assert!(list.keys[0].signs(CellKeyKind::Gate));
+        assert!(list.keys[0].signs(CellKeyKind::Epoch));
+        assert!(list.keys[1].signs(CellKeyKind::KeyAuthority));
+        assert!(!list.keys[1].signs(CellKeyKind::Gate));
+        assert!(list.keys[2].signs(CellKeyKind::ParamRelease));
+        assert!(list.keys[2].signs(CellKeyKind::TemplateRegistration));
+        assert!(!list.keys[2].signs(CellKeyKind::KeyAuthority));
+
+        // KeyAuthority-only key cannot verify a Gate receipt.
+        let now_ms =
+            u64::try_from(parse_utc_rfc3339_ms("2026-06-01T00:00:00Z", "t").unwrap()).unwrap();
+        let msg = [0x42u8; 32];
+        let ka_sig = ka_kp.sign(&msg);
+        assert_eq!(
+            list.verify(
+                CellKeyKind::Gate,
+                Some("ka-sec-1"),
+                &msg,
+                ka_sig.as_ref(),
+                now_ms
+            ),
+            Err("key-kind")
+        );
+
+        // Adapter `keys.json` validator accepts the identical N62c KeyList document too.
+        let (adapter_keys, adapter_findings) = workspace_model::adapter::validate_adapter_keys_json(
+            valid_json.as_bytes(),
+            "adapters/ref/keys.json",
+            workspace_model::declarations::TreeSide::Head,
+        );
+        assert!(
+            adapter_findings.is_empty(),
+            "adapter keys.json must admit N62c key-authority + custody metadata: {adapter_findings:?}"
+        );
+        assert_eq!(adapter_keys.unwrap().keys.len(), 3);
+
+        // Malformed/null custody metadata and non-ed25519 scheme fail closed in BOTH validators.
+        for bad in [
+            format!(
+                r#"{{"keys":[{{"id":"k1","scheme":"ed25519","public":"{gate_pub}","kinds":["gate"],"from":"2026-01-01T00:00:00Z","ownerTeam":null}}]}}"#
+            ),
+            format!(
+                r#"{{"keys":[{{"id":"k1","scheme":"ed25519","public":"{gate_pub}","kinds":["gate"],"from":"2026-01-01T00:00:00Z","ownerTeam":""}}]}}"#
+            ),
+            format!(
+                r#"{{"keys":[{{"id":"k1","scheme":"ed25519","public":"{gate_pub}","kinds":["gate"],"from":"2026-01-01T00:00:00Z","ownerRole":" leading"}}]}}"#
+            ),
+            format!(
+                r#"{{"keys":[{{"id":"k1","scheme":"ed25519","public":"{gate_pub}","kinds":["gate"],"from":"2026-01-01T00:00:00Z","hardwareBacked":null}}]}}"#
+            ),
+            format!(
+                r#"{{"keys":[{{"id":"k1","scheme":"ed25519","public":"{gate_pub}","kinds":["gate"],"from":"2026-01-01T00:00:00Z","hardwareBacked":"yes"}}]}}"#
+            ),
+            format!(
+                r#"{{"keys":[{{"id":"k1","scheme":"ml-dsa-44","public":"{gate_pub}","kinds":["witness"],"from":"2026-01-01T00:00:00Z","ownerTeam":"sec"}}]}}"#
+            ),
+        ] {
+            assert!(
+                CellKeyList::from_json_bytes(bad.as_bytes()).is_err(),
+                "CellKeyList must fail closed: {bad}"
+            );
+            let (ak, af) = workspace_model::adapter::validate_adapter_keys_json(
+                bad.as_bytes(),
+                "adapters/ref/keys.json",
+                workspace_model::declarations::TreeSide::Head,
+            );
+            assert!(
+                ak.is_none() && !af.is_empty(),
+                "adapter keys.json must fail closed: {bad}"
+            );
+        }
     }
 }

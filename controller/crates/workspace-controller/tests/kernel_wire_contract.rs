@@ -35,9 +35,11 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use workspace_controller::gate::{
-    AsyncTlsServerStream, CellKeyList, CodeChangeBody, CodeGateRequest, CodeGateResponse,
-    GateRuleResult, HttpKernelGateClient, KernelGateClient, KernelGateError,
-    ReloadingSpiffeClientConfig, SpiffeMtlsConfig, verify_exact_spiffe_uri_san,
+    AsyncTlsServerStream, AuthorityChangeBody, AuthorityGateRequest, AuthorityGenesisAttestation,
+    AuthorityGenesisSignature, CellKeyList, CodeChangeBody, CodeGateRequest, CodeGateResponse,
+    GATE_KIND_AUTHORITY, GateRuleResult, HttpKernelGateClient, KernelGateClient, KernelGateError,
+    ReloadingSpiffeClientConfig, SpiffeMtlsConfig, parse_genesis_attestation_from_pr_body,
+    sha256_prefixed_hex, verify_exact_spiffe_uri_san,
 };
 use workspace_controller::kernel_transport::{
     HttpKernelTransport, KernelErrorEnvelope, KernelTransport, KernelTransportConfig,
@@ -763,38 +765,30 @@ impl UnifiedMtlsMockKernel {
 
                             let (status, resp_json) = match path.as_str() {
                                 "/v1/gate" => {
-                                    let req: CodeGateRequest =
-                                        serde_json::from_slice(&body).unwrap();
-                                    if req.stream == "denied-stream" {
-                                        (
-                                            "403 Forbidden",
-                                            r#"{"refused":"gate-denied"}"#.to_owned(),
-                                        )
-                                    } else {
-                                        let cls = if req.objects.iter().any(|o| o == "docs/note.md")
-                                        {
-                                            0
-                                        } else {
-                                            2
-                                        };
+                                    let kind_val =
+                                        serde_json::from_slice::<Value>(&body).unwrap()["kind"]
+                                            .as_str()
+                                            .unwrap_or("")
+                                            .to_owned();
+                                    if kind_val == GATE_KIND_AUTHORITY {
+                                        let req: AuthorityGateRequest =
+                                            serde_json::from_slice(&body).unwrap();
                                         let kp = Ed25519KeyPair::from_pkcs8(&pkcs8).unwrap();
                                         let d = digest::digest(&digest::SHA256, &body);
                                         let sig = kp.sign(d.as_ref());
                                         let n = seq_c.fetch_add(1, Ordering::SeqCst) + 1;
-                                        // Simulate a receipt replay attack when `stream == "replayed-change-b"`:
-                                        // return a VALID Ed25519-signed open receipt belonging to change A!
-                                        let receipt_key = if req.stream == "replayed-change-b" {
-                                            let mut change_a = req.clone();
-                                            change_a.body.head_sha = "f".repeat(40);
-                                            change_a.canonical_request_key(&exp).unwrap()
+                                        let receipt_key = if req.stream == "replayed-genesis-b" {
+                                            let mut stripped = req.clone();
+                                            stripped.body.genesis = None;
+                                            stripped.canonical_request_key(&exp).unwrap()
                                         } else {
                                             req.canonical_request_key(&exp).unwrap()
                                         };
                                         let resp = CodeGateResponse {
                                             open: true,
-                                            class: cls,
+                                            class: 2,
                                             results: vec![GateRuleResult {
-                                                rule: "code".to_owned(),
+                                                rule: "befugnis".to_owned(),
                                                 outcome: "erfuellt".to_owned(),
                                                 message: String::new(),
                                             }],
@@ -808,6 +802,56 @@ impl UnifiedMtlsMockKernel {
                                             sig: encode_lowercase_hex(sig.as_ref()),
                                         };
                                         ("200 OK", serde_json::to_string(&resp).unwrap())
+                                    } else {
+                                        let req: CodeGateRequest =
+                                            serde_json::from_slice(&body).unwrap();
+                                        if req.stream == "denied-stream" {
+                                            (
+                                                "403 Forbidden",
+                                                r#"{"refused":"gate-denied"}"#.to_owned(),
+                                            )
+                                        } else {
+                                            let cls = if req
+                                                .objects
+                                                .iter()
+                                                .any(|o| o == "docs/note.md")
+                                            {
+                                                0
+                                            } else {
+                                                2
+                                            };
+                                            let kp = Ed25519KeyPair::from_pkcs8(&pkcs8).unwrap();
+                                            let d = digest::digest(&digest::SHA256, &body);
+                                            let sig = kp.sign(d.as_ref());
+                                            let n = seq_c.fetch_add(1, Ordering::SeqCst) + 1;
+                                            // Simulate a receipt replay attack when `stream == "replayed-change-b"`:
+                                            // return a VALID Ed25519-signed open receipt belonging to change A!
+                                            let receipt_key = if req.stream == "replayed-change-b" {
+                                                let mut change_a = req.clone();
+                                                change_a.body.head_sha = "f".repeat(40);
+                                                change_a.canonical_request_key(&exp).unwrap()
+                                            } else {
+                                                req.canonical_request_key(&exp).unwrap()
+                                            };
+                                            let resp = CodeGateResponse {
+                                                open: true,
+                                                class: cls,
+                                                results: vec![GateRuleResult {
+                                                    rule: "code".to_owned(),
+                                                    outcome: "erfuellt".to_owned(),
+                                                    message: String::new(),
+                                                }],
+                                                chain: format!("evidenz/{}", req.factory),
+                                                chain_seq: n,
+                                                key: receipt_key,
+                                                digest: format!(
+                                                    "sha256:{}",
+                                                    encode_lowercase_hex(d.as_ref())
+                                                ),
+                                                sig: encode_lowercase_hex(sig.as_ref()),
+                                            };
+                                            ("200 OK", serde_json::to_string(&resp).unwrap())
+                                        }
                                     }
                                 }
                                 "/v1/stream-open" => {
@@ -3447,4 +3491,391 @@ async fn forgejo_keycloak_live_kernel_k6_rfc7523_bearer_jwt_evaluates_code_gate(
         );
         println!("LIVE_K6_OIDC_STARTUP_REFUSED case={label}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Test: `#216` / `nexus_v2#350` `body.genesis` wire contract & strict PR parser
+// ---------------------------------------------------------------------------
+
+#[test]
+fn authority_gate_genesis_attestation_parser_and_wire_contract_parity() {
+    let sig1 = "a".repeat(128);
+    let sig2 = "b".repeat(128);
+    let before = format!("sha256:{}", "1".repeat(64));
+    let after = format!("sha256:{}", "2".repeat(64));
+
+    // 1. Fenced `nexus-authority-genesis-v1` block inside normal prose (LF and CRLF) parses cleanly.
+    let fenced_body = format!(
+        "One-time identity genesis PR.\r\n\r\n```nexus-authority-genesis-v1\r\n{{\"expires_at\":1795496900000,\"signatures\":[{{\"key\":\"ka-sec-1\",\"sig\":\"{sig1}\"}},{{\"key\":\"ka-ops-1\",\"sig\":\"{sig2}\"}}]}}\r\n```\r\n\r\nSigned offline.\r\n"
+    );
+    let parsed = parse_genesis_attestation_from_pr_body(&fenced_body)
+        .unwrap()
+        .expect("must parse fenced genesis block");
+    assert_eq!(parsed.expires_at, 1_795_496_900_000);
+    assert_eq!(parsed.signatures.len(), 2);
+    assert_eq!(parsed.signatures[0].key, "ka-sec-1");
+    assert_eq!(parsed.signatures[1].key, "ka-ops-1");
+
+    // 2. Standalone raw JSON PR body (both direct and `{"genesis": ...}` wrapper) parses identically.
+    let raw_direct = format!(
+        r#"{{"expires_at":1795496900000,"signatures":[{{"key":"ka-sec-1","sig":"{sig1}"}},{{"key":"ka-ops-1","sig":"{sig2}"}}]}}"#
+    );
+    assert_eq!(
+        parse_genesis_attestation_from_pr_body(&raw_direct).unwrap(),
+        Some(parsed.clone())
+    );
+    let raw_wrapped = format!(r#"{{"genesis":{raw_direct}}}"#);
+    assert_eq!(
+        parse_genesis_attestation_from_pr_body(&raw_wrapped).unwrap(),
+        Some(parsed.clone())
+    );
+
+    // 3. Normal non-genesis PR descriptions — including `nexus-authority-approval-v1` fenced and
+    //    raw JSON author approvals read directly by `kernel-node/src/forge.rs`, plus genesis
+    //    examples nested inside a 4-backtick documentation block — MUST return `Ok(None)`.
+    let approval_fenced = format!(
+        "Routine authority PR.\n\n```nexus-authority-approval-v1\n{{\"account\":\"acc-1\",\"key\":\"k1\",\"expires_at\":1795496900000,\"sig\":\"{sig1}\"}}\n```\n"
+    );
+    let approval_raw =
+        format!(r#"{{"account":"acc-1","key":"k1","expires_at":1795496900000,"sig":"{sig1}"}}"#);
+    let docs_nested = format!(
+        "Example docs:\n\n````markdown\n```nexus-authority-genesis-v1\n{raw_direct}\n```\n````\n"
+    );
+    for benign in [
+        "",
+        "Regular PR description with no attestation.",
+        &approval_fenced,
+        &approval_raw,
+        &docs_nested,
+        "```yaml\nkey: value\n```\n",
+    ] {
+        assert_eq!(
+            parse_genesis_attestation_from_pr_body(benign).unwrap(),
+            None,
+            "benign PR body must return Ok(None): {benign:?}"
+        );
+    }
+
+    // 4. Coexistence: PR body carrying BOTH `nexus-authority-approval-v1` and
+    //    `nexus-authority-genesis-v1` extracts the genesis attestation cleanly.
+    let both = format!("{approval_fenced}\n{fenced_body}");
+    assert_eq!(
+        parse_genesis_attestation_from_pr_body(&both).unwrap(),
+        Some(parsed.clone())
+    );
+
+    // 5. Fail-closed negative matrix: every malformed, duplicate, unterminated, duplicate-key,
+    //    unknown-field, bad-hex, empty-sig, or unsupported genesis block MUST return
+    //    `Err(KernelGateError::InvalidGenesisAttestation { .. })`.
+    let oversized_sig_block = format!(
+        "```nexus-authority-genesis-v1\n{{\"expires_at\":1795496900000,\"signatures\":[{{\"key\":\"{}\",\"sig\":\"{sig1}\"}}]}}\n```",
+        "k".repeat(70_000)
+    );
+    let too_many_sigs = {
+        let items: Vec<String> = (0..65)
+            .map(|i| format!(r#"{{"key":"ka-{i}","sig":"{sig1}"}}"#))
+            .collect();
+        format!(
+            "```nexus-authority-genesis-v1\n{{\"expires_at\":1795496900000,\"signatures\":[{}]}}\n```",
+            items.join(",")
+        )
+    };
+    let bad_bodies: &[(&str, String)] = &[
+        (
+            "malformed-json",
+            "```nexus-authority-genesis-v1\n{not-json}\n```".to_owned(),
+        ),
+        (
+            "duplicate-json-key",
+            format!(
+                "```nexus-authority-genesis-v1\n{{\"expires_at\":100,\"expires_at\":200,\"signatures\":[{{\"key\":\"ka-1\",\"sig\":\"{sig1}\"}}]}}\n```"
+            ),
+        ),
+        (
+            "float-expires-at",
+            format!(
+                "```nexus-authority-genesis-v1\n{{\"expires_at\":1795496900.5,\"signatures\":[{{\"key\":\"ka-1\",\"sig\":\"{sig1}\"}}]}}\n```"
+            ),
+        ),
+        (
+            "zero-expires-at",
+            format!(
+                "```nexus-authority-genesis-v1\n{{\"expires_at\":0,\"signatures\":[{{\"key\":\"ka-1\",\"sig\":\"{sig1}\"}}]}}\n```"
+            ),
+        ),
+        (
+            "extra-top-level-field",
+            format!(
+                "```nexus-authority-genesis-v1\n{{\"expires_at\":1795496900000,\"signatures\":[{{\"key\":\"ka-1\",\"sig\":\"{sig1}\"}}],\"extra\":1}}\n```"
+            ),
+        ),
+        (
+            "extra-sig-field",
+            format!(
+                "```nexus-authority-genesis-v1\n{{\"expires_at\":1795496900000,\"signatures\":[{{\"key\":\"ka-1\",\"sig\":\"{sig1}\",\"extra\":1}}]}}\n```"
+            ),
+        ),
+        (
+            "empty-signatures",
+            "```nexus-authority-genesis-v1\n{\"expires_at\":1795496900000,\"signatures\":[]}\n```"
+                .to_owned(),
+        ),
+        (
+            "duplicate-signer-key",
+            format!(
+                "```nexus-authority-genesis-v1\n{{\"expires_at\":1795496900000,\"signatures\":[{{\"key\":\"ka-1\",\"sig\":\"{sig1}\"}},{{\"key\":\"ka-1\",\"sig\":\"{sig2}\"}}]}}\n```"
+            ),
+        ),
+        (
+            "uppercase-sig-hex",
+            format!(
+                "```nexus-authority-genesis-v1\n{{\"expires_at\":1795496900000,\"signatures\":[{{\"key\":\"ka-1\",\"sig\":\"{}\"}}]}}\n```",
+                "A".repeat(128)
+            ),
+        ),
+        (
+            "short-sig-hex",
+            "```nexus-authority-genesis-v1\n{\"expires_at\":1795496900000,\"signatures\":[{\"key\":\"ka-1\",\"sig\":\"abcd\"}]}\n```"
+                .to_owned(),
+        ),
+        (
+            "unterminated-fence",
+            format!(
+                "```nexus-authority-genesis-v1\n{{\"expires_at\":1795496900000,\"signatures\":[{{\"key\":\"ka-1\",\"sig\":\"{sig1}\"}}]}}"
+            ),
+        ),
+        ("multiple-fences", format!("{fenced_body}\n{fenced_body}")),
+        (
+            "typo-fence-v2",
+            format!("```nexus-authority-genesis-v2\n{raw_direct}\n```"),
+        ),
+        (
+            "single-line-fence",
+            format!("```nexus-authority-genesis-v1 {raw_direct}```"),
+        ),
+        (
+            "tilde-fence",
+            format!("~~~nexus-authority-genesis-v1\n{raw_direct}\n~~~"),
+        ),
+        (
+            "raw-wrapper-extra-field",
+            format!(r#"{{"genesis":{raw_direct},"extra":true}}"#),
+        ),
+        (
+            "malformed-raw-genesis-json",
+            r#"{"expires_at":1795496900000,"signatures":[broken]}"#.to_owned(),
+        ),
+        ("oversized-block", oversized_sig_block),
+        ("too-many-signatures", too_many_sigs),
+    ];
+    for (label, raw_body) in bad_bodies {
+        let err = parse_genesis_attestation_from_pr_body(raw_body)
+            .expect_err(&format!("case `{label}` must fail closed"));
+        assert!(
+            matches!(err, KernelGateError::InvalidGenesisAttestation { .. }),
+            "case `{label}` expected InvalidGenesisAttestation, got {err:?}"
+        );
+        assert_eq!(err.code(), "gate-authority-genesis-invalid");
+        assert_eq!(err.class(), ErrorClass::Invalid);
+    }
+
+    // 6. Wire serialization & `canonical_request_key` parity with `nexus_v2` `key_of`:
+    //    - without genesis: exact 6 keys (zero `genesis`, zero `author`)
+    //    - with genesis: exact 7 keys (`genesis` with exact `{expires_at, signatures}` matching `parse_genesis_signatures`)
+    let base_body = AuthorityChangeBody::from_declaration_repo(
+        before.clone(),
+        after.clone(),
+        "https://git.example.org/Acme-Org/Declarations.git",
+        9,
+        "a".repeat(40),
+        "b".repeat(40),
+    )
+    .unwrap();
+    let plain_val = serde_json::to_value(&base_body).unwrap();
+    let plain_keys: BTreeSet<&str> = plain_val
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        plain_keys,
+        BTreeSet::from([
+            "after",
+            "base_sha",
+            "before",
+            "head_sha",
+            "pull_request",
+            "repository"
+        ])
+    );
+
+    let gen_body = base_body.with_optional_genesis(Some(parsed)).unwrap();
+    let gen_req = AuthorityGateRequest::new(
+        "acme",
+        "acme-eu",
+        "betrieb",
+        vec!["kernel/enterprise.generated.yaml".to_owned()],
+        gen_body,
+        1_795_496_810_479,
+    );
+    gen_req.validate().unwrap();
+    let gen_val = serde_json::to_value(&gen_req).unwrap();
+    assert_eq!(gen_val["kind"], GATE_KIND_AUTHORITY);
+    let body_obj = gen_val["body"].as_object().unwrap();
+    let gen_body_keys: BTreeSet<&str> = body_obj.keys().map(String::as_str).collect();
+    assert_eq!(
+        gen_body_keys,
+        BTreeSet::from([
+            "after",
+            "base_sha",
+            "before",
+            "genesis",
+            "head_sha",
+            "pull_request",
+            "repository"
+        ])
+    );
+    let g_obj = body_obj["genesis"].as_object().unwrap();
+    assert_eq!(g_obj.len(), 2);
+    assert_eq!(g_obj["expires_at"], json!(1_795_496_900_000u64));
+    assert_eq!(g_obj["signatures"].as_array().unwrap().len(), 2);
+
+    let caller = "spiffe://trust.example.org/core/workspace-controller";
+    let key = gen_req.canonical_request_key(caller).unwrap();
+    let manual = json!({
+        "body": {
+            "after": after,
+            "base_sha": "a".repeat(40),
+            "before": before,
+            "genesis": {
+                "expires_at": 1_795_496_900_000u64,
+                "signatures": [
+                    {"key": "ka-sec-1", "sig": sig1},
+                    {"key": "ka-ops-1", "sig": sig2}
+                ]
+            },
+            "head_sha": "b".repeat(40),
+            "pull_request": 9,
+            "repository": "Acme-Org/Declarations"
+        },
+        "caller": caller,
+        "evidence": {},
+        "factory": "acme",
+        "kind": "authority",
+        "objects": ["kernel/enterprise.generated.yaml"],
+        "stream": "acme-eu",
+        "task": "betrieb",
+        "time": 1_795_496_810_479u64
+    });
+    let expected_key = sha256_prefixed_hex(&canonical_json_bytes(&manual).unwrap());
+    assert_eq!(key, expected_key);
+}
+
+#[tokio::test]
+async fn authority_gate_genesis_forwards_over_tls13_spiffe_mtls_and_binds_receipt_key() {
+    let dir = TempDirGuard::new("ws8a-auth-genesis-mtls");
+    let client_spiffe = "spiffe://trust.example.org/core/workspace-controller";
+    let kern_spiffe = "spiffe://trust.example.org/core/kernel";
+    let pki = EphemeralSpiffePki::generate("spiffe-ca-genesis", kern_spiffe, client_spiffe);
+    let (svid_cert, svid_key, bundle) = pki.write_client_files(dir.path());
+
+    let rng = SystemRandom::new();
+    let gate_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let gate_kp = Ed25519KeyPair::from_pkcs8(gate_pkcs8.as_ref()).unwrap();
+    let key_list_json = serde_json::to_vec(&json!({
+        "keys": [{
+            "id": "mock-auth-gate-1",
+            "scheme": "ed25519",
+            "public": encode_lowercase_hex(gate_kp.public_key().as_ref()),
+            "kinds": ["gate"],
+            "from": "2020-01-01T00:00:00Z"
+        }]
+    }))
+    .unwrap();
+    let key_list = Arc::new(CellKeyList::from_json_bytes(&key_list_json).unwrap());
+
+    let server = UnifiedMtlsMockKernel::start(
+        pki.build_tls13_mtls_server_config(),
+        client_spiffe,
+        gate_pkcs8.as_ref().to_vec(),
+    )
+    .await;
+
+    let mtls = Arc::new(
+        ReloadingSpiffeClientConfig::new(
+            SpiffeMtlsConfig::new(svid_cert, svid_key, bundle, client_spiffe, kern_spiffe).unwrap(),
+        )
+        .unwrap(),
+    );
+    let transport =
+        HttpKernelTransport::spiffe_mtls(&server.base_url(), mtls, Duration::from_secs(5)).unwrap();
+    let gate_client = HttpKernelGateClient::from_transport(transport, key_list).unwrap();
+
+    let genesis = AuthorityGenesisAttestation {
+        expires_at: 1_795_496_900_000,
+        signatures: vec![
+            AuthorityGenesisSignature {
+                key: "ka-sec-1".to_owned(),
+                sig: "a".repeat(128),
+            },
+            AuthorityGenesisSignature {
+                key: "ka-ops-1".to_owned(),
+                sig: "b".repeat(128),
+            },
+        ],
+    };
+    let auth_body = AuthorityChangeBody::from_declaration_repo(
+        format!("sha256:{}", "1".repeat(64)),
+        format!("sha256:{}", "2".repeat(64)),
+        "acme/declarations",
+        17,
+        "c".repeat(40),
+        "d".repeat(40),
+    )
+    .unwrap()
+    .with_optional_genesis(Some(genesis.clone()))
+    .unwrap();
+    let req = AuthorityGateRequest::new(
+        "acme",
+        "acme-eu",
+        "betrieb",
+        vec!["kernel/enterprise.generated.yaml".to_owned()],
+        auth_body.clone(),
+        1_795_496_810_479,
+    );
+
+    let resp = gate_client.evaluate_authority_gate(&req).await.unwrap();
+    assert!(resp.open);
+
+    // Verify exact `body.genesis` arrived over TLS 1.3 SPIFFE mTLS with zero Authorization header.
+    let recorded = server.calls.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].path, "/v1/gate");
+    assert!(!recorded[0].headers.contains_key("authorization"));
+    assert_eq!(recorded[0].body["kind"], "authority");
+    assert_eq!(
+        recorded[0].body["body"]["genesis"],
+        serde_json::to_value(&genesis).unwrap()
+    );
+
+    // Receipt whose `key` omitted `body.genesis` MUST be rejected with ReceiptKeyMismatch!
+    let replay_req = AuthorityGateRequest::new(
+        "acme",
+        "replayed-genesis-b",
+        "betrieb",
+        vec!["kernel/enterprise.generated.yaml".to_owned()],
+        auth_body,
+        1_795_496_810_480,
+    );
+    let replay_err = gate_client
+        .evaluate_authority_gate(&replay_req)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(replay_err, KernelGateError::ReceiptKeyMismatch),
+        "receipt omitting body.genesis from request key must fail closed: {replay_err:?}"
+    );
+
+    server.shutdown().await;
 }

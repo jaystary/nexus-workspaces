@@ -963,6 +963,7 @@ impl<T: TokenProvider> GitAdapter for ForgejoGitAdapter<T> {
             base_sha,
             head_sha,
             merge_base,
+            body: pr.body,
         })
     }
 
@@ -1428,6 +1429,8 @@ struct ForgejoPullRequestResponse {
     base: ForgejoGitRef,
     head: ForgejoHeadRef,
     merge_base: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
 }
 
 /// The fields of `GET /repos/{owner}/{repo}/issues/{index}` the board rule reads (U28).

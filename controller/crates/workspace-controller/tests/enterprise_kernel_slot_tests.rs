@@ -4274,3 +4274,128 @@ enterprise:
         "yaml-node-limit-exceeded",
     );
 }
+
+#[test]
+fn accounts_approval_keys_offline_and_webhook_parity_including_ed25519_curve_validation() {
+    use ed25519_dalek::VerifyingKey;
+    use workspace_controller::kernel_transport::encode_lowercase_hex;
+    use workspace_model::adapter::is_known_weak_ed25519_point;
+
+    const PUB_1: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+    const PUB_2: &str = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c";
+
+    // Deterministically pick a 32-byte value that is non-zero and NOT one of the 8 known small-order
+    // torsion points, yet fails `ed25519_dalek::VerifyingKey::from_bytes` (off-curve point).
+    let off_curve_bytes = (2u8..=255)
+        .map(|b| [b; 32])
+        .find(|cand| !is_known_weak_ed25519_point(cand) && VerifyingKey::from_bytes(cand).is_err())
+        .expect("must find deterministic off-curve 32-byte point");
+    let off_curve_hex = encode_lowercase_hex(&off_curve_bytes);
+
+    // 1. Valid Ed25519 approval_keys on BOTH `enterprise/<e>.yaml` and `kernel/enterprise.generated.yaml`
+    //    pass BOTH offline `check` and webhook `PrGatePipeline` cleanly.
+    let valid_ent = format!(
+        r#"schema: enterprise/v1
+enterprise:
+  capabilities: {{}}
+  roles: {{}}
+  accounts:
+    - id: "sub-alice"
+      forge: "alice"
+      person: "p-alice"
+      approval_keys:
+        - id: "yubikey-1"
+          scheme: "ed25519"
+          public: "{PUB_1}"
+      memberships: []
+    - id: "sub-bob"
+      forge: "bob"
+      person: "p-bob"
+      approval_keys:
+        - id: "yubikey-1"
+          scheme: "ed25519"
+          public: "{PUB_2}"
+      memberships: []
+"#
+    );
+    let valid_kgen = format!(
+        r#"declarations:
+  authority:
+    capabilities: []
+    rows: []
+    accounts:
+      - id: "sub-alice"
+        forge: "alice"
+        person: "p-alice"
+        approval_keys:
+          - id: "yubikey-1"
+            scheme: "ed25519"
+            public: "{PUB_1}"
+        memberships: []
+      - id: "sub-bob"
+        forge: "bob"
+        person: "p-bob"
+        approval_keys:
+          - id: "yubikey-1"
+            scheme: "ed25519"
+            public: "{PUB_2}"
+        memberships: []
+"#
+    );
+    let fx_ok = W2Fixture::from_vocab("nordwerk");
+    fx_ok.write_head("enterprise/nordwerk-ent.yaml", &valid_ent);
+    fx_ok.write_head(KERNEL_GENERATED_REPO_PATH, &valid_kgen);
+    let rep_ok = fx_ok.run_with_webhook_parity();
+    assert_eq!(
+        rep_ok.status,
+        CheckStatus::Ok,
+        "valid approval_keys must pass: {:?}",
+        rep_ok.findings
+    );
+
+    // 2. Off-curve Ed25519 key in `enterprise/<e>.yaml` fails closed via `ed25519-dalek`
+    //    across BOTH offline `check` and webhook `PrGatePipeline`.
+    let ent_off_curve = valid_ent.replace(PUB_1, &off_curve_hex);
+    let fx_ent_off = W2Fixture::from_vocab("nordwerk");
+    fx_ent_off.write_head("enterprise/nordwerk-ent.yaml", &ent_off_curve);
+    fx_ent_off.write_head(KERNEL_GENERATED_REPO_PATH, &valid_kgen);
+    assert_has_code(
+        &fx_ent_off.run_with_webhook_parity(),
+        "enterprise-approval-key-weak-public",
+    );
+
+    // 3. Off-curve Ed25519 key in `kernel/enterprise.generated.yaml` fails closed via `ed25519-dalek`
+    //    across BOTH offline `check` and webhook `PrGatePipeline`.
+    let kgen_off_curve = valid_kgen.replace(PUB_2, &off_curve_hex);
+    let fx_kgen_off = W2Fixture::from_vocab("nordwerk");
+    fx_kgen_off.write_head("enterprise/nordwerk-ent.yaml", &valid_ent);
+    fx_kgen_off.write_head(KERNEL_GENERATED_REPO_PATH, &kgen_off_curve);
+    assert_has_code(
+        &fx_kgen_off.run_with_webhook_parity(),
+        "authority-approval-key-weak-public",
+    );
+
+    // 4. Missing `person` on keyed account fails closed across both paths.
+    let kgen_no_person = format!(
+        r#"declarations:
+  authority:
+    capabilities: []
+    rows: []
+    accounts:
+      - id: "sub-alice"
+        forge: "alice"
+        approval_keys:
+          - id: "yubikey-1"
+            scheme: "ed25519"
+            public: "{PUB_1}"
+        memberships: []
+"#
+    );
+    let fx_no_person = W2Fixture::from_vocab("nordwerk");
+    fx_no_person.write_head("enterprise/nordwerk-ent.yaml", &valid_ent);
+    fx_no_person.write_head(KERNEL_GENERATED_REPO_PATH, &kgen_no_person);
+    assert_has_code(
+        &fx_no_person.run_with_webhook_parity(),
+        "authority-approval-key-missing-person",
+    );
+}

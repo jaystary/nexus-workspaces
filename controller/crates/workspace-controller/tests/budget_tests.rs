@@ -697,6 +697,7 @@ async fn pr_gate_enforces_board_item_not_epic_and_emits_budgets_yaml_gate_object
         base_sha: base_sha.clone(),
         head_sha: head_sha.clone(),
         merge_base: Some(base_sha.clone()),
+        body: None,
     };
 
     // Case 1: Stream binds to issue #17 carrying ONLY `task` label (not `epic`) when

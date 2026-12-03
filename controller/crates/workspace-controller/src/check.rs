@@ -28,7 +28,8 @@ use workspace_model::declarations::{
     validate_installation_value, validate_stream_value, validate_tombstones_value,
 };
 use workspace_model::enterprise::{
-    KERNEL_GENERATED_FILENAME, validate_enterprise_binding_value, validate_kernel_generated_value,
+    AccountApprovalKey, KERNEL_GENERATED_FILENAME, validate_enterprise_binding_value,
+    validate_kernel_generated_value,
 };
 use workspace_model::error::ModelError;
 use workspace_model::quantities::{is_adapter_name, is_scheduler_name, parse_k8s_minor};
@@ -637,6 +638,14 @@ fn load_enterprise_dir(
                 validate_enterprise_binding_value(stem, &value, &spans, &rel, side);
             findings.extend(schema_findings);
             if let Some(doc) = doc {
+                let _ = verify_approval_keys_ed25519(
+                    doc.accounts.iter().flat_map(|a| a.approval_keys.iter()),
+                    &spans,
+                    &rel,
+                    side,
+                    "enterprise-approval-key-weak-public",
+                    findings,
+                );
                 set.enterprise = Some(LoadedDoc {
                     path: rel,
                     doc,
@@ -756,6 +765,14 @@ fn load_kernel_dir(
                 validate_kernel_generated_value(&value, &spans, &rel, side);
             findings.extend(schema_findings);
             if let Some(doc) = doc {
+                let _ = verify_approval_keys_ed25519(
+                    &doc.authority_approval_keys,
+                    &spans,
+                    &rel,
+                    side,
+                    "authority-approval-key-weak-public",
+                    findings,
+                );
                 set.kernel_generated = Some(LoadedDoc {
                     path: rel,
                     doc,
@@ -766,6 +783,43 @@ fn load_kernel_dir(
     }
 
     Ok(())
+}
+
+/// Cryptographically verifies every decoded Ed25519 `accounts[].approval_keys[].public` entry
+/// using `ed25519_dalek::VerifyingKey::from_bytes` + `!is_weak()` (`SPEC.md` §8.4, `nexus_v2#350`,
+/// matching `kernel-shell/src/gate.rs::approval_keys_valid`; shared between offline `check` and
+/// webhook `PrGatePipeline`).
+pub fn verify_approval_keys_ed25519<'a>(
+    keys: impl IntoIterator<Item = &'a AccountApprovalKey>,
+    spans: &SpanMap,
+    file_path: &str,
+    side: TreeSide,
+    code: &'static str,
+    findings: &mut Vec<CheckFinding>,
+) -> bool {
+    let mut all_ok = true;
+    for entry in keys {
+        let valid = DalekVerifyingKey::from_bytes(&entry.public)
+            .ok()
+            .is_some_and(|vk| !vk.is_weak());
+        if !valid {
+            all_ok = false;
+            let (line, column) = spans.value_span(&entry.pointer);
+            findings.push(CheckFinding::new(
+                code,
+                side,
+                file_path,
+                line,
+                column,
+                "W6",
+                format!(
+                    "`{}` (key id `{}`) is not a valid non-weak Ed25519 verifying key (`SPEC.md` §8.4, `nexus_v2#350`)",
+                    entry.pointer, entry.id
+                ),
+            ));
+        }
+    }
+    all_ok
 }
 
 /// Cryptographically verifies every decoded Ed25519 public key in an adapter `keys.json` using

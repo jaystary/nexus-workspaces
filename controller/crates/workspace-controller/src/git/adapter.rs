@@ -629,6 +629,10 @@ pub struct PullRequestMetadata {
     /// Optional Git merge base reported by the Git service; when present and `!= base_sha`, the
     /// PR branch is out of date relative to `base_branch` and fails closed pending rebase/update.
     pub merge_base: Option<GitSha>,
+    /// Optional raw pull-request description (`body`) fetched from the Git forge API, used solely
+    /// to extract optional signed `body.genesis` attestation blocks for `kind: "authority"` Gate
+    /// requests (`SPEC.md` §8.4, `nexus_v2#350`).
+    pub body: Option<String>,
 }
 
 /// Authoritative pull-request state fetched directly from Git (`SPEC.md` §7.2).
@@ -642,6 +646,7 @@ pub struct PullRequestSnapshot {
     pub base_sha: GitSha,
     pub head_sha: GitSha,
     pub merge_base: Option<GitSha>,
+    pub body: Option<String>,
     pub base_tree: DeclarationTreeSnapshot,
     pub head_tree: DeclarationTreeSnapshot,
 }
@@ -1018,6 +1023,7 @@ pub trait GitAdapter: Send + Sync {
                 base_sha: meta.base_sha,
                 head_sha: meta.head_sha,
                 merge_base: meta.merge_base,
+                body: meta.body,
                 base_tree,
                 head_tree,
             })

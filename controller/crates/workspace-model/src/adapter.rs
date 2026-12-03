@@ -77,7 +77,8 @@ pub const RESERVED_ADAPTER_CONFIGMAPS: &[&str] = &[
 ];
 
 /// Valid `keys[].kinds[]` values matching `nexus_v2` `kernel-keys::Kind` (including `rule-release`
-/// from `nexus_v2#238` and `witness` from `nexus_v2#279`).
+/// from `nexus_v2#238`, `witness` from `nexus_v2#279`, and N62c governance kinds from
+/// `nexus_v2#281`/`#350`).
 pub const VALID_ADAPTER_KEY_KINDS: &[&str] = &[
     "gate",
     "fact-block",
@@ -86,6 +87,10 @@ pub const VALID_ADAPTER_KEY_KINDS: &[&str] = &[
     "statement",
     "rule-release",
     "witness",
+    "epoch",
+    "param-release",
+    "template-registration",
+    "key-authority",
 ];
 
 /// Canonical encodings of the eight small-order (torsion) points on Ed25519 (order 1, 2, 4, 8)
@@ -3072,7 +3077,7 @@ pub fn validate_adapter_keys_json(
             );
             continue;
         };
-        const KEY_FIELDS: [&str; 7] = [
+        const KEY_FIELDS: [&str; 10] = [
             "id",
             "scheme",
             "public",
@@ -3080,6 +3085,9 @@ pub fn validate_adapter_keys_json(
             "from",
             "until",
             "revokedAfter",
+            "ownerRole",
+            "ownerTeam",
+            "hardwareBacked",
         ];
         for k in k_obj.keys() {
             if !KEY_FIELDS.contains(&k.as_str()) {
@@ -3125,6 +3133,7 @@ pub fn validate_adapter_keys_json(
             }
         };
 
+        // shortcut: ed25519-only, replace when the Cell key list carries ml-dsa-44 witness keys
         if k_obj.get("scheme").and_then(Value::as_str) != Some("ed25519") {
             push(
                 "adapter-keys-invalid-scheme",
@@ -3190,7 +3199,7 @@ pub fn validate_adapter_keys_json(
                             "adapter-keys-invalid-kind",
                             "W6",
                             format!(
-                                "keys.json `keys[{idx}].kinds[{ki}]` must be one of `gate`, `fact-block`, `checkpoint`, `report`, `statement`, `rule-release`, `witness`"
+                                "keys.json `keys[{idx}].kinds[{ki}]` must be one of `gate`, `fact-block`, `checkpoint`, `report`, `statement`, `rule-release`, `witness`, `epoch`, `param-release`, `template-registration`, `key-authority`"
                             ),
                         ),
                     }
@@ -3310,6 +3319,35 @@ pub fn validate_adapter_keys_json(
                 }
             },
         };
+
+        for custody_field in ["ownerRole", "ownerTeam"] {
+            if let Some(v) = k_obj.get(custody_field) {
+                match v.as_str() {
+                    Some(s)
+                        if !s.is_empty()
+                            && s.trim() == s
+                            && !s.bytes().any(|b| b.is_ascii_control()) => {}
+                    _ => push(
+                        "adapter-keys-invalid-entry",
+                        "W6",
+                        format!(
+                            "keys.json `keys[{idx}].{custody_field}` must be a trimmed non-empty printable string when present (`SPEC.md` §8.5)"
+                        ),
+                    ),
+                }
+            }
+        }
+        if let Some(hw) = k_obj.get("hardwareBacked")
+            && !hw.is_boolean()
+        {
+            push(
+                "adapter-keys-invalid-entry",
+                "W6",
+                format!(
+                    "keys.json `keys[{idx}].hardwareBacked` must be a boolean when present (`SPEC.md` §8.5)"
+                ),
+            );
+        }
 
         if let (Some(id), Some(public), Some((from_str, _)), Some(until_opt), Some(revoked_opt)) =
             (id, public, from, until, revoked_after)
