@@ -281,6 +281,7 @@ impl GitAdapter for InMemoryStandaloneGit {
             base_sha: self.base_sha.clone(),
             head_sha: self.head_sha.clone(),
             merge_base: Some(self.base_sha.clone()),
+            body: None,
         })
     }
 

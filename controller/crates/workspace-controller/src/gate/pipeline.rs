@@ -83,12 +83,13 @@ use workspace_model::validate::{
 
 use crate::check::{
     CheckReport, CheckStatus, MAX_DECLARATION_FILE_BYTES, MAX_KERNEL_GENERATED_FILE_BYTES,
-    verify_adapter_keys_ed25519,
+    verify_adapter_keys_ed25519, verify_approval_keys_ed25519,
 };
 use crate::gate::client::{
-    AuthorityChangeBody, AuthorityGateRequest, CellKeyList, CodeChangeBody, CodeGateRequest,
-    CodeGateResponse, DEFAULT_KERNEL_GATE_TIMEOUT, KernelGateClient, KernelGateError,
-    MtlsHttpKernelGateClient, PublishResponse, sha256_prefixed_hex,
+    AuthorityChangeBody, AuthorityGateRequest, AuthorityGenesisAttestation, CellKeyList,
+    CodeChangeBody, CodeGateRequest, CodeGateResponse, DEFAULT_KERNEL_GATE_TIMEOUT,
+    KernelGateClient, KernelGateError, MtlsHttpKernelGateClient, PublishResponse,
+    parse_genesis_attestation_from_pr_body, sha256_prefixed_hex,
 };
 use crate::gate::kernel_watch::{LeaderCheckFn, spawn_kernel_application_watcher_with_leader};
 use crate::gate::mtls::MtlsError;
@@ -1500,6 +1501,7 @@ where
         //    `<statusContext>/gate` status (`SPEC.md` §§8.1–8.5).
         let pre_gate_ok =
             detached_prune_ready && adapter_prune_ready && scheduler_prune_ready && quiesce_ready;
+        let mut evaluated_genesis: Option<Option<AuthorityGenesisAttestation>> = None;
 
         let (
             mut gate_open,
@@ -1614,72 +1616,123 @@ where
                                     None,
                                 )
                             } else if let Some(auth_change) = ctx.authority_change {
-                                // Authority changed and `kind: "code"` opened: publish canonical
-                                // head authority bytes first (`POST /v1/publish`), verify
-                                // `digest == after` fail-closed, then evaluate `kind: "authority"`
-                                // with zero `author` field (`SPEC.md` §8.4).
-                                match kernel.publish_blob(&auth_change.head_canonical_bytes).await {
-                                    Ok(pub_resp) if pub_resp.digest == auth_change.after_digest => {
-                                        let published_digest = Some(pub_resp.digest);
-                                        match AuthorityChangeBody::from_declaration_repo(
-                                            auth_change.before_digest,
-                                            auth_change.after_digest,
-                                            &meta.repository,
-                                            meta.pr_number,
-                                            meta.base_sha.as_str(),
-                                            meta.head_sha.as_str(),
-                                        ) {
-                                            Ok(auth_body) => {
-                                                let auth_req = AuthorityGateRequest::new(
-                                                    ctx.factory,
-                                                    ctx.installation_name,
-                                                    LOCAL_OPERATIONAL_TASK_LABEL,
-                                                    vec![KERNEL_GENERATED_REPO_PATH.to_owned()],
-                                                    auth_body,
-                                                    eval_time_ms,
-                                                );
-                                                match kernel
-                                                    .evaluate_authority_gate(&auth_req)
-                                                    .await
+                                // Authority changed and `kind: "code"` opened: parse optional
+                                // signed `body.genesis` attestation block FIRST (failing closed
+                                // before `POST /v1/publish` on malformed JSON, `SPEC.md` §8.4,
+                                // `nexus_v2#350`), then publish canonical head authority bytes
+                                // (`POST /v1/publish`), verify `digest == after` fail-closed, and
+                                // evaluate `kind: "authority"` with zero `author` field.
+                                match parse_genesis_attestation_from_pr_body(
+                                    meta.body.as_deref().unwrap_or(""),
+                                ) {
+                                    Err(err) => {
+                                        let code = err.code();
+                                        let desc = format_kernel_error_desc(
+                                            "Authority gate closed (fail closed)",
+                                            &err,
+                                        );
+                                        (
+                                            false,
+                                            CommitStatusState::Failure,
+                                            desc,
+                                            Some(code_resp),
+                                            None,
+                                            None,
+                                            Some(code),
+                                        )
+                                    }
+                                    Ok(genesis_att) => {
+                                        evaluated_genesis = Some(genesis_att.clone());
+                                        match kernel
+                                            .publish_blob(&auth_change.head_canonical_bytes)
+                                            .await
+                                        {
+                                            Ok(pub_resp)
+                                                if pub_resp.digest == auth_change.after_digest =>
+                                            {
+                                                let published_digest = Some(pub_resp.digest);
+                                                match AuthorityChangeBody::from_declaration_repo(
+                                                    auth_change.before_digest,
+                                                    auth_change.after_digest,
+                                                    &meta.repository,
+                                                    meta.pr_number,
+                                                    meta.base_sha.as_str(),
+                                                    meta.head_sha.as_str(),
+                                                )
+                                                .and_then(|b| b.with_optional_genesis(genesis_att))
                                                 {
-                                                    Ok(auth_resp) => {
-                                                        let is_open = check_passed
-                                                            && pre_gate_ok
-                                                            && code_resp.open
-                                                            && auth_resp.open;
-                                                        if is_open {
-                                                            let desc = format!(
-                                                                "Gate open (code {}, risk class {}; authority {}, risk class {})",
-                                                                code_resp.decision_id(),
-                                                                code_resp.risk_class(),
-                                                                auth_resp.decision_id(),
-                                                                auth_resp.risk_class()
-                                                            );
-                                                            (
-                                                                true,
-                                                                CommitStatusState::Success,
-                                                                desc,
-                                                                Some(code_resp),
-                                                                Some(auth_resp),
-                                                                published_digest,
-                                                                None,
-                                                            )
-                                                        } else {
-                                                            let desc = format!(
-                                                                "Authority gate closed: {} (decision {}, risk class {})",
-                                                                auth_resp.detailed_reason(),
-                                                                auth_resp.decision_id(),
-                                                                auth_resp.risk_class()
-                                                            );
-                                                            (
-                                                                false,
-                                                                CommitStatusState::Failure,
-                                                                desc,
-                                                                Some(code_resp),
-                                                                Some(auth_resp),
-                                                                published_digest,
-                                                                None,
-                                                            )
+                                                    Ok(auth_body) => {
+                                                        let auth_req = AuthorityGateRequest::new(
+                                                            ctx.factory,
+                                                            ctx.installation_name,
+                                                            LOCAL_OPERATIONAL_TASK_LABEL,
+                                                            vec![
+                                                                KERNEL_GENERATED_REPO_PATH
+                                                                    .to_owned(),
+                                                            ],
+                                                            auth_body,
+                                                            eval_time_ms,
+                                                        );
+                                                        match kernel
+                                                            .evaluate_authority_gate(&auth_req)
+                                                            .await
+                                                        {
+                                                            Ok(auth_resp) => {
+                                                                let is_open = check_passed
+                                                                    && pre_gate_ok
+                                                                    && code_resp.open
+                                                                    && auth_resp.open;
+                                                                if is_open {
+                                                                    let desc = format!(
+                                                                        "Gate open (code {}, risk class {}; authority {}, risk class {})",
+                                                                        code_resp.decision_id(),
+                                                                        code_resp.risk_class(),
+                                                                        auth_resp.decision_id(),
+                                                                        auth_resp.risk_class()
+                                                                    );
+                                                                    (
+                                                                        true,
+                                                                        CommitStatusState::Success,
+                                                                        desc,
+                                                                        Some(code_resp),
+                                                                        Some(auth_resp),
+                                                                        published_digest,
+                                                                        None,
+                                                                    )
+                                                                } else {
+                                                                    let desc = format!(
+                                                                        "Authority gate closed: {} (decision {}, risk class {})",
+                                                                        auth_resp.detailed_reason(),
+                                                                        auth_resp.decision_id(),
+                                                                        auth_resp.risk_class()
+                                                                    );
+                                                                    (
+                                                                        false,
+                                                                        CommitStatusState::Failure,
+                                                                        desc,
+                                                                        Some(code_resp),
+                                                                        Some(auth_resp),
+                                                                        published_digest,
+                                                                        None,
+                                                                    )
+                                                                }
+                                                            }
+                                                            Err(err) => {
+                                                                let code = err.code();
+                                                                let desc = format_kernel_error_desc(
+                                                                    "Authority gate unavailable (fail closed)",
+                                                                    &err,
+                                                                );
+                                                                (
+                                                                    false,
+                                                                    CommitStatusState::Error,
+                                                                    desc,
+                                                                    Some(code_resp),
+                                                                    None,
+                                                                    published_digest,
+                                                                    Some(code),
+                                                                )
+                                                            }
                                                         }
                                                     }
                                                     Err(err) => {
@@ -1700,10 +1753,26 @@ where
                                                     }
                                                 }
                                             }
+                                            Ok(pub_resp) => {
+                                                let code = "kernel-publish-digest-mismatch";
+                                                let desc = format!(
+                                                    "Authority publish failed (fail closed): {code} (expected {}, got {})",
+                                                    auth_change.after_digest, pub_resp.digest
+                                                );
+                                                (
+                                                    false,
+                                                    CommitStatusState::Error,
+                                                    desc,
+                                                    Some(code_resp),
+                                                    None,
+                                                    None,
+                                                    Some(code),
+                                                )
+                                            }
                                             Err(err) => {
                                                 let code = err.code();
                                                 let desc = format_kernel_error_desc(
-                                                    "Authority gate unavailable (fail closed)",
+                                                    "Authority publish failed (fail closed)",
                                                     &err,
                                                 );
                                                 (
@@ -1712,43 +1781,11 @@ where
                                                     desc,
                                                     Some(code_resp),
                                                     None,
-                                                    published_digest,
+                                                    None,
                                                     Some(code),
                                                 )
                                             }
                                         }
-                                    }
-                                    Ok(pub_resp) => {
-                                        let code = "kernel-publish-digest-mismatch";
-                                        let desc = format!(
-                                            "Authority publish failed (fail closed): {code} (expected {}, got {})",
-                                            auth_change.after_digest, pub_resp.digest
-                                        );
-                                        (
-                                            false,
-                                            CommitStatusState::Error,
-                                            desc,
-                                            Some(code_resp),
-                                            None,
-                                            None,
-                                            Some(code),
-                                        )
-                                    }
-                                    Err(err) => {
-                                        let code = err.code();
-                                        let desc = format_kernel_error_desc(
-                                            "Authority publish failed (fail closed)",
-                                            &err,
-                                        );
-                                        (
-                                            false,
-                                            CommitStatusState::Error,
-                                            desc,
-                                            Some(code_resp),
-                                            None,
-                                            None,
-                                            Some(code),
-                                        )
                                     }
                                 }
                             } else {
@@ -1837,12 +1874,20 @@ where
                 Ok(fresh)
                     if fresh.base_sha == meta.base_sha
                         && fresh.head_sha == meta.head_sha
-                        && fresh.merge_base.as_ref() == Some(&fresh.base_sha) => {}
+                        && fresh.merge_base.as_ref() == Some(&fresh.base_sha)
+                        && evaluated_genesis.as_ref().is_none_or(|expected| {
+                            parse_genesis_attestation_from_pr_body(
+                                fresh.body.as_deref().unwrap_or(""),
+                            )
+                            .ok()
+                            .as_ref()
+                                == Some(expected)
+                        }) => {}
                 Ok(_) => {
                     gate_open = false;
                     gate_status = CommitStatusState::Pending;
                     gate_description =
-                        "Pull request base, head, or merge_base changed during evaluation; re-evaluation required"
+                        "Pull request base, head, merge_base, or genesis attestation changed during evaluation; re-evaluation required"
                             .to_owned();
                 }
                 Err(err) => {
@@ -2863,6 +2908,14 @@ fn load_snapshot_tree(
                         validate_enterprise_binding_value(stem, &value, &spans, &rel, side);
                     findings.extend(schema_findings);
                     if let Some(doc) = doc {
+                        let _ = verify_approval_keys_ed25519(
+                            doc.accounts.iter().flat_map(|a| a.approval_keys.iter()),
+                            &spans,
+                            &rel,
+                            side,
+                            "enterprise-approval-key-weak-public",
+                            findings,
+                        );
                         set.enterprise = Some(LoadedDoc {
                             path: rel,
                             doc,
@@ -2958,6 +3011,14 @@ fn load_snapshot_tree(
                         validate_kernel_generated_value(&value, &spans, &rel, side);
                     findings.extend(schema_findings);
                     if let Some(doc) = doc {
+                        let _ = verify_approval_keys_ed25519(
+                            &doc.authority_approval_keys,
+                            &spans,
+                            &rel,
+                            side,
+                            "authority-approval-key-weak-public",
+                            findings,
+                        );
                         set.kernel_generated = Some(LoadedDoc {
                             path: rel,
                             doc,

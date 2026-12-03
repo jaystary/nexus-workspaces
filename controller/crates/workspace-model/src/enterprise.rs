@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Map, Value};
 
 use crate::MAX_DNS_LABEL_LEN;
+use crate::adapter::{decode_hex_32, is_known_weak_ed25519_point};
 use crate::canonical::{
     MAX_CANONICAL_AUTHORITY_BYTES, MAX_CANONICAL_SIGNED_INT, canonical_json_bytes,
 };
@@ -201,11 +202,22 @@ fn date_intervals_overlap(
     !a_before_b && !b_before_a
 }
 
+/// One validated Ed25519 approval public key inside `accounts[].approval_keys[]`
+/// (`SPEC.md` §8.4, `nexus_v2#350` `N13i`, `kernel-load/src/authority.rs::approval_key`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountApprovalKey {
+    /// JSON Pointer to the `public` field for accurate span reporting during cryptographic checks.
+    pub pointer: String,
+    pub id: String,
+    pub public: [u8; 32],
+}
+
 /// One validated account entry inside `enterprise.accounts[]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnterpriseAccountSpec {
     pub id: String,
     pub forge: Option<String>,
+    pub approval_keys: Vec<AccountApprovalKey>,
     pub person: Option<String>,
     pub units: Vec<AccountUnitAssignment>,
     pub memberships: Vec<EnterpriseMembershipSpec>,
@@ -290,6 +302,9 @@ pub struct KernelGeneratedFile {
     /// Validated per-account direct unit assignments from `declarations.authority.accounts[].units[]`
     /// (`nexus_v2` `N42` / `N63a`), keyed by account `id`.
     pub authority_account_units: BTreeMap<String, Vec<AccountUnitAssignment>>,
+    /// Validated Ed25519 approval public keys from `declarations.authority.accounts[].approval_keys[]`
+    /// (`SPEC.md` §8.4, `nexus_v2#350` `N13i`) for cryptographic curve/weak-key verification.
+    pub authority_approval_keys: Vec<AccountApprovalKey>,
     pub capability_token_roles: Vec<KernelCapabilityTokenRole>,
     /// Declared capability names from `declarations.capabilities[]` (`N11c` / `N40b`).
     pub declared_capabilities: BTreeSet<String>,
@@ -1084,6 +1099,7 @@ pub fn validate_enterprise_binding_value(
             Some(items) => {
                 let mut seen_ids = BTreeSet::new();
                 let mut seen_forges = BTreeSet::new();
+                let mut seen_approval_publics = BTreeSet::new();
                 for (idx, item) in items.iter().enumerate() {
                     let item_ptr = join_index(ptr, idx);
                     let Some(acc_obj) = ctx.require_object(item, &item_ptr) else {
@@ -1092,7 +1108,14 @@ pub fn validate_enterprise_binding_value(
                     ctx.check_closed_keys(
                         acc_obj,
                         &item_ptr,
-                        &["id", "memberships", "forge", "person", "units"],
+                        &[
+                            "id",
+                            "memberships",
+                            "forge",
+                            "approval_keys",
+                            "person",
+                            "units",
+                        ],
                         "schema-unknown-field",
                         "schema",
                     );
@@ -1171,6 +1194,23 @@ pub fn validate_enterprise_binding_value(
                                 person = Some(person_str);
                             }
                         }
+                    }
+
+                    let mut approval_keys = Vec::new();
+                    if let Some(ak_val) = acc_obj.get("approval_keys") {
+                        approval_keys = validate_account_approval_keys(
+                            &mut ctx,
+                            acc_obj,
+                            ak_val,
+                            &item_ptr,
+                            &mut seen_approval_publics,
+                            &ApprovalKeysContext {
+                                duplicate_id_code: "enterprise-duplicate-approval-key-id",
+                                duplicate_public_code: "enterprise-duplicate-approval-public-key",
+                                weak_public_code: "enterprise-approval-key-weak-public",
+                                missing_person_code: "enterprise-approval-key-missing-person",
+                            },
+                        );
                     }
 
                     let mut units = Vec::new();
@@ -1321,6 +1361,7 @@ pub fn validate_enterprise_binding_value(
                         accounts.push(EnterpriseAccountSpec {
                             id,
                             forge,
+                            approval_keys,
                             person,
                             units,
                             memberships,
@@ -1639,22 +1680,12 @@ pub fn validate_kernel_generated_value(
 
     // 1. Required `declarations.authority`.
     let mut parsed_authority: Option<(Value, Vec<u8>)> = None;
-    let mut authority_subjects = Vec::new();
-    let mut authority_membership_subjects = Vec::new();
-    let mut authority_units = BTreeSet::new();
-    let mut authority_account_units = BTreeMap::new();
+    let mut authority_collected = AuthorityCollected::default();
     if let Some(auth_val) = ctx.require_field(decl_obj, "/declarations", "authority")
         && !auth_val.is_null()
     {
-        parsed_authority = validate_authority_section(
-            &mut ctx,
-            auth_val,
-            side,
-            &mut authority_subjects,
-            &mut authority_membership_subjects,
-            &mut authority_units,
-            &mut authority_account_units,
-        );
+        parsed_authority =
+            validate_authority_section(&mut ctx, auth_val, side, &mut authority_collected);
     }
 
     // 2. Optional `declarations.capabilities[]`: non-null objects, `carrier == "dispatch/1"`,
@@ -2260,10 +2291,11 @@ pub fn validate_kernel_generated_value(
             Some(KernelGeneratedFile {
                 authority_value,
                 authority_canonical_bytes,
-                authority_subjects,
-                authority_membership_subjects,
-                authority_units,
-                authority_account_units,
+                authority_subjects: authority_collected.subjects,
+                authority_membership_subjects: authority_collected.membership_subjects,
+                authority_units: authority_collected.units,
+                authority_account_units: authority_collected.account_units,
+                authority_approval_keys: authority_collected.approval_keys,
                 capability_token_roles,
                 declared_capabilities: declared_cap_counts.into_keys().collect(),
                 object_view_types,
@@ -3512,15 +3544,26 @@ fn validate_questions_section(
     factory
 }
 
+#[derive(Default)]
+struct AuthorityCollected {
+    subjects: Vec<KernelAuthoritySubject>,
+    membership_subjects: Vec<KernelAuthorityMembershipSubject>,
+    units: BTreeSet<String>,
+    account_units: BTreeMap<String, Vec<AccountUnitAssignment>>,
+    approval_keys: Vec<AccountApprovalKey>,
+}
+
 fn validate_authority_section(
     ctx: &mut EnterpriseValidatorCtx<'_>,
     auth_val: &Value,
     side: TreeSide,
-    authority_subjects: &mut Vec<KernelAuthoritySubject>,
-    membership_subjects: &mut Vec<KernelAuthorityMembershipSubject>,
-    authority_units: &mut BTreeSet<String>,
-    authority_account_units: &mut BTreeMap<String, Vec<AccountUnitAssignment>>,
+    collected: &mut AuthorityCollected,
 ) -> Option<(Value, Vec<u8>)> {
+    let authority_subjects = &mut collected.subjects;
+    let membership_subjects = &mut collected.membership_subjects;
+    let authority_units = &mut collected.units;
+    let authority_account_units = &mut collected.account_units;
+    let authority_approval_keys = &mut collected.approval_keys;
     let ptr = "/declarations/authority";
     ctx.check_no_deep_null(auth_val, ptr);
     let auth_obj = ctx.require_object(auth_val, ptr)?;
@@ -3611,6 +3654,7 @@ fn validate_authority_section(
             Some(items) => {
                 let mut seen_ids = BTreeSet::new();
                 let mut seen_forges = BTreeSet::new();
+                let mut seen_approval_publics = BTreeSet::new();
                 for (idx, item) in items.iter().enumerate() {
                     let ip = join_index(accs_ptr, idx);
                     let Some(obj) = ctx.require_object(item, &ip) else {
@@ -3619,7 +3663,14 @@ fn validate_authority_section(
                     ctx.check_closed_keys(
                         obj,
                         &ip,
-                        &["id", "memberships", "forge", "person", "units"],
+                        &[
+                            "id",
+                            "memberships",
+                            "forge",
+                            "approval_keys",
+                            "person",
+                            "units",
+                        ],
                         "schema-unknown-field",
                         "schema",
                     );
@@ -3675,8 +3726,37 @@ fn validate_authority_section(
                             }
                         }
                     }
-                    // `nexus_v2#210` / `#242` / `#291` (`N63a`) optional `accounts[].person` and `accounts[].units` fields.
-                    check_subject_field_no_spiffe(ctx, obj, &ip, "person");
+                    // `nexus_v2#210` / `#242` / `#291` (`N63a`) / `#350` (`N13i`) optional
+                    // `accounts[].person`, `accounts[].approval_keys`, and `accounts[].units`.
+                    if let Some(person_val) = obj.get("person") {
+                        let pp = join_pointer(&ip, "person");
+                        if let Some(person_str) = ctx.as_trimmed_non_empty_string(person_val, &pp)
+                            && contains_spiffe_scheme_ci(&person_str)
+                        {
+                            ctx.err_val(
+                                &pp,
+                                "authority-spiffe-subject-forbidden",
+                                "W6",
+                                "`declarations.authority.accounts[].person` must not carry a `spiffe://` subject (`SPEC.md` §8.4)",
+                            );
+                        }
+                    }
+                    if let Some(ak_val) = obj.get("approval_keys") {
+                        let keys = validate_account_approval_keys(
+                            ctx,
+                            obj,
+                            ak_val,
+                            &ip,
+                            &mut seen_approval_publics,
+                            &ApprovalKeysContext {
+                                duplicate_id_code: "authority-duplicate-approval-key-id",
+                                duplicate_public_code: "authority-duplicate-approval-public-key",
+                                weak_public_code: "authority-approval-key-weak-public",
+                                missing_person_code: "authority-approval-key-missing-person",
+                            },
+                        );
+                        authority_approval_keys.extend(keys);
+                    }
                     let mut account_units = Vec::new();
                     if let Some(units_val) = obj.get("units") {
                         let up = join_pointer(&ip, "units");
@@ -3880,6 +3960,164 @@ fn validate_authority_section(
             None
         }
     }
+}
+
+struct ApprovalKeysContext {
+    duplicate_id_code: &'static str,
+    duplicate_public_code: &'static str,
+    weak_public_code: &'static str,
+    missing_person_code: &'static str,
+}
+
+fn validate_account_approval_keys(
+    ctx: &mut EnterpriseValidatorCtx<'_>,
+    acc_obj: &Map<String, Value>,
+    keys_val: &Value,
+    acc_ptr: &str,
+    seen_publics: &mut BTreeSet<[u8; 32]>,
+    ak_ctx: &ApprovalKeysContext,
+) -> Vec<AccountApprovalKey> {
+    let keys_ptr = join_pointer(acc_ptr, "approval_keys");
+    let Some(items) = keys_val.as_array() else {
+        ctx.err_val(
+            &keys_ptr,
+            "schema-invalid-type",
+            "schema",
+            format!("`{}` must be a YAML sequence", display_ptr(&keys_ptr)),
+        );
+        return Vec::new();
+    };
+    // `nexus_v2#350` (`N13i`, `kernel-load/src/authority.rs:146-154`): every account carrying
+    // non-empty `approval_keys` MUST declare `person` so two accounts of one human cannot count
+    // as distinct signers.
+    if !items.is_empty() && acc_obj.get("person").is_none() {
+        ctx.err_key(
+            acc_ptr,
+            ak_ctx.missing_person_code,
+            "W6",
+            format!(
+                "`{}` declaring non-empty `approval_keys` must also declare `person` (`SPEC.md` §8.4, `nexus_v2#350`)",
+                display_ptr(acc_ptr)
+            ),
+        );
+    }
+    let mut seen_key_ids: BTreeSet<String> = BTreeSet::new();
+    let mut out = Vec::new();
+    for (k_idx, k_item) in items.iter().enumerate() {
+        let kp = join_index(&keys_ptr, k_idx);
+        let Some(k_obj) = ctx.require_object(k_item, &kp) else {
+            continue;
+        };
+        ctx.check_closed_keys(
+            k_obj,
+            &kp,
+            &["id", "scheme", "public"],
+            "schema-unknown-field",
+            "schema",
+        );
+        let valid_id = match ctx.require_trimmed_non_empty_string(k_obj, &kp, "id") {
+            Some(id_str) => {
+                let id_ptr = join_pointer(&kp, "id");
+                if !seen_key_ids.insert(id_str.clone()) {
+                    ctx.err_val(
+                        &id_ptr,
+                        ak_ctx.duplicate_id_code,
+                        "W6",
+                        format!(
+                            "duplicate approval key `id` `{id_str}` within `{}` (`SPEC.md` §8.4, `nexus_v2#350`)",
+                            display_ptr(&keys_ptr)
+                        ),
+                    );
+                    None
+                } else {
+                    Some(id_str)
+                }
+            }
+            None => None,
+        };
+        let mut scheme_ok = false;
+        if let Some(scheme_val) = ctx.require_field(k_obj, &kp, "scheme") {
+            let sp = join_pointer(&kp, "scheme");
+            match scheme_val.as_str() {
+                Some("ed25519") => scheme_ok = true,
+                Some(_) => ctx.err_val(
+                    &sp,
+                    "schema-invalid-format",
+                    "schema",
+                    format!(
+                        "`{}` must be `ed25519` (`SPEC.md` §8.4, `nexus_v2#350`)",
+                        display_ptr(&sp)
+                    ),
+                ),
+                None => ctx.err_val(
+                    &sp,
+                    "schema-invalid-type",
+                    "schema",
+                    format!("`{}` must be a string (`ed25519`)", display_ptr(&sp)),
+                ),
+            }
+        }
+        let pub_ptr = join_pointer(&kp, "public");
+        let mut decoded_pub: Option<[u8; 32]> = None;
+        if let Some(pub_val) = ctx.require_field(k_obj, &kp, "public") {
+            match pub_val.as_str() {
+                Some(hex) => match decode_hex_32(hex) {
+                    Some(bytes) if bytes == [0u8; 32] || is_known_weak_ed25519_point(&bytes) => {
+                        ctx.err_val(
+                            &pub_ptr,
+                            ak_ctx.weak_public_code,
+                            "W6",
+                            format!(
+                                "`{}` must be a non-zero, non-weak Ed25519 public key (`SPEC.md` §8.4, `nexus_v2#350`)",
+                                display_ptr(&pub_ptr)
+                            ),
+                        );
+                    }
+                    Some(bytes) => {
+                        if !seen_publics.insert(bytes) {
+                            ctx.err_val(
+                                &pub_ptr,
+                                ak_ctx.duplicate_public_code,
+                                "W6",
+                                format!(
+                                    "duplicate Ed25519 `approval_keys[].public` at `{}` (`SPEC.md` §8.4, `nexus_v2#350`)",
+                                    display_ptr(&pub_ptr)
+                                ),
+                            );
+                        } else {
+                            decoded_pub = Some(bytes);
+                        }
+                    }
+                    None => ctx.err_val(
+                        &pub_ptr,
+                        "schema-invalid-format",
+                        "schema",
+                        format!(
+                            "`{}` must be exactly 64 lowercase hexadecimal characters (32-byte Ed25519 public key, `nexus_v2#350`)",
+                            display_ptr(&pub_ptr)
+                        ),
+                    ),
+                },
+                None => ctx.err_val(
+                    &pub_ptr,
+                    "schema-invalid-type",
+                    "schema",
+                    format!(
+                        "`{}` must be a 64-character lowercase hexadecimal string",
+                        display_ptr(&pub_ptr)
+                    ),
+                ),
+            }
+        }
+        if scheme_ok && let (Some(id), Some(public)) = (valid_id, decoded_pub) {
+            out.push(AccountApprovalKey {
+                pointer: pub_ptr,
+                id,
+                public,
+            });
+        }
+    }
+    out
 }
 
 struct UnitsTreeContext {
@@ -4685,5 +4923,263 @@ mod tests {
         assert!(!h2_a.overlaps(&h1_a));
         assert!(!corr_old_a.overlaps(&corr_new_a));
         assert!(!corr_new_a.overlaps(&corr_old_a));
+    }
+
+    #[test]
+    fn accounts_approval_keys_positive_and_negative_matrix_both_validators() {
+        use crate::strict_yaml::parse_strict_yaml_with_spans;
+
+        // RFC 8032 §7.1 deterministic Ed25519 public keys (TEST 1, TEST 2, TEST 3).
+        const PUB_1: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+        const PUB_2: &str = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c";
+        const PUB_3: &str = "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025";
+        const WEAK_IDENTITY: &str =
+            "0100000000000000000000000000000000000000000000000000000000000000";
+        const ZERO_KEY: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+        let parse_ent = |yaml: &str| {
+            let (val, spans) = parse_strict_yaml_with_spans(yaml).expect("strict yaml");
+            validate_enterprise_binding_value(
+                "acme",
+                &val,
+                &spans,
+                "enterprise/acme.yaml",
+                TreeSide::Head,
+            )
+        };
+        let parse_kgen = |yaml: &str| {
+            let (val, spans) = parse_strict_yaml_with_spans(yaml).expect("strict yaml");
+            validate_kernel_generated_value(
+                &val,
+                &spans,
+                KERNEL_GENERATED_REPO_PATH,
+                TreeSide::Head,
+            )
+        };
+
+        // Positive: two distinct accounts, each declaring `person` + distinct Ed25519 keys
+        // (same key id `k1` on two distinct accounts is allowed per `kernel-load`, while a third
+        // account with explicit empty `approval_keys: []` needs no `person`).
+        let valid_ent = format!(
+            r#"schema: enterprise/v1
+enterprise:
+  capabilities: {{}}
+  roles: {{}}
+  accounts:
+    - id: "acc-1"
+      forge: "alice"
+      person: "p-alice"
+      approval_keys:
+        - id: "k1"
+          scheme: "ed25519"
+          public: "{PUB_1}"
+        - id: "k2"
+          scheme: "ed25519"
+          public: "{PUB_2}"
+      memberships: []
+    - id: "acc-2"
+      forge: "bob"
+      person: "p-bob"
+      approval_keys:
+        - id: "k1"
+          scheme: "ed25519"
+          public: "{PUB_3}"
+      memberships: []
+    - id: "acc-3"
+      approval_keys: []
+      memberships: []
+"#
+        );
+        let (ent_doc, ent_findings) = parse_ent(&valid_ent);
+        assert!(
+            ent_findings.is_empty(),
+            "unexpected findings: {ent_findings:?}"
+        );
+        let ent_doc = ent_doc.expect("valid enterprise doc");
+        assert_eq!(ent_doc.accounts[0].approval_keys.len(), 2);
+        assert_eq!(ent_doc.accounts[1].approval_keys.len(), 1);
+        assert!(ent_doc.accounts[2].approval_keys.is_empty());
+
+        let valid_kgen = format!(
+            r#"declarations:
+  authority:
+    capabilities: []
+    rows: []
+    accounts:
+      - id: "acc-1"
+        forge: "alice"
+        person: "p-alice"
+        approval_keys:
+          - id: "k1"
+            scheme: "ed25519"
+            public: "{PUB_1}"
+          - id: "k2"
+            scheme: "ed25519"
+            public: "{PUB_2}"
+        memberships: []
+      - id: "acc-2"
+        forge: "bob"
+        person: "p-bob"
+        approval_keys:
+          - id: "k1"
+            scheme: "ed25519"
+            public: "{PUB_3}"
+        memberships: []
+      - id: "acc-3"
+        approval_keys: []
+        memberships: []
+"#
+        );
+        let (kgen_doc, kgen_findings) = parse_kgen(&valid_kgen);
+        assert!(
+            kgen_findings.is_empty(),
+            "unexpected findings: {kgen_findings:?}"
+        );
+        assert_eq!(
+            kgen_doc
+                .expect("valid kgen doc")
+                .authority_approval_keys
+                .len(),
+            3
+        );
+
+        // Negative matrix mirrored across BOTH `enterprise/<enterprise>.yaml` and
+        // `kernel/enterprise.generated.yaml`.
+        let bad_cases: &[(&str, &str, &str, &str)] = &[
+            (
+                "missing-person-on-keyed-account",
+                &format!(
+                    "    - id: \"acc-1\"\n      approval_keys:\n        - id: \"k1\"\n          scheme: \"ed25519\"\n          public: \"{PUB_1}\"\n      memberships: []\n"
+                ),
+                "enterprise-approval-key-missing-person",
+                "authority-approval-key-missing-person",
+            ),
+            (
+                "empty-person-on-keyed-account",
+                &format!(
+                    "    - id: \"acc-1\"\n      person: \"\"\n      approval_keys:\n        - id: \"k1\"\n          scheme: \"ed25519\"\n          public: \"{PUB_1}\"\n      memberships: []\n"
+                ),
+                "schema-invalid-format",
+                "schema-invalid-format",
+            ),
+            (
+                "duplicate-key-id-same-account",
+                &format!(
+                    "    - id: \"acc-1\"\n      person: \"p-alice\"\n      approval_keys:\n        - id: \"k1\"\n          scheme: \"ed25519\"\n          public: \"{PUB_1}\"\n        - id: \"k1\"\n          scheme: \"ed25519\"\n          public: \"{PUB_2}\"\n      memberships: []\n"
+                ),
+                "enterprise-duplicate-approval-key-id",
+                "authority-duplicate-approval-key-id",
+            ),
+            (
+                "duplicate-public-across-accounts",
+                &format!(
+                    "    - id: \"acc-1\"\n      person: \"p-alice\"\n      approval_keys:\n        - id: \"k1\"\n          scheme: \"ed25519\"\n          public: \"{PUB_1}\"\n      memberships: []\n    - id: \"acc-2\"\n      person: \"p-bob\"\n      approval_keys:\n        - id: \"k2\"\n          scheme: \"ed25519\"\n          public: \"{PUB_1}\"\n      memberships: []\n"
+                ),
+                "enterprise-duplicate-approval-public-key",
+                "authority-duplicate-approval-public-key",
+            ),
+            (
+                "wrong-scheme",
+                &format!(
+                    "    - id: \"acc-1\"\n      person: \"p-alice\"\n      approval_keys:\n        - id: \"k1\"\n          scheme: \"rsa\"\n          public: \"{PUB_1}\"\n      memberships: []\n"
+                ),
+                "schema-invalid-format",
+                "schema-invalid-format",
+            ),
+            (
+                "uppercase-hex-public",
+                &format!(
+                    "    - id: \"acc-1\"\n      person: \"p-alice\"\n      approval_keys:\n        - id: \"k1\"\n          scheme: \"ed25519\"\n          public: \"{}\"\n      memberships: []\n",
+                    PUB_1.to_ascii_uppercase()
+                ),
+                "schema-invalid-format",
+                "schema-invalid-format",
+            ),
+            (
+                "short-hex-public",
+                "    - id: \"acc-1\"\n      person: \"p-alice\"\n      approval_keys:\n        - id: \"k1\"\n          scheme: \"ed25519\"\n          public: \"abcd\"\n      memberships: []\n",
+                "schema-invalid-format",
+                "schema-invalid-format",
+            ),
+            (
+                "all-zero-public",
+                &format!(
+                    "    - id: \"acc-1\"\n      person: \"p-alice\"\n      approval_keys:\n        - id: \"k1\"\n          scheme: \"ed25519\"\n          public: \"{ZERO_KEY}\"\n      memberships: []\n"
+                ),
+                "enterprise-approval-key-weak-public",
+                "authority-approval-key-weak-public",
+            ),
+            (
+                "weak-torsion-point-public",
+                &format!(
+                    "    - id: \"acc-1\"\n      person: \"p-alice\"\n      approval_keys:\n        - id: \"k1\"\n          scheme: \"ed25519\"\n          public: \"{WEAK_IDENTITY}\"\n      memberships: []\n"
+                ),
+                "enterprise-approval-key-weak-public",
+                "authority-approval-key-weak-public",
+            ),
+            (
+                "unknown-extra-field",
+                &format!(
+                    "    - id: \"acc-1\"\n      person: \"p-alice\"\n      approval_keys:\n        - id: \"k1\"\n          scheme: \"ed25519\"\n          public: \"{PUB_1}\"\n          extra: true\n      memberships: []\n"
+                ),
+                "schema-unknown-field",
+                "schema-unknown-field",
+            ),
+            (
+                "non-array-approval-keys",
+                "    - id: \"acc-1\"\n      person: \"p-alice\"\n      approval_keys: \"not-a-list\"\n      memberships: []\n",
+                "schema-invalid-type",
+                "schema-invalid-type",
+            ),
+            (
+                "missing-key-id",
+                &format!(
+                    "    - id: \"acc-1\"\n      person: \"p-alice\"\n      approval_keys:\n        - scheme: \"ed25519\"\n          public: \"{PUB_1}\"\n      memberships: []\n"
+                ),
+                "schema-missing-field",
+                "schema-missing-field",
+            ),
+            (
+                "null-approval-keys",
+                "    - id: \"acc-1\"\n      person: \"p-alice\"\n      approval_keys: null\n      memberships: []\n",
+                "schema-invalid-type",
+                "kernel-generated-null-forbidden",
+            ),
+            (
+                "null-person-on-keyed-account",
+                &format!(
+                    "    - id: \"acc-1\"\n      person: null\n      approval_keys:\n        - id: \"k1\"\n          scheme: \"ed25519\"\n          public: \"{PUB_1}\"\n      memberships: []\n"
+                ),
+                "schema-invalid-type",
+                "kernel-generated-null-forbidden",
+            ),
+        ];
+
+        for &(label, accounts_yaml, expected_ent_code, expected_kgen_code) in bad_cases {
+            let ent_yaml = format!(
+                "schema: enterprise/v1\nenterprise:\n  capabilities: {{}}\n  roles: {{}}\n  accounts:\n{accounts_yaml}"
+            );
+            let (ed, ef) = parse_ent(&ent_yaml);
+            assert!(ed.is_none(), "enterprise case `{label}` must fail closed");
+            assert!(
+                ef.iter().any(|f| f.code == expected_ent_code),
+                "enterprise case `{label}` expected `{expected_ent_code}`, got {ef:?}"
+            );
+
+            let kgen_accounts = accounts_yaml
+                .lines()
+                .map(|l| format!("  {l}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let kgen_yaml = format!(
+                "declarations:\n  authority:\n    capabilities: []\n    rows: []\n    accounts:\n{kgen_accounts}\n"
+            );
+            let (kd, kf) = parse_kgen(&kgen_yaml);
+            assert!(kd.is_none(), "authority case `{label}` must fail closed");
+            assert!(
+                kf.iter().any(|f| f.code == expected_kgen_code),
+                "authority case `{label}` expected `{expected_kgen_code}`, got {kf:?}"
+            );
+        }
     }
 }

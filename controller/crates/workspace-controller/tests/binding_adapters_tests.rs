@@ -1134,6 +1134,7 @@ impl GitAdapter for RecordingGit {
             base_sha: self.base_sha.clone(),
             head_sha: self.head_sha.clone(),
             merge_base: Some(self.base_sha.clone()),
+            body: None,
         })
     }
     async fn fetch_pull_request_trees(

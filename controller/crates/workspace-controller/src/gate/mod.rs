@@ -11,12 +11,14 @@ pub mod mtls;
 pub mod pipeline;
 
 pub use client::{
-    AuthorityChangeBody, AuthorityGateRequest, CellKeyEntry, CellKeyKind, CellKeyList,
-    CodeChangeBody, CodeGateRequest, CodeGateResponse, DEFAULT_KERNEL_GATE_TIMEOUT,
-    GATE_ENDPOINT_PATH, GATE_KIND_AUTHORITY, GATE_KIND_CODE, GATE_ROUTE_NAME, GateRuleResult,
-    HttpKernelGateClient, KernelGateClient, KernelGateError, MAX_KERNEL_GATE_RESPONSE_BYTES,
-    MtlsHttpKernelGateClient, PUBLISH_ENDPOINT_PATH, PUBLISH_ROUTE_NAME, PublishRequest,
-    PublishResponse, encode_standard_base64, sha256_prefixed_hex,
+    AuthorityChangeBody, AuthorityGateRequest, AuthorityGenesisAttestation,
+    AuthorityGenesisSignature, CellKeyEntry, CellKeyKind, CellKeyList, CodeChangeBody,
+    CodeGateRequest, CodeGateResponse, DEFAULT_KERNEL_GATE_TIMEOUT, GATE_ENDPOINT_PATH,
+    GATE_KIND_AUTHORITY, GATE_KIND_CODE, GATE_ROUTE_NAME, GENESIS_ATTESTATION_FENCE,
+    GateRuleResult, HttpKernelGateClient, KernelGateClient, KernelGateError,
+    MAX_KERNEL_GATE_RESPONSE_BYTES, MtlsHttpKernelGateClient, PUBLISH_ENDPOINT_PATH,
+    PUBLISH_ROUTE_NAME, PublishRequest, PublishResponse, encode_standard_base64,
+    parse_genesis_attestation_from_pr_body, sha256_prefixed_hex,
 };
 pub use kernel_watch::{
     KERNEL_APPLICATION_NAME, KernelAppObservation, KernelAppSyncTracker, LeaderCheckFn,

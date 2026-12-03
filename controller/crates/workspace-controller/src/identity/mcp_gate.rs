@@ -752,4 +752,79 @@ mod tests {
             .is_ok()
         );
     }
+
+    #[test]
+    fn mcp_trust_tier_constants_match_identity_contract_schema_and_gate_pairs() {
+        let schema_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../schemas/contracts/identity.schema.json");
+        let raw = std::fs::read_to_string(&schema_path).unwrap();
+        let schema: Value = serde_json::from_str(&raw).unwrap();
+        let schema_tiers: BTreeSet<&str> = schema
+            .pointer("/$defs/mcpHumanTokenClaims/properties/client_trust_tier/enum")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        let code_tiers = BTreeSet::from([
+            TRUST_TIER_PUBLIC_LOOPBACK,
+            TRUST_TIER_MANAGED_MTLS,
+            TRUST_TIER_CLOUD_CONNECTOR,
+        ]);
+        assert_eq!(
+            code_tiers, schema_tiers,
+            "TRUST_TIER_* constants must stay aligned with schemas/contracts/identity.schema.json"
+        );
+        assert_eq!(TRUST_TIER_MANAGED_MTLS, "managed-mtls");
+
+        // Phase-1 managed-mtls token (no cnf) passes MCP admission for `mcp-managed`,
+        // while Phase-2 sender-constrained presenter binding still fails closed without `cnf`.
+        let resource = "https://alpha-mcp.apps.example.org/mcp";
+        let prefix = "/werkhof/alpha/";
+        let roles = vec!["operator".to_owned()];
+        let managed_phase1 = DecodedJwtClaims::from_json_value(&json!({
+            "aud": [resource],
+            "sub": "alice",
+            "human": true,
+            "nexus_channel": CHANNEL_MCP_MANAGED,
+            "client_trust_tier": TRUST_TIER_MANAGED_MTLS,
+            "destination_clearance": "vertraulich",
+            "scope": "openid nexus:mcp:read",
+            "applicationRoles": ["/werkhof/alpha/operator"],
+        }))
+        .unwrap();
+        assert!(check_mcp_admission(&managed_phase1, resource, prefix, &roles).is_ok());
+        assert_eq!(
+            check_managed_presenter_binding(&managed_phase1, None)
+                .unwrap_err()
+                .status,
+            401
+        );
+
+        // Cross-tier mismatches and non-canonical tier strings fail closed at admission.
+        for (channel, tier) in [
+            (CHANNEL_MCP_MANAGED, TRUST_TIER_PUBLIC_LOOPBACK),
+            (CHANNEL_MCP_MANAGED, TRUST_TIER_CLOUD_CONNECTOR),
+            (CHANNEL_MCP_PUBLIC, TRUST_TIER_MANAGED_MTLS),
+            (CHANNEL_MCP_CLOUD, TRUST_TIER_MANAGED_MTLS),
+            (CHANNEL_MCP_MANAGED, "managed-attested"),
+        ] {
+            let bad = DecodedJwtClaims::from_json_value(&json!({
+                "aud": [resource],
+                "sub": "alice",
+                "human": true,
+                "nexus_channel": channel,
+                "client_trust_tier": tier,
+                "applicationRoles": ["/werkhof/alpha/operator"],
+            }))
+            .unwrap();
+            assert_eq!(
+                check_mcp_admission(&bad, resource, prefix, &roles)
+                    .unwrap_err()
+                    .status,
+                403,
+                "channel={channel} tier={tier} must fail closed"
+            );
+        }
+    }
 }
